@@ -1178,6 +1178,14 @@ pub fn compact_sweep(route_path: &Path, special_and_h6: Option<(&Path, &Path)>) 
                 bell_p95,
                 bell_max,
             );
+            if include_tpc && spec.input == Input::Bf16 && spec.k == spec_up_bf16.k {
+                resident::compare_runs(
+                    &mut session,
+                    "Compact TPC-fenced",
+                    [&prog; 16],
+                    Some((35, 29, 0)),
+                )?;
+            }
             // Verify final output + guards + program image integrity after timed loop.
             let actual = session.download_range(c_buf, 0, (c_len + 2 * GUARD) as u64)?;
             let expected = ds.expected_c(
@@ -1271,9 +1279,13 @@ pub fn compact_sweep(route_path: &Path, special_and_h6: Option<(&Path, &Path)>) 
         .collect::<Result<Vec<_>>>()?;
     let before = session.completions();
     let mut credits = 0u64;
-    for p in programs.iter().cycle().take(PROGRAMS * 2) {
-        let routed = session.run(p)?;
-        let stock = session.run(&canary)?;
+    for (i, p) in programs.iter().cycle().take(PROGRAMS * 2).enumerate() {
+        let (routed, stock) = if i < PROGRAMS {
+            (session.run(p)?, session.run(&canary)?)
+        } else {
+            let reports = session.run_sequence(&[p, &canary])?;
+            (reports[0], reports[1])
+        };
         if routed.mme_patched != 1 || stock.mme_passthrough != 1 {
             return Err("resident capacity sweep activation count mismatch".into());
         }

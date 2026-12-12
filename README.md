@@ -41,6 +41,8 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
+Use `DagSession::run_sequence` to validate a sequence of resident programs before the first submission and drain each program in order. Keep inputs resident between programs.
+
 The current snapshot supports 128 simultaneously prepared Compact MME programs per session.
 The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/4770376942bd2300aa120fb7c3e407879e602da0)
 corresponds to upstream revision `d6156b64` and added producer-fenced Compact MME trains
@@ -69,7 +71,7 @@ corresponds to upstream revision `44437fa4`. All eight snapshots use the same fi
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`801e511676432403f1b8ecd577620be306093c29`. The SDK ships their Rust
+`d7f2e138196c1b7f3a8494e87eb53c01ba092fc8`. The SDK ships their Rust
 implementation and tests. The checks against the four matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.

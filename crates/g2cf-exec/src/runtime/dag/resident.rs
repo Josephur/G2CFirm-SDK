@@ -308,6 +308,88 @@ fn check_h6_output(label: &str, got: &[u8], expected_x: &[f32], f: fn(f64) -> f6
     Ok(max_ulp)
 }
 
+// Keep instrumented samples separate from the paired public API timings.
+pub(super) fn compare_runs(
+    session: &mut DagSession,
+    label: &str,
+    programs: [&PreparedDag; 16],
+    expected_mme: Option<(u32, u32, u32)>,
+) -> Result<()> {
+    const TRIALS: usize = 31;
+    let before = session.completions();
+    let mut credits = 0u64;
+    let mut check = |p: &PreparedDag, r: &RunReport| -> Result<()> {
+        if r.sobs[..2] != p.counters()
+            || r.sobs[2..] != [0; 6]
+            || r.compute_increments != p.increments()
+            || expected_mme.is_some_and(|v| v != (r.mme_patched, r.mme_skipped, r.mme_passthrough))
+        {
+            return Err(format!("{label} unexpected report {r:?}").into());
+        }
+        credits += u64::from(p.increments());
+        Ok(())
+    };
+    let mut phases = Vec::new();
+    for _ in 0..TRIALS {
+        let (r, p) = session.profile_run(programs[0])?;
+        check(programs[0], &r)?;
+        phases.push([
+            p.validation,
+            p.preflight,
+            p.mme_setup,
+            p.encoding,
+            p.submission.saturating_sub(r.submit_to_drain),
+            p.counters,
+            p.clear_readback,
+            p.mme_check,
+        ]);
+    }
+    let mut samples = [Vec::new(), Vec::new()];
+    for trial in 0..TRIALS {
+        for arm in [trial % 2, 1 - trial % 2] {
+            let start = Instant::now();
+            let reports = if arm == 0 {
+                programs
+                    .iter()
+                    .map(|p| session.run(p))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                session.run_sequence(&programs)?
+            };
+            let wall = start.elapsed();
+            if reports.len() != programs.len() {
+                return Err("missing sequence reports".into());
+            }
+            for (p, r) in programs.iter().zip(&reports) {
+                check(p, r)?;
+            }
+            let drain = reports.iter().map(|r| r.submit_to_drain).sum::<Duration>();
+            samples[arm].push([wall, drain, wall - drain].map(|d| d / programs.len() as u32));
+        }
+    }
+    let cg = delta(session.completions(), before);
+    if cg != [credits, 0, 0] {
+        return Err(format!("{label} sequence CG mismatch {cg:?}").into());
+    }
+    fn medians<const N: usize>(samples: &mut [[Duration; N]]) -> [f64; N] {
+        std::array::from_fn(|i| {
+            samples.sort_unstable_by_key(|s| s[i]);
+            samples[samples.len() / 2][i].as_secs_f64() * 1e6
+        })
+    }
+    println!(
+        "PROFILE {label} first graph p50 us [validate, preflight, MME setup, encode, submit overhead, SOB check, clear+readback, MME check]={:.3?}",
+        medians(&mut phases)
+    );
+    println!(
+        "PAIRED {label} {TRIALS} x {} p50 us/graph [wall, drain, outside] run={:.3?} sequence={:.3?} CG={cg:?}",
+        programs.len(),
+        medians(&mut samples[0]),
+        medians(&mut samples[1])
+    );
+    Ok(())
+}
+
 /// Run the standalone persistent resident DAG + mixed H6 verification under
 /// one exclusive card lease.
 pub fn resident_sweep(add_path: &Path, special_path: &Path, table_path: &Path) -> Result<()> {
@@ -580,6 +662,17 @@ pub fn resident_sweep(add_path: &Path, special_path: &Path, table_path: &Path) -
     let pi_advance = pi_end.wrapping_sub(pi_start);
     if pi_advance <= 65536 {
         return Err(format!("expected 64 KiB CCB ring wraparound, pi_advance={pi_advance}").into());
+    }
+
+    compare_runs(&mut session, "diamond", [&prog_a; 16], None)?;
+    let alternating = std::array::from_fn(|i| if i % 2 == 0 { &prog_b } else { &prog_a });
+    compare_runs(&mut session, "H6/diamond", alternating, None)?;
+    session.verify_program(&prog_a)?;
+    session.verify_program(&prog_b)?;
+    if session.download(out_a_buf)? != expected_out_a
+        || session.download(out_b_buf)? != expected_out_b
+    {
+        return Err("sequence output or guard mismatch".into());
     }
 
     // 8. Checked incremental command-page reuse after synchronous drain.

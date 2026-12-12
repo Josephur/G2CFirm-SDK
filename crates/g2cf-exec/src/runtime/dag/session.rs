@@ -25,7 +25,7 @@ use g2cf_proto::mme_indirect::{
     MODE_PASSTHROUGH,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PAGE: u64 = 4096;
 const SETUP_PAGES: u64 = 2;
@@ -261,6 +261,34 @@ pub struct RunReport {
     pub mme_skipped: u32,
     /// Per-MME-ARC unmodified passthrough MME activations.
     pub mme_passthrough: u32,
+}
+
+// Local to one uninterrupted call. Construct only after exact drain, all
+// eight SOBs checked and cleared, and (if present) both ARCs verified.
+struct Drained {
+    mme: Option<[G2cfMmeCtrlV1; 2]>,
+}
+
+fn check_sobs(actual: [u32; 8], used: [u32; 2]) -> Result<()> {
+    let mut expected = [0; 8];
+    expected[..2].copy_from_slice(&used);
+    if actual != expected {
+        return Err(format!("DAG SOBs {actual:?}, expected {expected:?}").into());
+    }
+    Ok(())
+}
+
+// Fixture-only instrumentation. Normal runs compile out the extra clock reads.
+#[derive(Default)]
+pub(super) struct RunProfile {
+    pub validation: Duration,
+    pub preflight: Duration,
+    pub mme_setup: Duration,
+    pub encoding: Duration,
+    pub submission: Duration,
+    pub counters: Duration,
+    pub clear_readback: Duration,
+    pub mme_check: Duration,
 }
 
 /// A compiled, uploaded, readback-verified DAG resident in its owning
@@ -1129,6 +1157,13 @@ impl ResidentState {
         Ok(())
     }
 
+    fn validate_sequence(&self, programs: &[&PreparedDag]) -> Result<()> {
+        if programs.is_empty() {
+            return Err("empty resident DAG sequence".into());
+        }
+        programs.iter().try_for_each(|p| self.validate_prepared(p))
+    }
+
     fn release_prepared(&mut self, program: PreparedDag) -> Result<()> {
         self.check_healthy()?;
         if program.owner_id != self.owner_id {
@@ -1685,7 +1720,11 @@ impl DagSession {
         Ok(())
     }
 
-    fn prepare_mme(&mut self, program: &PreparedDag) -> Result<Option<[G2cfMmeCtrlV1; 2]>> {
+    fn prepare_mme(
+        &mut self,
+        program: &PreparedDag,
+        prior: Option<[G2cfMmeCtrlV1; 2]>,
+    ) -> Result<Option<[G2cfMmeCtrlV1; 2]>> {
         let Some(pair) = &mut self.mme else {
             return Ok(None);
         };
@@ -1695,11 +1734,11 @@ impl DagSession {
             return if active.mode != MODE_PASSTHROUGH || active.flags != 0 {
                 pair.restore_passthrough().map(Some)
             } else {
-                pair.read().map(Some)
+                prior.map_or_else(|| pair.read(), Ok).map(Some)
             };
         };
         let key = (program.generation, program.slot_id);
-        let cur = pair.read()?;
+        let cur = prior.map_or_else(|| pair.read(), Ok)?;
         if cur[0].wd_seq != cur[1].wd_seq {
             return Err("MME ARC 31/32 wd_seq diverged before submission".into());
         }
@@ -1734,64 +1773,93 @@ impl DagSession {
     /// counted in compute_increments. Timings cover the graph itself.
     pub fn run(&mut self, program: &PreparedDag) -> Result<RunReport> {
         self.state.validate_prepared(program)?;
-        if self.sync.all_counters() != [0; 8] {
-            return Err("private DAG counters not zero before submission".into());
+        self.run_validated::<false>(program, None)
+            .map(|(r, _, _)| r)
+    }
+
+    /// Execute a nonempty ordered slice, including repeats, with a separate
+    /// synchronous drain and report per graph. Validate every handle before
+    /// publishing anything. Only within this call, the previous verified
+    /// zero readback and ARC snapshots serve as the next idle preflight.
+    ///
+    /// Stops at the first error. Already executed graphs are not rolled back.
+    /// Use separate [`Self::run`] calls for intervening host operations.
+    pub fn run_sequence(&mut self, programs: &[&PreparedDag]) -> Result<Vec<RunReport>> {
+        self.state.validate_sequence(programs)?;
+        let mut reports = Vec::with_capacity(programs.len());
+        let mut prior = None;
+        for program in programs {
+            let (report, drained, _) = self.run_validated::<false>(program, prior)?;
+            reports.push(report);
+            prior = Some(drained);
         }
+        Ok(reports)
+    }
 
-        let before_compute = self.session.counts()[0];
-        let mme_before = match self.prepare_mme(program) {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                self.taint_and_restore();
-                return Err(e);
-            }
+    pub(super) fn profile_run(&mut self, program: &PreparedDag) -> Result<(RunReport, RunProfile)> {
+        let start = Instant::now();
+        self.state.validate_prepared(program)?;
+        let validation = start.elapsed();
+        let (report, _, mut profile) = self.run_validated::<true>(program, None)?;
+        profile.validation = validation;
+        Ok((report, profile))
+    }
+
+    fn run_validated<const PROFILE: bool>(
+        &mut self,
+        program: &PreparedDag,
+        prior: Option<Drained>,
+    ) -> Result<(RunReport, Drained, RunProfile)> {
+        self.publish_and_check::<PROFILE>(program, prior)
+            .inspect_err(|_| self.taint_and_restore())
+    }
+
+    fn publish_and_check<const PROFILE: bool>(
+        &mut self,
+        program: &PreparedDag,
+        prior: Option<Drained>,
+    ) -> Result<(RunReport, Drained, RunProfile)> {
+        let mut last = PROFILE.then(Instant::now);
+        let mut elapsed = || {
+            last.as_mut().map_or(Duration::ZERO, |t| {
+                let now = Instant::now();
+                now.duration_since(std::mem::replace(t, now))
+            })
         };
-
+        let mut profile = RunProfile::default();
+        if prior.is_none() {
+            check_sobs(self.sync.all_counters(), [0; 2])?;
+        }
+        profile.preflight = elapsed();
+        let before_compute = self.session.counts()[0];
+        let mme_before = self.prepare_mme(program, prior.and_then(|d| d.mme))?;
+        profile.mme_setup = elapsed();
         let ccb = self.session.dag_ccb(&program.graph)?;
         let increments = program.graph.increments();
-        let timing = match self
+        profile.encoding = elapsed();
+        let timing = self
             .session
             .compute
-            .submit(&self.session.dev, ccb, increments)
-        {
-            Ok(t) => t,
-            Err(e) => {
-                self.taint_and_restore();
-                return Err(e);
-            }
-        };
+            .submit(&self.session.dev, ccb, increments)?;
+        profile.submission = elapsed();
         let sobs = self.sync.all_counters();
-        let mut expected = [0u32; 8];
-        expected[..2].copy_from_slice(&program.graph.counters());
-        if sobs != expected {
-            self.taint_and_restore();
-            return Err(format!("DAG SOBs {sobs:?}, expected {expected:?}").into());
-        }
-        if let Err(e) = self.sync.clear_pair(&self.session.dev.api) {
-            self.taint_and_restore();
-            return Err(e);
-        }
-        let (mme_patched, mme_skipped, mme_passthrough) = if let Some(before) = mme_before {
-            let checked = (|| -> Result<(u32, u32, u32)> {
-                let after = self.mme.as_ref().unwrap().read()?;
-                pair::check_dag_counters(
-                    before,
-                    after,
-                    program.graph.compact_plan(),
-                    program.graph.stock_mme_wds(),
-                )
-            })();
-            match checked {
-                Ok(counts) => counts,
-                Err(e) => {
-                    self.taint_and_restore();
-                    return Err(e);
-                }
-            }
-        } else {
-            (0, 0, program.graph.stock_mme_wds())
+        check_sobs(sobs, program.graph.counters())?;
+        profile.counters = elapsed();
+        self.sync.clear_pair(&self.session.dev.api)?;
+        profile.clear_readback = elapsed();
+        let mme_after = self.mme.as_ref().map(Pair::read).transpose()?;
+        let (mme_patched, mme_skipped, mme_passthrough) = match (mme_before, mme_after) {
+            (Some(before), Some(after)) => pair::check_dag_counters(
+                before,
+                after,
+                program.graph.compact_plan(),
+                program.graph.stock_mme_wds(),
+            )?,
+            (None, None) => (0, 0, program.graph.stock_mme_wds()),
+            _ => return Err("inconsistent MME ARC ownership".into()),
         };
-        Ok(RunReport {
+        profile.mme_check = elapsed();
+        let report = RunReport {
             sobs,
             compute_increments: u32::try_from(self.session.counts()[0] - before_compute)?,
             doorbell: timing.doorbell,
@@ -1799,7 +1867,8 @@ impl DagSession {
             mme_patched,
             mme_skipped,
             mme_passthrough,
-        })
+        };
+        Ok((report, Drained { mme: mme_after }, profile))
     }
 
     /// Consume a [`PreparedDag`] while idle and return its command pages (and
@@ -2234,6 +2303,11 @@ mod tests {
         assert!(!prog_tf.command_span().overlaps(prog_mixed.command_span()));
         state.validate_prepared(&prog_tf).unwrap();
         state.validate_prepared(&prog_mixed).unwrap();
+        let programs = [&prog_tf, &prog_mixed, &prog_tf];
+        state.validate_sequence(&programs).unwrap();
+        let proof = state.h6_verified.take();
+        assert!(state.validate_sequence(&programs).is_err());
+        state.h6_verified = proof;
 
         // 5. Fresh session on exact same recycled VAs starts without H6 and rejects foreign handles.
         let fresh = make_state(4 << 20, 1 << 20);
@@ -2247,6 +2321,20 @@ mod tests {
         assert!(!state.has_h6());
         assert!(state.validate_prepared(&prog_mixed).is_err());
         assert!(state.validate_prepared(&prog_tf).is_err());
+    }
+
+    #[test]
+    fn reject_stale_or_unexpected_signals_in_every_private_sob() {
+        for used in [[0, 0], [4, 48]] {
+            let mut actual = [0; 8];
+            actual[..2].copy_from_slice(&used);
+            check_sobs(actual, used).unwrap();
+            for i in 0..8 {
+                let mut bad = actual;
+                bad[i] ^= 1;
+                assert!(check_sobs(bad, used).is_err());
+            }
+        }
     }
 
     #[test]
@@ -2318,6 +2406,12 @@ mod tests {
         // Simulate >128 CG increments AND >64 KiB CCB ring wraparound across alternating runs.
         let p1 = prepare_offline(&mut state, &make_chain(c1, 2)).unwrap(); // 4 increments
         let p2 = prepare_offline(&mut state, &make_chain(c1, 1)).unwrap(); // 2 increments
+        state.validate_sequence(&[&p1, &p1, &p2, &p1]).unwrap();
+        assert!(state.validate_sequence(&[]).is_err());
+        assert!(state.validate_sequence(&[&p1, &prog_c]).is_err());
+        let mut other = prepare_offline(&mut state, &make_chain(c1, 1)).unwrap();
+        other.owner_id = next_owner_id();
+        assert!(state.validate_sequence(&[&p1, &other]).is_err());
         let mut pi = 0u32;
         let mut cg_total = 0u64;
         let mut wrapped_ring = false;
@@ -2342,6 +2436,8 @@ mod tests {
             "expected >1024 CG increments, got {cg_total}"
         );
         assert!(wrapped_ring, "expected 64 KiB CCB ring wraparound, pi={pi}");
+        state.taint();
+        assert!(state.validate_sequence(&[&p1, &p2]).is_err());
     }
 
     #[test]
@@ -2888,6 +2984,21 @@ mod tests {
         let compact = state.compact.as_mut().unwrap();
         assert!(compact.release_table_slot(127, old_id).is_err());
         state.validate_prepared(&replacement).unwrap();
+        let sequence = [&programs[0], &replacement];
+        state.validate_sequence(&sequence).unwrap();
+        state
+            .compact
+            .as_mut()
+            .unwrap()
+            .release_table_slot(127, replacement.slot_id)
+            .unwrap();
+        assert!(state.validate_sequence(&sequence).is_err());
+        state
+            .compact
+            .as_mut()
+            .unwrap()
+            .commit_table_slot(127, replacement.slot_id)
+            .unwrap();
         for p in &programs {
             state.validate_prepared(p).unwrap();
         }
