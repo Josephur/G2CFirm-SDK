@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Exact partial-store qualification with a reviewed one-point TPC image.
 mod grouped;
+mod relays;
+pub use relays::relay_sweep;
 mod windows;
 use super::*;
 use crate::tpc::{Element, KernelSpec, Operand, U32Slice};

@@ -74,8 +74,14 @@ pub(crate) enum Signaling {
     Grouped,
     Compact(Span),
     CompactGrouped(Span),
-    Windowed(u32),
-    CompactWindowed(Span, u32),
+    Windowed(WindowPolicy),
+    CompactWindowed(Span, WindowPolicy),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WindowPolicy {
+    pub depth: u32,
+    pub pair_relays: bool,
 }
 
 /// Resident pages and immutable monitor configuration for a checked schedule.
@@ -233,7 +239,7 @@ impl Dag {
     ) -> Result<Self> {
         let compact_table = match signaling {
             Signaling::Compact(table) | Signaling::CompactGrouped(table) => Some(table),
-            Signaling::CompactWindowed(table, depth) if depth > 1 => Some(table),
+            Signaling::CompactWindowed(table, policy) if policy.depth > 1 => Some(table),
             Signaling::Windowed(_) | Signaling::CompactWindowed(..) => {
                 return Err(PacketError::Sync);
             }
@@ -321,7 +327,7 @@ impl Dag {
                     let group = dag.work(&node.op, gates)?;
                     dag.emit_signal(pool, group, id, &mut signals)?;
                     if let Operation::CompactMme(train) = &node.op {
-                        partition.boundary(&dag, train.slots())?;
+                        partition.boundary(&mut dag, train.slots())?;
                     }
                 }
                 validate::ScheduleStep::FusedTpcCompact { tpc, compact } => {
@@ -331,6 +337,7 @@ impl Dag {
                     let Operation::CompactMme(train) = &nodes[compact].op else {
                         return Err(PacketError::Job);
                     };
+                    partition.before_tpc(&dag, &nodes[tpc].after, &signals);
                     // Emit any incoming SM2 relay for the TPC producer first.
                     let mut tpc_gates = build_gates(pool, &nodes[tpc].after, &signals, None)?;
                     let mut tpc_program = Vec::new();
@@ -359,7 +366,7 @@ impl Dag {
                     // Signal both groups on their private SM2 SOBs after the fused barrier.
                     dag.emit_signal(pool, Group::Tpc, tpc, &mut signals)?;
                     dag.emit_signal(pool, Group::Mme, compact, &mut signals)?;
-                    partition.boundary(&dag, train.slots())?;
+                    partition.boundary(&mut dag, train.slots())?;
                 }
             }
         }
@@ -399,6 +406,9 @@ impl Dag {
                     self.flush_group(pool, prev, &mut pending, signals)?;
                     partition.boundary(self, 0)?;
                 }
+            }
+            if next == Group::Tpc {
+                partition.before_tpc(self, &node.after, signals);
             }
             let gates = build_gates(pool, &node.after, signals, None)?;
             self.work(&node.op, gates)?;

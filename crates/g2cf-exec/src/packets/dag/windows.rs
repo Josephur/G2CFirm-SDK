@@ -14,19 +14,31 @@ pub(crate) struct Window {
 #[derive(Default)]
 pub(super) struct Partition {
     depth: u32,
+    pair_relays: bool,
+    candidate: bool,
     progress: Window,
     windows: Vec<Window>,
 }
 
 impl Partition {
     pub(super) fn new(signaling: Signaling) -> Self {
-        let depth = match signaling {
-            Signaling::CompactWindowed(_, depth) => depth,
-            _ => 0,
-        };
-        Self {
-            depth,
-            ..Self::default()
+        match signaling {
+            Signaling::CompactWindowed(_, policy) => Self {
+                depth: policy.depth,
+                pair_relays: policy.pair_relays,
+                ..Self::default()
+            },
+            _ => Self::default(),
+        }
+    }
+
+    // Only the first node of a new run is adjacent to the previous
+    // signal. Require its own monitor list to wait for that exact value.
+    pub(super) fn before_tpc(&mut self, dag: &Dag, after: &[usize], signals: &[(u32, u32)]) {
+        if self.pair_relays && dag.increments() == self.progress.end {
+            let sob = Group::Tpc as u32;
+            let target = dag.counters[sob as usize];
+            self.candidate = target != 0 && after.iter().any(|&id| signals[id] == (sob, target));
         }
     }
 
@@ -37,23 +49,33 @@ impl Partition {
         }
     }
 
-    pub(super) fn boundary(&mut self, dag: &Dag, routed: u32) -> Result<()> {
+    pub(super) fn boundary(&mut self, dag: &mut Dag, routed: u32) -> Result<()> {
         if self.depth == 0 {
             return Ok(());
         }
-        let end = dag.increments();
+        let mut end = dag.increments();
         if end <= self.progress.end || end - self.progress.end >= self.depth {
             return Err(PacketError::Completion);
         }
-        self.progress.end = end;
-        self.progress.counters = dag.counters();
-        self.progress.routed += routed;
         // Greedily extend the last window while retaining one free CG slot.
         let start = if self.windows.len() < 2 {
             0
         } else {
             self.windows[self.windows.len() - 2].end
         };
+        // The TPC signal remains behind the producer's B2B fence. The
+        // relay can arm before or after that signal because its monitor
+        // waits for >= target. Both lists must finish before the consumer.
+        // Never join groups across a drain or change the command image.
+        if std::mem::take(&mut self.candidate)
+            && end - start <= self.depth
+            && pair_static_lists(dag, self.progress.end as usize)
+        {
+            end -= 1;
+        }
+        self.progress.end = end;
+        self.progress.counters = dag.counters();
+        self.progress.routed += routed;
         if end - start < self.depth && !self.windows.is_empty() {
             self.windows.pop();
         }
@@ -84,6 +106,32 @@ impl Partition {
         }
         Ok(())
     }
+}
+
+// The checked encoder only emits a static TPC broadcast for a signal,
+// and only emits paired static MME programs for a 24-worker relay.
+// Reuse the original jobs, recipes, monitor arms and per-engine contexts.
+fn pair_static_lists(dag: &mut Dag, i: usize) -> bool {
+    let [
+        Dispatch::Single(signal, 1, 1),
+        Dispatch::Single(relay, 1, 1),
+    ] = dag.dispatches[i - 1..=i]
+    else {
+        return false;
+    };
+    if signal.group != Group::Tpc
+        || signal.context.is_some()
+        || signal.per_engine
+        || signal.program_bytes != 16
+        || relay.group != Group::Mme
+        || relay.context.is_some()
+        || !relay.per_engine
+    {
+        return false;
+    }
+    dag.dispatches[i - 1] = Dispatch::Fused([(signal, 1, 1), (relay, 1, 1)]);
+    dag.dispatches.remove(i);
+    true
 }
 
 impl Dag {

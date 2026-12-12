@@ -41,6 +41,8 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
+`DagSession::prepare_paired_relays` can combine an eligible TPC signal and the following MME relay in a single dispatch. It preserves the producer and consumer work and all fences. Compare `window_increments()` and elapsed time against `prepare_windowed` on the intended workload. Fewer increments can still cost more time.
+
 `DagSession::prepare_windowed` retains a single immutable Compact table across multiple drained completion windows. `PreparedDag::window_increments` exposes the checked counts. Use `prepare_grouped` for stock-only graphs.
 
 `DagSession::prepare_grouped` can now share a completion signal across independent stock projections in a Compact graph. Route producers and each Compact train retain separate synchronization. `prepare` keeps the per-node schedule.
@@ -87,7 +89,7 @@ corresponds to upstream revision `44437fa4`. All eight snapshots use the same fi
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`501d50b362687099e79c1a9c7854ccb253aa9dc7`. The SDK ships their Rust
+`64630cd4fd85cf396cb0f481520d25043c6070b9`. The SDK ships their Rust
 implementation and tests. The checks against the four matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.

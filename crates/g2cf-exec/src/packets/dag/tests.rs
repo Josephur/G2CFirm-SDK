@@ -1530,7 +1530,7 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
     assert!(optimized.marked(span(8 << 20, 4096)).is_ok());
     // Tiny depth forces cuts at every boundary. The writer relay,
     // fused work and both signals always occupy four credits together.
-    let windowed = |nodes: &[Node], depth| {
+    let plan = |nodes: &[Node], depth, pair_relays| {
         Dag::new_with_capabilities(
             nodes,
             &[data()],
@@ -1538,9 +1538,58 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
             &[KernelBinding::from_authenticated(code(), &auth)],
             &pool(),
             None,
-            Signaling::CompactWindowed(table, depth),
+            Signaling::CompactWindowed(table, WindowPolicy { depth, pair_relays }),
         )
     };
+    let windowed = |nodes: &[Node], depth| plan(nodes, depth, false);
+    let mut serial_tpc = [
+        writer(100),
+        writer(116),
+        writer(1),
+        train(0, 2),
+        train(1, 2),
+    ];
+    serial_tpc[1].after = vec![0];
+    serial_tpc[2].after = vec![1];
+    let separate = windowed(&serial_tpc, 128).unwrap();
+    let paired = plan(&serial_tpc, 128, true).unwrap();
+    assert_eq!(paired.image(), separate.image());
+    assert_eq!(paired.counters(), separate.counters());
+    assert_eq!((paired.increments(), separate.increments()), (9, 11));
+    let jobs = |d: &Dag| {
+        d.dispatches
+            .iter()
+            .flat_map(|dispatch| match *dispatch {
+                Dispatch::Single(job, _, _) => vec![job.ecb],
+                Dispatch::Fused(pair) => pair.map(|(j, _, _)| j.ecb).to_vec(),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(jobs(&paired), jobs(&separate));
+    let encoded = paired
+        .enqueue(Ccb::new(0, 256, 4).unwrap(), 1, CG, [4, 24], 128)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let dual = 6 | (1 << 5) | (29 << 9) | (2 << 28);
+    assert_eq!(encoded.iter().filter(|&&v| v == dual).count(), 2);
+    assert_eq!(
+        encoded.iter().filter(|&&v| v == dual | (3 << 23)).count(),
+        1
+    );
+    let narrow = plan(&serial_tpc, 5, true).unwrap();
+    assert_eq!(
+        narrow.windows.iter().map(|w| w.end).collect::<Vec<_>>(),
+        [4, 8, 10]
+    );
+    // An older threshold cannot stand in for the adjacent signal.
+    serial_tpc[2].after = vec![0];
+    serial_tpc[4].after = vec![1, 2]; // Keep the second signal live for a later consumer.
+    assert_eq!(plan(&serial_tpc, 128, true).unwrap().increments(), 10);
+    assert_eq!(
+        plan(&mixed, 128, true).unwrap().increments(),
+        optimized.increments()
+    );
     let split = windowed(&mixed, 5).unwrap();
     assert_eq!(split.image(), optimized.image());
     assert_eq!(split.compact_plan().unwrap().table_bytes, after.table_bytes);

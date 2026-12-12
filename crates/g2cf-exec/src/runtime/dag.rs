@@ -17,7 +17,9 @@ mod large;
 mod resident;
 mod session;
 mod slices;
-pub use compact::{compact_sweep, grouped_sweep, reduction_sweep, route_slice_sweep, window_sweep};
+pub use compact::{
+    compact_sweep, grouped_sweep, reduction_sweep, relay_sweep, route_slice_sweep, window_sweep,
+};
 pub use large::large_sweep;
 pub use resident::resident_sweep;
 pub use session::{

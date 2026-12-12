@@ -13,7 +13,7 @@ use crate::{
     arena::{Arena, CACHE_LINE, Span},
     packets::{
         self, Group, SyncPool,
-        dag::{CompactTrain, Dag, KernelBinding, Node, Operation, Signaling},
+        dag::{CompactTrain, Dag, KernelBinding, Node, Operation, Signaling, WindowPolicy},
         h6::{READBACK_BYTES, VerifiedH6},
     },
     runtime::compute::mme::pair::{self, Pair},
@@ -1133,8 +1133,8 @@ impl ResidentState {
             pool,
             h6,
             match (compact_table, signaling) {
-                (Some(table), Signaling::Windowed(depth)) => {
-                    Signaling::CompactWindowed(table, depth)
+                (Some(table), Signaling::Windowed(policy)) => {
+                    Signaling::CompactWindowed(table, policy)
                 }
                 (Some(table), Signaling::Grouped) => Signaling::CompactGrouped(table),
                 (Some(table), _) => Signaling::Compact(table),
@@ -1689,7 +1689,27 @@ impl DagSession {
         bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
     ) -> Result<PreparedDag> {
         self.prepare_with(
-            Signaling::Windowed(self.session.compute.state.sos_num),
+            Signaling::Windowed(WindowPolicy {
+                depth: self.session.compute.state.sos_num,
+                pair_relays: false,
+            }),
+            bind,
+        )
+    }
+
+    /// Like [`Self::prepare_windowed`], optionally co-dispatching a static
+    /// TPC signal with the next static MME relay that waits for it. The
+    /// producer work, consumer work and all fence packets remain separate.
+    /// Ineligible edges retain the original grouped dispatches.
+    pub fn prepare_paired_relays(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_with(
+            Signaling::Windowed(WindowPolicy {
+                depth: self.session.compute.state.sos_num,
+                pair_relays: true,
+            }),
             bind,
         )
     }
