@@ -184,6 +184,55 @@ impl Drop for Mapping {
     }
 }
 
+// Tier B gaudi2_blocks.h DCORE0/2_MME_QM_DCCM. Restrict writes to
+// the MME host-owned words, independent of the TPC control offsets.
+use g2cf_proto::mme_indirect::{G2CF_MME_CTRL_DCCM_OFF, G2cfMmeCtrlV1};
+pub(super) struct Mme(Mapping);
+impl Mme {
+    pub(super) fn open(dev: &Device, index: usize) -> Result<Self> {
+        let addr = *[0x1000_007f_fc0c_0000, 0x1000_007f_fc4c_0000]
+            .get(index)
+            .ok_or("MME index")?;
+        Mapping::query(dev, addr).map(Self)
+    }
+    pub(super) fn snapshot(&self) -> Result<G2cfMmeCtrlV1> {
+        let mut bytes = [0; size_of::<G2cfMmeCtrlV1>()];
+        for (i, dst) in bytes.chunks_exact_mut(4).enumerate() {
+            // SAFETY: 32 aligned words of this MME's mapped 32 KiB block.
+            let w = unsafe {
+                self.0
+                    .base
+                    .as_ptr()
+                    .add(G2CF_MME_CTRL_DCCM_OFF as usize / 4 + i)
+                    .read_volatile()
+            };
+            dst.copy_from_slice(&w.to_le_bytes());
+        }
+        G2cfMmeCtrlV1::from_le_bytes(&bytes).map_err(|e| e.to_string().into())
+    }
+    pub(super) fn publish(&self, ctrl: G2cfMmeCtrlV1) {
+        let bytes = ctrl.to_le_bytes();
+        const SEQ: usize = offset_of!(G2cfMmeCtrlV1, cfg_seq) / 4;
+        const START: usize = offset_of!(G2cfMmeCtrlV1, mode) / 4;
+        const END: usize = offset_of!(G2cfMmeCtrlV1, wd_seq_end) / 4;
+        const SYNC: usize = offset_of!(G2cfMmeCtrlV1, sync_sob_lbu_addr) / 4;
+        for i in (START..=END).chain([SYNC, SEQ]) {
+            let value = u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+            if i == SEQ {
+                fence(Ordering::SeqCst)
+            }
+            // SAFETY: only host configuration fields and final sequence in this mapping.
+            unsafe {
+                self.0
+                    .base
+                    .as_ptr()
+                    .add(G2CF_MME_CTRL_DCCM_OFF as usize / 4 + i)
+                    .write_volatile(value)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

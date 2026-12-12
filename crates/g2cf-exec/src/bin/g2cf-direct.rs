@@ -19,6 +19,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [mode, text, table] if mode == "--special" => {
             runtime::special_test(Some(text.as_ref()), Some(table.as_ref()))?
         }
+        [mode] if mode == "--mme-preflight" => runtime::mme_preflight(runtime::MmeLayout::Compact)?,
+        [mode] if mode == "--mme-compact" => {
+            runtime::mme_check(runtime::MmeLayout::Compact, false)?
+        }
+        [mode] if mode == "--mme-v2" => runtime::mme_check(runtime::MmeLayout::Original, false)?,
+        [mode] if mode == "--mme-trace" => runtime::mme_check(runtime::MmeLayout::Compact, true)?,
         [mode] if mode == "--preflight" => runtime::preflight()?,
         [mode] if mode == "--probe" => runtime::probe()?,
         [mode] if mode == "--signals" => runtime::signals(false)?,
@@ -28,6 +34,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [mode] if mode == "--gemm" => runtime::gemms(false)?,
         [mode] if mode == "--geometry" => runtime::geometry()?,
         [mode] if mode == "--fp32" => runtime::fp32_sweep()?,
+        [mode, path] if mode == "--dag" => runtime::dag::sweep(path.as_ref())?,
+        [mode, add, special, table] if mode == "--dag-resident" => {
+            runtime::dag::resident_sweep(add.as_ref(), special.as_ref(), table.as_ref())?
+        }
+        [mode, path] if mode == "--dag-slices" => runtime::dag::slices(path.as_ref())?,
         [mode, path] if mode == "--chain" => runtime::chain(path.as_ref())?,
         [mode, path] if mode == "--overlap" => runtime::overlap(path.as_ref())?,
         [mode] if mode == "--tpc-preflight" => runtime::tpc_preflight()?,
@@ -41,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [mode] if mode == "--sched" => runtime::scheduler(false)?,
         _ => {
             return Err(
-                "usage: g2cf-direct --special-check ADD CONTROL SPECIAL H6 | --h6-setup H6 | --special-control CONTROL | --special SPECIAL H6 | --preflight | --probe | --signals | --fence | --copy | --canary | --gemm | --geometry | --fp32 | --chain ADD.bin | --overlap COPY.bin | --tpc-preflight | --tpc-boot | --tpc COPY.bin | --edma-preflight | --edma-boot | --edma | --sched-preflight | --sched-boot | --sched".into(),
+                "usage: g2cf-direct --mme-preflight | --mme-compact | --mme-v2 | --mme-trace | --special-check ADD CONTROL SPECIAL H6 | --h6-setup H6 | --special-control CONTROL | --special SPECIAL H6 | --preflight | --probe | --signals | --fence | --copy | --canary | --gemm | --geometry | --fp32 | --dag ADD.bin | --dag-resident ADD.bin SPECIAL.bin H6 | --dag-slices PAIR.bin | --chain ADD.bin | --overlap COPY.bin | --tpc-preflight | --tpc-boot | --tpc COPY.bin | --edma-preflight | --edma-boot | --edma | --sched-preflight | --sched-boot | --sched".into(),
             );
         }
     }

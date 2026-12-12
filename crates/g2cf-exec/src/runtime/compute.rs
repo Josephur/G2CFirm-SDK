@@ -7,6 +7,7 @@ mod chain;
 pub(super) mod fp32;
 mod geometry;
 pub(crate) mod lookup;
+pub(crate) mod mme;
 mod overlap;
 pub(crate) mod special;
 mod tpc_live;
@@ -205,7 +206,7 @@ impl Session {
     }
 }
 
-fn report_distribution(label: &str, mut samples: Vec<Duration>) {
+pub(super) fn report_distribution(label: &str, mut samples: Vec<Duration>) {
     samples.sort_unstable();
     let n = samples.len();
     let us = |i: usize| samples[i].as_secs_f64() * 1e6;

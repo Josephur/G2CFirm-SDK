@@ -5,8 +5,10 @@
 mod compute;
 pub use compute::fp32::{Fp32Binding, Fp32Request, Memory, fp32_batch, fp32_sweep};
 pub use compute::lookup::{PreparedTpc, TpcContext};
+pub use compute::mme::{MmeLayout, MmeOutput, MmeTrain, mme_check, mme_preflight, mme_train};
 pub use compute::special::{special_check, special_test};
 mod control;
+pub mod dag;
 mod edma;
 mod sched;
 mod submit;
@@ -50,12 +52,13 @@ fn lease() -> Result<()> {
 #[derive(Copy, Clone)]
 enum Images {
     Stock,
+    Mme(MmeLayout),
     Tpc,
     Edma,
     Scheduler,
 }
 
-fn check_image(dir: &Path, name: &str, digest: &str) -> Result<()> {
+fn check_image(dir: &Path, name: &str, digests: &[&str]) -> Result<()> {
     if !dir.is_absolute() || dir.to_string_lossy().contains(';') {
         return Err("expected one absolute image directory".into());
     }
@@ -66,7 +69,11 @@ fn check_image(dir: &Path, name: &str, digest: &str) -> Result<()> {
     let out = std::process::Command::new("sha256sum")
         .arg(&image)
         .output()?;
-    if !out.status.success() || out.stdout.split(|&b| b == b' ').next() != Some(digest.as_bytes()) {
+    if !out.status.success()
+        || !digests
+            .iter()
+            .any(|pin| out.stdout.split(|&b| b == b' ').next() == Some(pin.as_bytes()))
+    {
         return Err(format!("unexpected digest for {name}").into());
     }
     // Only unchanged stock symlinks may accompany the audited image.
@@ -84,22 +91,27 @@ fn check_image(dir: &Path, name: &str, digest: &str) -> Result<()> {
 }
 
 fn validate_environment(images: Images) -> Result<()> {
-    let image: Option<(&[u8], &str, &str)> = match images {
+    let image: Option<(&[u8], &str, &[&str])> = match images {
         Images::Stock => None,
+        Images::Mme(layout) => Some((
+            include_bytes!("../mme.json"),
+            "eng_g2cf_mme.bin",
+            layout.pins(),
+        )),
         Images::Tpc => Some((
             include_bytes!("../tpc.json"),
             "eng_g2cf_tpc.bin",
-            "34fda775ab09be8e554d4a7103b1854d5351112b6b62d88f826092df982c974e",
+            &["34fda775ab09be8e554d4a7103b1854d5351112b6b62d88f826092df982c974e"],
         )),
         Images::Scheduler => Some((
             include_bytes!("../sched.json"),
             "sched_g2cf_cmpt.bin",
-            "c675f34e09a3e086e3b4ebbcf96fb1931270cd2135a7bca057d2b9ed780d6a0b",
+            &["c675f34e09a3e086e3b4ebbcf96fb1931270cd2135a7bca057d2b9ed780d6a0b"],
         )),
         Images::Edma => Some((
             include_bytes!("../edma.json"),
             "eng_g2cf_edma.bin",
-            "89032636a1af6f96680ded862823f15288d7d04b114b1145aae06c3299928f67",
+            &["89032636a1af6f96680ded862823f15288d7d04b114b1145aae06c3299928f67"],
         )),
     };
     if let Some((expected, name, digest)) = image {
@@ -468,11 +480,29 @@ struct Session {
 
 impl Session {
     fn acquire(images: Images) -> Result<Self> {
+        let hbm_bytes = if matches!(images, Images::Mme(_)) {
+            288 << 20
+        } else {
+            32 << 20
+        };
+        Self::acquire_sized(images, hbm_bytes, 1 << 20)
+    }
+
+    fn acquire_hbm(images: Images, hbm_bytes: u64) -> Result<Self> {
+        Self::acquire_sized(images, hbm_bytes, 1 << 20)
+    }
+
+    fn acquire_sized(images: Images, hbm_bytes: u64, shared_bytes: u64) -> Result<Self> {
         let mut dev = Device::open(images)?;
         // SAFETY: the call returns the available SRAM of this initialized instance.
         let bytes = u64::from(unsafe { (dev.api.scal_get_sram_size)(dev.scal) });
         let sram = Arena::sram(bytes)?.backing();
-        if bytes != SRAM_BYTES {
+        let expected = if matches!(images, Images::Mme(_)) {
+            SRAM_BYTES - crate::arena::SCAL_BARRIER_BYTES
+        } else {
+            SRAM_BYTES
+        };
+        if bytes != expected {
             return Err(format!("SCAL reserves SRAM, only {bytes} usable").into());
         }
         let mme = dev.cluster(c"mme", 2)?;
@@ -481,8 +511,8 @@ impl Session {
         let tx = Port::bind(&mut dev, c"pdma_tx0", c"pdma_tx_completion_queue0", 6)?;
         let rx = Port::bind(&mut dev, c"pdma_rx0", c"pdma_rx_completion_queue0", 3)?;
         let staging = dev.allocate(c"host_shared", STAGING, 4096)?;
-        let shared = dev.allocate(c"hbm_shared", 1 << 20, 4096)?;
-        let global = dev.allocate(c"global_hbm", 32 << 20, 4096)?;
+        let shared = dev.allocate(c"hbm_shared", shared_bytes, 4096)?;
+        let global = dev.allocate(c"global_hbm", hbm_bytes, 4096)?;
         let hbm = Arena::hbm(global.info.device_address, global.bytes)?.backing();
         println!(
             "Direct SCAL ready, SRAM {bytes}, HBM {}, shared {}, staging {}, libSynapse absent",
@@ -501,6 +531,53 @@ impl Session {
             dev,
         })
     }
+
+    fn install_h6(
+        &mut self,
+        table: Span,
+        readback: Span,
+        data: &crate::tpc::Coefficients<'_>,
+        clear_sob: bool,
+    ) -> Result<crate::packets::h6::VerifiedH6> {
+        use crate::packets::h6::{H6Plan, READBACK_BYTES};
+        const SCHED_SHA256: [u8; 32] = [
+            0xab, 0xad, 0x56, 0x2f, 0x2a, 0x0a, 0xb9, 0xe8, 0xbd, 0x91, 0x31, 0x0d, 0xd6, 0x8a,
+            0xe0, 0x79, 0x9e, 0xf1, 0xbe, 0x18, 0x19, 0x44, 0x49, 0x17, 0x49, 0x14, 0xce, 0x41,
+            0x71, 0x7a, 0x25, 0xd3,
+        ];
+        if readback.bytes() != READBACK_BYTES {
+            return Err("invalid H6 readback span".into());
+        }
+        let scheduler = fs::read("/opt/habanalabs/engines_fw/sched_cmpt_media.bin")?;
+        if g2cf_proto::crypto::sha256(&scheduler) != SCHED_SHA256 {
+            return Err("unaudited compute scheduler".into());
+        }
+        let mut ids = [0; 24];
+        for (id, &handle) in ids.iter_mut().zip(&self.tpc.engines) {
+            let mut core = scal::CoreInfo::default();
+            // SAFETY: cluster discovery checked all 24 engine handles.
+            check("compute TPC core", unsafe {
+                (self.dev.api.scal_control_core_get_info)(handle, &mut core)
+            })?;
+            if core.scal != self.dev.scal {
+                return Err("foreign TPC core".into());
+            }
+            *id = core.idx;
+        }
+        let plan = H6Plan::new(table, ids)?;
+        let mut ccb = self.compute.builder()?;
+        plan.emit(&mut ccb, readback.address() as u32)?;
+        if self.compute.completion().force_order_inc != 1 || self.compute.state.sos_num <= 1 {
+            return Err("unsupported compute barrier".into());
+        }
+        self.upload(table, data.bytes())?;
+        if self.download(table)? != data.bytes() {
+            return Err("H6 upload mismatch".into());
+        }
+        self.upload(readback, &[0xa5; READBACK_BYTES as usize])?;
+        self.drain_tpc_setup(ccb, clear_sob)?;
+        Ok(plan.verify(&self.download(readback)?)?)
+    }
 }
 
 /// Discover real allocations, streams and completions. This opens the card.
@@ -510,6 +587,13 @@ pub fn probe() -> Result<()> {
 
 fn with_session<T>(run: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
     with_images(Images::Stock, run)
+}
+
+fn with_hbm_session<T>(hbm_bytes: u64, run: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+    let mut session = Session::acquire_hbm(Images::Stock, hbm_bytes)?;
+    let result = run(&mut session);
+    session.dev.close()?;
+    result
 }
 
 fn with_images<T>(images: Images, run: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
@@ -542,6 +626,13 @@ pub fn geometry() -> Result<()> {
 /// Authenticate the BF16 add fixture before acquiring a stock context.
 /// Accept its pinned raw text or the matching relocation-free ELF section.
 pub fn chain(path: &Path) -> Result<()> {
+    with_add(path, |s, k| s.chain(k))
+}
+
+fn with_add(
+    path: &Path,
+    run: impl FnOnce(&mut Session, &crate::tpc::Authenticated<'_>) -> Result<()>,
+) -> Result<()> {
     use crate::{kernel::Kernel, tpc::BF16_ADD};
     let data = fs::read(path)?;
     let kernel = if data.starts_with(b"\x7fELF") {
@@ -550,7 +641,7 @@ pub fn chain(path: &Path) -> Result<()> {
         Kernel::binary(&data)?
     };
     let add = BF16_ADD.authenticate(kernel)?;
-    with_session(|s| s.chain(&add))
+    with_session(|s| run(s, &add))
 }
 
 /// Compare resident BF16 GEMM and broadcast TPC copy submissions.

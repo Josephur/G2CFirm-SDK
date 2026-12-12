@@ -50,12 +50,26 @@ K × N storage or `BLayout::Nk` for N × K storage. Outputs must be disjoint fro
 all other bindings. Members execute in order and both engines drain before
 the command page is reused.
 
+## Resident compute graphs
+
+Use `runtime::dag::DagSession` for repeated stock MME and TPC submissions.
+Choose HBM and command capacity with `DagConfig`. Allocate data and stage
+authenticated kernels in that session. Prepare each graph with explicit
+predecessors. Dense, aligned subviews may cover adjacent producer slices
+of the same element type. The graph rejects gaps and conflicting writes.
+Keep the session and resources alive until every submission has drained.
+Use selective download for readback.
+
+The standalone fixtures accept `--dag ADD`, `--dag-resident ADD SPECIAL H6`
+or `--dag-slices PAIR`. Use a separate exclusive lease for each mode.
+Build the packed pair with `crates/g2cf-exec/tpc/build-pair.sh target/pair.bin`.
+
 ## Checked TPC special functions
 
 `KernelSpec::authenticate` scans full and paired compressed Gaudi 2 bundles.
 Recognized table-free programs can use `Authenticated::launch`. Lookup and
-interval instructions require a stock `runtime::TpcContext` with verified
-`tpc::Coefficients`. Only immediate BV32 IDs 0, 1 and 0x80 are supported for
+interval instructions require a stock `runtime::TpcContext` or resident DAG session with verified
+`tpc::Coefficients`. Only immediate BV32 IDs 0, 1, 0x80, 0x81 and 0x100 are supported for
 lookup. Unknown encodings and custom LUT rebasing are rejected.
 
 Supply an authorized raw 819,200-byte H6 table from release 1.24.2-481.
@@ -76,6 +90,7 @@ use the custom scheduler for the baseline tests.
 
 | Engine | Offline | Boot | Execution |
 |---|---|---|---|
+| MME | `--mme-preflight` | — | `--mme-compact`, `--mme-v2`, `--mme-trace` |
 | TPC | `--tpc-preflight` | `--tpc-boot` | `--tpc target/g2cf-copy.bin` |
 | Compute eDMA | `--edma-preflight` | `--edma-boot` | `--edma` |
 | Compute scheduler | `--sched-preflight` | `--sched-boot` | `--sched` |

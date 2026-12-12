@@ -10,7 +10,7 @@ const MON: u32 = 640;
 const BASE: u64 = 0x1000_007f_fc50_0000;
 
 pub(super) struct Resources {
-    pool: SyncPool,
+    pub(super) pool: SyncPool,
     objects: *mut u32,
 }
 
@@ -82,7 +82,32 @@ impl Resources {
         let plan = self
             .pool
             .monitor_plan(0, 0, 24, Group::Mme, diagnostic_sob)?;
-        for &(offset, data) in plan.configuration() {
+        self.configure(api, plan.configuration())?;
+        for &(offset, data) in plan.arms() {
+            // SAFETY: Arm only the two private rows checked above.
+            unsafe {
+                (api.scal_write_mapped_reg)(self.objects.add(offset), data);
+            }
+        }
+        if self.counters() != [0; 3] {
+            return Err("unexpected pre-dispatch SOB value".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn configure(&self, api: &Api, configuration: &[(usize, u32)]) -> Result<()> {
+        // Only these two complete payloads are used in a stock session.
+        // Validate all indices before doing any mapped writes.
+        let fields = [0x10000 / 4, 0x8000 / 4, 0xa000 / 4, 0xc000 / 4];
+        if configuration.len() != 8
+            || configuration
+                .iter()
+                .enumerate()
+                .any(|(i, &(offset, _))| offset != fields[i % 4] + MON as usize + i / 4)
+        {
+            return Err("unexpected private monitor configuration".into());
+        }
+        for &(offset, data) in configuration {
             // SAFETY: the plan selects only the two owned monitor
             // rows within this SCAL mapping. All offsets are in words.
             unsafe {
@@ -93,14 +118,17 @@ impl Resources {
                 }
             }
         }
-        for &(offset, data) in plan.arms() {
-            // SAFETY: Arm only the two private rows checked above.
-            unsafe {
-                (api.scal_write_mapped_reg)(self.objects.add(offset), data);
-            }
+        Ok(())
+    }
+
+    // Called only after a successful DAG drain and exact counter check.
+    pub(super) fn clear_pair(&self, api: &Api) -> Result<()> {
+        for i in 0..2 {
+            // SAFETY: discovery verified the mapped private SOB range.
+            unsafe { (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + i), 0) };
         }
-        if self.counters() != [0; 3] {
-            return Err("unexpected pre-dispatch SOB value".into());
+        if self.all_counters() != [0; 8] {
+            return Err("private DAG counters did not clear".into());
         }
         Ok(())
     }
@@ -157,7 +185,7 @@ impl Session {
         })
     }
 
-    pub(super) fn drain_tpc_setup(&mut self, mut ccb: packets::Ccb) -> Result<()> {
+    pub(super) fn drain_tpc_setup(&mut self, mut ccb: packets::Ccb, clear_sob: bool) -> Result<()> {
         let sync = Resources::discover(&self.dev)?;
         if sync.all_counters() != [0; 8] {
             return Err("stale TPC setup signals".into());
@@ -171,6 +199,9 @@ impl Session {
         self.compute.submit(&self.dev, ccb, 1)?;
         if sync.all_counters() != [24, 0, 0, 0, 0, 0, 0, 0] {
             return Err("incomplete TPC setup broadcast".into());
+        }
+        if clear_sob {
+            sync.clear_pair(&self.dev.api)?;
         }
         Ok(())
     }

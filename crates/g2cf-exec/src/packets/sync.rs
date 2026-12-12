@@ -83,12 +83,12 @@ impl SyncPool {
     /// a WD, whose commit runs later on the other hardware queue.
     pub fn signal(&self, offset: u32) -> Result<[u32; 4]> {
         let addr = self.sob_address(offset)?;
-        Ok([
-            SOB_INCREMENT,
-            (3 << 24) | (1 << 29) | (1 << 31),
-            addr as u32,
-            (addr >> 32) as u32,
-        ])
+        Ok(message(addr, SOB_INCREMENT))
+    }
+
+    pub(super) fn arm_message(&self, plan: &MonitorPlan, engine: usize) -> [u32; 4] {
+        let (word, data) = plan.arms[engine];
+        message(self.sm + 4 * word as u64, data)
     }
 
     /// Plan one monitor per consumer for a short SOB reaching `target`.
@@ -128,15 +128,7 @@ impl SyncPool {
         let mut arms = Vec::with_capacity(count as usize);
         for i in 0..count {
             let row = (self.first_monitor + first_monitor + i) as usize;
-            // DCORE{0,2}_MME_QM and DCORE{0..3}_TPC{0..5}_QM.
-            let fence = match consumers {
-                Group::Mme => 0x1000_007f_fc0c_a2dc + u64::from(2 * i) * DCORE_STRIDE,
-                Group::Tpc => {
-                    0x1000_007f_fc00_a2dc
-                        + u64::from(i / 6) * DCORE_STRIDE
-                        + u64::from(i % 6) * 0x1_0000
-                }
-            };
+            let fence = fence_address(consumers, i);
             let (dst, data) = match diagnostic {
                 Some(addr) => (addr, SOB_INCREMENT),
                 None => (fence, 1),
@@ -154,6 +146,26 @@ impl SyncPool {
             arms,
         })
     }
+}
+
+pub(super) fn fence_address(group: Group, i: u32) -> u64 {
+    debug_assert!(i < group.engines());
+    // DCORE{0,2}_MME_QM and DCORE{0..3}_TPC{0..5}_QM.
+    match group {
+        Group::Mme => 0x1000_007f_fc0c_a2dc + u64::from(2 * i) * DCORE_STRIDE,
+        Group::Tpc => {
+            0x1000_007f_fc00_a2dc + u64::from(i / 6) * DCORE_STRIDE + u64::from(i % 6) * 0x1_0000
+        }
+    }
+}
+
+pub(super) fn message(addr: u64, value: u32) -> [u32; 4] {
+    [
+        value,
+        (3 << 24) | (1 << 29) | (1 << 31),
+        addr as u32,
+        (addr >> 32) as u32,
+    ]
 }
 
 /// Wait for one credit on CP4 fence 3, then consume it. IDs 0, 1 and 2

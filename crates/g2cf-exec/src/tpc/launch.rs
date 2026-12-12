@@ -32,7 +32,7 @@ pub enum Element {
 }
 
 impl Element {
-    fn bytes(self) -> u64 {
+    pub(crate) fn bytes(self) -> u64 {
         match self {
             Self::I8 | Self::U8 | Self::Fp8_152 | Self::Fp8_143 => 1,
             Self::I16 | Self::U16 | Self::Bf16 | Self::F16 => 2,
@@ -49,7 +49,7 @@ pub enum Operand {
 }
 
 impl Operand {
-    pub(super) fn element(self) -> Element {
+    pub(crate) fn element(self) -> Element {
         match self {
             Self::Input(t) | Self::Output(t) => t,
         }
@@ -224,6 +224,9 @@ pub enum Cache {
 /// completion address using its allocated SO set. No raw SOB is accepted.
 pub struct Launch {
     pub(crate) code: Span,
+    pub(crate) digest: [u8; 48],
+    pub(crate) needs_h6: bool,
+    pub(crate) cache: Cache,
     pub(crate) views: Vec<View>,
     program: Vec<u32>,
     context: [u32; 22],
@@ -232,7 +235,7 @@ pub struct Launch {
 pub(crate) struct View {
     pub(crate) span: Span,
     pub(crate) operand: Operand,
-    tensor: Tensor,
+    pub(crate) tensor: Tensor,
 }
 
 impl View {
@@ -260,9 +263,16 @@ impl Launch {
     pub fn context(&self) -> &[u32; 22] {
         &self.context
     }
+    pub fn needs_h6(&self) -> bool {
+        self.needs_h6
+    }
 }
 
 impl Authenticated<'_> {
+    pub(crate) fn digest(&self) -> [u8; 48] {
+        self.spec.text_sha384
+    }
+
     /// Upload this entire zero-padded window once, then verify readback.
     pub fn image(&self) -> Vec<u8> {
         self.kernel.image()
@@ -336,6 +346,9 @@ impl Authenticated<'_> {
         let program = encode(code.address(), tensors, self.spec.operands, scalars, cache);
         Ok(Launch {
             code,
+            digest: self.digest(),
+            needs_h6: self.needs_h6,
+            cache,
             views,
             program,
             context,

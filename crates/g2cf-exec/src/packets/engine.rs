@@ -4,12 +4,12 @@
 
 use super::{Group, PacketError, Result, device_span};
 
-const ALL: u32 = 0xfe;
-const CHUNK_WORDS: usize = 64;
+pub(super) const ALL: u32 = 0xfe;
+pub(super) const CHUNK_WORDS: usize = 64;
 const LIST_START: u32 = (256 << 8) | (1 << 5);
-const NOP: u32 = 1;
-const YIELD: u32 = 1 << 4;
-const SWITCH: u32 = 1 << 8;
+pub(super) const NOP: u32 = 1;
+pub(super) const YIELD: u32 = 1 << 4;
+pub(super) const SWITCH: u32 = 1 << 8;
 
 /// One static-only QMAN NOP. The enclosing ECB provides the switch.
 pub const fn qman_nop() -> [u32; 2] {
@@ -51,13 +51,13 @@ pub(super) fn check_program_length(bytes: u32) -> Result<()> {
     Ok(())
 }
 
-fn finish_chunk(words: &mut Vec<u32>) {
+pub(super) fn finish_chunk(words: &mut Vec<u32>) {
     let pad = CHUNK_WORDS - words.len() % CHUNK_WORDS - 1;
     words.push(NOP | ((pad as u32) << 9));
     words.resize(words.len() + pad, 0);
 }
 
-fn lists(program_bytes: u32, wd: Option<Group>, per_engine: bool) -> Result<Vec<u32>> {
+pub(super) fn lists(program_bytes: u32, wd: Option<Group>, per_engine: bool) -> Result<Vec<u32>> {
     check_program_length(program_bytes)?;
     let count = if per_engine { 2 } else { 1 };
     let mut out = Vec::with_capacity((1 + count) * CHUNK_WORDS);

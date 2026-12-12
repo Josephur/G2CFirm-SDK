@@ -3,7 +3,7 @@
 //! lookup command page can escape the owner of the backing allocations.
 use super::*;
 use crate::{
-    packets::h6::{H6Plan, READBACK_BYTES, VerifiedH6},
+    packets::h6::{READBACK_BYTES, VerifiedH6},
     tpc::{Authenticated, Cache, Coefficients, H6_BYTES, IndexSpace, KERNEL_BYTES, Tensor},
 };
 
@@ -122,44 +122,14 @@ impl TpcContext {
         if self.tables.verified.is_some() {
             return Err("H6 already installed".into());
         }
-        let s = &mut self.session;
-        let scheduler = fs::read("/opt/habanalabs/engines_fw/sched_cmpt_media.bin")?;
-        if g2cf_proto::crypto::sha256(&scheduler)
-            != [
-                0xab, 0xad, 0x56, 0x2f, 0x2a, 0x0a, 0xb9, 0xe8, 0xbd, 0x91, 0x31, 0x0d, 0xd6, 0x8a,
-                0xe0, 0x79, 0x9e, 0xf1, 0xbe, 0x18, 0x19, 0x44, 0x49, 0x17, 0x49, 0x14, 0xce, 0x41,
-                0x71, 0x7a, 0x25, 0xd3,
-            ]
-        {
-            return Err("unaudited compute scheduler".into());
-        }
-        let mut ids = [0; 24];
-        for (id, &handle) in ids.iter_mut().zip(&s.tpc.engines) {
-            let mut core = scal::CoreInfo::default();
-            // SAFETY: cluster discovery checked all 24 engine handles.
-            check("compute TPC core", unsafe {
-                (s.dev.api.scal_control_core_get_info)(handle, &mut core)
-            })?;
-            if core.scal != s.dev.scal {
-                return Err("foreign TPC core".into());
-            }
-            *id = core.idx;
-        }
-        let table = self.tables.reserved;
-        let plan = H6Plan::new(table, ids)?;
-        let readback = s.shared_span()?.subspan(2 * PAGE, READBACK_BYTES)?;
-        let mut ccb = s.compute.builder()?;
-        plan.emit(&mut ccb, readback.address() as u32)?;
-        if s.compute.completion().force_order_inc != 1 || s.compute.state.sos_num <= 1 {
-            return Err("unsupported compute barrier".into());
-        }
-        s.upload(table, data.bytes())?;
-        if s.download(table)? != data.bytes() {
-            return Err("H6 upload mismatch".into());
-        }
-        s.upload(readback, &[POISON; READBACK_BYTES as usize])?;
-        s.drain_tpc_setup(ccb)?;
-        self.tables.verified = Some(plan.verify(&s.download(readback)?)?);
+        let readback = self
+            .session
+            .shared_span()?
+            .subspan(2 * PAGE, READBACK_BYTES)?;
+        let verified = self
+            .session
+            .install_h6(self.tables.reserved, readback, data, false)?;
+        self.tables.verified = Some(verified);
         Ok(())
     }
 
@@ -255,7 +225,7 @@ impl PreparedTpc<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{kernel::Kernel, tpc::BF16_ADD};
+    use crate::{kernel::Kernel, packets::h6::H6Plan, tpc::BF16_ADD};
     use g2cf_proto::crypto::sha384;
 
     #[test]
@@ -278,20 +248,7 @@ mod tests {
             box_size: [1; 5],
             first_tpc: 0,
         };
-        let mut text = [0; 32];
-        text[18] = 9 << 2;
-        let mut spec = BF16_ADD;
-        spec.text_sha384 = sha384(&text);
-        let lookup = spec.authenticate(Kernel::binary(&text).unwrap()).unwrap();
-        assert!(lookup.needs_h6());
-        assert!(
-            lookup
-                .launch(&[data, code], code, &tensors, &[0], space, Cache::Prefetch)
-                .is_err()
-        );
-        let launch = |state: &Tables| state.launches(&lookup, data, code, &tensors, &[0], space);
         tables.admit(false).unwrap();
-        assert!(launch(&tables).is_err());
         let proof = |table: Span| {
             let plan = H6Plan::new(table, std::array::from_fn(|i| i as u32 + 6)).unwrap();
             let one: Vec<_> = [0xb8000, 0x9c000, 0x68000, 0]
@@ -300,19 +257,37 @@ mod tests {
                 .collect();
             plan.verify(&one.repeat(24)).unwrap()
         };
-        tables.verified = Some(proof(data.subspan(0, H6_BYTES).unwrap()));
-        assert!(launch(&tables).is_err());
-        tables.verified = Some(proof(tables.reserved));
-        launch(&tables).unwrap();
-        assert!(
-            tables
-                .launches(&lookup, hbm, code, &tensors, &[0], space)
-                .is_err()
-        );
-        // A new context cannot inherit proof even at the exact same VA.
-        let (fresh, _) = Tables::partition(hbm).unwrap();
-        assert!(launch(&fresh).is_err());
-        tables.verified = None;
-        assert!(launch(&tables).is_err());
+        for id in [0, 0x81, 0x100] {
+            let mut text = [0; 32];
+            let load: u128 = (9 << 18) | (id << 23);
+            text[16..].copy_from_slice(&load.to_le_bytes());
+            let mut spec = BF16_ADD;
+            spec.text_sha384 = sha384(&text);
+            let lookup = spec.authenticate(Kernel::binary(&text).unwrap()).unwrap();
+            assert!(lookup.needs_h6());
+            for cache in [Cache::Prefetch, Cache::Resident] {
+                assert!(matches!(
+                    lookup.launch(&[data, code], code, &tensors, &[0], space, cache),
+                    Err(packets::PacketError::Sync)
+                ));
+            }
+            let launch =
+                |state: &Tables| state.launches(&lookup, data, code, &tensors, &[0], space);
+            assert!(launch(&tables).is_err());
+            tables.verified = Some(proof(data.subspan(0, H6_BYTES).unwrap()));
+            assert!(launch(&tables).is_err());
+            tables.verified = Some(proof(tables.reserved));
+            launch(&tables).unwrap();
+            assert!(
+                tables
+                    .launches(&lookup, hbm, code, &tensors, &[0], space)
+                    .is_err()
+            );
+            // A new context cannot inherit proof even at the exact same VA.
+            let (fresh, _) = Tables::partition(hbm).unwrap();
+            assert!(launch(&fresh).is_err());
+            tables.verified = None;
+            assert!(launch(&tables).is_err());
+        }
     }
 }

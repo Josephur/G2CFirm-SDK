@@ -325,3 +325,73 @@ fn work_distribution_checks_every_axis_and_total_boxes() {
         assert!(submit(invalid).is_err());
     }
 }
+
+#[test]
+fn pair_contract_checks_shapes_bias_and_grid() {
+    let mut spec = BF16_PAIR;
+    spec.text_sha384 = sha384(&TEXT);
+    let kernel = spec.authenticate(Kernel::binary(&TEXT).unwrap()).unwrap();
+    let mut s = Arena::sram(SRAM_BYTES).unwrap();
+    let mut h = Arena::hbm(0x1001_6000_5000_0000, 1 << 20).unwrap();
+    let code = h.persistent(KERNEL_BYTES, KERNEL_BYTES).unwrap();
+    let src = s.persistent(8 * 1024 * 2, 128).unwrap();
+    let dst = s.persistent(8 * 512 * 2, 128).unwrap();
+    let owned = [h.backing(), s.backing()];
+    let tensors = [
+        Tensor::dense(src, &[128, 4, 2, 8]).unwrap(),
+        Tensor::dense(dst, &[128, 4, 8]).unwrap(),
+    ];
+    let space = IndexSpace {
+        base: [0; 5],
+        grid: [1, 4, 8, 1, 1],
+        box_size: [1, 2, 1, 1, 1],
+        first_tpc: 0,
+    };
+    assert!(
+        kernel
+            .launch(&owned, code, &tensors, &[0x40e0], space, Cache::Prefetch)
+            .is_ok()
+    );
+    // Reject nonfinite bias, upper bits, wrong grid, nonzero base, mismatched shape.
+    for bad_bias in [0x1_4000, 0x7f80, 0x7fc1, 0xff80] {
+        assert!(
+            kernel
+                .launch(&owned, code, &tensors, &[bad_bias], space, Cache::Prefetch)
+                .is_err()
+        );
+    }
+    assert!(
+        kernel
+            .launch(&owned, code, &tensors, &[], space, Cache::Prefetch)
+            .is_err()
+    );
+    for bad_space in [
+        IndexSpace {
+            base: [0, 1, 0, 0, 0],
+            ..space
+        },
+        IndexSpace {
+            grid: [1, 4, 7, 1, 1],
+            ..space
+        },
+        IndexSpace {
+            grid: [1, 4, 8, 2, 1],
+            ..space
+        },
+    ] {
+        assert!(
+            kernel
+                .launch(&owned, code, &tensors, &[0x40e0], bad_space, Cache::Prefetch)
+                .is_err()
+        );
+    }
+    let bad_out = [
+        tensors[0],
+        Tensor::dense(dst, &[128, 2, 8]).unwrap(),
+    ];
+    assert!(
+        kernel
+            .launch(&owned, code, &bad_out, &[0x40e0], space, Cache::Prefetch)
+            .is_err()
+    );
+}

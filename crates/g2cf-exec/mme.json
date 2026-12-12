@@ -1,0 +1,4 @@
+[
+  {"op":"test","path":"/gaudi2/cores/engine_clusters/1/binary_name","value":"eng_mme_cmpt"},
+  {"op":"replace","path":"/gaudi2/cores/engine_clusters/1/binary_name","value":"eng_g2cf_mme"}
+]

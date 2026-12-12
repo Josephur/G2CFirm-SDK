@@ -32,7 +32,7 @@ fn memory(bits: u128, immediate: u32) -> Result<bool, Error> {
         6 | 7 | 9 => {
             let id = (bits >> 23) & 0x1ff;
             let switches = (bits >> 38) & 127;
-            if switches != 0 || !matches!(id, 0 | 1 | 0x80) {
+            if switches != 0 || !matches!(id, 0 | 1 | 0x80 | 0x81 | 0x100) {
                 return Err(Error::Job);
             }
             Ok(true)
@@ -94,17 +94,47 @@ mod tests {
         let get = 0x2f << 45;
         assert_eq!(scan(get, 0), Ok(true));
         assert_eq!(scan(nop, get | 1), Ok(true));
-        for op in [6, 7, 9] {
-            for id in [0, 1, 128] {
-                let load = (op << 18) | (id << 23);
-                assert_eq!(scan(0, load), Ok(true));
-                assert_eq!(scan(load | 3, nop), Ok(true));
-                assert_eq!(scan(nop, load | 3), Ok(true));
-                assert!(scan(0, load | (8 << 38)).is_err());
-            }
-        }
         // SDK 2.7.33 compressed LOOKUP_2C BV32 D2, V4, 0x80.
         assert_eq!(scan(nop, 0x80_00000000_03e00000_401c0813), Ok(true));
+    }
+
+    #[test]
+    fn only_qualified_immediate_bv32_lookups_in_every_position() {
+        let nop = 0x03e0_0000_007c_0003;
+        for op in [6, 7, 9] {
+            let check = |id: u128, switches: u128, expected| {
+                let load: u128 = (op << 18) | (id << 23) | (switches << 38);
+                for (lo, hi) in [(0, load), (load | 3, nop), (nop, load | 3)] {
+                    assert_eq!(
+                        scan(lo, hi),
+                        expected,
+                        "op={op} id={id:#x} switches={switches:#x}"
+                    );
+                }
+            };
+            for id in [0, 1, 0x80, 0x81, 0x100] {
+                check(id, 0, Ok(true));
+                // Includes SW_LUT_PTR (bit 3), even with an otherwise valid ID.
+                for switches in 1..=127 {
+                    check(id, switches, Err(Error::Job));
+                }
+            }
+            for id in [0x7f, 0x82, 0xff, 0x101] {
+                check(id, 0, Err(Error::Job));
+            }
+        }
+    }
+
+    #[test]
+    fn finding_a_dependency_does_not_end_the_scan() {
+        let valid = 3u128 | (7 << 18) | (0x100 << 23);
+        let register = 3u128 | (9 << 18) | (0x81 << 23) | (8 << 38);
+        assert_eq!(scan(valid, register), Err(Error::Job));
+        assert_eq!(scan(valid, 0), Err(Error::Job));
+        let mut text = valid.to_le_bytes().repeat(2);
+        text.extend([0; 16]);
+        text.extend(((9u128 << 18) | (0x101 << 23)).to_le_bytes());
+        assert_eq!(needs_h6(&text), Err(Error::Job));
     }
 
     #[test]

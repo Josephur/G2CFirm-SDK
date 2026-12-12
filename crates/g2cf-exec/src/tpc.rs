@@ -16,11 +16,13 @@ mod add;
 mod h6;
 pub use h6::{Coefficients, H6_BYTES, H6_SHA256, H6_VERSION};
 mod launch;
+mod pair;
 mod scan;
 pub use add::BF16_ADD;
 pub use launch::{
     Authenticated, Cache, Element, IndexSpace, KernelSpec, Launch, Operand, Tensor, ValidateArgs,
 };
+pub use pair::BF16_PAIR;
 
 use crate::{arena::Arena, packets::PacketError};
 use g2cf_proto::crypto::sha384;

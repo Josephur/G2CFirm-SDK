@@ -108,7 +108,7 @@ fn validate_links(
     Ok(())
 }
 
-fn write_words(dst: &mut [u8], words: &[u32]) -> Result<()> {
+pub(super) fn write_words(dst: &mut [u8], words: &[u32]) -> Result<()> {
     if std::mem::size_of_val(words) > dst.len() {
         return Err(PacketError::Length);
     }

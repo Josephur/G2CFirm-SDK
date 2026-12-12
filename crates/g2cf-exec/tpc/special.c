@@ -8,6 +8,10 @@ void main(tensor input, tensor a, tensor b, tensor c)
     v_f32_st_tnsr(pos, a, x);
     v_f32_st_tnsr(pos, b, x);
     v_f32_st_tnsr(pos, c, x);
+#elif defined(RECIP_EXP)
+    v_f32_st_tnsr(pos, a, reciprocal_f32(x));
+    v_f32_st_tnsr(pos, b, exp_f32(x));
+    v_f32_st_tnsr(pos, c, v_sigmoid_f32(x));
 #else
     v_f32_st_tnsr(pos, a, tanh_f32(x));
     v_f32_st_tnsr(pos, b, rsqrt_f32(x));

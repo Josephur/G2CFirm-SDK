@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Synchronous stock Direct-SCAL DAG executor. Only the final compute
+//! target crosses back to the host. All staging and readback is explicit.
+use super::*;
+use crate::{
+    packets::{
+        Ccb, Job,
+        dag::{Dag, Node},
+    },
+    tpc::{Authenticated, KERNEL_BYTES},
+};
+use submit::Timing;
+use sync::Resources;
+mod fixture;
+mod resident;
+mod session;
+mod slices;
+pub use resident::resident_sweep;
+pub use session::{
+    DagBinder, DagConfig, DagSession, MAX_HBM_BYTES, MAX_SHARED_BYTES, MIN_HBM_BYTES,
+    MIN_SHARED_BYTES, PreparedDag, ResidentBuffer, RunReport, StagedKernel,
+};
+
+/// One complete allocation, including any guards. Supply expected final
+/// bytes for every buffer (the initial bytes again for read-only inputs).
+pub struct Buffer<'a> {
+    pub memory: Memory,
+    pub initial: &'a [u8],
+    pub expected: &'a [u8],
+}
+
+pub struct Report {
+    pub buffers: Vec<Vec<u8>>,
+    pub sobs: [u32; 8],
+    /// Compute, TX and RX credit deltas.
+    pub increments: [u64; 3],
+    pub submit_to_drain: std::time::Duration,
+}
+
+/// Acquire a fresh leased session. Bind nodes against the supplied data
+/// and code spans in caller order. Authenticate text before calling this.
+/// The first use of each kernel (and each change) must request prefetch.
+pub fn execute(
+    buffers: &[Buffer<'_>],
+    kernels: &[&Authenticated<'_>],
+    bind: impl FnOnce(&[Span], &[Span]) -> Result<Vec<Node>>,
+) -> Result<Report> {
+    with_session(|s| {
+        let start = s.counts();
+        let prepared = s.prepare(buffers, kernels, bind, false)?;
+        let (timing, outputs, sobs) = prepared.trial(s, buffers, true)?;
+        prepared.check_images(s)?;
+        Ok(Report {
+            buffers: outputs,
+            sobs,
+            increments: delta(s.counts(), start),
+            submit_to_drain: timing.drained,
+        })
+    })
+}
+
+/// Run paired serial and single-publication qualification under one lease.
+pub fn sweep(path: &Path) -> Result<()> {
+    with_add(path, fixture::run)
+}
+
+/// Run paired 3-publication and single-publication fan-in / fan-out slice DAG
+/// qualification under one lease.
+pub fn slices(path: &Path) -> Result<()> {
+    use crate::{kernel::Kernel, tpc::BF16_PAIR};
+    let data = fs::read(path)?;
+    let kernel = if data.starts_with(b"\x7fELF") {
+        Kernel::elf(&data, ".text")?
+    } else {
+        Kernel::binary(&data)?
+    };
+    let pair = BF16_PAIR.authenticate(kernel)?;
+    with_hbm_session(slices::HBM_POOL, |s| slices::run(s, &pair))
+}
+
+fn delta(end: [u64; 3], start: [u64; 3]) -> [u64; 3] {
+    std::array::from_fn(|i| end[i] - start[i])
+}
+
+struct Prepared {
+    buffers: Vec<Span>,
+    images: Vec<(Span, Vec<u8>)>,
+    graph: Dag,
+    serial: Vec<Job>,
+    sync: Resources,
+}
+
+impl Session {
+    fn counts(&self) -> [u64; 3] {
+        [
+            self.compute.state.current_value,
+            self.tx.state.current_value,
+            self.rx.state.current_value,
+        ]
+    }
+
+    fn dag_ccb(&self, graph: &Dag) -> Result<Ccb> {
+        self.compute
+            .state
+            .current_value
+            .checked_add(u64::from(graph.increments()))
+            .ok_or("DAG target overflow")?;
+        Ok(graph.enqueue(
+            self.compute.builder()?,
+            self.compute.info.index,
+            self.compute.completion(),
+            [self.mme.num_completions, self.tpc.num_completions],
+            self.compute.state.sos_num,
+        )?)
+    }
+
+    fn prepare(
+        &mut self,
+        buffers: &[Buffer<'_>],
+        kernels: &[&Authenticated<'_>],
+        bind: impl FnOnce(&[Span], &[Span]) -> Result<Vec<Node>>,
+        benchmark: bool,
+    ) -> Result<Prepared> {
+        let shared = self.shared_span()?;
+        if !Span::disjoint(&[shared, self.hbm, self.sram]) {
+            return Err("overlapping live pools".into());
+        }
+        let mut h = Arena::hbm(self.hbm.address(), self.hbm.bytes())?;
+        let mut s = Arena::sram(self.sram.bytes())?;
+        let mut cmd = Arena::hbm(shared.address(), shared.bytes())?;
+        let mut spans = Vec::new();
+        for b in buffers {
+            if b.initial.len() != b.expected.len() {
+                return Err("invalid DAG reference length".into());
+            }
+            let arena = match b.memory {
+                Memory::Hbm => &mut h,
+                Memory::Sram => &mut s,
+            };
+            spans.push(arena.persistent(b.initial.len() as u64, 128)?);
+        }
+        let code = kernels
+            .iter()
+            .map(|_| cmd.persistent(KERNEL_BYTES, KERNEL_BYTES))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let bindings: Vec<_> = code.iter().copied().zip(kernels.iter().copied()).collect();
+        let nodes = bind(&spans, &code)?;
+        let used = code
+            .last()
+            .map_or(0, |c| c.address() + c.bytes() - shared.address());
+        let commands = shared.subspan(used, shared.bytes() - used)?;
+        let sync = Resources::discover(&self.dev)?;
+        if sync.all_counters() != [0; 8] {
+            return Err("private DAG counters already in use".into());
+        }
+        let graph = Dag::new(&nodes, &spans, commands, &bindings, &sync.pool)?;
+        self.dag_ccb(&graph)?;
+        let mut images: Vec<_> = bindings
+            .iter()
+            .map(|(span, k)| (*span, k.image()))
+            .collect();
+        let serial = if benchmark {
+            let offset = graph.image().0.bytes();
+            let control = commands.subspan(offset, commands.bytes() - offset)?;
+            let (dest, image, jobs) = Dag::serial(&nodes, &spans, control, &bindings)?;
+            images.push((dest, image));
+            jobs
+        } else {
+            vec![]
+        };
+        let p = Prepared {
+            buffers: spans,
+            images,
+            graph,
+            serial,
+            sync,
+        };
+        for (span, image) in p.images() {
+            self.upload(span, image)?;
+        }
+        p.check_images(self)?;
+        p.sync.configure(&self.dev.api, p.graph.configuration())?;
+        Ok(p)
+    }
+}
+
+impl Prepared {
+    fn images(&self) -> impl Iterator<Item = (Span, &[u8])> {
+        self.images
+            .iter()
+            .map(|(s, b)| (*s, b.as_slice()))
+            .chain([self.graph.image()])
+    }
+
+    fn check_images(&self, s: &mut Session) -> Result<()> {
+        for (span, image) in self.images() {
+            if s.download(span)? != image {
+                return Err("DAG command or kernel image mismatch".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn trial(
+        &self,
+        s: &mut Session,
+        buffers: &[Buffer<'_>],
+        device: bool,
+    ) -> Result<(Timing, Vec<Vec<u8>>, [u32; 8])> {
+        if self.sync.all_counters() != [0; 8] || buffers.len() != self.buffers.len() {
+            return Err("invalid DAG initial state".into());
+        }
+        for (&span, b) in self.buffers.iter().zip(buffers) {
+            s.upload(span, b.initial)?;
+        }
+        let mut expected = [0; 8];
+        let timing = if device {
+            expected[..2].copy_from_slice(&self.graph.counters());
+            let ccb = s.dag_ccb(&self.graph)?;
+            s.compute.submit(&s.dev, ccb, self.graph.increments())?
+        } else {
+            let mut total: Option<Timing> = None;
+            for job in &self.serial {
+                let mut ccb = s.compute.builder()?;
+                ccb.compute(
+                    s.compute.info.index,
+                    s.compute.completion(),
+                    std::slice::from_ref(job),
+                )?;
+                let next = s.compute.submit(&s.dev, ccb, 1)?;
+                if let Some(t) = &mut total {
+                    t.completed = next.completed;
+                    t.drained = next.completed - t.submitted;
+                    t.doorbell += next.doorbell;
+                } else {
+                    total = Some(next);
+                }
+            }
+            total.ok_or("missing serial control")?
+        };
+        let sobs = self.sync.all_counters();
+        if sobs != expected {
+            return Err(format!("DAG SOBs {sobs:?}, expected {expected:?}").into());
+        }
+        let mut outputs = Vec::new();
+        for (i, (&span, b)) in self.buffers.iter().zip(buffers).enumerate() {
+            let data = s.download(span)?;
+            if data != b.expected {
+                let at = data.iter().zip(b.expected).position(|(x, y)| x != y);
+                return Err(format!("DAG buffer {i} differs at byte {at:?}").into());
+            }
+            outputs.push(data);
+        }
+        if device {
+            self.sync.clear_pair(&s.dev.api)?;
+        }
+        Ok((timing, outputs, sobs))
+    }
+}

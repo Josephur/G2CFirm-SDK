@@ -11,8 +11,11 @@
 use std::fmt;
 
 mod chain;
+pub mod dag;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) mod h6;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod train;
 pub use chain::MmeTpcMme;
 
 #[path = "packets/engine.rs"]
@@ -151,7 +154,7 @@ pub struct Job {
 impl Job {
     // TODO(rusty-bends-overhaul): Programs fit before a low-word carry and ARC regions never wrap.
     fn validate(&self) -> Result<()> {
-        if self.per_engine && (self.context.is_none() || self.group != Group::Mme) {
+        if self.per_engine && self.group != Group::Mme {
             return Err(PacketError::Job);
         }
         engine::check_program_length(self.program_bytes)?;
@@ -281,6 +284,25 @@ impl Ccb {
     /// increment regardless of job count. No inter-group ordering is
     /// implied. Use [`MmeTpcMme`] for the dependent three-stage sequence.
     pub fn compute(&mut self, stream_index: u32, cg: Completion, jobs: &[Job]) -> Result<()> {
+        if jobs.iter().any(|j| j.per_engine && j.context.is_none()) {
+            return Err(PacketError::Job);
+        }
+        self.compute_lists(stream_index, cg, jobs)
+    }
+
+    // Only the checked DAG encoder also emits paired static-only MME lists.
+    fn compute_lists(&mut self, stream_index: u32, cg: Completion, jobs: &[Job]) -> Result<()> {
+        self.compute_lists_chunked(stream_index, cg, jobs, 1, 1)
+    }
+
+    fn compute_lists_chunked(
+        &mut self,
+        stream_index: u32,
+        cg: Completion,
+        jobs: &[Job],
+        dynamic_chunks: u32,
+        static_chunks: u32,
+    ) -> Result<()> {
         if self.requires_drain {
             return Err(PacketError::Sync);
         }
@@ -341,9 +363,10 @@ impl Ccb {
             0,
         ]);
         for job in jobs {
+            let single = u32::from(static_chunks == 1) | (u32::from(dynamic_chunks == 1) << 1);
             self.push(&[
-                7 | (stream_index << 7) | ((job.group as u32) << 10) | (3 << 14),
-                1 | (u32::from(job.per_engine) << 16),
+                7 | (stream_index << 7) | ((job.group as u32) << 10) | (single << 14),
+                dynamic_chunks | ((u32::from(job.per_engine) * static_chunks) << 16),
                 job.ecb,
             ]);
         }
