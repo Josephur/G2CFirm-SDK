@@ -34,7 +34,7 @@ const SWEEP_ROWS: u32 = 16;
 const GUARD: usize = 4096;
 const POISON: u8 = 0xa5;
 const HBM_POOL_BYTES: u64 = 2560 << 20; // 2.5 GiB for four 256-matrix banks + A/C/guards
-const SHARED_POOL_BYTES: u64 = 2 << 20;
+const SHARED_POOL_BYTES: u64 = 4 << 20;
 const WARMUP: usize = 4;
 const TIMED: usize = 128;
 const FP8_NEUTRAL: Input = Input::Fp8_143 {
@@ -1219,6 +1219,111 @@ pub fn compact_sweep(route_path: &Path, special_and_h6: Option<(&Path, &Path)>) 
             after: vec![],
         }])
     })?;
+    // Keep 128 different two-matrix banks live alongside the ordinary MME
+    // canary. The producer alternates IDs 0 and 1 in the first slot.
+    const PROGRAMS: usize = 128;
+    let stride = spec_up_bf16.stride() as u64;
+    let output_bytes = ROWS as usize * spec_up_bf16.n as usize * 2;
+    let pitch = output_bytes + 2 * GUARD;
+    let outputs = session.alloc_hbm((PROGRAMS * pitch) as u64)?;
+    session.upload(outputs, &vec![POISON; PROGRAMS * pitch])?;
+    let free = session.free_command_pages();
+    let prepare = |s: &mut DagSession, i: usize, bank: usize| {
+        s.prepare(|binder| {
+            let tpc = binder.tpc_launch(
+                staged_route,
+                &route_auth,
+                &[
+                    Tensor::dense(src_64, &[64, 1])?,
+                    Tensor::dense(routes_64, &[64, 1])?,
+                ],
+                &[i as u32 & 1, 1],
+                tpc_1chunk,
+                Cache::Prefetch,
+            )?;
+            let train = binder.compact_train(
+                spec_up_bf16.k,
+                spec_up_bf16.n,
+                ROWS,
+                1,
+                &[(1, Input::Bf16)],
+                canary_a.subspan(0, u64::from(ROWS * spec_up_bf16.k * 2))?,
+                b_up_bf16.subspan(2 * bank as u64 * stride, 2 * stride)?,
+                2,
+                stride as u32,
+                outputs.subspan((i * pitch + GUARD) as u64, output_bytes as u64)?,
+                routes_64.subspan(0, 4)?,
+            )?;
+            Ok(vec![
+                Node {
+                    op: Operation::Tpc(tpc),
+                    after: vec![],
+                },
+                Node {
+                    op: Operation::CompactMme(train),
+                    after: vec![0],
+                },
+            ])
+        })
+    };
+    let mut programs = (0..PROGRAMS)
+        .map(|i| prepare(&mut session, i, i))
+        .collect::<Result<Vec<_>>>()?;
+    let before = session.completions();
+    let mut credits = 0u64;
+    for p in programs.iter().cycle().take(PROGRAMS * 2) {
+        let routed = session.run(p)?;
+        let stock = session.run(&canary)?;
+        if routed.mme_patched != 1 || stock.mme_passthrough != 1 {
+            return Err("resident capacity sweep activation count mismatch".into());
+        }
+        credits += u64::from(p.increments() + canary.increments());
+    }
+    if session.completions() != [before[0] + credits, before[1], before[2]] {
+        return Err("resident capacity sweep unexpected compute or transfer credits".into());
+    }
+    let check_output = |bytes: &[u8], id: usize| {
+        let expected = ds_up_bf16.expected_c(
+            spec_up_bf16,
+            ROWS,
+            &[(1, Input::Bf16)],
+            &[G2cfMmeCompactSlot {
+                expert_id: id as u16,
+                m_rows: ROWS as u16,
+            }],
+        );
+        check_guarded(bytes, &expected, "resident Compact bank")
+    };
+    let actual = session.download(outputs)?;
+    for (i, p) in programs.iter().enumerate() {
+        session.verify_program(p)?;
+        check_output(&actual[i * pitch..(i + 1) * pitch], 2 * i + (i & 1))?;
+    }
+    // Reclaim only the highest slot. Keep its producer and output, change B.
+    let last = PROGRAMS - 1;
+    let old = programs.pop().ok_or("missing last Compact program")?;
+    let old_commands = old.command_span();
+    session.release(old)?;
+    let replacement = prepare(&mut session, last, 0)?;
+    if replacement.command_span() != old_commands {
+        return Err("released command pages were not reused".into());
+    }
+    session.run(&replacement)?;
+    check_output(
+        &session.download_range(outputs, (last * pitch) as u64, pitch as u64)?,
+        1,
+    )?;
+    session.verify_program(&replacement)?;
+    session.release(replacement)?;
+    for p in programs {
+        session.release(p)?;
+    }
+    if session.free_command_pages() != free {
+        return Err("resident capacity sweep leaked command pages".into());
+    }
+    println!(
+        "PASS {PROGRAMS} resident Compact programs, two rounds with stock MME, CG=[{credits},0,0], high slot reused"
+    );
     let canary_rep = session.run(&canary)?;
     if canary_rep.mme_patched != 0 || canary_rep.mme_skipped != 0 || canary_rep.mme_passthrough != 1
     {

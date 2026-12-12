@@ -37,7 +37,9 @@ const RESET_ECB_OFFSET: usize = 2304;
 fn needs_cursor_reset(seq: u32, wds: u32) -> bool {
     !seq.is_multiple_of(wds) || seq.checked_add(wds).is_none()
 }
-const COMPACT_TABLE_SLOTS: usize = 16;
+
+// Host-side capacity only. The ARCs see one immutable run table at a time.
+const COMPACT_TABLE_SLOTS: usize = 128;
 const COMPACT_TABLE_BYTES: u64 = COMPACT_TABLE_SLOTS as u64 * PAGE;
 const COMPACT_ROUTE_BYTES: u64 = 1 << 20;
 const COMPACT_WINDOW_NEED: u64 = COMPACT_TABLE_BYTES + COMPACT_ROUTE_BYTES;
@@ -2834,6 +2836,64 @@ mod tests {
         assert!(!state.hbm.contains(route.span()));
         assert!(state.check_data_transfer(route, 0, 256).is_ok());
         assert!(make(&[private.subspan(H6_BYTES, COMPACT_RESERVE_BYTES).unwrap()]).is_err());
+    }
+
+    #[test]
+    fn compact_capacity_exhaustion_and_high_slot_reuse() {
+        let mut state = make_compact_state(HBM_BASE, 16 << 20, 2 << 20);
+        let routes = state.alloc_compact_routes(COMPACT_ROUTE_BYTES).unwrap();
+        let a = state.alloc_data(Memory::Hbm, 4096, PAGE).unwrap();
+        let b = state.alloc_data(Memory::Hbm, 4 << 20, PAGE).unwrap();
+        let c = state.alloc_data(Memory::Hbm, 2048, PAGE).unwrap();
+        let nodes = [Node {
+            op: Operation::CompactMme(
+                CompactTrain::packed(
+                    2048,
+                    1024,
+                    1,
+                    1,
+                    &[(1, Input::Bf16)],
+                    a.span(),
+                    b.span(),
+                    1,
+                    c.span(),
+                    routes.subspan(0, 4).unwrap(),
+                )
+                .unwrap(),
+            ),
+            after: vec![],
+        }];
+        let mut programs = Vec::new();
+        for i in 0..128 {
+            let p = prepare_offline(&mut state, &nodes).unwrap();
+            let table = p.graph.compact_plan().unwrap().table_span;
+            assert_eq!(p.compact_table_slot, Some(i));
+            assert_eq!(table.address() + (128 - i as u64) * PAGE, routes.address());
+            assert!(!table.overlaps(routes.span()));
+            programs.push(p);
+        }
+        let free = state.shared.free_command_pages();
+        assert!(free >= 2);
+        assert!(state.plan_dag(&nodes, &sync_pool()).is_err());
+        assert_eq!(state.shared.free_command_pages(), free);
+        let last = programs.pop().unwrap();
+        let old_id = last.slot_id;
+        let compact = state.compact.as_mut().unwrap();
+        assert!(compact.commit_table_slot(127, old_id + 1).is_err());
+        assert!(compact.release_table_slot(127, old_id + 1).is_err());
+        state.release_prepared(last).unwrap();
+        let replacement = prepare_offline(&mut state, &nodes).unwrap();
+        assert_eq!(replacement.compact_table_slot, Some(127));
+        assert_ne!(replacement.slot_id, old_id);
+        let compact = state.compact.as_mut().unwrap();
+        assert!(compact.release_table_slot(127, old_id).is_err());
+        state.validate_prepared(&replacement).unwrap();
+        for p in &programs {
+            state.validate_prepared(p).unwrap();
+        }
+        state.reset_programs().unwrap();
+        assert!(state.validate_prepared(&replacement).is_err());
+        assert_eq!(state.compact.as_ref().unwrap().free_table_slots(), 128);
     }
 
     #[test]

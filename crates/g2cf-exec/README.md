@@ -81,6 +81,10 @@ must fit a single checked buffer and a 32-bit byte span. Keep inputs,
 commands, routes and outputs live through drain. Verify programs and
 call `close` to check that both cores return to passthrough.
 
+Up to 128 Compact programs can stay prepared together. The session reserves
+3 MiB for Compact tables and routes in addition to the H6 extent. Budget
+shared memory separately for kernel windows and command pages.
+
 The included `tpc/build-route.sh` builds the generic publisher. Use
 `--dag-compact-preflight` before the guarded `--dag-compact` fixture.
 

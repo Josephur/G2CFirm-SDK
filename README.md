@@ -41,7 +41,9 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
-The current snapshot supports producer-fenced Compact MME trains
+The current snapshot supports 128 simultaneously prepared Compact MME programs per session.
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/4770376942bd2300aa120fb7c3e407879e602da0)
+corresponds to upstream revision `d6156b64` and added producer-fenced Compact MME trains
 in mixed resident graphs. The
 [large HBM snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/5d9391387c3885bf352f43698f94265d3031d35c)
 corresponds to upstream revision `bec3b56d` and added large contiguous and segmented HBM arenas
@@ -67,7 +69,7 @@ corresponds to upstream revision `44437fa4`. All eight snapshots use the same fi
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`d6156b6476e572005bf5a4593eb06c66a74a3ce0`. The SDK ships their Rust
+`801e511676432403f1b8ecd577620be306093c29`. The SDK ships their Rust
 implementation and tests. The checks against the four matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.
