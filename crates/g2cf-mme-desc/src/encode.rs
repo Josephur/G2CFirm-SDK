@@ -269,3 +269,83 @@ impl Gemm {
         Descriptor(d)
     }
 }
+
+/// Two consecutive K slices with a single final store. Both engines must
+/// consume the pair in order, without an intervening work descriptor.
+/// Each slice reuses A across two full N walks. The original product stays
+/// available for callers that need the independent column-tile reduction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairedReduction(Gemm);
+
+impl PairedReduction {
+    /// Opt in for a packed BF16 product with 1..=16 rows, K=4096 and N=2048.
+    /// Returns None for any other geometry or input format.
+    pub fn bf16(product: Gemm) -> Option<Self> {
+        Self::checked(product)
+    }
+
+    /// Same reduction with a direct FP32 store. B must use Kn storage.
+    pub fn fp32(product: super::Fp32Gemm) -> Option<Self> {
+        Self::checked(product.0)
+    }
+
+    fn checked(g: Gemm) -> Option<Self> {
+        let [m, k, n] = g.dimensions();
+        // At most 16 rows of 2048 BF16 elements per slice. Each engine
+        // traverses both 1024-column walks before advancing along K.
+        (g.input == Input::Bf16
+            && !g.layout.trans_b()
+            && m <= 16
+            && k == 2 * super::K
+            && n == 2 * N
+            && g.row_strides() == [k, n, n])
+        .then_some(Self(g))
+    }
+
+    pub fn matrix_spans(&self) -> [(u64, u64); 3] {
+        self.0.matrix_spans()
+    }
+
+    pub const fn dimensions(&self) -> [u32; 3] {
+        self.0.dimensions()
+    }
+
+    pub const fn stores_fp32(&self) -> bool {
+        self.0.layout.fp32.is_some()
+    }
+
+    /// Full descriptor pair for one engine. Both SOB addresses are zero
+    /// placeholders for ARC patching. Use virtual increments 0 then 1.
+    pub fn descriptors(&self, engine: u32) -> Result<[Descriptor; 2], super::Error> {
+        if engine > 1 {
+            return Err(super::Error::Engine);
+        }
+        let g = self.0;
+        let [m, k, n] = g.dimensions();
+        let half = k / 2;
+        let b_offset = half * n;
+        // Keep the complete operand bounds and pitches on both descriptors.
+        // Only the ROI, spatial count and AGU offsets select each K slice.
+        let mut first = g.encode(0, m, 0, n, engine, 0);
+        first.0[TENSOR_A + 10] = half;
+        first.0[TENSOR_B + 11] = b_offset;
+        first.0[136] = half - 1;
+        let mut last = first.clone();
+
+        // Gaudi 2 mme.h MmeBrainsCtrl, MmeHeader and MmeSyncObject.
+        // Disable output AGUs, roll the accumulator bank, suppress COut0
+        // and color-0 signaling. Only the second activation accumulates.
+        first.0[BRAINS] &= 0xffff;
+        first.0[HEADER] = (first.0[HEADER] & !(1 << 22)) | (4 << 8);
+        first.0[SYNC] &= !(1 << 6);
+        last.0[HEADER] |= 1 << 7;
+        for side in 0..2 {
+            let input = AGU_IN + 5 * side;
+            last.0[input] = half;
+            for port in 1..5 {
+                last.0[input + 10 * port + 1] = b_offset;
+            }
+        }
+        Ok([first, last])
+    }
+}

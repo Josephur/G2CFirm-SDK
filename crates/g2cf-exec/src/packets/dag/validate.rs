@@ -46,6 +46,17 @@ fn axes(dims: impl IntoIterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
     result
 }
 
+// (Cursor positions, MME work dispatches). Both K slices must bypass
+// Compact patching, even though they share one scheduler barrier.
+fn stock_counts(op: &Operation) -> (u32, u32) {
+    match op {
+        Operation::Gemm(g) => (g.tile_count(), g.tile_count()),
+        Operation::Fp32(g) => (g.tile_count(), g.tile_count()),
+        Operation::Reduction(_) => (2, 1),
+        Operation::Tpc(_) | Operation::CompactMme(_) => (0, 0),
+    }
+}
+
 fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> {
     let (spans, [m, k, n], pitches, input, output, layout) = match op {
         Operation::Gemm(g) => (
@@ -67,6 +78,21 @@ fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> {
             Element::F32,
             g.b_layout(),
         ),
+        Operation::Reduction(r) => {
+            let [m, k, n] = r.dimensions();
+            (
+                r.matrix_spans(),
+                [m, k, n],
+                [k, n, n],
+                Element::Bf16,
+                if r.stores_fp32() {
+                    Element::F32
+                } else {
+                    Element::Bf16
+                },
+                BLayout::Kn,
+            )
+        }
         Operation::CompactMme(t) => {
             let a = t.a();
             let b = t.b_accessed();
@@ -325,7 +351,7 @@ pub(super) fn order(
                 }
                 has_compact = true;
             }
-            Operation::Gemm(_) | Operation::Fp32(_) => {}
+            Operation::Gemm(_) | Operation::Fp32(_) | Operation::Reduction(_) => {}
         }
         let views = accesses(&node.op, buffers)?;
         for v in &views {
@@ -495,34 +521,16 @@ pub(super) fn order(
                 ScheduleStep::FusedTpcCompact { compact, .. } => (compact, true),
             };
             match &nodes[id].op {
-                Operation::Gemm(g) => {
-                    let tiles = g.tile_count();
+                op @ (Operation::Gemm(_) | Operation::Fp32(_) | Operation::Reduction(_)) => {
+                    let (wds, dispatches) = stock_counts(op);
                     let start = wd_offset;
-                    wd_offset = wd_offset.checked_add(tiles).ok_or(PacketError::Length)?;
+                    wd_offset = wd_offset.checked_add(wds).ok_or(PacketError::Length)?;
                     passthrough_wds = passthrough_wds
-                        .checked_add(tiles)
+                        .checked_add(wds)
                         .ok_or(PacketError::Length)?;
-                    stock_mme_wds = stock_mme_wds
-                        .checked_add(tiles)
-                        .ok_or(PacketError::Length)?;
+                    stock_mme_wds = stock_mme_wds.checked_add(wds).ok_or(PacketError::Length)?;
                     mme_wd_dispatches = mme_wd_dispatches
-                        .checked_add(tiles)
-                        .ok_or(PacketError::Length)?;
-                    runs.push(G2cfMmeCompactRun::passthrough(wd_offset));
-                    passthrough_ranges.push((start, wd_offset));
-                }
-                Operation::Fp32(g) => {
-                    let tiles = g.tile_count();
-                    let start = wd_offset;
-                    wd_offset = wd_offset.checked_add(tiles).ok_or(PacketError::Length)?;
-                    passthrough_wds = passthrough_wds
-                        .checked_add(tiles)
-                        .ok_or(PacketError::Length)?;
-                    stock_mme_wds = stock_mme_wds
-                        .checked_add(tiles)
-                        .ok_or(PacketError::Length)?;
-                    mme_wd_dispatches = mme_wd_dispatches
-                        .checked_add(tiles)
+                        .checked_add(dispatches)
                         .ok_or(PacketError::Length)?;
                     runs.push(G2cfMmeCompactRun::passthrough(wd_offset));
                     passthrough_ranges.push((start, wd_offset));
@@ -635,19 +643,9 @@ pub(super) fn order(
     } else {
         for &step in &schedule {
             if let ScheduleStep::Single(i) = step {
-                match &nodes[i].op {
-                    Operation::Gemm(g) => {
-                        stock_mme_wds = stock_mme_wds
-                            .checked_add(g.tile_count())
-                            .ok_or(PacketError::Length)?;
-                    }
-                    Operation::Fp32(g) => {
-                        stock_mme_wds = stock_mme_wds
-                            .checked_add(g.tile_count())
-                            .ok_or(PacketError::Length)?;
-                    }
-                    Operation::Tpc(_) | Operation::CompactMme(_) => {}
-                }
+                stock_mme_wds = stock_mme_wds
+                    .checked_add(stock_counts(&nodes[i].op).0)
+                    .ok_or(PacketError::Length)?;
             }
         }
         None

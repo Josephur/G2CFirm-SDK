@@ -16,6 +16,7 @@
 //!   optional mixed H6-TPC coexistence, per-ARC counter conservation, and clean
 //!   mode-0 restoration + post-restore stock canary.
 
+mod reduction;
 mod transitions;
 use super::*;
 use crate::{
@@ -25,6 +26,7 @@ use crate::{
 };
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm, Input};
 use g2cf_proto::mme_indirect::G2cfMmeCompactSlot;
+pub use reduction::reduction_sweep;
 use std::time::{Duration, Instant};
 
 const BANKS: u32 = 256;
@@ -345,9 +347,9 @@ fn sweep_17_template() -> Vec<G2cfMmeCompactSlot> {
         .collect()
 }
 
-fn check_guarded(actual: &[u8], expected_body: &[u8], label: &str) -> Result<()> {
-    if actual.len() != expected_body.len() + 2 * GUARD {
-        return Err(format!("{label}: unexpected guarded length {}", actual.len()).into());
+fn guarded_body<'a>(actual: &'a [u8], label: &str) -> Result<&'a [u8]> {
+    if actual.len() < 2 * GUARD {
+        return Err(format!("{label}: missing guards").into());
     }
     if actual[..GUARD]
         .iter()
@@ -356,7 +358,14 @@ fn check_guarded(actual: &[u8], expected_body: &[u8], label: &str) -> Result<()>
     {
         return Err(format!("{label}: 4 KiB guard corrupted").into());
     }
-    let body = &actual[GUARD..actual.len() - GUARD];
+    Ok(&actual[GUARD..actual.len() - GUARD])
+}
+
+fn check_guarded(actual: &[u8], expected_body: &[u8], label: &str) -> Result<()> {
+    if actual.len() != expected_body.len() + 2 * GUARD {
+        return Err(format!("{label}: unexpected guarded length {}", actual.len()).into());
+    }
+    let body = guarded_body(actual, label)?;
     if let Some(pos) = body.iter().zip(expected_body).position(|(a, b)| a != b) {
         return Err(format!(
             "{label}: mismatch at body byte {pos}: got {:#x}, expected {:#x}",

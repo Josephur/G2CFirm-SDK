@@ -1202,3 +1202,65 @@ fn compact_train_256_bank_both_geometries_and_tpc_producer_fences() {
         Err(PacketError::Sync)
     ));
 }
+
+#[test]
+fn reduction_is_one_dispatch_with_two_ordered_wds_and_one_store() {
+    let a = span(16 << 20, 8192);
+    let b = span(18 << 20, 16 << 20);
+    let c = span(35 << 20, 4096);
+    let g = Gemm::contiguous(
+        1,
+        4096,
+        2048,
+        Input::Bf16,
+        a.address(),
+        b.address(),
+        c.address(),
+    )
+    .unwrap();
+    let r = PairedReduction::bf16(g).unwrap();
+    let node = || Node {
+        op: Operation::Reduction(r),
+        after: vec![],
+    };
+    let buffers = [a, b, c];
+    let build =
+        |nodes: &[Node], bufs: &[Span]| Dag::new_grouped(nodes, bufs, commands(), &[], &pool());
+    assert!(build(&[node()], &[a, b]).is_err());
+    assert!(build(&[node(), node()], &buffers).is_err());
+    let d = build(&[node()], &buffers).unwrap();
+    assert_eq!(
+        (d.increments(), d.stock_mme_wds(), d.counters()),
+        (1, 2, [0, 0])
+    );
+    let [Dispatch::Single(job, 1, 1)] = d.dispatches.as_slice() else {
+        panic!()
+    };
+    let w = words(&d, 0);
+    assert_eq!(job.completions, 4);
+    assert_eq!(job.context, Some(BASE + 4 * 736));
+    assert_eq!(job.ecb, BASE as u32 + 3072);
+    assert_eq!(
+        &w[736..754],
+        &[
+            CMD_COMMIT, 1, 0, 0, 0, 0, 0, 0, 0, CMD_COMMIT, 0x101, 0, 0, 0, 0, 0, 0, 0
+        ]
+    );
+    assert_eq!(&w[770..774], &[0x4853, 0, 0x32, 0x812]);
+    for engine in 0..2 {
+        let list = 832 + engine * 64;
+        let pair = r.descriptors(engine as u32).unwrap();
+        for (i, desc) in pair.iter().enumerate() {
+            let start = (2 * engine + i) * 184;
+            assert_eq!(w[list + 2 + 2 * i], start as u32 * 4);
+            assert_eq!(w[list + 1 + 2 * i] >> 16 & 0x1fff, 736);
+            assert_eq!(&w[start..start + 184], mme_program(desc.words()).unwrap());
+        }
+    }
+    let d = Dag::new(&[node()], &buffers, commands(), &[], &pool()).unwrap();
+    assert_eq!((d.increments(), d.counters()), (2, [2, 0]));
+    assert!(Train::reduction(span(0, 3839), r, &[vec![], vec![]]).is_err());
+    assert!(Train::reduction(commands(), r, &[vec![0; 6], vec![]]).is_err());
+    let gated = Train::reduction(commands(), r, &[vec![0; 6 * 64], vec![0; 6 * 64]]).unwrap();
+    assert_eq!(gated.image.len().div_ceil(PAGE), 2);
+}

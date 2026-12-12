@@ -34,7 +34,7 @@ impl Fp32Matrix {
 /// One checked full-K product. Kept distinct from BF16-output [Gemm]
 /// so it cannot enter a pipeline requiring two-byte intermediate buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Fp32Gemm(Gemm);
+pub struct Fp32Gemm(pub(super) Gemm);
 
 impl Fp32Gemm {
     /// Plan `A[M,K] × B → C[M,N]`. The M and K limits of [Gemm::bf16]

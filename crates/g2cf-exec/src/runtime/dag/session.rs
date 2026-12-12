@@ -1083,7 +1083,7 @@ impl ResidentState {
                 Operation::CompactMme(_) => {
                     needs_compact = true;
                 }
-                Operation::Gemm(_) | Operation::Fp32(_) => {}
+                Operation::Gemm(_) | Operation::Fp32(_) | Operation::Reduction(_) => {}
             }
         }
 

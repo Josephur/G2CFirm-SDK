@@ -46,6 +46,7 @@ use g2cf_proto::{
 mod encode;
 mod fp32;
 mod geometry;
+pub use encode::PairedReduction;
 pub use fp32::{BLayout, BatchError, Fp32Batch, Fp32Gemm, Fp32Matrix};
 use geometry::Layout;
 pub use geometry::{Bf16Matrix, LayoutError, MAX_BF16_K};

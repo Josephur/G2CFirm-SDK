@@ -6,7 +6,7 @@ use super::{
     Ccb, Completion, Group, Job, PacketError, Result, core_span, mme_context, mme_program,
 };
 use crate::arena::Span;
-use g2cf_mme_desc::{CMD_COMMIT, Gemm};
+use g2cf_mme_desc::{CMD_COMMIT, Gemm, PairedReduction};
 
 pub(crate) const MAX_WDS: usize = 64;
 pub(crate) struct Train {
@@ -126,6 +126,87 @@ impl Train {
             programs.extend(gated);
         }
         programs.extend(mme_context(CMD_COMMIT));
+        Self::finish(
+            commands,
+            programs,
+            context,
+            dynamic,
+            [dynamic_chunks, static_chunks],
+            first_size,
+        )
+    }
+
+    /// Two full register writes on each engine. No opportunity for another
+    /// node, signal list or barrier to intervene while accumulators are live.
+    pub(super) fn reduction(
+        commands: Span,
+        plan: PairedReduction,
+        gates: &[Vec<u32>; 2],
+    ) -> Result<Self> {
+        let base = commands.address();
+        if !base.is_multiple_of(256) || (base as u32) >> 28 != 5 || gates[0].len() != gates[1].len()
+        {
+            return Err(PacketError::Job);
+        }
+        // One DMA loads both 36-byte contexts. Wait for the DMA only on
+        // WD 0, then select context 1 on WD 1. Both hand off to static.
+        let mut dynamic = vec![
+            0,
+            NOP | SWITCH,
+            3 | YIELD | (2 << 5) | (72 << 8),
+            0,
+            2 | YIELD | (1 << 5),
+            2 | YIELD | (1 << 11),
+        ];
+        let dynamic_chunks = seal(&mut dynamic);
+        let mut programs = Vec::new();
+        let mut first_size = 0;
+        for (engine, gate) in gates.iter().enumerate() {
+            let mut list = vec![0];
+            let pair = plan
+                .descriptors(engine as u32)
+                .map_err(|_| PacketError::Job)?;
+            for (i, desc) in pair.iter().enumerate() {
+                let offset = programs.len() as u32 * 4;
+                if i == 0 {
+                    programs.extend_from_slice(gate);
+                }
+                programs.extend(mme_program(desc.words())?);
+                let size = programs.len() as u32 * 4 - offset;
+                super::engine::check_program_length(size)?;
+                if i == 0 {
+                    first_size = size;
+                }
+                list.extend([5 | YIELD | (ALL << 8) | (size << 16) | (1 << 29), offset]);
+            }
+            list.push(NOP | SWITCH);
+            seal(&mut list);
+            dynamic.extend(list);
+        }
+        let context = base + programs.len() as u64 * 4;
+        let mut partial = mme_context(CMD_COMMIT);
+        partial[1] = 1; // SWTC, zero virtual signal increment
+        programs.extend(partial);
+        programs.extend(mme_context(CMD_COMMIT));
+        Self::finish(
+            commands,
+            programs,
+            context,
+            dynamic,
+            [dynamic_chunks, 1],
+            first_size,
+        )
+    }
+
+    fn finish(
+        commands: Span,
+        mut programs: Vec<u32>,
+        context: u64,
+        dynamic: Vec<u32>,
+        [dynamic_chunks, static_chunks]: [u32; 2],
+        first_size: u32,
+    ) -> Result<Self> {
+        let base = commands.address();
         programs.resize(programs.len().next_multiple_of(CHUNK_WORDS), 0);
         let ecb = base as u32 + programs.len() as u32 * 4;
         programs.extend(dynamic);

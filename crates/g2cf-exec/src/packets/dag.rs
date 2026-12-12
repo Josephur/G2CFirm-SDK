@@ -8,7 +8,7 @@ use crate::{
     packets::train::Train,
     tpc::{Authenticated, Cache, Element, Launch},
 };
-use g2cf_mme_desc::{BLayout, CMD_COMMIT, Fp32Gemm, Gemm, Input};
+use g2cf_mme_desc::{BLayout, CMD_COMMIT, Fp32Gemm, Gemm, Input, PairedReduction};
 
 mod compact;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
@@ -29,6 +29,8 @@ const RING: usize = 65536;
 pub enum Operation {
     Gemm(Gemm),
     Fp32(Fp32Gemm),
+    /// Two ordered MME activations with a single final store and completion.
+    Reduction(PairedReduction),
     Tpc(Launch),
     CompactMme(CompactTrain),
 }
@@ -195,6 +197,12 @@ impl Dag {
                 Operation::Fp32(g) => {
                     g.tile_count().checked_add(1).ok_or(PacketError::Length)? as usize
                 }
+                // Four full programs, two contexts and three ECB chunks,
+                // plus up to 64 monitor gates per engine and one signal page.
+                Operation::Reduction(_) => {
+                    let gates = node.after.len().checked_mul(6).ok_or(PacketError::Length)?;
+                    reduction_pages(gates)? + 1
+                }
                 Operation::Tpc(_) => usize::from(!node.after.is_empty()) + 2,
                 Operation::CompactMme(t) => {
                     let gate_words = node.after.len().checked_mul(6).ok_or(PacketError::Length)?;
@@ -325,7 +333,7 @@ impl Dag {
             let node = &nodes[id];
             let next = match node.op {
                 Operation::Tpc(_) => Group::Tpc,
-                Operation::Gemm(_) | Operation::Fp32(_) => Group::Mme,
+                Operation::Gemm(_) | Operation::Fp32(_) | Operation::Reduction(_) => Group::Mme,
                 Operation::CompactMme(_) => return Err(PacketError::Job),
             };
             if let Some(prev) = group {
@@ -469,6 +477,20 @@ impl Dag {
         let tiles = match op {
             Operation::Gemm(g) => g.tile_count(),
             Operation::Fp32(g) => g.tile_count(),
+            Operation::Reduction(plan) => {
+                let offset = self.image.len();
+                let bytes = reduction_pages(gates[0].len())? * PAGE;
+                let space = self
+                    .storage
+                    .subspan(offset as u64, bytes as u64)
+                    .map_err(|_| PacketError::Length)?;
+                let encoded = Train::reduction(space, *plan, &gates)?;
+                let (job, d, s) = encoded.dispatch();
+                self.image.resize(offset + bytes, 0);
+                self.image[offset..offset + encoded.image.len()].copy_from_slice(&encoded.image);
+                self.dispatches.push(Dispatch::Single(job, d, s));
+                return Ok(Group::Mme);
+            }
             Operation::CompactMme(t) => {
                 let (job, dyn_c, st_c) = self.stage_train(t, &gates, false)?;
                 self.dispatches.push(Dispatch::Single(job, dyn_c, st_c));
@@ -502,7 +524,9 @@ impl Dag {
                 let desc = match op {
                     Operation::Gemm(g) => g.descriptor(tile, engine as u32, 0),
                     Operation::Fp32(g) => g.descriptor(tile, engine as u32, 0),
-                    Operation::Tpc(_) | Operation::CompactMme(_) => unreachable!(),
+                    Operation::Tpc(_) | Operation::CompactMme(_) | Operation::Reduction(_) => {
+                        unreachable!()
+                    }
                 }
                 .map_err(|_| PacketError::Job)?;
                 programs.extend(mme_program(desc.words())?);
@@ -608,6 +632,15 @@ impl Dag {
             .collect::<Result<Vec<_>>>()?;
         Ok((span, plan.image, jobs))
     }
+}
+
+// Two 736-byte programs per engine plus both 36-byte contexts, rounded
+// up to a 256-byte boundary before the dynamic and two static ECB chunks.
+fn reduction_pages(gate_words: usize) -> Result<usize> {
+    if gate_words > CONTEXT / 8 {
+        return Err(PacketError::Length);
+    }
+    Ok(((4 * 736 + 72 + 8 * gate_words).next_multiple_of(256) + 3 * 256).div_ceil(PAGE))
 }
 
 fn build_gates(

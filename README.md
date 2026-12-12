@@ -41,6 +41,8 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
+Use `Operation::Reduction` with `PairedReduction` to accumulate a packed 4096 × 2048 product in two K slices and store once. The two descriptors share one dispatch and support BF16 or FP32 output.
+
 `DagSession::run_sequence` can align the next Compact table during activation. The runtime checks both cores and retains reset handling for the first graph and cursor wrap.
 
 Verified H6 sessions admit the immediate BF16 exponential and reciprocal lookups emitted by the supported TPC compiler.
@@ -79,7 +81,7 @@ corresponds to upstream revision `44437fa4`. All eight snapshots use the same fi
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`7a8622da0f49d53945586ff9ac8132814e3f4a24`. The SDK ships their Rust
+`8d3750c207f33f2b69e2f8eb32eb9d02347c5e6e`. The SDK ships their Rust
 implementation and tests. The checks against the four matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.

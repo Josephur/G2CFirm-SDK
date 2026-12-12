@@ -310,3 +310,73 @@ fn every_short_tile_covers_its_strided_region_once() {
         }
     }
 }
+
+#[test]
+fn paired_reduction_matches_both_stock_activations() {
+    // Relocation-normalized 1.24.2 register observations. Apply the
+    // common final register updates to each engine's own initial image.
+    let [a, b, _] = views(1, 4096, 2048, [4096, 2048, 2048]);
+    let fp = Fp32Gemm::new(
+        1,
+        4096,
+        2048,
+        BLayout::Kn,
+        a,
+        b,
+        Fp32Matrix::new(C, 8192, 2048),
+    )
+    .unwrap();
+    for (plan, expected) in [
+        (
+            PairedReduction::bf16(checked(1, 4096, 2048, [4096, 2048, 2048])),
+            [
+                [0xb7616b68dc5d2f0e, 0xa2f04c31edadd462],
+                [0xd673b9bfa0a8b94e, 0x3cace61eb4811da2],
+            ],
+        ),
+        (
+            PairedReduction::fp32(fp),
+            [
+                [0x39c509e025fab65e, 0x45a9149c63d84e72],
+                [0xf3d542423901b01e, 0x80feb1300dd0a4b2],
+            ],
+        ),
+        (
+            PairedReduction::bf16(checked(16, 4096, 2048, [4096, 2048, 2048])),
+            [
+                [0x4672196ca9e27946, 0xf9875db2770fffca],
+                [0x3729e8502179c386, 0x3a6ec6baeed5fc8a],
+            ],
+        ),
+    ] {
+        let plan = plan.unwrap();
+        for (engine, want) in expected.into_iter().enumerate() {
+            let ds = plan.descriptors(engine as u32).unwrap();
+            for d in &ds {
+                assert_eq!([2, 4, 6].map(|i| address(d.words(), i)), [C, A, B]);
+            }
+            assert_eq!(ds.map(fingerprint), want);
+        }
+        assert_eq!(plan.descriptors(2), Err(Error::Engine));
+    }
+    for g in [
+        checked(17, 4096, 2048, [4096, 2048, 2048]),
+        checked(1, 2048, 2048, [2048, 2048, 2048]),
+        checked(1, 4096, 1024, [4096, 1024, 1024]),
+        checked(1, 4096, 2048, [4096, 2049, 2048]),
+        plan(1, FP8),
+    ] {
+        assert!(PairedReduction::bf16(g).is_none());
+    }
+    let nk = Fp32Gemm::new(
+        1,
+        4096,
+        2048,
+        BLayout::Nk,
+        a,
+        Bf16Matrix::new(B, b.bytes, 4096),
+        Fp32Matrix::new(C, 8192, 2048),
+    )
+    .unwrap();
+    assert!(PairedReduction::fp32(nk).is_none());
+}
