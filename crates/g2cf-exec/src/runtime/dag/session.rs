@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 mod sequence;
-pub use sequence::{DeviceMarkers, ProfiledRun, SequenceProfile};
+pub use sequence::{DeviceMarkers, ProfiledRun, QueueProfile, SequenceProfile, WorkerInterval};
 
 const PAGE: u64 = 4096;
 const SETUP_PAGES: u64 = 2;

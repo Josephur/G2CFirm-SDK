@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Host timings and optional QMAN publication boundaries on one device clock.
 use super::*;
+mod queues;
+pub use queues::{QueueProfile, WorkerInterval};
 
 /// Two rank-zero QMAN samples in raw 50 MHz ticks. The end marker uses
 /// an engine barrier. The exact V3 completion still drains every worker.
@@ -44,7 +46,7 @@ impl ResidentState {
             .checked_sub(count)
             .ok_or("trace exceeds command pool")?;
         if count == 0 || owners[first..].iter().any(|&owner| owner != 0) {
-            return Err("need one trailing free command page per traced publication".into());
+            return Err("insufficient trailing free command pages for trace".into());
         }
         Ok(self
             .shared

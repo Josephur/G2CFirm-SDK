@@ -99,6 +99,16 @@ impl Dag {
 // Repack across 256-byte fetch boundaries. Both MME lists use the same
 // stride, but only rank zero executes each marker (cpu_index = 0).
 fn static_markers(old: &[u8], rel: u32, start: bool, end: bool) -> Result<Vec<u32>> {
+    stamp_ranks(old, rel, start, end, 0..1)
+}
+
+pub(super) fn stamp_ranks(
+    old: &[u8],
+    rel: u32,
+    start: bool,
+    end: bool,
+    ranks: std::ops::Range<u32>,
+) -> Result<Vec<u32>> {
     if old.is_empty() || !old.len().is_multiple_of(CHUNK) {
         return Err(PacketError::Length);
     }
@@ -117,7 +127,12 @@ fn static_markers(old: &[u8], rel: u32, start: bool, end: bool) -> Result<Vec<u3
     };
     const STAMP: u32 = 5 | (16 << 16) | (1 << 29);
     if start {
-        push(STAMP, rel);
+        for rank in ranks.clone() {
+            push(
+                STAMP | (rank << 8),
+                rel.checked_add(rank * 32).ok_or(PacketError::Address)?,
+            );
+        }
     }
     loop {
         let word = words.next().ok_or(PacketError::Length)?;
@@ -144,7 +159,13 @@ fn static_markers(old: &[u8], rel: u32, start: bool, end: bool) -> Result<Vec<u3
         return Err(PacketError::Job);
     }
     if end {
-        push(STAMP, rel.checked_add(16).ok_or(PacketError::Address)?);
+        for rank in ranks {
+            push(
+                STAMP | (rank << 8),
+                rel.checked_add(rank * 32 + 16)
+                    .ok_or(PacketError::Address)?,
+            );
+        }
     }
     out.push(NOP | SWITCH);
     if !out.len().is_multiple_of(CHUNK_WORDS) {

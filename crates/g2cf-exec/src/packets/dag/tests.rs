@@ -1566,6 +1566,8 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
             .collect::<Vec<_>>()
     };
     assert_eq!(jobs(&paired), jobs(&separate));
+    check_worker_lists(&paired);
+    check_worker_lists(&windowed(&serial_tpc, 5).unwrap());
     let encoded = paired
         .enqueue(Ccb::new(0, 256, 4).unwrap(), 1, CG, [4, 24], 128)
         .unwrap()
@@ -1673,4 +1675,55 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
         ),
         Err(PacketError::Address)
     ));
+}
+
+// Three broadcast TPC jobs and two dual-rank MME trains.
+// Static signals and relays consume no trace space.
+fn check_worker_lists(original: &Dag) {
+    let scratch = span(8 << 20, 8 * 4096);
+    assert_eq!(original.worker_pages(), 8);
+    assert!(original.worker_markers(span(8 << 20, 7 * 4096)).is_err());
+    assert!(original.worker_markers(span(0, 8 * 4096)).is_err());
+    let (marked, slots) = original.worker_markers(scratch).unwrap();
+    assert_eq!(marked.windows, original.windows);
+    assert_eq!(marked.counters(), original.counters());
+    assert_eq!(marked.increments(), original.increments());
+    assert_eq!(slots.len(), 3 * 24 + 2 * 2);
+    let mut next = 0;
+    for slot in slots {
+        assert_eq!(slot.offset, next);
+        let workers = slot.group.engines() as usize;
+        let base = slot.offset - slot.rank as usize * 256;
+        let programs = base + workers * 256;
+        let job = match marked.dispatches[slot.dispatch] {
+            Dispatch::Single(j, ..) => j,
+            Dispatch::Fused(pair) => pair.iter().find(|(j, ..)| j.group == slot.group).unwrap().0,
+        };
+        assert!(job.context.is_some());
+        let ecb = job.ecb as usize - scratch.address() as u32 as usize;
+        let end = base + if workers == 24 { 8192 } else { 4096 };
+        let words: Vec<_> = marked.image[ecb + 256..end]
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        for i in 0..2 {
+            let packet = programs + slot.rank as usize * 32 + i * 16;
+            let rel = (scratch.address() + packet as u64 - job.program) as u32;
+            let addr = scratch.address() + slot.offset as u64 + i as u64 * 128;
+            let expected = engine::qman_timestamp(addr, i == 1).unwrap();
+            assert_eq!(
+                marked.image[packet..packet + 16],
+                expected.map(u32::to_le_bytes).as_flattened()[..]
+            );
+            let desc = 0x2010_0005 | (slot.rank << 8);
+            assert_eq!(words.windows(2).filter(|w| *w == [desc, rel]).count(), 1);
+            assert!(words.chunks_exact(64).all(|c| c[63] != desc));
+        }
+        next = if slot.rank + 1 == workers as u32 {
+            end
+        } else {
+            next + 256
+        };
+    }
+    assert_eq!(next, marked.image.len());
 }

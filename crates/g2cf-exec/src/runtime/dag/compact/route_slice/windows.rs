@@ -163,6 +163,15 @@ impl Data<'_> {
 
 /// Compare individual stages, distinct four-stage tables and one long table.
 pub fn window_sweep(path: &Path) -> Result<()> {
+    sweep(path, false)
+}
+
+/// Compare unmarked execution against coverage of all MME and TPC queues.
+pub fn queue_sweep(path: &Path) -> Result<()> {
+    sweep(path, true)
+}
+
+fn sweep(path: &Path, queues: bool) -> Result<()> {
     let raw = fs::read(path)?;
     let kernel = SPEC.authenticate_u32_slice(Kernel::binary(&raw)?, SLICE)?;
     let mut s = DagSession::open_compact_mme(DagConfig {
@@ -259,6 +268,7 @@ pub fn window_sweep(path: &Path) -> Result<()> {
     }
     let pi = s.compute_pi();
     let mut samples: [Samples; 3] = Default::default();
+    let mut worker_samples: [WorkerSamples; 3] = Default::default();
     // First qualify a single four-stage table and its separate controls.
     for step in 0..24 {
         for (arm, plans) in sets.iter().enumerate() {
@@ -273,7 +283,9 @@ pub fn window_sweep(path: &Path) -> Result<()> {
             for buf in [data.stock, data.aux.routes, data.out] {
                 s.upload(buf, &vec![POISON; buf.bytes() as usize])?;
             }
-            if step == 1 {
+            if queues {
+                worker_samples[arm].run(&mut s, &seq, n, step)?;
+            } else if step == 1 {
                 // Exercise the uninstrumented paths as well as both profiling modes.
                 let reports = if seq.len() == 1 {
                     vec![s.run(seq[0])?]
@@ -299,7 +311,11 @@ pub fn window_sweep(path: &Path) -> Result<()> {
         }
     }
     for (arm, plans) in sets.into_iter().enumerate() {
-        samples[arm].report(arm);
+        if queues {
+            worker_samples[arm].report(plans.len())?;
+        } else {
+            samples[arm].report(arm);
+        }
         for p in plans {
             s.verify_program(&p)?;
             s.release(p)?;
@@ -390,5 +406,101 @@ impl Samples {
         println!(
             "WINDOW arm={arm} host us [wall, drains, apply, reset, checks]={medians:.3?} device us [spans,gaps]={markers:.3?}"
         );
+    }
+}
+
+#[derive(Default)]
+struct WorkerSamples {
+    plain: Vec<Duration>,
+    timed: Vec<Duration>,
+    ticks: Vec<[u64; 5]>,
+    anchor: Option<(Instant, u64)>,
+    mhz: f64,
+}
+
+impl WorkerSamples {
+    fn run(&mut self, s: &mut DagSession, seq: &[&PreparedDag], n: usize, step: u32) -> Result<()> {
+        use crate::trace::Engine;
+        let before = s.completions();
+        let marked = step.is_multiple_of(2);
+        let reports = if marked {
+            let q = s.run_sequence_queues(seq)?;
+            let c = q.coverage;
+            let mme: usize = (0..n).map(|i| 2 * (prefix(i) + 2)).sum();
+            let tpc: usize = (0..n).map(|i| 24 * (extra(i) + 1)).sum();
+            if q.workers.len() != mme + tpc
+                || q.workers
+                    .iter()
+                    .filter(|w| w.interval.engine == Engine::Mme)
+                    .count()
+                    != mme
+                || c.ticks[..4].iter().sum::<u64>() != c.span_ticks
+            {
+                return Err("incomplete worker trace".into());
+            }
+            if step >= 4 {
+                if let Some((start, tick)) = self.anchor {
+                    self.mhz = c.origin.wrapping_sub(tick) as f64
+                        / q.profile.started.duration_since(start).as_secs_f64()
+                        / 1e6;
+                } else {
+                    self.anchor = Some((q.profile.started, c.origin));
+                }
+                self.timed.push(q.profile.wall);
+                self.ticks.push([
+                    c.span_ticks,
+                    c.union_ticks(Engine::Mme),
+                    c.union_ticks(Engine::Tpc),
+                    c.ticks[3],
+                    c.ticks[0],
+                ]);
+            }
+            q.profile.runs.iter().map(|r| r.report).collect::<Vec<_>>()
+        } else {
+            let start = Instant::now();
+            let reports = s.run_sequence(seq)?;
+            if step >= 4 {
+                self.plain.push(start.elapsed());
+            }
+            reports
+        };
+        let mut credits = 0;
+        for (r, p) in reports.iter().zip(seq) {
+            if r.sobs[..2] != p.counters()
+                || !(p.increments()..=p.increments() + 1).contains(&r.compute_increments)
+            {
+                return Err("worker trace credit or SOB mismatch".into());
+            }
+            credits += u64::from(r.compute_increments);
+        }
+        let transfers = u64::from(marked);
+        if reports.len() != seq.len()
+            || s.completions()
+                != [
+                    before[0] + credits,
+                    before[1] + transfers,
+                    before[2] + 2 * transfers,
+                ]
+        {
+            return Err("worker trace transfer or completion mismatch".into());
+        }
+        Ok(())
+    }
+
+    fn report(&mut self, tables: usize) -> Result<()> {
+        if self.ticks.len() != 10 || self.plain.len() != 10 || !(49.5..50.5).contains(&self.mhz) {
+            return Err(format!("worker trace sample count or clock {} MHz", self.mhz).into());
+        }
+        let metrics: [f64; 5] = std::array::from_fn(|i| {
+            self.ticks.sort_unstable_by_key(|r| r[i]);
+            (self.ticks[4][i] + self.ticks[5][i]) as f64 / 100.
+        });
+        println!(
+            "QUEUES tables={tables} MHz={:.4} host us plain={:.3} instrumented={:.3} QMAN us [span, MME, TPC, both, uncovered]={metrics:.3?}",
+            self.mhz,
+            percentiles(&mut self.plain).0,
+            percentiles(&mut self.timed).0
+        );
+        Ok(())
     }
 }

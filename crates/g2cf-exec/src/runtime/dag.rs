@@ -18,14 +18,15 @@ mod resident;
 mod session;
 mod slices;
 pub use compact::{
-    compact_sweep, grouped_sweep, reduction_sweep, relay_sweep, route_slice_sweep, window_sweep,
+    compact_sweep, grouped_sweep, queue_sweep, reduction_sweep, relay_sweep, route_slice_sweep,
+    window_sweep,
 };
 pub use large::large_sweep;
 pub use resident::resident_sweep;
 pub use session::{
     DagBinder, DagConfig, DagSession, DeviceMarkers, HBM_APERTURE_BYTES, MAX_HBM_BYTES,
-    MAX_SHARED_BYTES, MIN_HBM_BYTES, MIN_SHARED_BYTES, PreparedDag, ProfiledRun, ResidentBuffer,
-    RunProfile, RunReport, SequenceProfile, StagedKernel,
+    MAX_SHARED_BYTES, MIN_HBM_BYTES, MIN_SHARED_BYTES, PreparedDag, ProfiledRun, QueueProfile,
+    ResidentBuffer, RunProfile, RunReport, SequenceProfile, StagedKernel, WorkerInterval,
 };
 
 /// One complete allocation, including any guards. Supply expected final

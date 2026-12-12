@@ -41,6 +41,8 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
+`DagSession::run_sequence_queues` executes a resident sequence once with per-worker queue markers. Reserve the sum of `PreparedDag::queue_trace_pages` in contiguous trailing command space. `trace::analyze` reports queue coverage including waits and ranks with no assigned data. Uncovered intervals can include control work. Arithmetic activity and true hardware idle time are unknown.
+
 `DagSession::prepare_paired_relays` can combine an eligible TPC signal and the following MME relay in a single dispatch. It preserves the producer and consumer work and all fences. Compare `window_increments()` and elapsed time against `prepare_windowed` on the intended workload. Fewer increments can still cost more time.
 
 `DagSession::prepare_windowed` retains a single immutable Compact table across multiple drained completion windows. `PreparedDag::window_increments` exposes the checked counts. Use `prepare_grouped` for stock-only graphs.
@@ -89,7 +91,7 @@ corresponds to upstream revision `44437fa4`. All eight snapshots use the same fi
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`64630cd4fd85cf396cb0f481520d25043c6070b9`. The SDK ships their Rust
+`c3ecd54fc61c765d8d0af1e63505d9376cdf89b6`. The SDK ships their Rust
 implementation and tests. The checks against the four matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.

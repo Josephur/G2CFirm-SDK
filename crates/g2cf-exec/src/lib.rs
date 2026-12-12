@@ -9,3 +9,4 @@ pub mod runtime;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub mod scal;
 pub mod tpc;
+pub mod trace;
