@@ -1403,7 +1403,8 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
     }
     .authenticate_u32_slice(Kernel::binary(&TEXT).unwrap(), slice)
     .unwrap();
-    let routes = matrix(32);
+    // Reserve an aligned prefix so either one or two bypass words fit.
+    let routes = matrix(32).subspan(128, 1024).unwrap();
     let writer = |word: u64| {
         let (dst, off) = slice
             .descriptor(routes, routes.subspan(word * 4, 64).unwrap())
@@ -1478,6 +1479,61 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
         dag.compact_plan().unwrap().passthrough_zero_spans,
         [routes.subspan(0, 4).unwrap()]
     );
+    // Two independent producers feed a fused writer. Keep the dependent
+    // second train, both virtual waits and a terminal stock signal.
+    let table = span(10 << 20, 4096);
+    let grouped = |nodes: &[Node]| {
+        Dag::new_with_capabilities(
+            nodes,
+            &[data()],
+            commands(),
+            &[KernelBinding::from_authenticated(code(), &auth)],
+            &pool(),
+            None,
+            Signaling::CompactGrouped(table),
+        )
+    };
+    let mut mixed = [
+        product(0, 1, 2, vec![]),
+        product(0, 1, 3, vec![]),
+        writer(1),
+        train(0, 2),
+        train(1, 2),
+        writer(17),
+        train(2, 5),
+        train(3, 5),
+        product(2, 3, 4, vec![0, 1, 4, 7]),
+    ];
+    mixed[2].after = vec![0, 1];
+    mixed[5].after = vec![4];
+    let baseline = build(&mixed, &[data()]).unwrap();
+    let optimized = grouped(&mixed).unwrap();
+    assert_eq!(baseline.increments(), optimized.increments() + 1);
+    assert_eq!(optimized.counters(), [12, 48]);
+    let before = baseline.compact_plan().unwrap();
+    let after = optimized.compact_plan().unwrap();
+    assert_eq!(before.table_bytes, after.table_bytes);
+    assert_eq!(before.passthrough_zero_spans, after.passthrough_zero_spans);
+    assert_eq!(after.total_mme_wds, 35);
+    assert_eq!(
+        optimized
+            .dispatches
+            .iter()
+            .filter(|d| matches!(d, Dispatch::Fused(_)))
+            .count(),
+        2
+    );
+    assert_eq!(
+        words(&optimized, optimized.image.len() / PAGE - 1)[..4],
+        pool().signal(0).unwrap()
+    );
+    assert!(optimized.marked(span(8 << 20, 4096)).is_ok());
+    mixed[1].after.push(0);
+    let serial = grouped(&mixed).unwrap();
+    assert_eq!(serial.image(), build(&mixed, &[data()]).unwrap().image());
+    mixed[7].after.clear();
+    assert!(matches!(grouped(&mixed), Err(PacketError::Address)));
+
     nodes[6].after.clear();
     assert!(matches!(
         build(&nodes, &[data()]),

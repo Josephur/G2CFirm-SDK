@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Exact partial-store qualification with a reviewed one-point TPC image.
+mod grouped;
 use super::*;
 use crate::tpc::{Element, KernelSpec, Operand, U32Slice};
+pub use grouped::grouped_sweep;
 
 const SLICE: U32Slice = U32Slice {
     output: 1,
@@ -85,6 +87,15 @@ pub fn route_slice_sweep(path: &Path) -> Result<()> {
         routes: session.alloc_compact_routes(BYTES as u64)?,
     };
     let free = session.free_command_pages();
+    check_offsets(&mut session, &w)?;
+    mixed(&mut session, &w)?;
+    if session.free_command_pages() != free {
+        return Err("route command pages leaked".into());
+    }
+    session.close()
+}
+
+fn check_offsets(session: &mut DagSession, w: &Writer<'_>) -> Result<()> {
     for off in 0..32 {
         let mut words = source(off as u32);
         words[3] = Default::default();
@@ -121,11 +132,7 @@ pub fn route_slice_sweep(path: &Path) -> Result<()> {
         session.release(p)?;
     }
     println!("PASS guarded TPC publication at all 32 word offsets");
-    mixed(&mut session, &w)?;
-    if session.free_command_pages() != free {
-        return Err("route command pages leaked".into());
-    }
-    session.close()
+    Ok(())
 }
 
 // Each writer crosses a cache line. Starts are 34 and 39 words apart.

@@ -1113,7 +1113,11 @@ impl ResidentState {
             &used_kernels,
             pool,
             h6,
-            compact_table.map_or(signaling, Signaling::Compact),
+            match (compact_table, signaling) {
+                (Some(table), Signaling::Grouped) => Signaling::CompactGrouped(table),
+                (Some(table), _) => Signaling::Compact(table),
+                (None, _) => signaling,
+            },
         )?;
         let actual_bytes = graph.image().0.bytes();
         if actual_bytes == 0
@@ -1643,8 +1647,9 @@ impl DagSession {
     }
 
     /// Opt into shared producer signals for independent runs and CG-only
-    /// sink drains. Graphs containing Compact MME retain per-node signaling
-    /// to preserve firmware cursor and fused producer semantics.
+    /// sink drains. Compact trains and fused writers retain their signals.
+    /// Independent stock work between trains can share a signal. The final
+    /// static list of a Compact graph is always preserved.
     pub fn prepare_grouped(
         &mut self,
         bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,

@@ -76,7 +76,7 @@ fn encode_guarded_f32(vals: &[i32]) -> Vec<u8> {
 /// Construct exact BF16 inputs `A_mix` [24, 64] and `B_mix` [64, 64] whose
 /// product `X = A_mix * B_mix` is exact in FP32 with strictly positive entries
 /// in `[1/16, 3.0]`.
-fn mix_inputs() -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+pub(super) fn mix_inputs() -> (Vec<u8>, Vec<u8>, Vec<f32>) {
     let mut a_vals = Vec::with_capacity(MIX_ROWS * D);
     for r in 0..MIX_ROWS {
         for c in 0..D {

@@ -64,13 +64,14 @@ enum Dispatch {
     Fused([(Job, u32, u32); 2]),
 }
 
-// Compact tables require the original signal lists, including the final
-// static MME dispatch that resets the firmware cursor.
+// Compact graphs keep all train boundaries, including the static MME
+// dispatch that resets the firmware cursor in a single-train graph.
 #[derive(Clone, Copy)]
 pub(crate) enum Signaling {
     PerNode,
     Grouped,
     Compact(Span),
+    CompactGrouped(Span),
 }
 
 /// Resident pages and immutable monitor configuration for one publication.
@@ -226,7 +227,7 @@ impl Dag {
         signaling: Signaling,
     ) -> Result<Self> {
         let compact_table = match signaling {
-            Signaling::Compact(table) => Some(table),
+            Signaling::Compact(table) | Signaling::CompactGrouped(table) => Some(table),
             _ => None,
         };
         let validated = validate::order(
@@ -255,11 +256,44 @@ impl Dag {
             return Err(PacketError::Sync);
         }
         dag.configuration.extend_from_slice(config.configuration());
-        if matches!(signaling, Signaling::Grouped) {
-            dag.grouped(nodes, &validated.schedule, pool, &mut signals)?;
-            return Ok(dag);
+        let grouped = matches!(signaling, Signaling::Grouped | Signaling::CompactGrouped(_));
+        let mut schedule = validated.schedule.as_slice();
+        let mut consumed = Vec::new();
+        if grouped {
+            consumed.resize(nodes.len(), false);
+            // Edges crossing a train boundary also require a real signal.
+            for node in nodes {
+                for &dep in &node.after {
+                    consumed[dep] = true;
+                }
+            }
+            if dag.compact.is_some() {
+                // Preserve the trailing static list, including a stock tail.
+                if let Some(&validate::ScheduleStep::Single(last)) = schedule.last() {
+                    consumed[last] = true;
+                }
+            }
         }
-        for step in validated.schedule {
+        while let Some((&step, rest)) = schedule.split_first() {
+            if grouped {
+                // Never group across a train or its fused TPC writer. Both
+                // retain the per-node encoder below and all original signals.
+                let len = schedule
+                    .iter()
+                    .take_while(|step| match step {
+                        validate::ScheduleStep::Single(i) => {
+                            !matches!(nodes[*i].op, Operation::CompactMme(_))
+                        }
+                        validate::ScheduleStep::FusedTpcCompact { .. } => false,
+                    })
+                    .count();
+                if len != 0 {
+                    dag.grouped(nodes, &schedule[..len], pool, &mut signals, &consumed)?;
+                    schedule = &schedule[len..];
+                    continue;
+                }
+            }
+            schedule = rest;
             match step {
                 validate::ScheduleStep::Single(id) => {
                     let node = &nodes[id];
@@ -314,13 +348,8 @@ impl Dag {
         schedule: &[validate::ScheduleStep],
         pool: &SyncPool,
         signals: &mut [(u32, u32)],
+        consumed: &[bool],
     ) -> Result<()> {
-        let mut consumed = vec![false; nodes.len()];
-        for node in nodes {
-            for &dep in &node.after {
-                consumed[dep] = true;
-            }
-        }
         // The validated order is topological. An edge inside the current
         // run (including a control edge) must end it before the consumer.
         // Any transitive path within the run would contain such an edge.
@@ -341,12 +370,7 @@ impl Dag {
                     // Every preceding list on this group has a physical
                     // B2B fence. A single signal after its last tile covers
                     // the entire run. Sinks never need a monitor target.
-                    if let Some(&first) = pending.first() {
-                        self.emit_signal(pool, prev, first, signals)?;
-                        for producer in pending.drain(..) {
-                            signals[producer] = signals[first];
-                        }
-                    }
+                    self.flush_group(pool, prev, &mut pending, signals)?;
                 }
             }
             let gates = build_gates(pool, &node.after, signals, None)?;
@@ -356,8 +380,24 @@ impl Dag {
             }
             group = Some(next);
         }
-        if !pending.is_empty() {
-            return Err(PacketError::Sync);
+        if let Some(last) = group {
+            self.flush_group(pool, last, &mut pending, signals)?;
+        }
+        Ok(())
+    }
+
+    fn flush_group(
+        &mut self,
+        pool: &SyncPool,
+        group: Group,
+        pending: &mut Vec<usize>,
+        signals: &mut [(u32, u32)],
+    ) -> Result<()> {
+        if let Some(&first) = pending.first() {
+            self.emit_signal(pool, group, first, signals)?;
+            for producer in pending.drain(..) {
+                signals[producer] = signals[first];
+            }
         }
         Ok(())
     }

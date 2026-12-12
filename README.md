@@ -41,6 +41,8 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
+`DagSession::prepare_grouped` can now share a completion signal across independent stock projections in a Compact graph. Route producers and each Compact train retain separate synchronization. `prepare` keeps the per-node schedule.
+
 Use `KernelSpec::authenticate_u32_slice` and `U32Slice::descriptor` to bind a checked output interval inside an aligned TPC descriptor. The authenticated code must limit writes to that interval. Compact tables can combine adjacent stock descriptors across TPC work.
 
 Use `Operation::Reduction` with `PairedReduction` to accumulate a packed 4096 × 2048 product in two K slices and store once. The two descriptors share one dispatch and support BF16 or FP32 output.
@@ -83,7 +85,7 @@ corresponds to upstream revision `44437fa4`. All eight snapshots use the same fi
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`c54148542f38ab972e5a1133acebc6bfee70cd9a`. The SDK ships their Rust
+`b2e09d338e2ccc01a9d97ac28a62bb0c7ab75129`. The SDK ships their Rust
 implementation and tests. The checks against the four matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.
