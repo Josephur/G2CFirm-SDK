@@ -27,15 +27,19 @@ fn memory(bits: u128, immediate: u32) -> Result<bool, Error> {
         return Err(Error::Job);
     }
     match load {
-        // LOOKUP, LOOKUP_2C/C1C2, LOOKUP_1C/C0. Only audited immediate
-        // BV32 IDs can be satisfied by this H6 installation.
+        // LOOKUP, LOOKUP_2C/C1C2, LOOKUP_1C/C0. Match the entire
+        // switch field so register-selected IDs cannot enter either set.
         6 | 7 | 9 => {
             let id = (bits >> 23) & 0x1ff;
             let switches = (bits >> 38) & 127;
-            if switches != 0 || !matches!(id, 0 | 1 | 0x80 | 0x81 | 0x100) {
-                return Err(Error::Job);
+            match (load, switches, id) {
+                (_, 0, 0 | 1 | 0x80 | 0x81 | 0x100) => Ok(true),
+                // Gaudi 2 LOOKUP_1C BV16 takes one VRF source and target.
+                (9, 1, 0x8a | 0x120) if (bits >> 2) & 255 < 40 && (bits >> 10) & 255 < 40 => {
+                    Ok(true)
+                }
+                _ => Err(Error::Job),
             }
-            Ok(true)
         }
         0 | 3..=5 | 11..=19 | 21..=22 | 24 | 31 => Ok(false),
         _ => Err(Error::Job),
@@ -123,6 +127,48 @@ mod tests {
                 check(id, 0, Err(Error::Job));
             }
         }
+    }
+
+    #[test]
+    fn bv16_only_accepts_the_two_immediate_1c_forms() {
+        let nop = 0x03e0_0000_007c_0003;
+        let check = |bits: u128, expected| {
+            for (lo, hi) in [(0, bits), (bits | 3, nop), (nop, bits | 3)] {
+                assert_eq!(scan(lo, hi), expected, "bits={bits:x}");
+            }
+        };
+        for op in [6u128, 7, 9] {
+            for id in 0..=511 {
+                let bits = (op << 18) | (id << 23) | (1 << 38);
+                let valid = op == 9 && matches!(id, 0x8a | 0x120);
+                check(bits, if valid { Ok(true) } else { Err(Error::Job) });
+            }
+            for id in [0x8au128, 0x120] {
+                let bits = (op << 18) | (id << 23);
+                for sw in 0..=127 {
+                    if sw != 1 {
+                        check(bits | (sw << 38), Err(Error::Job));
+                    }
+                }
+            }
+        }
+        for id in [0x8au128, 0x120] {
+            let load = (9 << 18) | (id << 23) | (1 << 38);
+            for reg in 0..=255 {
+                let expected = if reg < 40 { Ok(true) } else { Err(Error::Job) };
+                check(load | (reg << 2), expected);
+                check(load | (reg << 10), expected);
+            }
+            assert_eq!(scan(load | 3, load | 3 | (8 << 38)), Err(Error::Job));
+        }
+        // Compiler 2.7.33, bf16-silu.c offsets 0x4c0 and 0x5e0.
+        assert_eq!(
+            scan(
+                0x8a_00000003_e0000040_4524100f,
+                0x120_00000003_e0000040_90241407
+            ),
+            Ok(true)
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! and mappings belong to one Device. No packet is sent during discovery.
 
 mod compute;
+pub use compute::bf16_silu::bf16_silu_test;
 pub use compute::fp32::{Fp32Binding, Fp32Request, Memory, fp32_batch, fp32_sweep};
 pub use compute::lookup::{PreparedTpc, TpcContext};
 pub use compute::mme::{MmeLayout, MmeOutput, MmeTrain, mme_check, mme_preflight, mme_train};

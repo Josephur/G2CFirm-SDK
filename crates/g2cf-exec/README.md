@@ -103,8 +103,8 @@ not measure per-engine utilization.
 `KernelSpec::authenticate` scans full and paired compressed Gaudi 2 bundles.
 Recognized table-free programs can use `Authenticated::launch`. Lookup and
 interval instructions require a stock `runtime::TpcContext` or resident DAG session with verified
-`tpc::Coefficients`. Only immediate BV32 IDs 0, 1, 0x80, 0x81 and 0x100 are supported for
-lookup. Unknown encodings and custom LUT rebasing are rejected.
+`tpc::Coefficients`. Supported immediate lookups are BV32 IDs 0, 1, 0x80, 0x81 and 0x100
+and LOOKUP_1C BV16 IDs 0x8a and 0x120. Unknown encodings and custom LUT rebasing are rejected.
 
 Supply an authorized raw 819,200-byte H6 table from release 1.24.2-481.
 This repository does not distribute table bytes. Build the control and
@@ -113,6 +113,10 @@ The offline check is `g2cf-direct --special-check ADD CONTROL SPECIAL H6`
 with the four input file paths. Use a fresh exclusive lease for each live
 mode, `--h6-setup H6`, `--special-control CONTROL` or `--special SPECIAL H6`.
 Keep the owner alive until all jobs have drained.
+
+The BF16 exponential and reciprocal fixture uses `--bf16-silu-check TEXT H6`
+for offline authentication and `--bf16-silu TEXT H6` for live verification
+in a standalone context and a mixed graph.
 
 Authenticated launches enable `KERNEL_CONFIG.small_vlm` for H6 programs
 in both standalone and mixed graph sessions. These kernels have 16 KiB

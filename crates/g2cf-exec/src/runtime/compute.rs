@@ -3,6 +3,7 @@
 //! in hbm_shared and are read back before the first compute submission.
 
 use super::*;
+pub(crate) mod bf16_silu;
 mod chain;
 pub(super) mod fp32;
 mod geometry;
