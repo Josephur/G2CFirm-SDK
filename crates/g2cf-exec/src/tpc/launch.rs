@@ -186,6 +186,7 @@ pub struct KernelSpec<'a> {
 pub struct Authenticated<'a> {
     kernel: Kernel<'a>,
     spec: KernelSpec<'a>,
+    needs_h6: bool,
 }
 
 impl<'a> KernelSpec<'a> {
@@ -200,7 +201,12 @@ impl<'a> KernelSpec<'a> {
         if sha384(kernel.text()) != self.text_sha384 {
             return Err(Error::Job);
         }
-        Ok(Authenticated { kernel, spec: self })
+        let needs_h6 = super::scan::needs_h6(kernel.text())?;
+        Ok(Authenticated {
+            kernel,
+            spec: self,
+            needs_h6,
+        })
     }
 }
 
@@ -266,6 +272,27 @@ impl Authenticated<'_> {
     /// Keep those allocations and the command buffers mapped and immutable
     /// (except outputs) until the enclosing compute barrier drains.
     pub fn launch(
+        &self,
+        owned: &[Span],
+        code: Span,
+        tensors: &[Tensor],
+        scalars: &[u32],
+        space: IndexSpace,
+        cache: Cache,
+    ) -> Result<Launch, Error> {
+        if self.needs_h6 {
+            return Err(Error::Sync);
+        }
+        self.bind(owned, code, tensors, scalars, space, cache)
+    }
+
+    /// Lookup kernels must run through a context with verified H6 state.
+    pub fn needs_h6(&self) -> bool {
+        self.needs_h6
+    }
+
+    // Only called after the standalone check above or by the owning runtime.
+    pub(crate) fn bind(
         &self,
         owned: &[Span],
         code: Span,

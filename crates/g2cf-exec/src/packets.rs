@@ -11,6 +11,8 @@
 use std::fmt;
 
 mod chain;
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+pub(crate) mod h6;
 pub use chain::MmeTpcMme;
 
 #[path = "packets/engine.rs"]

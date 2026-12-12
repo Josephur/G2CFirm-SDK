@@ -157,6 +157,24 @@ impl Session {
         })
     }
 
+    pub(super) fn drain_tpc_setup(&mut self, mut ccb: packets::Ccb) -> Result<()> {
+        let sync = Resources::discover(&self.dev)?;
+        if sync.all_counters() != [0; 8] {
+            return Err("stale TPC setup signals".into());
+        }
+        let barrier = self.static_page(0, Group::Tpc, &sync.pool.signal(0)?)?;
+        ccb.compute(
+            self.compute.info.index,
+            self.compute.completion(),
+            &[barrier],
+        )?;
+        self.compute.submit(&self.dev, ccb, 1)?;
+        if sync.all_counters() != [24, 0, 0, 0, 0, 0, 0, 0] {
+            return Err("incomplete TPC setup broadcast".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn signal_test(&mut self, fenced: bool) -> Result<()> {
         let sync = Resources::discover(&self.dev)?;
         if sync.counters() != [0, 0, 0] || self.compute.completion().force_order_inc != 1 {

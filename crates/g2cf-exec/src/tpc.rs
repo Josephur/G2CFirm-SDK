@@ -13,7 +13,10 @@
 //! The TPC ARC owns the TID ranges, completion address and execute command.
 
 mod add;
+mod h6;
+pub use h6::{Coefficients, H6_BYTES, H6_SHA256, H6_VERSION};
 mod launch;
+mod scan;
 pub use add::BF16_ADD;
 pub use launch::{
     Authenticated, Cache, Element, IndexSpace, KernelSpec, Launch, Operand, Tensor, ValidateArgs,

@@ -6,7 +6,7 @@ use crate::{
     packets::PacketError as Error,
 };
 
-const TEXT: [u8; 32] = [61; 32]; // offline stand-in, never a live pin
+const TEXT: [u8; 32] = [0; 32]; // offline stand-in, never a live pin
 const SPACE: IndexSpace = IndexSpace {
     base: [0; 5],
     grid: [1, 376, 1, 1, 1],

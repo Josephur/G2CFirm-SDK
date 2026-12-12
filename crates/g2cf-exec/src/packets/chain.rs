@@ -257,7 +257,7 @@ mod tests {
         let first = Gemm::bf16(47, 2048, 1024, a, b, x).unwrap();
         let last = Gemm::bf16(47, 1024, 1024, y, w, z).unwrap();
         // Offline placeholder only. Keep the live kernel pin unchanged.
-        let data = [0x19; 32];
+        let data = [0; 32];
         let mut spec = BF16_ADD;
         spec.text_sha384 = sha384(&data);
         let launch = spec

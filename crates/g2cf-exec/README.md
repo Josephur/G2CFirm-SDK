@@ -50,6 +50,22 @@ K × N storage or `BLayout::Nk` for N × K storage. Outputs must be disjoint fro
 all other bindings. Members execute in order and both engines drain before
 the command page is reused.
 
+## Checked TPC special functions
+
+`KernelSpec::authenticate` scans full and paired compressed Gaudi 2 bundles.
+Recognized table-free programs can use `Authenticated::launch`. Lookup and
+interval instructions require a stock `runtime::TpcContext` with verified
+`tpc::Coefficients`. Only immediate BV32 IDs 0, 1 and 0x80 are supported for
+lookup. Unknown encodings and custom LUT rebasing are rejected.
+
+Supply an authorized raw 819,200-byte H6 table from release 1.24.2-481.
+This repository does not distribute table bytes. Build the control and
+special-function fixtures with `crates/g2cf-exec/tpc/build-special.sh target`.
+The offline check is `g2cf-direct --special-check ADD CONTROL SPECIAL H6`
+with the four input file paths. Use a fresh exclusive lease for each live
+mode, `--h6-setup H6`, `--special-control CONTROL` or `--special SPECIAL H6`.
+Keep the owner alive until all jobs have drained.
+
 ## Isolated firmware tests
 
 Each of the following suites has its own configuration patch, image

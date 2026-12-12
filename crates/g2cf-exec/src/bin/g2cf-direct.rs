@@ -4,6 +4,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use g2cf_exec::runtime;
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [mode, add, control, special, table] if mode == "--special-check" => {
+            runtime::special_check(
+                add.as_ref(),
+                control.as_ref(),
+                special.as_ref(),
+                table.as_ref(),
+            )?
+        }
+        [mode, table] if mode == "--h6-setup" => runtime::special_test(None, Some(table.as_ref()))?,
+        [mode, control] if mode == "--special-control" => {
+            runtime::special_test(Some(control.as_ref()), None)?
+        }
+        [mode, text, table] if mode == "--special" => {
+            runtime::special_test(Some(text.as_ref()), Some(table.as_ref()))?
+        }
         [mode] if mode == "--preflight" => runtime::preflight()?,
         [mode] if mode == "--probe" => runtime::probe()?,
         [mode] if mode == "--signals" => runtime::signals(false)?,
@@ -26,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [mode] if mode == "--sched" => runtime::scheduler(false)?,
         _ => {
             return Err(
-                "usage: g2cf-direct --preflight | --probe | --signals | --fence | --copy | --canary | --gemm | --geometry | --fp32 | --chain ADD.bin | --overlap COPY.bin | --tpc-preflight | --tpc-boot | --tpc COPY.bin | --edma-preflight | --edma-boot | --edma | --sched-preflight | --sched-boot | --sched".into(),
+                "usage: g2cf-direct --special-check ADD CONTROL SPECIAL H6 | --h6-setup H6 | --special-control CONTROL | --special SPECIAL H6 | --preflight | --probe | --signals | --fence | --copy | --canary | --gemm | --geometry | --fp32 | --chain ADD.bin | --overlap COPY.bin | --tpc-preflight | --tpc-boot | --tpc COPY.bin | --edma-preflight | --edma-boot | --edma | --sched-preflight | --sched-boot | --sched".into(),
             );
         }
     }

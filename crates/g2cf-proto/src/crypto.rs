@@ -1,8 +1,8 @@
-//! Zero-dependency `#![no_std]` SHA-384, Gaudi2 `rom_key_hashes`, `props784`, and
+//! Zero-dependency `#![no_std]` SHA-256, SHA-384, Gaudi2 `rom_key_hashes`, `props784`, and
 //! RSA-3072 PKCS#1 v1.5 `HFIT` offline cryptographic verifier.
 //!
 //! Sources:
-//! - FIPS 180-4 (SHA-384) & RFC 8017 §8.2.2 (RSASSA-PKCS1-v1_5)
+//! - FIPS 180-4 (SHA-256, SHA-384) & RFC 8017 §8.2.2 (RSASSA-PKCS1-v1_5)
 //! - `embedded/arcboot/gaudi2_arc_gnu/secureboot.c` (`rom_key_hashes[5]`, Tier B)
 //! - `embedded/arcboot/gaudi2_arc_gnu/dev_security.h` (`PUB_KEY_SZ = 784`, Tier B)
 //! - `embedded/buildroot-external/board/habanalabs/common/add-image-descriptor.sh` (Tier B)
@@ -73,6 +73,88 @@ pub const ROM_KEY_LABELS: [&str; NUM_ROM_KEYS] = [
     "Production Key 3 (slot 3)",
     "Production Key 4 (slot 4)",
 ];
+
+/// One-shot SHA-256 for pinned input images (FIPS 180-4 §§4.2.2, 5, 6.2).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut state = [
+        0x6a09e667u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let (blocks, tail) = data.split_at(data.len() / 64 * 64);
+    let mut pad = [0u8; 128];
+    let len = if tail.len() < 56 { 64 } else { 128 };
+    pad[..tail.len()].copy_from_slice(tail);
+    pad[tail.len()] = 0x80;
+    pad[len - 8..len].copy_from_slice(&((data.len() as u64) << 3).to_be_bytes());
+
+    for block in blocks.chunks(64).chain(pad[..len].chunks(64)) {
+        let mut w = [0u32; 64];
+        for (slot, bytes) in w.iter_mut().zip(block.chunks(4)) {
+            *slot = u32::from_be_bytes(bytes.try_into().unwrap());
+        }
+        for i in 16..64 {
+            let x = w[i - 15];
+            let y = w[i - 2];
+            let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        // Both sets of round constants use the same cube-root fractions.
+        for (word, k) in w.into_iter().zip(SHA512_K) {
+            let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let t1 = h
+                .wrapping_add(sum1)
+                .wrapping_add((e & f) ^ (!e & g))
+                .wrapping_add((k >> 32) as u32)
+                .wrapping_add(word);
+            let t2 = sum0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            [a, b, c, d, e, f, g, h] = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
+        }
+        for (slot, x) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(x);
+        }
+    }
+    let mut out = [0; 32];
+    for (bytes, word) in out.chunks_mut(4).zip(state) {
+        bytes.copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn sha256_known_answers() {
+    for (message, expected) in [
+        (
+            &b"abc"[..],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+        (
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        ),
+    ] {
+        for (byte, hex) in sha256(message)
+            .into_iter()
+            .zip(expected.as_bytes().chunks(2))
+        {
+            assert_eq!(
+                byte,
+                u8::from_str_radix(core::str::from_utf8(hex).unwrap(), 16).unwrap()
+            );
+        }
+    }
+}
 
 // === FIPS 180-4 SHA-384 ===
 

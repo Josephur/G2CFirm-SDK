@@ -300,7 +300,7 @@ impl Session {
         )
     }
 
-    fn add_page(&mut self, page: u64, launch: &Launch) -> Result<Job> {
+    pub(super) fn tpc_page(&mut self, page: u64, launch: &Launch) -> Result<Job> {
         let size = u32::try_from(std::mem::size_of_val(launch.program()))?;
         self.put_page(
             page,
@@ -398,8 +398,8 @@ impl Session {
                 cache,
             )
         };
-        let cold = self.add_page(2, &control(Cache::Prefetch)?)?;
-        let independent = self.add_page(3, &control(Cache::Resident)?)?;
+        let cold = self.tpc_page(2, &control(Cache::Prefetch)?)?;
+        let independent = self.tpc_page(3, &control(Cache::Resident)?)?;
         let mut cases = Vec::new();
         for (i, bias) in BIASES.into_iter().enumerate() {
             let tpc = add_launch(
@@ -410,7 +410,7 @@ impl Session {
                 bias,
                 Cache::Resident,
             )?;
-            let add = self.add_page(4 + i as u64, &tpc)?;
+            let add = self.tpc_page(4 + i as u64, &tpc)?;
             let commands = shared.subspan(PAGE * (6 + 2 * i as u64), MmeTpcMme::COMMAND_BYTES)?;
             let device = MmeTpcMme::new(&owned, commands, &first, &tpc, &last)?;
             let (span, bytes) = device.image();

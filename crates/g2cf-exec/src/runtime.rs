@@ -4,6 +4,8 @@
 
 mod compute;
 pub use compute::fp32::{Fp32Binding, Fp32Request, Memory, fp32_batch, fp32_sweep};
+pub use compute::lookup::{PreparedTpc, TpcContext};
+pub use compute::special::{special_check, special_test};
 mod control;
 mod edma;
 mod sched;
