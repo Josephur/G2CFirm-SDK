@@ -41,6 +41,8 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
+Checked sequences can report host phases and optional device publication boundaries for each entry.
+
 Use `DagSession::prepare_grouped` for grouped completion signals on checked stock graphs. Compact programs keep their existing fences and reset behavior.
 
 Use `DagSession::run_sequence` to validate a sequence of resident programs before the first submission and drain each program in order. Keep inputs resident between programs.
@@ -73,7 +75,7 @@ corresponds to upstream revision `44437fa4`. All eight snapshots use the same fi
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`23d36362b3f67af5faf01cfaee10e6726c7ef132`. The SDK ships their Rust
+`fbcd362919f5ddba311fcd6fb88cc339deec94f9`. The SDK ships their Rust
 implementation and tests. The checks against the four matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.

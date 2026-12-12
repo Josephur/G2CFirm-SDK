@@ -11,6 +11,8 @@ use crate::{
 use g2cf_mme_desc::{BLayout, CMD_COMMIT, Fp32Gemm, Gemm, Input};
 
 mod compact;
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+mod markers;
 #[cfg(test)]
 mod tests;
 mod validate;

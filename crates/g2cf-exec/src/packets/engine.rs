@@ -16,6 +16,23 @@ pub const fn qman_nop() -> [u32; 2] {
     [0, 0x0a00_0000]
 }
 
+/// Hardware common-clock timestamp write via `PACKET_MSG_LONG` (`opcode = 3`,
+/// `op = 1`, Tier B `gaudi2_packets.h`). Captures a 64-bit timestamp
+/// (measured 50 MHz domain) and writes it little-endian to `addr`.
+///
+/// Set `engine_barrier = false` (`MB=1, EB=0`, `ctl = 0x8310_0000`) to capture
+/// a start timestamp before engine commit, and `engine_barrier = true`
+/// (`MB=1, EB=1`, `ctl = 0xa310_0000`) after commit so QMAN stalls until engine
+/// completion. The two samples include descriptor and queue latency.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+pub(super) fn qman_timestamp(addr: u64, engine_barrier: bool) -> Result<[u32; 4]> {
+    if !addr.is_multiple_of(8) || !device_span(addr, 8) {
+        return Err(PacketError::Address);
+    }
+    let ctl = (1 << 31) | (u32::from(engine_barrier) << 29) | (3 << 24) | (1 << 20);
+    Ok([0, ctl, addr as u32, (addr >> 32) as u32])
+}
+
 /// Build a single WREG_BULK for an absolute-address MME descriptor from
 /// g2cf-mme-desc. Addresses are checked here, matrix geometry and ownership
 /// must already have been validated. The ARC supplies sync addresses and

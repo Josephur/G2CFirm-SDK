@@ -21,8 +21,9 @@ pub use compact::compact_sweep;
 pub use large::large_sweep;
 pub use resident::resident_sweep;
 pub use session::{
-    DagBinder, DagConfig, DagSession, HBM_APERTURE_BYTES, MAX_HBM_BYTES, MAX_SHARED_BYTES,
-    MIN_HBM_BYTES, MIN_SHARED_BYTES, PreparedDag, ResidentBuffer, RunReport, StagedKernel,
+    DagBinder, DagConfig, DagSession, DeviceMarkers, HBM_APERTURE_BYTES, MAX_HBM_BYTES,
+    MAX_SHARED_BYTES, MIN_HBM_BYTES, MIN_SHARED_BYTES, PreparedDag, ProfiledRun, ResidentBuffer,
+    RunProfile, RunReport, SequenceProfile, StagedKernel,
 };
 
 /// One complete allocation, including any guards. Supply expected final

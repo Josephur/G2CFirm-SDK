@@ -999,10 +999,27 @@ pub fn compact_sweep(route_path: &Path, special_and_h6: Option<(&Path, &Path)>) 
             session.upload(sram_sqrt, &vec![POISON; f32_len + 2 * GUARD])?;
 
             let before = session.completions();
-            let rep = session.run(&fused_multi)?;
+            let rep = if iter == 0 {
+                let profile = session.run_sequence_traced(&[&fused_multi])?;
+                let run = &profile.runs[0];
+                if run.host.reset_submit_to_drain.is_zero()
+                    || run.host.mme_reset < run.host.reset_submit_to_drain
+                    || run.device.is_none()
+                {
+                    return Err("missing multi-dispatch reset or device marker".into());
+                }
+                run.report
+            } else {
+                session.run(&fused_multi)?
+            };
             let expected = fused_multi.increments() + u32::from(iter == 0);
             if rep.compute_increments != expected
-                || session.completions() != [before[0] + u64::from(expected), before[1], before[2]]
+                || session.completions()
+                    != [
+                        before[0] + u64::from(expected),
+                        before[1] + u64::from(iter == 0),
+                        before[2] + 2 * u64::from(iter == 0),
+                    ]
             {
                 return Err("unexpected cursor reset or data transfer during resident run".into());
             }
@@ -1294,6 +1311,10 @@ pub fn compact_sweep(route_path: &Path, special_and_h6: Option<(&Path, &Path)>) 
     if session.completions() != [before[0] + credits, before[1], before[2]] {
         return Err("resident capacity sweep unexpected compute or transfer credits".into());
     }
+    let mut sequence = vec![&canary];
+    sequence.extend(programs.iter().take(40));
+    sequence.push(&canary);
+    resident::check_sequence_trace(&mut session, "Compact switch", &sequence)?;
     let check_output = |bytes: &[u8], id: usize| {
         let expected = ds_up_bf16.expected_c(
             spec_up_bf16,
@@ -1310,6 +1331,12 @@ pub fn compact_sweep(route_path: &Path, special_and_h6: Option<(&Path, &Path)>) 
     for (i, p) in programs.iter().enumerate() {
         session.verify_program(p)?;
         check_output(&actual[i * pitch..(i + 1) * pitch], 2 * i + (i & 1))?;
+    }
+    session.upload_range(outputs, 0, &vec![POISON; 40 * pitch])?;
+    session.run_sequence_traced(&sequence)?;
+    let traced = session.download(outputs)?;
+    if traced != actual {
+        return Err("traced Compact bank output or guard mismatch".into());
     }
     // Reclaim only the highest slot. Keep its producer and output, change B.
     let last = PROGRAMS - 1;

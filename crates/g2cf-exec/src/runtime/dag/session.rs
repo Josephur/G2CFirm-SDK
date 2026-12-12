@@ -27,6 +27,9 @@ use g2cf_proto::mme_indirect::{
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod sequence;
+pub use sequence::{DeviceMarkers, ProfiledRun, SequenceProfile};
+
 const PAGE: u64 = 4096;
 const SETUP_PAGES: u64 = 2;
 const COMPACT_SETUP_PAGES: u64 = 3;
@@ -278,12 +281,23 @@ fn check_sobs(actual: [u32; 8], used: [u32; 2]) -> Result<()> {
     Ok(())
 }
 
-// Fixture-only instrumentation. Normal runs compile out the extra clock reads.
-#[derive(Default)]
-pub(super) struct RunProfile {
+/// Host phase timings. The submission interval includes CCB finalization,
+/// ring copy and the graph's submit-to-drain time. The two MME subphases
+/// are included in `mme_setup`. Normal runs compile out extra clock reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunProfile {
+    /// Single-call validation. Sequences account for validation once at entry.
     pub validation: Duration,
+    /// Read and check the initial private SOBs.
     pub preflight: Duration,
+    /// ARC baseline, cursor check, reset and table activation or restore.
     pub mme_setup: Duration,
+    /// Configuration handshake and readback, including mode-zero restores.
+    pub mme_apply: Duration,
+    /// Misaligned cursor reset, including its extra drained submission.
+    pub mme_reset: Duration,
+    /// Submit-to-drain portion of the optional reset, included in `mme_reset`.
+    pub reset_submit_to_drain: Duration,
     pub encoding: Duration,
     pub submission: Duration,
     pub counters: Duration,
@@ -1692,7 +1706,7 @@ impl DagSession {
     // Reset MME ARC `wd_seq` back to 0 using a single 0-WD static MME NOP with
     // `CTRL_FLAG_RESET_ON_DISPATCH_ECB` in `MODE_PASSTHROUGH`. Used only when
     // switching into a multi-dispatch Compact DAG from a misaligned `wd_seq`.
-    fn reset_mme_wd_seq(&mut self) -> Result<()> {
+    fn reset_mme_wd_seq(&mut self) -> Result<Duration> {
         let nop_page = self
             .state
             .compact
@@ -1725,7 +1739,7 @@ impl DagSession {
             self.session.compute.completion(),
             &[job],
         )?;
-        self.session.compute.submit(&self.session.dev, ccb, 1)?;
+        let timing = self.session.compute.submit(&self.session.dev, ccb, 1)?;
         let after = self.mme.as_ref().ok_or("missing MME ARC pair")?.read()?;
         for (a, b) in before.iter().zip(after) {
             if b.wd_seq != 0
@@ -1736,13 +1750,14 @@ impl DagSession {
                 return Err(format!("MME wd_seq reset unexpected counters {a:?} -> {b:?}").into());
             }
         }
-        Ok(())
+        Ok(timing.drained)
     }
 
-    fn prepare_mme(
+    fn prepare_mme<const PROFILE: bool>(
         &mut self,
         program: &PreparedDag,
         prior: Option<[G2cfMmeCtrlV1; 2]>,
+        profile: &mut RunProfile,
     ) -> Result<Option<[G2cfMmeCtrlV1; 2]>> {
         let Some(pair) = &mut self.mme else {
             return Ok(None);
@@ -1751,7 +1766,12 @@ impl DagSession {
             self.active_compact_program = None;
             let active = pair.active_config();
             return if active.mode != MODE_PASSTHROUGH || active.flags != 0 {
-                pair.restore_passthrough().map(Some)
+                let start = PROFILE.then(Instant::now);
+                let snapshot = pair.restore_passthrough()?;
+                if let Some(t) = start {
+                    profile.mme_apply = t.elapsed();
+                }
+                Ok(Some(snapshot))
             } else {
                 prior.map_or_else(|| pair.read(), Ok).map(Some)
             };
@@ -1763,15 +1783,24 @@ impl DagSession {
         }
         if !plan.resets_wd_seq && needs_cursor_reset(cur[0].wd_seq, plan.total_mme_wds) {
             self.active_compact_program = None;
-            self.reset_mme_wd_seq()?;
+            let start = PROFILE.then(Instant::now);
+            let drained = self.reset_mme_wd_seq()?;
+            if let Some(t) = start {
+                profile.reset_submit_to_drain = drained;
+                profile.mme_reset = t.elapsed();
+            }
         } else if self.active_compact_program == Some(key) && pair.same_active_config(plan.cfg) {
             return Ok(Some(cur));
         }
+        let start = PROFILE.then(Instant::now);
         let applied = self
             .mme
             .as_mut()
             .ok_or("missing MME ARC pair")?
             .apply(plan.cfg)?;
+        if let Some(t) = start {
+            profile.mme_apply = t.elapsed();
+        }
         self.active_compact_program = Some(key);
         Ok(Some(applied))
     }
@@ -1792,7 +1821,7 @@ impl DagSession {
     /// counted in compute_increments. Timings cover the graph itself.
     pub fn run(&mut self, program: &PreparedDag) -> Result<RunReport> {
         self.state.validate_prepared(program)?;
-        self.run_validated::<false>(program, None)
+        self.run_validated::<false>(program, &program.graph, None)
             .map(|(r, _, _)| r)
     }
 
@@ -1808,7 +1837,8 @@ impl DagSession {
         let mut reports = Vec::with_capacity(programs.len());
         let mut prior = None;
         for program in programs {
-            let (report, drained, _) = self.run_validated::<false>(program, prior)?;
+            let (report, drained, _) =
+                self.run_validated::<false>(program, &program.graph, prior)?;
             reports.push(report);
             prior = Some(drained);
         }
@@ -1819,7 +1849,7 @@ impl DagSession {
         let start = Instant::now();
         self.state.validate_prepared(program)?;
         let validation = start.elapsed();
-        let (report, _, mut profile) = self.run_validated::<true>(program, None)?;
+        let (report, _, mut profile) = self.run_validated::<true>(program, &program.graph, None)?;
         profile.validation = validation;
         Ok((report, profile))
     }
@@ -1827,15 +1857,17 @@ impl DagSession {
     fn run_validated<const PROFILE: bool>(
         &mut self,
         program: &PreparedDag,
+        commands: &Dag,
         prior: Option<Drained>,
     ) -> Result<(RunReport, Drained, RunProfile)> {
-        self.publish_and_check::<PROFILE>(program, prior)
+        self.publish_and_check::<PROFILE>(program, commands, prior)
             .inspect_err(|_| self.taint_and_restore())
     }
 
     fn publish_and_check<const PROFILE: bool>(
         &mut self,
         program: &PreparedDag,
+        commands: &Dag,
         prior: Option<Drained>,
     ) -> Result<(RunReport, Drained, RunProfile)> {
         let mut last = PROFILE.then(Instant::now);
@@ -1851,9 +1883,10 @@ impl DagSession {
         }
         profile.preflight = elapsed();
         let before_compute = self.session.counts()[0];
-        let mme_before = self.prepare_mme(program, prior.and_then(|d| d.mme))?;
+        let mme_before =
+            self.prepare_mme::<PROFILE>(program, prior.and_then(|d| d.mme), &mut profile)?;
         profile.mme_setup = elapsed();
-        let ccb = self.session.dag_ccb(&program.graph)?;
+        let ccb = self.session.dag_ccb(commands)?;
         let increments = program.graph.increments();
         profile.encoding = elapsed();
         let timing = self
@@ -2400,9 +2433,36 @@ mod tests {
         let slot_a_addr = prog_a.command_span().address();
         assert_eq!(state.shared.free_command_pages(), 58);
 
+        // Repeated handles get independent trace pages and keep their
+        // original recipe images. Only the contiguous free tail is usable.
+        assert!(state.trace_scratch(0).is_err());
+        assert!(state.trace_scratch(59).is_err());
+        let scratch = state.trace_scratch(2).unwrap();
+        let mut traced = Vec::new();
+        for i in 0..2 {
+            let page = scratch.subspan(i * PAGE, PAGE).unwrap();
+            let dag = prog_a.graph.marked(page).unwrap();
+            assert_eq!(dag.increments(), prog_a.increments());
+            assert_eq!(dag.counters(), prog_a.counters());
+            assert_eq!(dag.image().0, page);
+            assert!(!page.overlaps(prog_a.command_span()));
+            assert!(!page.overlaps(prog_b.command_span()));
+            traced.push(dag);
+        }
+        assert_ne!(traced[0].image().1, traced[1].image().1);
+        assert!(
+            prog_a
+                .graph
+                .marked(prog_a.command_span().subspan(0, PAGE).unwrap())
+                .is_err()
+        );
+        assert_eq!(state.shared.free_command_pages(), 58);
+
         // Release prog_a and prepare prog_c (4 pages) -> reuses prog_a's exact pages!
         state.release_prepared(prog_a).unwrap();
         assert_eq!(state.shared.free_command_pages(), 62);
+        assert!(state.trace_scratch(59).is_err());
+        assert!(state.trace_scratch(58).is_ok());
         let prog_c = prepare_offline(&mut state, &make_chain(c1, 2)).unwrap();
         assert_eq!(prog_c.command_span().address(), slot_a_addr);
         assert!(!prog_c.command_span().overlaps(prog_b.command_span()));

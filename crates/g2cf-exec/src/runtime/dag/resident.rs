@@ -390,6 +390,101 @@ pub(super) fn compare_runs(
     Ok(())
 }
 
+// Measure complete calls separately from setup/readback and check the
+// aggregate targets against every immutable plan. No DMA in the sequence.
+pub(super) fn check_sequence_trace(
+    session: &mut DagSession,
+    label: &str,
+    programs: &[&PreparedDag],
+) -> Result<()> {
+    let expected: u64 = programs.iter().map(|p| u64::from(p.increments())).sum();
+    let mut samples = Vec::new();
+    let mut anchor = None;
+    for trial in 0..10 {
+        let mut walls = [Duration::ZERO; 3];
+        let mut metrics = [0.; 10];
+        for i in 0..3 {
+            let arm = (trial + i) % 3;
+            let before = session.completions();
+            if arm == 0 {
+                let t = Instant::now();
+                session.run_sequence(programs)?;
+                walls[arm] = t.elapsed();
+            } else {
+                let profile = if arm == 1 {
+                    session.run_sequence_profiled(programs)?
+                } else {
+                    session.run_sequence_traced(programs)?
+                };
+                walls[arm] = profile.wall;
+                if profile.runs.len() != programs.len() {
+                    return Err("incomplete sequence profile".into());
+                }
+                for (index, (run, program)) in profile.runs.iter().zip(programs).enumerate() {
+                    if run.report.compute_increments != program.increments()
+                        || run.report.sobs[..2] != program.counters()
+                        || run.device.is_some() != (arm == 2)
+                    {
+                        return Err("sequence trace report mismatch".into());
+                    }
+                    let us = |d: Duration| d.as_secs_f64() * 1e6;
+                    if let Some(m) = run.device {
+                        if m.gap_ticks.is_some() != (index > 0) {
+                            return Err("missing marker gap".into());
+                        }
+                        metrics[8] += m.span_ticks as f64 / 50.;
+                        metrics[9] += m.gap_ticks.unwrap_or_default() as f64 / 50.;
+                    } else {
+                        metrics[0] += us(run.report.submit_to_drain);
+                        metrics[1] += us(run.host.mme_apply);
+                        metrics[2] += us(run.host.mme_reset);
+                        metrics[3] += us(run.host.mme_check);
+                        metrics[4] += us(run.host.preflight);
+                        metrics[5] += us(run.host.counters);
+                        metrics[6] += us(run.host.clear_readback);
+                        metrics[7] += us(run.host.mme_setup - run.host.mme_apply - run.host.mme_reset);
+                    }
+                }
+                if arm == 2 {
+                    let first = profile.runs[0].device.unwrap().start;
+                    if let Some((t0, ticks)) = anchor {
+                        let secs = profile.started.duration_since(t0).as_secs_f64();
+                        let mhz = first.wrapping_sub(ticks) as f64 / secs / 1e6;
+                        if !(49.5..50.5).contains(&mhz) {
+                            return Err(
+                                format!("unexpected sequence marker clock {mhz} MHz").into()
+                            );
+                        }
+                        println!("CLOCK {label} {mhz:.4} MHz over {:.2} ms", secs * 1e3);
+                        anchor = None;
+                    } else if trial == 0 {
+                        anchor = Some((profile.started, first));
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+            let transfers = if arm == 2 { [1, 2] } else { [0, 0] };
+            if delta(session.completions(), before) != [expected, transfers[0], transfers[1]] {
+                return Err("unexpected sequence trace credits".into());
+            }
+        }
+        if trial > 0 {
+            let mut row = walls.map(|d| d.as_secs_f64() * 1e6).to_vec();
+            row.extend(metrics);
+            samples.push(row);
+        }
+    }
+    let medians: [f64; 13] = std::array::from_fn(|i| {
+        samples.sort_by(|a, b| a[i].total_cmp(&b[i]));
+        samples[samples.len() / 2][i]
+    });
+    println!(
+        "SEQUENCE {label} n={} CG={expected} p50 us [plain, profiled, marked, drain, apply, reset, ARC check, preflight, SOB check, clear, other setup, device spans, gaps]={medians:.3?}",
+        programs.len()
+    );
+    Ok(())
+}
+
 /// Run the standalone persistent resident DAG + mixed H6 verification under
 /// one exclusive card lease.
 pub fn resident_sweep(add_path: &Path, special_path: &Path, table_path: &Path) -> Result<()> {
@@ -660,6 +755,20 @@ pub fn resident_sweep(add_path: &Path, special_path: &Path, table_path: &Path) -
     let grouped_b = session.prepare_grouped(bind_b)?;
     if !grouped_b.needs_h6() || grouped_b.increments() != 10 || grouped_b.counters() != [2, 48] {
         return Err("unexpected grouped H6 plan".into());
+    }
+    check_sequence_trace(
+        &mut session,
+        "stock H6",
+        &[&prog_a, &prog_b, &grouped_b, &prog_a],
+    )?;
+    for buf in [out_a_buf, out_b_buf] {
+        session.upload(buf, &vec![POISON; buf.bytes() as usize])?;
+    }
+    session.run_sequence_traced(&[&prog_a, &prog_b, &grouped_b, &prog_a])?;
+    if session.download(out_a_buf)? != expected_out_a
+        || session.download(out_b_buf)? != expected_out_b
+    {
+        return Err("traced resident output or guard mismatch".into());
     }
     let mut per_node = Vec::new();
     let mut grouped = Vec::new();

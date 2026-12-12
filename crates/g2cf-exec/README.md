@@ -88,6 +88,16 @@ shared memory separately for kernel windows and command pages.
 The included `tpc/build-route.sh` builds the generic publisher. Use
 `--dag-compact-preflight` before the guarded `--dag-compact` fixture.
 
+## Sequence measurements
+
+Use `DagSession::run_sequence_profiled` for host phases on unchanged resident
+programs. Use `run_sequence_traced` for additional rank-zero QMAN markers.
+Both execute the sequence once. Tracing requires a free 4 KiB command page
+at the end of the pool per occurrence, including repeats. The reported
+`wall` excludes staging and readback. Device spans and gaps are 50 MHz
+ticks on the tested HL-225. They include scheduling and waits. They do
+not measure per-engine utilization.
+
 ## Checked TPC special functions
 
 `KernelSpec::authenticate` scans full and paired compressed Gaudi 2 bundles.
