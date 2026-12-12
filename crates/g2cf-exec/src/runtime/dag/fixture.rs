@@ -179,22 +179,33 @@ pub(super) fn run(s: &mut Session, kernel: &Authenticated<'_>) -> Result<()> {
         {
             return Err("unexpected fixture plan".into());
         }
+        let grouped = p.grouped.as_ref().ok_or("missing grouped fixture")?;
+        let (group_sobs, group_credits) = if diamond {
+            ([2, 24], 8)
+        } else {
+            ([2, 576], 75)
+        };
+        if grouped.counters() != group_sobs || grouped.increments() != group_credits {
+            return Err("unexpected grouped fixture plan".into());
+        }
+        let mut grouped_times = vec![];
         let mut host = vec![];
         let mut dag = vec![];
         let mut doorbell = vec![];
         for i in 0..PAIRS {
             let data = reference(i, diamond);
-            for device in [i % 2 == 1, i % 2 == 0] {
-                if i == 0 {
-                    eprintln!("checking {label} device={device}");
-                }
-                let (t, _, _) = p.trial(s, &buffers(&data), device)?;
+            for j in 0..3 {
+                let arm = (i + j) % 3;
+                let graph = [None, Some(&p.graph), Some(grouped)][arm];
+                let (t, _, _) = p.trial(s, &buffers(&data), graph)?;
                 if i >= 2 {
-                    if device {
-                        dag.push(t.drained);
-                        doorbell.push(t.doorbell);
-                    } else {
-                        host.push(t.drained);
+                    match arm {
+                        0 => host.push(t.drained),
+                        1 => {
+                            dag.push(t.drained);
+                            doorbell.push(t.doorbell);
+                        }
+                        _ => grouped_times.push(t.drained),
                     }
                 }
             }
@@ -202,16 +213,17 @@ pub(super) fn run(s: &mut Session, kernel: &Authenticated<'_>) -> Result<()> {
         p.check_images(s)?;
         let counts = delta(s.counts(), start);
         let pairs = PAIRS as u64;
-        let work = (u64::from(credits) + serial as u64) * pairs;
-        let copies = 2 * (serial as u64 + 2) * pairs;
-        if counts != [work, 3 + copies, 6 + copies] {
+        let work = (u64::from(credits + group_credits) + serial as u64) * pairs;
+        let copies = 3 * (serial as u64 + 2) * pairs;
+        if counts != [work, 4 + copies, 8 + copies] {
             return Err(format!("unexpected {label} CGs {counts:?}").into());
         }
         compute::report_distribution("host-fenced", host);
         compute::report_distribution("single publication", dag);
         compute::report_distribution("DAG doorbell", doorbell);
+        compute::report_distribution("grouped publication", grouped_times);
         println!(
-            "PASS {label} exact BF16/FP32 + guards, private SOBs {sobs:?} + six zeros per DAG, compute/TX/RX {counts:?}, cumulative {:?}",
+            "PASS {label} exact BF16/FP32 + guards, per-node/grouped SOBs {sobs:?}/{group_sobs:?} + six zeros per DAG, compute/TX/RX {counts:?}, cumulative {:?}",
             s.counts()
         );
     }

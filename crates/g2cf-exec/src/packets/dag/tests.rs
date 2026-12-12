@@ -142,11 +142,64 @@ fn diamond_rearms_same_rows_and_releases_each_worker_once() {
         assert_eq!(join[i + 10..i + 12], qman_fence3());
         assert_eq!(join[i + 12], 91);
     }
+    let grouped =
+        |nodes: &[Node]| Dag::new_grouped(nodes, &[data()], commands(), &[(code(), &k)], &pool());
+    let g = grouped(&nodes).unwrap();
+    assert_eq!((g.counters(), g.increments()), ([2, 24], 8));
+    // Both consumers still have their own relay and 24-worker fence.
+    for (new, old) in [(2, 2), (4, 5)] {
+        assert_eq!(&words(&g, new)[..108], &words(&d, old)[..108]);
+        assert_eq!(words(&g, new + 1)[..2], qman_fence3());
+    }
+    assert_eq!(words(&g, 6)[..4], pool().signal(1).unwrap());
+    let join = words(&g, 7);
+    for i in [0, 190] {
+        assert_eq!(join[i], 0x30fd40);
+        assert_eq!(join[i + 4..i + 6], qman_fence3());
+        assert_eq!(join[i + 6], 91);
+    }
     nodes[0].after.pop();
+    assert!(grouped(&nodes).is_err());
     assert!(make(&nodes).is_err());
     nodes[0].after.push(2);
     nodes[2].op = add(&k, 3, Cache::Resident);
     assert!(make(&nodes).is_err());
+}
+
+#[test]
+fn grouping_obeys_control_edges_and_preserves_distinct_thresholds() {
+    let grouped = |nodes: &[Node]| Dag::new_grouped(nodes, &[data()], commands(), &[], &pool());
+    let nodes = [
+        product(0, 1, 2, vec![]),
+        product(0, 1, 3, vec![]),
+        product(0, 1, 4, vec![0]),
+        product(0, 1, 5, vec![2, 1, 0]),
+    ];
+    let d = grouped(&nodes).unwrap();
+    assert_eq!((d.increments(), d.counters()), (6, [4, 0]));
+    assert_eq!(words(&d, 2)[..4], pool().signal(0).unwrap());
+    assert_eq!(words(&d, 4)[..4], pool().signal(0).unwrap());
+    let join = words(&d, 5);
+    for i in [0, 196] {
+        assert_eq!([join[i], join[i + 6]], [0x8fe40, 0x4fe40]);
+        assert_eq!(join[i + 12], 91);
+    }
+    // Independent sinks need only their normal four physical completions.
+    let sinks = grouped(&nodes[..2]).unwrap();
+    assert_eq!((sinks.increments(), sinks.counters()), (2, [0, 0]));
+    let ccb = || Ccb::new(252, 256, 4).unwrap();
+    assert!(sinks.enqueue(ccb(), 1, CG, [2, 24], 3).is_err());
+    assert!(sinks.enqueue(ccb(), 1, CG, [4, 24], 2).is_err());
+    sinks
+        .enqueue(ccb(), 1, CG, [4, 24], 3)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let chain = grouped(&chain(32)).unwrap();
+    assert_eq!((chain.increments(), chain.counters()), (63, [62, 0]));
+    for i in 1..32 {
+        assert_eq!(words(&chain, i * 2)[0], (i as u32) << 18 | 0xfe40);
+    }
 }
 
 #[test]
@@ -947,7 +1000,7 @@ fn compact_train_256_bank_both_geometries_and_tpc_producer_fences() {
             &[route_binding],
             &pool(),
             None,
-            None,
+            Signaling::PerNode,
         ),
         Err(PacketError::Sync)
     ));
@@ -988,7 +1041,7 @@ fn compact_train_256_bank_both_geometries_and_tpc_producer_fences() {
             &[route_binding],
             &pool(),
             None,
-            Some(compact_table),
+            Signaling::Compact(compact_table),
         ),
         Err(PacketError::Address)
     ));
@@ -1001,7 +1054,7 @@ fn compact_train_256_bank_both_geometries_and_tpc_producer_fences() {
         &[route_binding],
         &pool(),
         None,
-        Some(compact_table),
+        Signaling::Compact(compact_table),
     )
     .unwrap();
     assert!(fused.uses_compact_mme());
@@ -1080,7 +1133,7 @@ fn compact_train_256_bank_both_geometries_and_tpc_producer_fences() {
         &[route_binding],
         &pool(),
         None,
-        Some(compact_table),
+        Signaling::Compact(compact_table),
     )
     .unwrap();
     let mplan = multi.compact_plan().unwrap();
@@ -1144,7 +1197,7 @@ fn compact_train_256_bank_both_geometries_and_tpc_producer_fences() {
             &[route_binding],
             &pool(),
             None,
-            Some(compact_table),
+            Signaling::Compact(compact_table),
         ),
         Err(PacketError::Sync)
     ));

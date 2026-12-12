@@ -60,6 +60,15 @@ enum Dispatch {
     Fused([(Job, u32, u32); 2]),
 }
 
+// Compact tables require the original signal lists, including the final
+// static MME dispatch that resets the firmware cursor.
+#[derive(Clone, Copy)]
+pub(crate) enum Signaling {
+    PerNode,
+    Grouped,
+    Compact(Span),
+}
+
 /// Resident pages and immutable monitor configuration for one publication.
 /// Keep the data, code, command allocation and private SM pools exclusive
 /// through the last CG increment.
@@ -88,11 +97,34 @@ impl Dag {
         kernels: &[(Span, &Authenticated<'_>)],
         pool: &SyncPool,
     ) -> Result<Self> {
+        Self::stock(nodes, buffers, commands, kernels, pool, Signaling::PerNode)
+    }
+
+    /// Same validation and work order as [`Self::new`]. Consecutive independent
+    /// producers on one group share a signal. Sinks drain through the CG.
+    pub fn new_grouped(
+        nodes: &[Node],
+        buffers: &[Span],
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+    ) -> Result<Self> {
+        Self::stock(nodes, buffers, commands, kernels, pool, Signaling::Grouped)
+    }
+
+    fn stock(
+        nodes: &[Node],
+        buffers: &[Span],
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+        signaling: Signaling,
+    ) -> Result<Self> {
         let bindings: Vec<_> = kernels
             .iter()
             .map(|&(w, k)| KernelBinding::from_authenticated(w, k))
             .collect();
-        Self::build(nodes, buffers, commands, &bindings, pool, None, None)
+        Self::build(nodes, buffers, commands, &bindings, pool, None, signaling)
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
@@ -105,7 +137,15 @@ impl Dag {
         pool: &SyncPool,
         h6: Option<(&h6::VerifiedH6, Span)>,
     ) -> Result<Self> {
-        Self::new_with_capabilities(nodes, buffers, commands, kernels, pool, h6, None)
+        Self::new_with_capabilities(
+            nodes,
+            buffers,
+            commands,
+            kernels,
+            pool,
+            h6,
+            Signaling::PerNode,
+        )
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
@@ -116,7 +156,7 @@ impl Dag {
         kernels: &[KernelBinding],
         pool: &SyncPool,
         h6: Option<(&h6::VerifiedH6, Span)>,
-        compact_table: Option<Span>,
+        signaling: Signaling,
     ) -> Result<Self> {
         let verified_table = match h6 {
             Some((proof, table)) => {
@@ -134,7 +174,7 @@ impl Dag {
             kernels,
             pool,
             verified_table,
-            compact_table,
+            signaling,
         )
     }
 
@@ -173,8 +213,12 @@ impl Dag {
         kernels: &[KernelBinding],
         pool: &SyncPool,
         verified_h6_table: Option<Span>,
-        compact_table: Option<Span>,
+        signaling: Signaling,
     ) -> Result<Self> {
+        let compact_table = match signaling {
+            Signaling::Compact(table) => Some(table),
+            _ => None,
+        };
         let validated = validate::order(
             nodes,
             buffers,
@@ -201,6 +245,10 @@ impl Dag {
             return Err(PacketError::Sync);
         }
         dag.configuration.extend_from_slice(config.configuration());
+        if matches!(signaling, Signaling::Grouped) {
+            dag.grouped(nodes, &validated.schedule, pool, &mut signals)?;
+            return Ok(dag);
+        }
         for step in validated.schedule {
             match step {
                 validate::ScheduleStep::Single(id) => {
@@ -248,6 +296,60 @@ impl Dag {
             }
         }
         Ok(dag)
+    }
+
+    fn grouped(
+        &mut self,
+        nodes: &[Node],
+        schedule: &[validate::ScheduleStep],
+        pool: &SyncPool,
+        signals: &mut [(u32, u32)],
+    ) -> Result<()> {
+        let mut consumed = vec![false; nodes.len()];
+        for node in nodes {
+            for &dep in &node.after {
+                consumed[dep] = true;
+            }
+        }
+        // The validated order is topological. An edge inside the current
+        // run (including a control edge) must end it before the consumer.
+        // Any transitive path within the run would contain such an edge.
+        let mut pending = Vec::new();
+        let mut group = None;
+        for &step in schedule {
+            let validate::ScheduleStep::Single(id) = step else {
+                return Err(PacketError::Job);
+            };
+            let node = &nodes[id];
+            let next = match node.op {
+                Operation::Tpc(_) => Group::Tpc,
+                Operation::Gemm(_) | Operation::Fp32(_) => Group::Mme,
+                Operation::CompactMme(_) => return Err(PacketError::Job),
+            };
+            if let Some(prev) = group {
+                if prev != next || node.after.iter().any(|&dep| signals[dep].1 == 0) {
+                    // Every preceding list on this group has a physical
+                    // B2B fence. A single signal after its last tile covers
+                    // the entire run. Sinks never need a monitor target.
+                    if let Some(&first) = pending.first() {
+                        self.emit_signal(pool, prev, first, signals)?;
+                        for producer in pending.drain(..) {
+                            signals[producer] = signals[first];
+                        }
+                    }
+                }
+            }
+            let gates = build_gates(pool, &node.after, signals, None)?;
+            self.work(&node.op, gates)?;
+            if consumed[id] {
+                pending.push(id);
+            }
+            group = Some(next);
+        }
+        if !pending.is_empty() {
+            return Err(PacketError::Sync);
+        }
+        Ok(())
     }
 
     fn emit_signal(
@@ -513,11 +615,18 @@ fn build_gates(
     skip: Option<usize>,
 ) -> Result<[Vec<u32>; 2]> {
     let mut gates = [Vec::new(), Vec::new()];
+    let mut armed = Vec::new();
     for &dep in after {
         if skip == Some(dep) {
             continue;
         }
         let (sob, target) = signals[dep];
+        // Only identical thresholds within this consumer share a wait.
+        // Each fan-out consumer re-arms its own pair of rows.
+        if armed.contains(&(sob, target)) {
+            continue;
+        }
+        armed.push((sob, target));
         let plan = pool.monitor_plan(sob, 0, target, Group::Mme, None)?;
         for (engine, gate) in gates.iter_mut().enumerate() {
             gate.extend(pool.arm_message(&plan, engine));

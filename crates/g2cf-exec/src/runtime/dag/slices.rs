@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Standalone fan-in / packed TPC / fan-out hardware fixture and paired
-//! three-publication control.
+//! three- or four-publication control.
 //!
 //! Stage 1: eight independent 1 × 2048 × 1024 BF16 GEMMs write eight adjacent
 //!          disjoint rows into one resident [8, 1024] SRAM buffer.
@@ -8,6 +8,7 @@
 //!          rows from SRAM and writes [8, 512] rows into a second SRAM buffer.
 //! Stage 3: eight independent 1 × 512 × 2048 BF16 GEMMs each read one [1, 512]
 //!          row slice from SRAM and write a distinct output row to HBM.
+//! Optional stage 4: a second packed TPC combines adjacent row pairs.
 use super::*;
 use crate::{
     packets::dag::Operation,
@@ -35,6 +36,14 @@ const BUF_B2: usize = 2;
 const BUF_MID1: usize = 3;
 const BUF_MID2: usize = 4;
 const BUF_OUT: usize = 5;
+const BUF_REDUCED: usize = 6;
+
+// All values in this fixture are small finite integers. Round separately
+// after addition and multiplication, just like the two BF16 instructions.
+fn rounded(v: i32) -> i32 {
+    let bits = (v as f32).to_bits();
+    f32::from_bits((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff_0000) as i32
+}
 
 fn xorshift(state: &mut u32) -> u32 {
     *state ^= *state << 13;
@@ -180,6 +189,17 @@ impl Banks {
         let mid1_expected = guarded_bf16(&mid1);
         let mid2_expected = guarded_bf16(&mid2);
         let out_expected = guarded_bf16(&out);
+        let mut reduced = Vec::with_capacity(out.len() / 2);
+        for pair in out.chunks_exact(2 * N2) {
+            let (left, right) = pair.split_at(N2);
+            // 256 exceeds the largest possible magnitude, avoiding -0.
+            reduced.extend(
+                left.iter()
+                    .zip(right)
+                    .map(|(&a, &b)| rounded(rounded(a + 256) * b)),
+            );
+        }
+        let reduced_expected = guarded_bf16(&reduced);
         TrialBuffers {
             a: a_expected,
             mid1_init: vec![0xa5; mid1_expected.len()],
@@ -188,6 +208,8 @@ impl Banks {
             mid2_expected,
             out_init: vec![0xa5; out_expected.len()],
             out_expected,
+            reduced_init: vec![0xa5; reduced_expected.len()],
+            reduced_expected,
         }
     }
 }
@@ -200,14 +222,17 @@ struct TrialBuffers {
     mid2_expected: Vec<u8>,
     out_init: Vec<u8>,
     out_expected: Vec<u8>,
+    reduced_init: Vec<u8>,
+    reduced_expected: Vec<u8>,
 }
 
 fn buffer_specs<'a>(
     banks: &'a Banks,
     trial: &'a TrialBuffers,
     b1_mem: Memory,
+    reduce: bool,
 ) -> Vec<Buffer<'a>> {
-    vec![
+    let mut specs = vec![
         Buffer {
             memory: Memory::Hbm,
             initial: &trial.a,
@@ -238,7 +263,15 @@ fn buffer_specs<'a>(
             initial: &trial.out_init,
             expected: &trial.out_expected,
         },
-    ]
+    ];
+    if reduce {
+        specs.push(Buffer {
+            memory: Memory::Hbm,
+            initial: &trial.reduced_init,
+            expected: &trial.reduced_expected,
+        });
+    }
+    specs
 }
 
 fn nodes(spans: &[Span], code: Span, kernel: &Authenticated<'_>) -> Result<Vec<Node>> {
@@ -321,6 +354,30 @@ fn nodes(spans: &[Span], code: Span, kernel: &Authenticated<'_>) -> Result<Vec<N
             after: vec![ROWS],
         });
     }
+    if spans.len() > BUF_REDUCED {
+        let chunks = (N2 / 128) as u32;
+        let pairs = (ROWS / 2) as u32;
+        let launch = kernel.launch(
+            &owned,
+            code,
+            &[
+                Tensor::dense(out_body, &[128, chunks, 2, pairs])?,
+                Tensor::dense(body(BUF_REDUCED)?, &[128, chunks, pairs])?,
+            ],
+            &[0x4380], // 256 BF16
+            IndexSpace {
+                base: [0; 5],
+                grid: [1, chunks, pairs, 1, 1],
+                box_size: [1, 4, 1, 1, 1],
+                first_tpc: 0,
+            },
+            Cache::Resident,
+        )?;
+        graph.push(Node {
+            op: Operation::Tpc(launch),
+            after: (ROWS + 1..=2 * ROWS).collect(),
+        });
+    }
     Ok(graph)
 }
 
@@ -333,12 +390,18 @@ fn check_buffer(s: &mut Session, span: Span, expected: &[u8], name: &str) -> Res
     Ok(())
 }
 
-fn run_three_pub(s: &mut Session, jobs: &[Job]) -> Result<(Duration, Duration)> {
-    let stages = [&jobs[..ROWS], &jobs[ROWS..ROWS + 1], &jobs[ROWS + 1..]];
+fn run_stages(s: &mut Session, jobs: &[Job]) -> Result<(Duration, Duration)> {
+    let end = 2 * ROWS + 1;
+    let stages = [
+        &jobs[..ROWS],
+        &jobs[ROWS..ROWS + 1],
+        &jobs[ROWS + 1..end],
+        &jobs[end..],
+    ];
     let mut summed = Duration::ZERO;
     let mut first = None;
     let mut last = None;
-    for stage in stages {
+    for stage in stages.into_iter().filter(|stage| !stage.is_empty()) {
         let mut ccb = s.compute.builder()?;
         for job in stage {
             ccb.compute(
@@ -358,54 +421,51 @@ fn run_three_pub(s: &mut Session, jobs: &[Job]) -> Result<(Duration, Duration)> 
     Ok((summed, wall))
 }
 
-fn run_single_pub(s: &mut Session, p: &Prepared) -> Result<(Duration, Duration)> {
-    let ccb = s.dag_ccb(&p.graph)?;
-    let t = s.compute.submit(&s.dev, ccb, p.graph.increments())?;
-    Ok((t.drained, t.doorbell))
-}
-
 pub(super) fn run(s: &mut Session, kernel: &Authenticated<'_>) -> Result<()> {
     let banks = Banks::new();
     let init = banks.reference(0);
-    for (label, b1_mem) in [("sram-b1", Memory::Sram), ("hbm-b1", Memory::Hbm)] {
+    for (label, b1_mem, reduce) in [
+        ("sram-b1 17", Memory::Sram, false),
+        ("hbm-b1 17", Memory::Hbm, false),
+        ("sram-b1 18", Memory::Sram, true),
+        ("hbm-b1 18", Memory::Hbm, true),
+    ] {
         let start = s.counts();
         let p = s.prepare(
-            &buffer_specs(&banks, &init, b1_mem),
+            &buffer_specs(&banks, &init, b1_mem, reduce),
             &[kernel],
             |spans, code| nodes(spans, code[0], kernel),
             true,
         )?;
-        let expected_sobs = [32, 24];
-        let credits = 35u32;
-        let serial_jobs = 17usize;
+        let grouped = p.grouped.as_ref().ok_or("missing grouped slice plan")?;
+        let (expected_sobs, credits, group_sobs, group_credits, serial_jobs) = if reduce {
+            ([32, 48], 38, [4, 24], 23, 18)
+        } else {
+            ([32, 24], 35, [2, 24], 20, 17)
+        };
         if p.graph.counters() != expected_sobs
             || p.graph.increments() != credits
+            || grouped.counters() != group_sobs
+            || grouped.increments() != group_credits
             || p.serial.len() != serial_jobs
         {
-            return Err(format!(
-                "unexpected {label} plan: sobs={:?} credits={} serial={}",
-                p.graph.counters(),
-                p.graph.increments(),
-                p.serial.len()
-            )
-            .into());
+            return Err(format!("unexpected {label} plan").into());
         }
         // Upload both immutable weight banks once per placement and verify
-        // them after pair 0 (both modes) and after the final pair.
+        // them after each initial arm and after the final trial.
         s.upload(p.buffers[BUF_B1], &banks.b1_bytes)?;
         s.upload(p.buffers[BUF_B2], &banks.b2_bytes)?;
 
-        let mut three_summed = Vec::new();
-        let mut three_wall = Vec::new();
+        let mut stage_summed = Vec::new();
+        let mut stage_wall = Vec::new();
         let mut single = Vec::new();
-        let mut doorbell = Vec::new();
+        let mut grouped_times = Vec::new();
+        let mut doorbells = [Vec::new(), Vec::new()];
 
         for i in 0..PAIRS {
             let trial = banks.reference(i);
-            for device in [i % 2 == 1, i % 2 == 0] {
-                if i == 0 {
-                    eprintln!("checking {label} device={device}");
-                }
+            for j in 0..3 {
+                let arm = (i + j) % 3;
                 if p.sync.all_counters() != [0; 8] {
                     return Err("invalid initial slice DAG SOB state".into());
                 }
@@ -414,28 +474,37 @@ pub(super) fn run(s: &mut Session, kernel: &Authenticated<'_>) -> Result<()> {
                 s.upload(p.buffers[BUF_MID2], &trial.mid2_init)?;
                 s.upload(p.buffers[BUF_OUT], &trial.out_init)?;
 
-                if device {
-                    let (drained, db) = run_single_pub(s, &p)?;
+                if reduce {
+                    s.upload(p.buffers[BUF_REDUCED], &trial.reduced_init)?;
+                }
+                if arm != 0 {
+                    let graph = if arm == 1 { &p.graph } else { grouped };
+                    let ccb = s.dag_ccb(graph)?;
+                    let t = s.compute.submit(&s.dev, ccb, graph.increments())?;
                     let mut want = [0u32; 8];
-                    want[..2].copy_from_slice(&expected_sobs);
+                    want[..2].copy_from_slice(&graph.counters());
                     let sobs = p.sync.all_counters();
                     if sobs != want {
                         return Err(format!("{label} DAG SOBs {sobs:?}, expected {want:?}").into());
                     }
                     p.sync.clear_pair(&s.dev.api)?;
                     if i >= 2 {
-                        single.push(drained);
-                        doorbell.push(db);
+                        doorbells[arm - 1].push(t.doorbell);
+                        if arm == 1 {
+                            single.push(t.drained);
+                        } else {
+                            grouped_times.push(t.drained);
+                        }
                     }
                 } else {
-                    let (summed, wall) = run_three_pub(s, &p.serial)?;
+                    let (summed, wall) = run_stages(s, &p.serial)?;
                     let sobs = p.sync.all_counters();
                     if sobs != [0; 8] {
-                        return Err(format!("{label} 3-pub SOBs {sobs:?}, expected zeros").into());
+                        return Err(format!("{label} staged SOBs {sobs:?}, expected zeros").into());
                     }
                     if i >= 2 {
-                        three_summed.push(summed);
-                        three_wall.push(wall);
+                        stage_summed.push(summed);
+                        stage_wall.push(wall);
                     }
                 }
 
@@ -443,6 +512,14 @@ pub(super) fn run(s: &mut Session, kernel: &Authenticated<'_>) -> Result<()> {
                 check_buffer(s, p.buffers[BUF_MID1], &trial.mid1_expected, "mid1")?;
                 check_buffer(s, p.buffers[BUF_MID2], &trial.mid2_expected, "mid2")?;
                 check_buffer(s, p.buffers[BUF_OUT], &trial.out_expected, "out")?;
+                if reduce {
+                    check_buffer(
+                        s,
+                        p.buffers[BUF_REDUCED],
+                        &trial.reduced_expected,
+                        "reduced",
+                    )?;
+                }
                 if i == 0 {
                     check_buffer(s, p.buffers[BUF_B1], &banks.b1_bytes, "B1")?;
                     check_buffer(s, p.buffers[BUF_B2], &banks.b2_bytes, "B2")?;
@@ -455,11 +532,12 @@ pub(super) fn run(s: &mut Session, kernel: &Authenticated<'_>) -> Result<()> {
 
         let counts = delta(s.counts(), start);
         let pairs = PAIRS as u64;
-        let expected_compute = (u64::from(credits) + serial_jobs as u64) * pairs;
+        let expected_compute = (u64::from(credits + group_credits) + serial_jobs as u64) * pairs;
         let bank_chunks = (banks.b1_bytes.len() as u64).div_ceil(STAGING)
             + (banks.b2_bytes.len() as u64).div_ceil(STAGING);
-        let expected_tx = 3 + bank_chunks + 2 * 4 * pairs;
-        let expected_rx = 6 + 3 * bank_chunks + 2 * 4 * pairs;
+        let copies = 3 * (4 + u64::from(reduce)) * pairs;
+        let expected_tx = 4 + bank_chunks + copies;
+        let expected_rx = 8 + 4 * bank_chunks + copies;
         if counts != [expected_compute, expected_tx, expected_rx] {
             return Err(format!(
                 "unexpected {label} CGs {counts:?}, expected {:?}",
@@ -467,12 +545,15 @@ pub(super) fn run(s: &mut Session, kernel: &Authenticated<'_>) -> Result<()> {
             )
             .into());
         }
-        compute::report_distribution(&format!("{label} 3-pub summed"), three_summed);
-        compute::report_distribution(&format!("{label} 3-pub wall"), three_wall);
-        compute::report_distribution(&format!("{label} single publication"), single);
-        compute::report_distribution(&format!("{label} DAG doorbell"), doorbell);
+        compute::report_distribution(&format!("{label} staged summed"), stage_summed);
+        compute::report_distribution(&format!("{label} staged wall"), stage_wall);
+        compute::report_distribution(&format!("{label} per-node"), single);
+        compute::report_distribution(&format!("{label} grouped"), grouped_times);
+        let [single_db, grouped_db] = doorbells;
+        compute::report_distribution(&format!("{label} per-node doorbell"), single_db);
+        compute::report_distribution(&format!("{label} grouped doorbell"), grouped_db);
         println!(
-            "PASS {label} exact BF16 8->1->8 + intermediates + guards, private SOBs {expected_sobs:?} + six zeros per DAG, compute/TX/RX {counts:?}, cumulative {:?}",
+            "PASS {label} exact BF16 8->1->8 + intermediates + guards, SOBs {expected_sobs:?}/{group_sobs:?} + six zeros per DAG, compute/TX/RX {counts:?}, cumulative {:?}",
             s.counts()
         );
     }
@@ -525,7 +606,7 @@ mod tests {
         for b1_mem in [Memory::Sram, Memory::Hbm] {
             let mut s = Arena::sram(SRAM_BYTES).unwrap();
             let mut h = Arena::hbm(0x1001_6000_4000_0000, HBM_POOL).unwrap();
-            let specs = buffer_specs(&banks, &t1, b1_mem);
+            let specs = buffer_specs(&banks, &t1, b1_mem, false);
             let spans: Vec<_> = specs
                 .iter()
                 .map(|b| {
@@ -547,8 +628,22 @@ mod tests {
             assert_eq!(graph.counters(), [32, 24]);
             assert_eq!(graph.increments(), 35);
             let serial_span = shared.persistent(17 * 4096, 4096).unwrap();
-            let (_, _, jobs) = Dag::serial(&table, &spans, serial_span, &[(code, &kernel)]).unwrap();
+            let (_, _, jobs) =
+                Dag::serial(&table, &spans, serial_span, &[(code, &kernel)]).unwrap();
             assert_eq!(jobs.len(), 17);
+            let grouped =
+                Dag::new_grouped(&table, &spans, commands, &[(code, &kernel)], &pool).unwrap();
+            assert_eq!((grouped.counters(), grouped.increments()), ([2, 24], 20));
+            let mut full = spans;
+            full.push(h.persistent(t1.reduced_init.len() as u64, 128).unwrap());
+            let mut table = nodes(&full, code, &kernel).unwrap();
+            let space = shared.persistent(38 * 4096, 4096).unwrap();
+            let build =
+                |nodes: &[Node]| Dag::new_grouped(nodes, &full, space, &[(code, &kernel)], &pool);
+            let grouped = build(&table).unwrap();
+            assert_eq!((grouped.counters(), grouped.increments()), ([4, 24], 23));
+            table[17].after.pop();
+            assert!(build(&table).is_err());
         }
     }
 }

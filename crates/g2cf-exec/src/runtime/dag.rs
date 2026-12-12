@@ -52,7 +52,7 @@ pub fn execute(
     with_session(|s| {
         let start = s.counts();
         let prepared = s.prepare(buffers, kernels, bind, false)?;
-        let (timing, outputs, sobs) = prepared.trial(s, buffers, true)?;
+        let (timing, outputs, sobs) = prepared.trial(s, buffers, Some(&prepared.graph))?;
         prepared.check_images(s)?;
         Ok(Report {
             buffers: outputs,
@@ -90,6 +90,7 @@ struct Prepared {
     buffers: Vec<Span>,
     images: Vec<(Span, Vec<u8>)>,
     graph: Dag,
+    grouped: Option<Dag>,
     serial: Vec<Job>,
     sync: Resources,
 }
@@ -163,19 +164,27 @@ impl Session {
             .iter()
             .map(|(span, k)| (*span, k.image()))
             .collect();
-        let serial = if benchmark {
+        let (serial, grouped) = if benchmark {
             let offset = graph.image().0.bytes();
             let control = commands.subspan(offset, commands.bytes() - offset)?;
             let (dest, image, jobs) = Dag::serial(&nodes, &spans, control, &bindings)?;
             images.push((dest, image));
-            jobs
+            let offset = offset + dest.bytes();
+            let space = commands.subspan(offset, commands.bytes() - offset)?;
+            let grouped = Dag::new_grouped(&nodes, &spans, space, &bindings, &sync.pool)?;
+            self.dag_ccb(&grouped)?;
+            if grouped.configuration() != graph.configuration() {
+                return Err("grouped DAG changed monitor configuration".into());
+            }
+            (jobs, Some(grouped))
         } else {
-            vec![]
+            (vec![], None)
         };
         let p = Prepared {
             buffers: spans,
             images,
             graph,
+            grouped,
             serial,
             sync,
         };
@@ -194,6 +203,7 @@ impl Prepared {
             .iter()
             .map(|(s, b)| (*s, b.as_slice()))
             .chain([self.graph.image()])
+            .chain(self.grouped.iter().map(Dag::image))
     }
 
     fn check_images(&self, s: &mut Session) -> Result<()> {
@@ -209,7 +219,7 @@ impl Prepared {
         &self,
         s: &mut Session,
         buffers: &[Buffer<'_>],
-        device: bool,
+        graph: Option<&Dag>,
     ) -> Result<(Timing, Vec<Vec<u8>>, [u32; 8])> {
         if self.sync.all_counters() != [0; 8] || buffers.len() != self.buffers.len() {
             return Err("invalid DAG initial state".into());
@@ -218,10 +228,10 @@ impl Prepared {
             s.upload(span, b.initial)?;
         }
         let mut expected = [0; 8];
-        let timing = if device {
-            expected[..2].copy_from_slice(&self.graph.counters());
-            let ccb = s.dag_ccb(&self.graph)?;
-            s.compute.submit(&s.dev, ccb, self.graph.increments())?
+        let timing = if let Some(graph) = graph {
+            expected[..2].copy_from_slice(&graph.counters());
+            let ccb = s.dag_ccb(graph)?;
+            s.compute.submit(&s.dev, ccb, graph.increments())?
         } else {
             let mut total: Option<Timing> = None;
             for job in &self.serial {
@@ -255,7 +265,7 @@ impl Prepared {
             }
             outputs.push(data);
         }
-        if device {
+        if graph.is_some() {
             self.sync.clear_pair(&s.dev.api)?;
         }
         Ok((timing, outputs, sobs))

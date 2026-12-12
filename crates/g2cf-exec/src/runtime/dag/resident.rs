@@ -564,7 +564,7 @@ pub fn resident_sweep(add_path: &Path, special_path: &Path, table_path: &Path) -
     }
 
     // Mixed H6 Graph B MUST fail closed before install_h6.
-    let rejected = session.prepare(|binder| {
+    let bind_b = |binder: &DagBinder<'_>| {
         build_mixed_h6(
             binder,
             k_add,
@@ -583,7 +583,8 @@ pub fn resident_sweep(add_path: &Path, special_path: &Path, table_path: &Path) -
             sram_t1,
             out_b,
         )
-    });
+    };
+    let rejected = session.prepare(bind_b);
     if rejected.is_ok() {
         return Err("mixed H6 DAG unexpectedly succeeded before install_h6".into());
     }
@@ -597,26 +598,7 @@ pub fn resident_sweep(add_path: &Path, special_path: &Path, table_path: &Path) -
         return Err("DagSession missing H6 after install_h6".into());
     }
     let prep_b_start = Instant::now();
-    let prog_b = session.prepare(|binder| {
-        build_mixed_h6(
-            binder,
-            k_add,
-            &add_auth,
-            k_special,
-            &special_auth,
-            a_mix_span,
-            b_mix_span,
-            a_b_span,
-            b_b_span,
-            sram_f32_in,
-            sram_tanh,
-            sram_rsqrt,
-            sram_sqrt,
-            sram_x,
-            sram_t1,
-            out_b,
-        )
-    })?;
+    let prog_b = session.prepare(bind_b)?;
     let prep_b_time = prep_b_start.elapsed();
     if !prog_b.needs_h6() || prog_b.increments() != 12 || prog_b.counters() != [6, 48] {
         return Err("unexpected Graph B plan".into());
@@ -674,6 +656,57 @@ pub fn resident_sweep(add_path: &Path, special_path: &Path, table_path: &Path) -
     {
         return Err("sequence output or guard mismatch".into());
     }
+
+    let grouped_b = session.prepare_grouped(bind_b)?;
+    if !grouped_b.needs_h6() || grouped_b.increments() != 10 || grouped_b.counters() != [2, 48] {
+        return Err("unexpected grouped H6 plan".into());
+    }
+    let mut per_node = Vec::new();
+    let mut grouped = Vec::new();
+    for i in 0..32 {
+        for j in 0..2 {
+            let (p, times) = if (i + j) % 2 == 0 {
+                (&prog_b, &mut per_node)
+            } else {
+                (&grouped_b, &mut grouped)
+            };
+            for buf in [out_b_buf, sram_tanh_buf, sram_rsqrt_buf, sram_sqrt_buf] {
+                session.upload(buf, &vec![POISON; buf.bytes() as usize])?;
+            }
+            let before = session.completions();
+            let report = session.run(p)?;
+            if delta(session.completions(), before) != [u64::from(p.increments()), 0, 0]
+                || session.download(out_b_buf)? != expected_out_b
+            {
+                return Err("mixed H6 credit, output or guard mismatch".into());
+            }
+            check_h6_output(
+                "tanh",
+                &session.download(sram_tanh_buf)?,
+                &expected_mix_x,
+                f64::tanh,
+            )?;
+            check_h6_output(
+                "rsqrt",
+                &session.download(sram_rsqrt_buf)?,
+                &expected_mix_x,
+                |x| x.sqrt().recip(),
+            )?;
+            check_h6_output(
+                "sqrt",
+                &session.download(sram_sqrt_buf)?,
+                &expected_mix_x,
+                f64::sqrt,
+            )?;
+            if i != 0 {
+                times.push(report.submit_to_drain);
+            }
+        }
+    }
+    compute::report_distribution("H6 per-node", per_node);
+    compute::report_distribution("H6 grouped", grouped);
+    session.verify_program(&grouped_b)?;
+    session.release(grouped_b)?;
 
     // 8. Checked incremental command-page reuse after synchronous drain.
     let reused_slot = prog_a.command_span();

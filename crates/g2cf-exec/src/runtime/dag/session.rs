@@ -13,7 +13,7 @@ use crate::{
     arena::{Arena, CACHE_LINE, Span},
     packets::{
         self, Group, SyncPool,
-        dag::{CompactTrain, Dag, KernelBinding, Node, Operation},
+        dag::{CompactTrain, Dag, KernelBinding, Node, Operation, Signaling},
         h6::{READBACK_BYTES, VerifiedH6},
     },
     runtime::compute::mme::pair::{self, Pair},
@@ -1015,6 +1015,7 @@ impl ResidentState {
         &self,
         nodes: &[Node],
         pool: &SyncPool,
+        signaling: Signaling,
     ) -> Result<(usize, usize, Option<usize>, Dag)> {
         self.check_healthy()?;
         let max_pages = Dag::page_count(nodes)?;
@@ -1074,7 +1075,7 @@ impl ResidentState {
             &used_kernels,
             pool,
             h6,
-            compact_table,
+            compact_table.map_or(signaling, Signaling::Compact),
         )?;
         let actual_bytes = graph.image().0.bytes();
         if actual_bytes == 0
@@ -1600,13 +1601,31 @@ impl DagSession {
         &mut self,
         bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
     ) -> Result<PreparedDag> {
+        self.prepare_with(Signaling::PerNode, bind)
+    }
+
+    /// Opt into shared producer signals for independent runs and CG-only
+    /// sink drains. Graphs containing Compact MME retain per-node signaling
+    /// to preserve firmware cursor and fused producer semantics.
+    pub fn prepare_grouped(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_with(Signaling::Grouped, bind)
+    }
+
+    fn prepare_with(
+        &mut self,
+        signaling: Signaling,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
         self.state.check_healthy()?;
         let nodes = {
             let binder = DagBinder { state: &self.state };
             bind(&binder)?
         };
         let (first_page, pages, compact_slot, graph) =
-            self.state.plan_dag(&nodes, &self.sync.pool)?;
+            self.state.plan_dag(&nodes, &self.sync.pool, signaling)?;
         // Verify CCB encoding and CG depth fit before any command-page DMA.
         self.session.dag_ccb(&graph)?;
         let (span, image) = graph.image();
@@ -2026,7 +2045,8 @@ mod tests {
     }
 
     fn prepare_offline(state: &mut ResidentState, nodes: &[Node]) -> Result<PreparedDag> {
-        let (first, pages, compact_slot, graph) = state.plan_dag(nodes, &sync_pool())?;
+        let (first, pages, compact_slot, graph) =
+            state.plan_dag(nodes, &sync_pool(), Signaling::PerNode)?;
         state.commit_prepared(first, pages, compact_slot, graph)
     }
 
@@ -2959,6 +2979,16 @@ mod tests {
             ),
             after: vec![],
         }];
+        // A grouped request must preserve Compact's terminal static ECB.
+        let (_, _, _, grouped) = state
+            .plan_dag(&nodes, &sync_pool(), Signaling::Grouped)
+            .unwrap();
+        let (_, _, _, control) = state
+            .plan_dag(&nodes, &sync_pool(), Signaling::PerNode)
+            .unwrap();
+        assert_eq!(grouped.image(), control.image());
+        assert_eq!(grouped.counters(), [2, 0]);
+        assert_eq!(grouped.increments(), control.increments());
         let mut programs = Vec::new();
         for i in 0..128 {
             let p = prepare_offline(&mut state, &nodes).unwrap();
@@ -2970,7 +3000,11 @@ mod tests {
         }
         let free = state.shared.free_command_pages();
         assert!(free >= 2);
-        assert!(state.plan_dag(&nodes, &sync_pool()).is_err());
+        assert!(
+            state
+                .plan_dag(&nodes, &sync_pool(), Signaling::PerNode)
+                .is_err()
+        );
         assert_eq!(state.shared.free_command_pages(), free);
         let last = programs.pop().unwrap();
         let old_id = last.slot_id;
