@@ -1,0 +1,9 @@
+[package]
+name = "g2cf-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room #![no_std] ABI types, registers, CRCs, COMMS, CPU-CP, SPI, and ARC descriptors for Gaudi2"
+
+[lints]
+workspace = true

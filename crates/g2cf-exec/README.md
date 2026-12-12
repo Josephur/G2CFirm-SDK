@@ -1,0 +1,71 @@
+# Direct SCAL on Gaudi 2
+
+The offline modules construct checked memory plans, MME and TPC programs,
+and scheduler buffers. The opt-in Linux x86-64 runtime uses libhl-thunk and libscal.
+The baseline loads the stock Stage 5 images. It verifies the deployed library hashes,
+the configuration patch and an exclusive lease before opening a context.
+The fixed SDK contract and one-context design are deliberate. Never run
+the tests in a process with another accelerator runtime or reuse a pool
+while a submission is outstanding.
+
+## Offline checks
+
+```sh
+cargo test --locked -p g2cf-exec -p g2cf-mme-desc
+cargo build --release --locked -p g2cf-exec --bin g2cf-direct
+export SCAL_CFG_OVERRIDE_PATH="$PWD/crates/g2cf-exec/full-sram.json"
+target/release/g2cf-direct --preflight
+```
+
+Preflight needs the pinned 1.24.2 libraries, and does no device I/O. The
+[copy kernel build](tpc/README.md) is needed only for the paired benchmark.
+The other modes below each require a fresh exclusive lease. Set
+`GAUDI_CARDLOCK_DIR` to the directory containing the queue's holder
+record. The queue must export `GAUDI_CARD_OWNER` for its child.
+Run one mode at a time. For example, on the leased SDK host use
+
+```sh
+gaudi-card run --owner dev/g2cf-direct --lease 10 --wait 240 -- \
+  target/release/g2cf-direct --probe
+```
+
+| Mode | What must pass |
+|---|---|
+| `--probe` | Pools, stream ownership, SCAL mapping and completion group discovery |
+| `--copy` | 4 KiB HBM and 48 MiB SRAM byte comparisons after independent uploads and downloads |
+| `--canary` | BF16 M=16 HBM, exact BF16 output, complete destination guard check |
+| `--gemm` | 208 checked HBM and SRAM products, including prefill tails and three hardware FP8 bias pairs |
+| `--signals` | Static QMAN notifications and two private monitor writes into a third short SOB |
+| `--fence` | 24 TPC notifications release both MME CP4 fence 3 waits. Run after `--signals` passes. |
+| `--overlap target/g2cf-copy.bin` | Independent and paired GEMM and TPC copies with persistent jobs, readback and matched host timings |
+
+## Isolated firmware tests
+
+Each of the following suites has its own configuration patch, image
+directory and pinned digest. The preflight mode runs offline. Boot and
+execution each require a new exclusive card lease. The SDK omits the custom
+firmware images. Stage one matching override at a time. Do not combine these patches or
+use the custom scheduler for the baseline tests.
+
+| Engine | Offline | Boot | Execution |
+|---|---|---|---|
+| TPC | `--tpc-preflight` | `--tpc-boot` | `--tpc target/g2cf-copy.bin` |
+| Compute eDMA | `--edma-preflight` | `--edma-boot` | `--edma` |
+| Compute scheduler | `--sched-preflight` | `--sched-boot` | `--sched` |
+
+## Ownership and timing
+
+The RFC 6902 patch moves the TPC barrier kernel to HBM, tests the stock
+configuration and reserves eight SOBs and 24 monitors in SM2. The runtime
+requires all 50,331,648 SRAM bytes from SCAL. The caller owns the data
+lifetimes. The direct fixture binds one 64 KiB CCB to each of three streams,
+one for compute and two for staging. It reads back every command page
+before dispatch. The compute CCB uses one outer barrier for either one
+job or an independent pair. Only the private dependency test arms the
+extra monitors. The normal pair has no inter-engine dependency.
+
+`scal_stream_submit` time excludes CPU assembly and completion.
+Submit-to-drain includes the V3 completion check. During an incomplete
+wait the process keeps the lease and backing allocations and reports the
+target. Inspect device health and the firmware console on a stall. A
+successful exit requires observed completion and teardown.

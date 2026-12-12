@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! One two-tensor BF16 copy on all 24 compute TPCs. The kernel, index
+//! space and tensor descriptors form a fixed contract. See `tpc/README.md`
+//! for the source pin, field provenance and offline observations.
+//!
+//! Load [`kernel_image`] once. Use [`first_copy_program`] to warm up, wait
+//! for completion and check the destination, then use [`copy_program`] with
+//! the same resident kernel. Both use [`copy_context`] and
+//! [`crate::packets::tpc_ecb`] in a broadcast TPC job with a firmware SO set.
+//! The TPC ARC owns the TID ranges, completion address and execute command.
+
+use crate::{arena::Arena, packets::PacketError};
+use g2cf_proto::crypto::sha384;
+
+const WIDTH: u32 = 128;
+const ROWS: u32 = 49_152;
+const TPCS: u32 = 24;
+/// Size of each of the two disjoint HBM tensors.
+pub const COPY_BYTES: u64 = WIDTH as u64 * ROWS as u64 * 2;
+/// Reserve a complete aligned instruction prefetch window in shared HBM.
+pub const KERNEL_BYTES: u64 = 64 * 1024;
+
+const TEXT_BYTES: usize = 1120;
+const TEXT_SHA384: [u8; 48] = [
+    0x29, 0x7a, 0xfe, 0xfc, 0x3b, 0xe9, 0x41, 0x83, 0xe3, 0x33, 0x94, 0x56, 0x6f, 0xe2, 0x03, 0xed,
+    0xc8, 0xd1, 0x59, 0xfb, 0xf0, 0xbe, 0x03, 0x37, 0xac, 0x0c, 0x1d, 0x7c, 0xf7, 0x89, 0x92, 0xe7,
+    0x14, 0x89, 0xff, 0xe5, 0x93, 0xd5, 0x0a, 0xd7, 0x9a, 0xf5, 0xf4, 0x37, 0x41, 0x8f, 0x74, 0x72,
+];
+
+/// Check the extracted kernel text before any DMA. Zero the entire prefetch
+/// window. The input is raw `.text` produced by `tpc/build-copy.sh`.
+pub fn kernel_image(text: &[u8]) -> Result<Vec<u8>, PacketError> {
+    // TODO(rusty-bends-overhaul): Pin the exact instruction stream and bound every prefetch.
+    if text.len() != TEXT_BYTES {
+        return Err(PacketError::Length);
+    }
+    if sha384(text) != TEXT_SHA384 {
+        return Err(PacketError::Job);
+    }
+    let mut image = vec![0; KERNEL_BYTES as usize];
+    image[..TEXT_BYTES].copy_from_slice(text);
+    Ok(image)
+}
+
+/// Broadcast `tpc_wd_ctxt_t` in dwords. Each engine receives one 2,048-row
+/// box at a different offset. The first virtual signal increment is 32.
+pub const fn copy_context() -> [u32; 22] {
+    let mut wd = [0; 22];
+    // index_space_tensor_t: base[5] = 0, then grid_size[5], box_size[5].
+    let mut dim = 0;
+    while dim < 5 {
+        wd[5 + dim] = 1;
+        wd[10 + dim] = 1;
+        dim += 1;
+    }
+    wd[6] = ROWS;
+    wd[11] = ROWS / TPCS;
+    wd[15] = 1 << 8; // switch_bit, shuffle_index=0, virtual_sob_bitmap=0
+    wd[16] = 32 << 16; // sig_inc_value, tensor_id and tensor_id2 unused
+    wd
+}
+
+/// First launch only. Includes the one-time instruction prefetch and the
+/// matching self-signaled CP4 fence 2 before the execution descriptor.
+pub fn first_copy_program(src: u64, dst: u64, kernel: u64) -> Result<Vec<u32>, PacketError> {
+    program(src, dst, kernel, true)
+}
+
+/// Steady-state QMAN payload. No engine barrier or CP fence. Keep the code
+/// resident and immutable at the same address used for [`first_copy_program`].
+/// The caller owns all three allocations and must check their capacities.
+pub fn copy_program(src: u64, dst: u64, kernel: u64) -> Result<Vec<u32>, PacketError> {
+    program(src, dst, kernel, false)
+}
+
+const MB: u32 = 1 << 31;
+const SWITCH: u32 = 1 << 30;
+const EB: u32 = 1 << 29;
+const WREG32: u32 = 1 << 24;
+const BULK: u32 = 2 << 24;
+const WR64_SHORT: u32 = 0x12 << 24;
+
+fn write(out: &mut Vec<u32>, reg: u32, word: u32, flags: u32) {
+    out.extend([word, flags | WREG32 | (reg << 8)]);
+}
+
+// All target registers are dword-aligned. WREG_64_SHORT uses address bits
+// 15:2 in control bits 23:10. The base index occupies bits 8:5.
+fn pointer(out: &mut Vec<u32>, reg: u32, slot: u32) {
+    out.extend([0, MB | WR64_SHORT | (reg << 8) | (slot << 5)]);
+}
+
+fn tensor(out: &mut Vec<u32>, base: u32) {
+    // CFG_QM_TENSOR_n. Skip base_addr_low/high already set by WREG_64_SHORT.
+    write(out, base + 8, 0, MB); // padding value
+    const BF16: u32 = 6;
+    const CONFIG: u32 = BF16 | (0x1f << 8) | (1 << 16); // valid mask and last dimension
+    out.extend([8, MB | BULK | ((base + 12) << 8), CONFIG]);
+    out.extend([WIDTH, 1, ROWS, WIDTH, 1, 0, 1, 0, 1, 0]); // size/stride pairs
+    out.push(0); // PREF_STRIDE
+    // Preserve the observed 32-bit compatibility values for all five
+    // DIM_n_SIZE_STRIDE_HIGH registers. The last is outside the bulk write.
+    out.extend([1 << 16; 4]);
+    write(out, base + 0x4c, 1 << 16, MB);
+}
+
+fn program(src: u64, dst: u64, kernel: u64, first: bool) -> Result<Vec<u32>, PacketError> {
+    // TODO(rusty-bends-overhaul): Full prefetch and both copy spans are disjoint user HBM.
+    for (base, len) in [(src, COPY_BYTES), (dst, COPY_BYTES), (kernel, KERNEL_BYTES)] {
+        Arena::hbm(base, len).map_err(|_| PacketError::Address)?;
+    }
+    if !(src | dst).is_multiple_of(128) || !kernel.is_multiple_of(KERNEL_BYTES) {
+        return Err(PacketError::Alignment);
+    }
+    if src.abs_diff(dst) < COPY_BYTES
+        || [src, dst]
+            .iter()
+            .any(|&p| p < kernel + KERNEL_BYTES && kernel < p + COPY_BYTES)
+    {
+        return Err(PacketError::Address);
+    }
+    let mut out = Vec::with_capacity(if first { 104 } else { 68 });
+    if first {
+        // Preserve the observed 128-byte topology setup exactly, including
+        // the repeated zero writes to TSB_CFG_MTRR_2_0 and the final EB.
+        for _ in 0..13 {
+            write(&mut out, 0xbc38, 0, 0);
+        }
+        write(&mut out, 0xbda0, kernel as u32, 0);
+        write(&mut out, 0xbda4, (kernel >> 32) as u32, 0);
+        write(&mut out, 0xbd94, 1 << 4, EB); // TPC_CMD.ICACHE_PREFETCH_64KB
+    }
+    // QMAN_WR64_BASE_ADDR[0..3] is local to the TPC QMAN.
+    out.extend([3, MB | BULK | (0xa900 << 8)]);
+    for base in [kernel, src, dst] {
+        out.extend([base as u32, (base >> 32) as u32]);
+    }
+    if first {
+        write(&mut out, 0xa2c8, 1, MB); // CP_FENCE2_RDATA_4
+        out.extend([(2 << 30) | (1 << 16) | 1, 8 << 24]);
+    }
+    // Use the queued descriptor bank (CFG_QM) throughout.
+    let t0 = 0xb5dc;
+    let t1 = t0 + 0x50;
+    pointer(&mut out, t0, 1);
+    pointer(&mut out, t1, 2);
+    pointer(&mut out, 0xbae4, 0); // KERNEL_BASE_ADDRESS
+    tensor(&mut out, t0);
+    tensor(&mut out, t1);
+    write(&mut out, 0xbadc, (1 << 31) | 1, MB); // SYNC_OBJECT_MESSAGE += 1
+    // ASO_EVICT_L0, read/write token limits, IRF_32BIT_COMPATIBILITY.
+    let config = (1 << 1) | (32 << 8) | (6 << 16) | (1 << 24);
+    write(&mut out, 0xbb14, config, MB);
+    write(&mut out, 0xbb18, 0, MB); // KERNEL_ID
+    write(&mut out, 0xbb20, 0, MB); // SRF_0
+    write(&mut out, 0xbba0, 0, MB | SWITCH); // KERNEL_ID_INC, return to ARC
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SRC: u64 = 0x1001_6000_1000_0000;
+    const DST: u64 = SRC + COPY_BYTES;
+    const KERNEL: u64 = 0x1001_6000_5100_0000;
+
+    fn digest(words: &[u32]) -> [u8; 48] {
+        sha384(
+            &words
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn matches_relocated_offline_copy() {
+        // Independent SHA-384s of the observed QMAN bodies concatenated in
+        // ECB order after relocating the five patch points. See tpc/README.md.
+        let first = first_copy_program(SRC, DST, KERNEL).unwrap();
+        let steady = copy_program(SRC, DST, KERNEL).unwrap();
+        assert_eq!((first.len() * 4, steady.len() * 4), (416, 272));
+        assert_eq!(
+            digest(&first),
+            [
+                0xb8, 0x38, 0x97, 0x3d, 0x07, 0x28, 0x3e, 0xdf, 0xbe, 0x44, 0x61, 0xcf, 0x17, 0x24,
+                0x79, 0x7c, 0xb2, 0xdc, 0x98, 0x21, 0x8d, 0x41, 0xa5, 0xac, 0x41, 0x11, 0x5d, 0x71,
+                0x9e, 0x20, 0xaa, 0x9e, 0xed, 0x4d, 0xa2, 0x78, 0x2f, 0xac, 0xb4, 0x63, 0x14, 0xaf,
+                0xca, 0x11, 0x17, 0xd2, 0x3c, 0xfc
+            ]
+        );
+        assert_eq!(
+            digest(&steady),
+            [
+                0x29, 0xa3, 0x3b, 0x50, 0x03, 0xd3, 0x30, 0xac, 0x97, 0xda, 0xd6, 0xd8, 0xb1, 0x28,
+                0xc7, 0x99, 0xd4, 0x31, 0xcb, 0x66, 0x70, 0x1d, 0xc7, 0x80, 0x10, 0xbf, 0xa6, 0xc2,
+                0x1f, 0x2a, 0xe0, 0x08, 0x97, 0x85, 0x89, 0xbf, 0x30, 0x46, 0xde, 0x01, 0x06, 0x07,
+                0xb4, 0xe1, 0xbe, 0xc5, 0x65, 0x8d
+            ]
+        );
+        assert_eq!(
+            digest(&copy_context()),
+            [
+                0xf9, 0xfc, 0x89, 0x20, 0x54, 0x89, 0x1c, 0xd5, 0x0b, 0x64, 0x74, 0x4a, 0x7f, 0x34,
+                0xdd, 0x3c, 0x88, 0x88, 0x0e, 0x1b, 0x58, 0x7c, 0x94, 0xd0, 0x03, 0xa8, 0x31, 0xfc,
+                0x9e, 0x36, 0x05, 0x5c, 0x99, 0x55, 0xa8, 0xa3, 0x95, 0x9a, 0x44, 0x78, 0xda, 0x27,
+                0xed, 0x6f, 0x75, 0x90, 0xe7, 0xc8
+            ]
+        );
+    }
+
+    #[test]
+    fn broadcast_covers_one_box_per_tpc() {
+        let wd = copy_context();
+        assert_eq!(wd[..5], [0; 5]);
+        assert_eq!(wd[5..10], [1, ROWS, 1, 1, 1]);
+        assert_eq!(wd[10..15], [1, 2048, 1, 1, 1]);
+        assert_eq!(wd[11] * TPCS, wd[6]);
+        assert_eq!(COPY_BYTES, 12 << 20);
+        let ecb = crate::packets::tpc_ecb(272).unwrap();
+        assert_eq!(ecb.len(), 128);
+        // LIST_SIZE, switch to static, 88-byte SCHED_DMA, WD with one
+        // completion and no patches or virtual waits, then padding.
+        assert_eq!(ecb[..6], [0x10020, 0x101, 0x5853, 0, 0x32, 0x7401]);
+        let control = ecb[65];
+        assert_eq!(control & 31, 5 | (1 << 4));
+        assert_eq!((control >> 8) & 0xff, 0xfe);
+        assert_eq!((control >> 16) & 0x1fff, 272);
+        assert_eq!(control >> 29, 1);
+        assert_eq!(ecb[66..68], [0, 0x101]);
+    }
+
+    #[test]
+    fn rejects_bad_code_addresses_and_overlap() {
+        assert_eq!(kernel_image(&[0; TEXT_BYTES - 1]), Err(PacketError::Length));
+        assert_eq!(kernel_image(&[0; TEXT_BYTES]), Err(PacketError::Job));
+        for build in [first_copy_program, copy_program] {
+            for (src, dst, k) in [
+                (0, DST, KERNEL),
+                (SRC, u64::MAX - 127, KERNEL),
+                (SRC, DST, 0x1000_ffff_fd00_0000),
+                (0x1001_60ff_ffff_ff80, DST, KERNEL),
+                (SRC + 1, DST, KERNEL),
+                (SRC, DST + 2, KERNEL),
+                (SRC, DST, KERNEL + 128),
+                (SRC, DST - 128, KERNEL),
+                (SRC, DST, SRC + COPY_BYTES - KERNEL_BYTES),
+                (SRC, DST, DST),
+                (KERNEL + 128, DST, KERNEL),
+            ] {
+                assert!(build(src, dst, k).is_err());
+            }
+            assert!(build(DST, SRC, SRC - KERNEL_BYTES).is_ok());
+        }
+    }
+}

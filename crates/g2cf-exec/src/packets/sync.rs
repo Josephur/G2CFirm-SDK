@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Gaudi 2 short SOB to CP4 fence synchronization. Register offsets use
+//! the vendor sob_objs_regs.h and qman_regs.h layouts. A consumer needs
+//! one private monitor each, including every engine in a broadcast group.
+
+use super::{Group, PacketError, Result};
+
+const SM0: u64 = 0x1000_007f_fc10_0000;
+const DCORE_STRIDE: u64 = 0x20_0000;
+const SOB_INCREMENT: u32 = 0x8000_0001;
+
+/// Two ordered phases of writes to the SCAL mapping for one Sync Manager.
+/// Each pair contains a **word index** from `scal_sm_info_t.objs` and a value.
+#[derive(Debug)]
+pub struct MonitorPlan {
+    configuration: Vec<(usize, u32)>,
+    arms: Vec<(usize, u32)>,
+}
+
+impl MonitorPlan {
+    /// Write and read back all configuration and payload words while idle.
+    pub fn configuration(&self) -> &[(usize, u32)] {
+        &self.configuration
+    }
+
+    /// Arm only after the full configuration has passed readback.
+    pub fn arms(&self) -> &[(usize, u32)] {
+        &self.arms
+    }
+}
+
+/// A pair of exclusive SCAL pools on the same Sync Manager. Construct only
+/// from verified so_pool_info and monitor_pool_info with equal SM indices. SCAL
+/// reports the SM base in so_pool_info.
+/// All indices passed to its methods are relative to the corresponding pool.
+#[derive(Debug)]
+pub struct SyncPool {
+    sm: u64,
+    first_sob: u32,
+    sob_count: u32,
+    first_monitor: u32,
+    monitor_count: u32,
+}
+
+impl SyncPool {
+    // TODO(rusty-bends-overhaul): Both complete pools fit one SM with no arithmetic wrap.
+    pub fn new(
+        sm: u64,
+        first_sob: u32,
+        sob_count: u32,
+        first_monitor: u32,
+        monitor_count: u32,
+    ) -> Result<Self> {
+        if !(0..4).any(|i| sm == SM0 + i * DCORE_STRIDE)
+            || sob_count == 0
+            || sob_count > 8192
+            || first_sob > 8192 - sob_count
+            || monitor_count == 0
+            || monitor_count > 2048
+            || first_monitor > 2048 - monitor_count
+        {
+            return Err(PacketError::Sync);
+        }
+        Ok(Self {
+            sm,
+            first_sob,
+            sob_count,
+            first_monitor,
+            monitor_count,
+        })
+    }
+
+    /// Absolute LBW address, suitable as a MSG_LONG destination.
+    pub fn sob_address(&self, offset: u32) -> Result<u64> {
+        if offset >= self.sob_count {
+            return Err(PacketError::Sync);
+        }
+        Ok(self.sm + 4 * u64::from(self.first_sob + offset))
+    }
+
+    /// Ordered producer notification from a static QMAN program, adding
+    /// one credit after the engine barrier. Use descriptor signaling for
+    /// a WD, whose commit runs later on the other hardware queue.
+    pub fn signal(&self, offset: u32) -> Result<[u32; 4]> {
+        let addr = self.sob_address(offset)?;
+        Ok([
+            SOB_INCREMENT,
+            (3 << 24) | (1 << 29) | (1 << 31),
+            addr as u32,
+            (addr >> 32) as u32,
+        ])
+    }
+
+    /// Plan one monitor per consumer for a short SOB reaching `target`.
+    /// With `None`, every consumer must execute one [qman_fence3]. With
+    /// `Some(offset)`, all monitors increment the same diagnostic SOB,
+    /// which must differ from the watched SOB.
+    /// All SOB and monitor arguments are relative to the exclusive pools.
+    /// The caller must check that the SOBs are zero before arming and keep
+    /// the resources idle until configured, then owned through completion.
+    pub fn monitor_plan(
+        &self,
+        sob: u32,
+        first_monitor: u32,
+        target: u32,
+        consumers: Group,
+        diagnostic_sob: Option<u32>,
+    ) -> Result<MonitorPlan> {
+        let count = consumers.engines();
+        // TODO(rusty-bends-overhaul): Reserve exactly one monitor for each consumer.
+        if target == 0
+            || target > 0x7fff
+            || count > self.monitor_count
+            || first_monitor > self.monitor_count - count
+            || diagnostic_sob == Some(sob)
+        {
+            return Err(PacketError::Sync);
+        }
+        self.sob_address(sob)?;
+        let diagnostic = diagnostic_sob.map(|s| self.sob_address(s)).transpose()?;
+        let id = self.first_sob + sob;
+        // MSB_SID extends the low 8 group bits. Cleared mask bits
+        // participate. SOP=0 tests >= so no producer increment is lost.
+        let cfg = (id >> 11) << 16;
+        let mask = 0xff ^ (1 << (id & 7));
+        let arm = ((id >> 3) & 0xff) | (mask << 8) | (target << 17);
+        let mut configuration = Vec::with_capacity(4 * count as usize);
+        let mut arms = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let row = (self.first_monitor + first_monitor + i) as usize;
+            // DCORE{0,2}_MME_QM and DCORE{0..3}_TPC{0..5}_QM.
+            let fence = match consumers {
+                Group::Mme => 0x1000_007f_fc0c_a2dc + u64::from(2 * i) * DCORE_STRIDE,
+                Group::Tpc => {
+                    0x1000_007f_fc00_a2dc
+                        + u64::from(i / 6) * DCORE_STRIDE
+                        + u64::from(i % 6) * 0x1_0000
+                }
+            };
+            let (dst, data) = match diagnostic {
+                Some(addr) => (addr, SOB_INCREMENT),
+                None => (fence, 1),
+            };
+            configuration.extend([
+                (0x10000 / 4 + row, cfg),
+                (0x8000 / 4 + row, dst as u32),
+                (0xa000 / 4 + row, (dst >> 32) as u32),
+                (0xc000 / 4 + row, data),
+            ]);
+            arms.push((0xe000 / 4 + row, arm));
+        }
+        Ok(MonitorPlan {
+            configuration,
+            arms,
+        })
+    }
+}
+
+/// Wait for one credit on CP4 fence 3, then consume it. IDs 0, 1 and 2
+/// belong to firmware synchronization, back-to-back and compiler use.
+/// FENCE_CFG_ID is in the first word. `CTL[4:0]` is the predicate.
+pub const fn qman_fence3() -> [u32; 2] {
+    [(3 << 30) | (1 << 16) | 1, 8 << 24]
+}

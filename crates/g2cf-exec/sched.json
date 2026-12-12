@@ -1,0 +1,11 @@
+[
+  {"op":"test","path":"/gaudi2/cores/schedulers/0/name","value":"compute_media_scheduler"},
+  {"op":"test","path":"/gaudi2/cores/schedulers/0/core","value":"ARCFARM_0"},
+  {"op":"test","path":"/gaudi2/cores/schedulers/0/qman","value":"DCORE1_TPC_0"},
+  {"op":"test","path":"/gaudi2/cores/schedulers/0/binary_name","value":"sched_cmpt_media"},
+  {"op":"test","path":"/gaudi2/memory/control_cores_memory_pools/1/name","value":"host_shared"},
+  {"op":"test","path":"/gaudi2/memory/control_cores_memory_pools/1/region_base","value":9},
+  {"op":"test","path":"/gaudi2/memory/control_cores_memory_pools/2/name","value":"hbm_shared"},
+  {"op":"test","path":"/gaudi2/memory/control_cores_memory_pools/2/region_base","value":5},
+  {"op":"replace","path":"/gaudi2/cores/schedulers/0/binary_name","value":"sched_g2cf_cmpt"}
+]

@@ -1,0 +1,14 @@
+[package]
+name = "g2cf-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Gaudi 2 Direct-SCAL memory planning, command encoding and execution"
+
+[dependencies]
+g2cf-mme-desc = { path = "../g2cf-mme-desc" }
+g2cf-proto = { path = "../g2cf-proto" }
+
+[lints]
+workspace = true

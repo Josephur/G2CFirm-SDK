@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Pure Gaudi 2 packet encoders. Addresses and lengths are in bytes.
+//! Serialize each u32 little-endian in the order returned.
+//!
+//! Tier B field sources include the Gaudi 2 ARC scheduler, engine, common
+//! and host packet headers in HCL, its scal.h and hl-thunk's
+//! include/specs/gaudi2/gaudi2_packets.h. This targets the three-word
+//! ALLOC_BARRIER_V2 ABI. Callers must keep allocations mapped through
+//! completion and validate ownership, bounds, streams and pool mappings.
+
+use std::fmt;
+
+#[path = "packets/engine.rs"]
+mod engine;
+#[path = "packets/sync.rs"]
+mod sync;
+pub use engine::{mme_context, mme_ecb, mme_program, qman_nop, static_ecb, tpc_ecb};
+pub use sync::{MonitorPlan, SyncPool, qman_fence3};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketError {
+    Alignment,
+    Address,
+    Length,
+    Completion,
+    Job,
+    Sync,
+    Empty,
+}
+
+impl fmt::Display for PacketError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Alignment => "invalid CCB alignment or byte PI",
+            Self::Address => "invalid, unaligned or wrapping device address",
+            Self::Length => "invalid packet length or count",
+            Self::Completion => "invalid completion group index or target",
+            Self::Job => "unsupported job or engine group combination",
+            Self::Sync => "invalid Sync Manager resource or threshold",
+            Self::Empty => "empty command buffer",
+        })
+    }
+}
+impl std::error::Error for PacketError {}
+type Result<T> = std::result::Result<T, PacketError>;
+
+// Gaudi 2 Linux driver gaudi2.h and gaudi2P.h.
+// TODO(rusty-bends-overhaul): Each span stays in SRAM or in SCAL's HBM VA aperture.
+fn device_span(start: u64, bytes: u32) -> bool {
+    const SRAM: u64 = 0x1000_ffff_fd00_0000;
+    let Some(end) = start.checked_add(u64::from(bytes)) else {
+        return false;
+    };
+    bytes > 0
+        && ((start >= SRAM && end <= SRAM + 0x0300_0000)
+            || (start >= 0x1001_5000_0000_0000 && end <= 0x1001_7000_0000_0000))
+}
+
+// TODO(rusty-bends-overhaul): A host VA span cannot reach the virtual MSI-X aperture.
+fn host_span(start: u64, bytes: u32) -> bool {
+    let Some(end) = start.checked_add(u64::from(bytes)) else {
+        return false;
+    };
+    bytes > 0
+        && start >= 0xfff0_0000_0000_0000
+        && end <= 0xfff1_0000_0000_0000
+        && (end <= 0xfff0_77ff_ffff_0000 || start >= 0xfff0_7800_0000_0000)
+}
+
+// Stock hbm_shared and host_shared. Also verify the actual pool coreBase.
+fn core_span(start: u32, bytes: u32) -> bool {
+    matches!(start >> 28, 5 | 9) && bytes <= 0x1000_0000 - (start & 0x0fff_ffff)
+}
+
+/// Copied from the selected SCAL completion group's infoV3.
+#[derive(Clone, Copy, Debug)]
+pub struct Completion {
+    pub index: u32,
+    pub tdr: bool,
+    /// The effective SCAL force-order credit, zero when ordering is disabled.
+    /// Add this once to ALLOC_BARRIER_V2, never to a PDMA or host wait.
+    pub force_order_inc: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Direction {
+    HostToDevice,
+    DeviceToHost,
+    DeviceToDevice,
+}
+
+/// Both endpoints are device-visible VAs, including the pinned host side.
+#[derive(Clone, Copy, Debug)]
+pub struct Transfer {
+    pub src: u64,
+    pub dst: u64,
+    pub bytes: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Group {
+    Mme = 0,
+    Tpc = 1,
+}
+
+impl Group {
+    fn context_bytes(self) -> u32 {
+        match self {
+            Self::Mme => 36,
+            Self::Tpc => 88,
+        }
+    }
+
+    fn engines(self) -> u32 {
+        match self {
+            Self::Mme => 2,
+            Self::Tpc => 24,
+        }
+    }
+
+    // Stock HL-225. Each MME contributes both memory completion signals.
+    fn expected_completions(self) -> u32 {
+        self.engines() * if self == Self::Mme { 2 } else { 1 }
+    }
+}
+
+/// One dynamic list and either one broadcast or two MME static lists.
+/// For a WD job initialize SCAL with ARC_FW_GAUDI2_SYNC_SCHEME and pass
+/// the full device VA of the shared context whose low word equals the
+/// buffer's ARC core address.
+#[derive(Clone, Copy, Debug)]
+pub struct Job {
+    pub group: Group,
+    pub program: u64,
+    /// Size of one program. The pair must be contiguous when per_engine.
+    pub program_bytes: u32,
+    pub context: Option<u64>,
+    /// Core address of the first (dynamic) chunk.
+    pub ecb: u32,
+    pub per_engine: bool,
+    /// scal_cluster_get_info().numCompletions for this group.
+    pub completions: u32,
+}
+
+impl Job {
+    // TODO(rusty-bends-overhaul): Programs fit before a low-word carry and ARC regions never wrap.
+    fn validate(&self) -> Result<()> {
+        if self.per_engine && (self.context.is_none() || self.group != Group::Mme) {
+            return Err(PacketError::Job);
+        }
+        engine::check_program_length(self.program_bytes)?;
+        let size = self.program_bytes * if self.per_engine { 2 } else { 1 };
+        if !self.program.is_multiple_of(8)
+            || !(device_span(self.program, size) || host_span(self.program, size))
+            || (self.program as u32).checked_add(size - 1).is_none()
+            || !self.ecb.is_multiple_of(256)
+            || !core_span(self.ecb, if self.per_engine { 768 } else { 512 })
+        {
+            return Err(PacketError::Address);
+        }
+        if let Some(ctx) = self.context {
+            let len = self.group.context_bytes();
+            if ctx % 4 != 0
+                || !core_span(ctx as u32, len)
+                || !match (ctx as u32) >> 28 {
+                    5 => device_span(ctx, len),
+                    9 => host_span(ctx, len),
+                    _ => false,
+                }
+            {
+                return Err(PacketError::Address);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Scheduler commands for one exclusive SCAL ring. No packet may
+/// straddle a 256-byte firmware fetch. A ring whose size is a multiple of
+/// 256 may wrap between packets. Keep one quantum free and never overwrite
+/// an outstanding submission. Pass the byte PI to scal_stream_submit.
+#[derive(Debug)]
+pub struct Ccb {
+    words: Vec<u32>,
+    start: u32,
+    quantum: u32,
+}
+
+impl Ccb {
+    /// Use byte counts from scal_stream_get_info after binding the ring.
+    pub fn new(pi: u32, command_alignment: u32, submission_alignment: u32) -> Result<Self> {
+        if command_alignment != 256
+            || !submission_alignment.is_power_of_two()
+            || submission_alignment > 256
+            || !pi.is_multiple_of(submission_alignment.max(4))
+        {
+            return Err(PacketError::Alignment);
+        }
+        Ok(Self {
+            words: Vec::new(),
+            start: pi % 256,
+            quantum: submission_alignment.max(4),
+        })
+    }
+
+    fn pad(&mut self, bytes: u32) {
+        if bytes != 0 {
+            let count = bytes / 4 - 1;
+            self.words.push(5 | (count << 5));
+            self.words.resize(self.words.len() + count as usize, 0);
+        }
+    }
+
+    fn push(&mut self, command: &[u32]) {
+        // TODO(rusty-bends-overhaul): Padding preserves PI alignment and every packet fits one fetch.
+        let remaining = 256 - (self.start + (self.words.len() % 64) as u32 * 4) % 256;
+        debug_assert!(command.len() <= 64);
+        if command.len() * 4 > remaining as usize {
+            self.pad(remaining);
+        }
+        self.words.extend_from_slice(command);
+    }
+
+    /// One PDMA_BATCH_TRANSFER, one CG increment for the entire batch.
+    /// USER_DATA uses fragmentation. Both D2D and D2H use PDMA_RX in the
+    /// stock Gaudi 2 configuration. Use matching stream and CG handles.
+    pub fn pdma(&mut self, dir: Direction, cg: Completion, transfers: &[Transfer]) -> Result<()> {
+        if cg.index >= 16 {
+            return Err(PacketError::Completion);
+        }
+        if !(1..=4).contains(&transfers.len()) {
+            return Err(PacketError::Length);
+        }
+        let (group, direction) = match dir {
+            Direction::HostToDevice => (5, 1),
+            Direction::DeviceToHost => (6, 0),
+            Direction::DeviceToDevice => (6, 2),
+        };
+        let mut packet = [0u32; 4 + 5 * 4];
+        packet[0] = 8 | (group << 5) | (u32::from(cg.tdr) << 9) | (1 << 10);
+        packet[1] = (direction << 4) | ((transfers.len() as u32) << 18);
+        packet[3] = cg.index;
+        for (words, &Transfer { src, dst, bytes }) in packet[4..].chunks_exact_mut(5).zip(transfers)
+        {
+            let valid = match dir {
+                Direction::HostToDevice => host_span(src, bytes) && device_span(dst, bytes),
+                Direction::DeviceToHost => device_span(src, bytes) && host_span(dst, bytes),
+                Direction::DeviceToDevice => {
+                    device_span(src, bytes)
+                        && device_span(dst, bytes)
+                        && src.abs_diff(dst) >= u64::from(bytes)
+                }
+            };
+            if !valid {
+                return Err(PacketError::Address);
+            }
+            words.copy_from_slice(&[
+                bytes,
+                src as u32,
+                (src >> 32) as u32,
+                dst as u32,
+                (dst >> 32) as u32,
+            ]);
+        }
+        self.push(&packet[..4 + 5 * transfers.len()]);
+        Ok(())
+    }
+
+    /// Dispatch once per group inside one outer barrier. Wait for one CG
+    /// increment regardless of job count. No inter-group ordering is
+    /// implied. Use an owned monitor and CP fence for a true dependency.
+    pub fn compute(&mut self, stream_index: u32, cg: Completion, jobs: &[Job]) -> Result<()> {
+        if stream_index >= 3
+            || !(1..=2).contains(&jobs.len())
+            || (jobs.len() == 2 && jobs[0].group == jobs[1].group)
+        {
+            return Err(PacketError::Job);
+        }
+        let mut groups = 0;
+        // TODO(rusty-bends-overhaul): Include the predecessor credit exactly once and fit 14 bits.
+        let mut target = cg.force_order_inc;
+        for (i, job) in jobs.iter().enumerate() {
+            job.validate()?;
+            if cg.index >= 16 || job.completions != job.group.expected_completions() {
+                return Err(PacketError::Completion);
+            }
+            groups |= (job.group as u32) << (8 * i);
+            target = target
+                .checked_add(job.completions)
+                .filter(|&n| n < 0x4000)
+                .ok_or(PacketError::Completion)?;
+        }
+        for job in jobs {
+            // TODO(rusty-bends-overhaul): Initialize the static CQ upper
+            // word via PATCHING (0) even without a separate patching blob.
+            // EXECUTE (1) shares the full VA. DYNAMIC (2) is ARC-readable.
+            let mut update = [
+                9 | (2 << 5) | (1 << 8) | (0x10 << 16),
+                job.group as u32,
+                job.program as u32,
+                (job.program >> 32) as u32,
+                job.program as u32,
+                (job.program >> 32) as u32,
+                0,
+                0,
+            ];
+            if let Some(ctx) = job.context {
+                update[0] = 9 | (3 << 5) | (1 << 8) | (0x210 << 16);
+                update[6] = ctx as u32;
+                update[7] = (ctx >> 32) as u32;
+                self.push(&update);
+            } else {
+                self.push(&update[..6]);
+            }
+        }
+        let count = jobs.len() as u32;
+        // Allocate and release a firmware-owned SO set for WD jobs. Leave
+        // b2b_exec_with_no_fence clear. Watchdog advances on dispatch only.
+        let so_set = if jobs.iter().any(|j| j.context.is_some()) {
+            3 << 23
+        } else {
+            0
+        };
+        self.push(&[
+            6 | (cg.index << 5) | (target << 9) | so_set | (count << 28),
+            groups,
+            0,
+        ]);
+        for job in jobs {
+            self.push(&[
+                7 | (stream_index << 7) | ((job.group as u32) << 10) | (3 << 14),
+                1 | (u32::from(job.per_engine) << 16),
+                job.ecb,
+            ]);
+        }
+        self.push(&[3 | (u32::from(cg.tdr) << 5) | (count << 24), groups]);
+        Ok(())
+    }
+
+    /// Seal the stream with scheduler NOP padding to the submission quantum.
+    pub fn finish(mut self) -> Result<Vec<u32>> {
+        if self.words.is_empty() {
+            return Err(PacketError::Empty);
+        }
+        let tail = (self.words.len() % 64) as u32 * 4;
+        self.pad((256 - tail) % self.quantum);
+        Ok(self.words)
+    }
+}
+
+#[cfg(test)]
+#[path = "packets/tests.rs"]
+mod tests;

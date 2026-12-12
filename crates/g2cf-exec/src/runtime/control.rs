@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Direct access to the Stage 5 engine control block on Linux x86-64.
+//! The Gaudi 2 driver's gaudi2_user_mapped_blocks_init and gaudi2_block_mmap
+//! require mapping the complete ARC DCCM. Only the ABI words are exposed.
+
+use super::{Device, Result, check};
+use g2cf_proto::arc_engine::{ENGINE_ARC_DCCM_SIZE, SCHED_ARC_DCCM_SIZE};
+use g2cf_proto::tpc_indirect::{CTRL_OFFSET, Ctrl};
+use std::ffi::{c_int, c_void};
+use std::io;
+use std::mem::{offset_of, size_of};
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{Ordering, fence};
+
+// Gaudi 2 ARCFARM_0 has two consecutive DCCM banks in one driver block.
+const SCHED_DCCM: u64 = 0x1000_007f_fce9_0000;
+const SEQ: u32 = CTRL_OFFSET + offset_of!(Ctrl, seq) as u32;
+const PAGE: u32 = CTRL_OFFSET + offset_of!(Ctrl, page) as u32;
+const POOL_BYTES: u32 = CTRL_OFFSET + offset_of!(Ctrl, pool_bytes) as u32;
+const PROT_READ: c_int = 1;
+const PROT_WRITE: c_int = 2;
+const MAP_SHARED: c_int = 1;
+
+unsafe extern "C" {
+    fn mmap(
+        addr: *mut c_void,
+        length: usize,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, length: usize) -> c_int;
+}
+
+// TODO(rusty-bends-overhaul): Exactly the 24 HL-225 TPC DCCM bases are accepted.
+fn tpc_dccm(address: u64) -> bool {
+    // Linux gaudi2_arc_dccm_bases, CFG_BASE + mmDCORE{0..3}_TPC{0..5}_QM_DCCM_BASE.
+    (0..24).any(|rank| {
+        address == 0x1000_007f_fc00_0000 + (rank / 6) * 0x20_0000 + (rank % 6) * 0x1_0000
+    })
+}
+
+// TODO(rusty-bends-overhaul): Only compute eDMA blocks in this SCAL configuration.
+// Tier B gaudi2_blocks.h mmDCORE{0..2}_EDMA{0..1}_QM_DCCM_BASE.
+fn compute_edma_dccm(index: u32) -> Option<u64> {
+    let i = u64::from(index);
+    (index < g2cf_proto::edma::COMPUTE_RANKS)
+        .then_some(0x1000_007f_fc1c_0000 + i / 2 * 0x20_0000 + i % 2 * 0x1_0000)
+}
+
+const _: () = {
+    use g2cf_proto::edma as e;
+    assert!(size_of::<e::Ctrl>() == size_of::<Ctrl>() && e::CTRL_OFFSET == CTRL_OFFSET);
+    assert!(offset_of!(e::Ctrl, seq) == offset_of!(Ctrl, seq));
+    assert!(offset_of!(e::Ctrl, direction) == offset_of!(Ctrl, page));
+    assert!(offset_of!(e::Ctrl, pool_bytes) == offset_of!(Ctrl, pool_bytes));
+};
+
+// TODO(rusty-bends-overhaul): A word fits Ctrl and only the host publication fields are writable.
+fn permitted(offset: u32, write: bool) -> bool {
+    offset.is_multiple_of(4)
+        && (CTRL_OFFSET..CTRL_OFFSET + size_of::<Ctrl>() as u32).contains(&offset)
+        && (!write || matches!(offset, SEQ | PAGE..=POOL_BYTES))
+}
+
+/// Owns one complete driver VMA. Keep mappings local to a live session and
+/// drop them before SCAL teardown. The driver pins its context until munmap.
+pub(super) struct Mapping {
+    base: NonNull<u32>,
+    length: usize,
+}
+
+impl Mapping {
+    pub(super) fn engine(dev: &Device, address: u64) -> Result<Self> {
+        if dev.fd < 0 || dev.scal.is_null() || !tpc_dccm(address) {
+            return Err("invalid engine DCCM mapping request".into());
+        }
+        Self::query(dev, address)
+    }
+
+    pub(super) fn edma(dev: &Device, index: u32) -> Result<Self> {
+        let address = compute_edma_dccm(index).ok_or("not a compute eDMA engine")?;
+        Self::query(dev, address)
+    }
+
+    pub(super) fn scheduler(dev: &Device) -> Result<Self> {
+        Self::query(dev, SCHED_DCCM)
+    }
+
+    fn query(dev: &Device, address: u64) -> Result<Self> {
+        if dev.fd < 0 || dev.scal.is_null() {
+            return Err("invalid device".into());
+        }
+        let mut length = 0;
+        let mut handle = 0;
+        // SAFETY: the live device and allowed block identify the requested
+        // engine. Both outputs have the exact widths required by hlthunk.h.
+        let rc =
+            unsafe { (dev.api.hlthunk_get_hw_block)(dev.fd, address, &mut length, &mut handle) };
+        check("hlthunk_get_hw_block", rc)?;
+        let expected = if address == SCHED_DCCM {
+            SCHED_ARC_DCCM_SIZE
+        } else {
+            ENGINE_ARC_DCCM_SIZE
+        };
+        if length != expected {
+            return Err(format!("ARC hardware block length {length}, expected {expected}").into());
+        }
+        // SAFETY: the size and opaque mmap offset came from this fd's
+        // successful hardware block query. The kernel retains the context.
+        unsafe { Self::map_block(dev.fd, length, handle) }
+    }
+
+    /// # Safety
+    /// The handle must describe the queried block on this live device fd.
+    unsafe fn map_block(fd: c_int, length: u32, handle: u64) -> Result<Self> {
+        if !matches!(length, ENGINE_ARC_DCCM_SIZE | SCHED_ARC_DCCM_SIZE)
+            || handle == 0
+            || !handle.is_multiple_of(4096)
+        {
+            return Err("unexpected ARC DCCM size or mmap handle".into());
+        }
+        let length = length as usize;
+        let offset = i64::try_from(handle)?;
+        // SAFETY: pass the full block size and unchanged byte offset from
+        // hlthunk_get_hw_block. No fixed mapping or pointer alias is requested.
+        let addr = unsafe {
+            mmap(
+                ptr::null_mut(),
+                length,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                offset,
+            )
+        };
+        if addr as usize == usize::MAX {
+            return Err(io::Error::last_os_error().into());
+        }
+        // Linux returns page-aligned addresses. A successful mapping at
+        // address zero must still be released before rejecting it.
+        let Some(base) = NonNull::new(addr.cast::<u32>()) else {
+            // SAFETY: this mmap succeeded and has no other owner.
+            unsafe { munmap(addr, length) };
+            return Err("null ARC DCCM mapping".into());
+        };
+        Ok(Self { base, length })
+    }
+
+    /// The offset is in bytes from the engine's DCCM base.
+    pub(super) fn read(&self, offset: u32) -> u32 {
+        assert!(permitted(offset, false), "invalid ARC control read");
+        // SAFETY: aligned word in the live mapping, no Rust references to MMIO.
+        unsafe { self.base.as_ptr().byte_add(offset as usize).read_volatile() }
+    }
+
+    /// Write page and pool fields first, then publish seq and wait for ack.
+    pub(super) fn write(&self, offset: u32, value: u32) {
+        assert!(
+            permitted(offset, true)
+                && (self.length == ENGINE_ARC_DCCM_SIZE as usize || offset != POOL_BYTES),
+            "invalid ARC control write"
+        );
+        if offset == SEQ {
+            fence(Ordering::SeqCst);
+        }
+        // SAFETY: only aligned host-owned configuration words are permitted.
+        unsafe {
+            self.base
+                .as_ptr()
+                .byte_add(offset as usize)
+                .write_volatile(value)
+        }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: this non-cloneable owner releases precisely its own mapping.
+        if unsafe { munmap(self.base.as_ptr().cast(), self.length) } != 0 {
+            eprintln!("ARC DCCM munmap failed: {}", io::Error::last_os_error());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_network_edma_mappings() {
+        assert_eq!(compute_edma_dccm(1), Some(0x1000_007f_fc1d_0000));
+        assert_eq!(compute_edma_dccm(4), Some(0x1000_007f_fc5c_0000));
+        for i in [5, 6, 7, 8, u32::MAX] {
+            assert_eq!(compute_edma_dccm(i), None);
+        }
+    }
+
+    #[test]
+    fn only_six_tpcs_in_each_of_four_dcores() {
+        let first = 0x1000_007f_fc00_0000;
+        for dcore in 0..=4 {
+            for slot in 0..32 {
+                let address = first + dcore * 0x20_0000 + slot * 0x1_0000;
+                assert_eq!(tpc_dccm(address), dcore < 4 && slot < 6);
+                assert!(!tpc_dccm(address + 4));
+                assert!(!tpc_dccm(address + 0x8000));
+            }
+        }
+        for invalid in [0, first - 1, 0xfc00_0000, u64::MAX] {
+            assert!(!tpc_dccm(invalid));
+        }
+    }
+
+    #[test]
+    fn access_policy_covers_every_byte_of_the_mapping() {
+        for off in (0..=0x8000).chain([u32::MAX - 3, u32::MAX]) {
+            assert_eq!(
+                permitted(off, false),
+                (0x3000..0x3080).step_by(4).any(|n| n == off)
+            );
+            assert_eq!(
+                permitted(off, true),
+                matches!(off, 0x3020 | 0x3028 | 0x302c | 0x3030 | 0x3034)
+            );
+        }
+    }
+
+    #[test]
+    fn shared_mapping_uses_byte_offsets_and_only_publishes_host_words() {
+        use std::fs::File;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::FileExt;
+
+        unsafe extern "C" {
+            fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> c_int;
+        }
+        // SAFETY: a fresh anonymous file backs the test, with no device access.
+        let fd = unsafe { memfd_create(c"tpc-control-test".as_ptr(), 1) };
+        assert!(fd >= 0);
+        // SAFETY: this test owns the sole returned file descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        file.set_len(4096 + u64::from(ENGINE_ARC_DCCM_SIZE))
+            .unwrap();
+        file.write_all_at(&123u32.to_le_bytes(), 4096 + 0x3024)
+            .unwrap();
+        // SAFETY: the file owns a full read/write block at this byte offset
+        // and stays open with a fixed length for the mapping's lifetime.
+        let m = unsafe { Mapping::map_block(file.as_raw_fd(), 0x8000, 4096) }.unwrap();
+        assert_eq!(m.read(0x3024), 123);
+        for off in [0x3028, 0x302c, 0x3030, 0x3034, 0x3020] {
+            m.write(off, off);
+            assert_eq!(m.read(off), off);
+        }
+        drop(m);
+        file.set_len(4096 + u64::from(SCHED_ARC_DCCM_SIZE)).unwrap();
+        // SAFETY: the backing now spans both scheduler banks.
+        let sched =
+            unsafe { Mapping::map_block(file.as_raw_fd(), SCHED_ARC_DCCM_SIZE, 4096) }.unwrap();
+        assert_eq!(sched.read(0x3024), 123);
+        assert!(std::panic::catch_unwind(|| sched.write(0x3034, 0)).is_err());
+        drop(sched);
+        let mut bytes = [0; 24];
+        file.read_exact_at(&mut bytes, 4096 + 0x3020).unwrap();
+        assert_eq!(
+            bytes,
+            [0x3020u32, 123, 0x3028, 0x302c, 0x3030, 0x3034]
+                .map(u32::to_le_bytes)
+                .as_flattened()
+        );
+    }
+}

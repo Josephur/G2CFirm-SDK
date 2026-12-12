@@ -1,0 +1,13 @@
+[package]
+name = "g2cf-mme-desc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Allocation-free Gaudi 2 MME descriptors for contiguous BF16 and FP8 GEMM"
+
+[dependencies]
+g2cf-proto = { path = "../g2cf-proto" }
+
+[lints]
+workspace = true

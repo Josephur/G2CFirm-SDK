@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+#![no_std]
+#![forbid(unsafe_code)]
+//! Gaudi 2 HL-225 two-engine GEMM, with no allocation or runtime dependencies.
+//!
+//! Compute row-major `C[M,1024] = A[M,2048] × B[2048,1024]`. The two inputs
+//! use the same format, and C is BF16. Each tile requires one descriptor on
+//! **each** engine. Keep the same tile order on both. A descriptor starts at
+//! `0xb008`, after the status and command registers. Write the command separately
+//! once the addresses, synchronization and dependencies are ready.
+//!
+//! ```
+//! use g2cf_mme_desc::{Gemm, Input, WORDS};
+//! let a = 0x1001_6000_1000_0000;
+//! let input = Input::Fp8_143 { bias_a: 7, bias_b: 11 };
+//! let plan = Gemm::new(513, input, a, a + 0x100_0000, a + 0x200_0000)?;
+//! assert_eq!(plan.tile_count(), 2);
+//! for tile in 0..plan.tile_count() {
+//!     for engine in 0..2 {
+//!         // Zero requests a placeholder for the MME ARC's SOB patch.
+//!         let desc = plan.descriptor(tile, engine, 0)?;
+//!         let words: &[u32; WORDS] = desc.words();
+//!         assert_eq!(words[(0xb298 - 0xb008) / 4], 0xb7);
+//!     }
+//! }
+//! # Ok::<(), g2cf_mme_desc::Error>(())
+//! ```
+//!
+//! Field definitions come from Gaudi Grimoire's Gaudi 2 vendor headers
+//! (`specs/gaudi2/mme.h`, `MmeDescWrapper`, `Desc`, `MmeCmd` and the
+//! `dcore0_mme_ctrl_lo*_regs.h` register maps). Geometry is derived from
+//! first-party offline observations of this fixed GEMM on both engines.
+
+use core::fmt;
+use g2cf_proto::{
+    mem_map::{SRAM_BASE_ADDR, SRAM_SIZE},
+    mme_indirect::{
+        G2CF_MME_MAX_ROWS_V2, SM_SOB_COUNT_PER_DCORE, fp8_143_bias, is_valid_user_hbm_va,
+    },
+};
+
+mod encode;
+
+#[cfg(test)]
+mod tests;
+
+/// Inner dimension, in elements.
+pub const K: u32 = 2048;
+/// Output width, in elements.
+pub const N: u32 = 1024;
+/// Largest supported GEMM height, in rows.
+pub const MAX_M: u32 = G2CF_MME_MAX_ROWS_V2;
+/// Maximum rows in one activation per engine.
+pub const TILE_ROWS: u32 = 512;
+/// Number of dwords from COut1 low through workload ID, inclusive.
+pub const WORDS: usize = 182;
+/// QMAN byte offset of the first descriptor register.
+pub const REG_BASE: u16 = 0xb008;
+/// QMAN byte offset of MME_CTRL_LO_CMD.
+pub const REG_CMD: u16 = 0xb004;
+/// Enable five input AGUs, EU, AP, both output AGUs and copy-and-increment.
+pub const CMD_COMMIT: u32 = 0x03ff;
+/// Advance the descriptor and signal completion without computing.
+pub const CMD_NULL: u32 = CMD_COMMIT | (1 << 15);
+
+/// The input format for both A and B. Hardware exponent biases are per operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    Bf16,
+    /// E4M3 with each bias in {3, 7, 11, 15}.
+    Fp8_143 {
+        bias_a: u8,
+        bias_b: u8,
+    },
+}
+
+impl Input {
+    /// Storage size of each input element, in bytes.
+    pub const fn bytes(self) -> u32 {
+        match self {
+            Self::Bf16 => 2,
+            Self::Fp8_143 { .. } => 1,
+        }
+    }
+
+    fn bias(self) -> Result<u32, Error> {
+        match self {
+            Self::Bf16 => Ok(0),
+            Self::Fp8_143 { bias_a, bias_b } => {
+                fp8_143_bias(bias_a.into(), bias_b.into(), 0).map_err(|_| Error::Bias)
+            }
+        }
+    }
+}
+
+/// Descriptor validation failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Rows,
+    Bias,
+    Address,
+    Overlap,
+    Tile,
+    Engine,
+    Sob,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Rows => "GEMM height must be in 1..=2048",
+            Self::Bias => "Gaudi 2 FP8-143 biases must be 3, 7, 11 or 15",
+            Self::Address => "misaligned matrix or span outside user HBM and device SRAM",
+            Self::Overlap => "GEMM output overlaps an input",
+            Self::Tile => "tile index outside this GEMM",
+            Self::Engine => "MME engine index must be 0 or 1",
+            Self::Sob => "invalid Sync Manager SOB low-bandwidth address",
+        })
+    }
+}
+
+impl core::error::Error for Error {}
+
+/// A checked two-engine GEMM plan. All offsets are derived from the whole
+/// matrix bases. No per-engine displacement belongs in those bases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gemm {
+    m: u32,
+    input: Input,
+    bias: u32,
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+// TODO(rusty-bends-overhaul): The aligned half-open matrix span stays in one aperture.
+fn matrix_end(base: u64, elements: u32, bytes: u32) -> Result<u64, Error> {
+    let end = base
+        .checked_add(u64::from(elements) * u64::from(bytes))
+        .ok_or(Error::Address)?;
+    let hbm = is_valid_user_hbm_va(base) && is_valid_user_hbm_va(end - 1);
+    let sram = base >= SRAM_BASE_ADDR && end <= SRAM_BASE_ADDR + SRAM_SIZE;
+    if !base.is_multiple_of(u64::from(bytes)) || !(hbm || sram) {
+        return Err(Error::Address);
+    }
+    Ok(end)
+}
+
+impl Gemm {
+    /// Check complete matrix spans for element alignment, aperture limits
+    /// and output aliasing. The runtime must additionally verify allocation
+    /// ownership, capacity, physical aliases and lifetime through completion.
+    pub fn new(m: u32, input: Input, a: u64, b: u64, c: u64) -> Result<Self, Error> {
+        // TODO(rusty-bends-overhaul): All products fit u32 and C is disjoint from A and B.
+        if !(1..=MAX_M).contains(&m) {
+            return Err(Error::Rows);
+        }
+        let bias = input.bias()?;
+        let a_end = matrix_end(a, m * K, input.bytes())?;
+        let b_end = matrix_end(b, K * N, input.bytes())?;
+        let c_end = matrix_end(c, m * N, 2)?;
+        if (a < c_end && c < a_end) || (b < c_end && c < b_end) {
+            return Err(Error::Overlap);
+        }
+        Ok(Self {
+            m,
+            input,
+            bias,
+            a,
+            b,
+            c,
+        })
+    }
+
+    /// Number of activations per engine, including the final partial tile.
+    pub const fn tile_count(&self) -> u32 {
+        self.m.div_ceil(TILE_ROWS)
+    }
+
+    /// Encode one tile on engine 0 (DCORE0) or 1 (DCORE2).
+    ///
+    /// A nonzero `sob_lbw` must be the low word of an owned DCORE Sync
+    /// Manager SOB address. The master adds one after the slave's fence.
+    /// Zero is a placeholder **only** for a work-distribution path that
+    /// patches the address before commit. Never commit it directly.
+    pub fn descriptor(&self, tile: u32, engine: u32, sob_lbw: u32) -> Result<Descriptor, Error> {
+        // TODO(rusty-bends-overhaul): Valid tile indices partition the checked A/C ranges.
+        if tile >= self.tile_count() {
+            return Err(Error::Tile);
+        }
+        if engine > 1 {
+            return Err(Error::Engine);
+        }
+        // DCOREn_SYNC_MNGR_OBJS_SOB_OBJ_0, LBW low word, 8192 dwords per DCORE.
+        // TODO(rusty-bends-overhaul): Reject all non-SOB and misaligned MMIO writes.
+        if sob_lbw != 0 {
+            let offset = sob_lbw.checked_sub(0xfc10_0000).ok_or(Error::Sob)?;
+            if offset % 4 != 0
+                || offset / 0x20_0000 >= 4
+                || offset % 0x20_0000 >= SM_SOB_COUNT_PER_DCORE * 4
+            {
+                return Err(Error::Sob);
+            }
+        }
+        let first = tile * TILE_ROWS;
+        let rows = (self.m - first).min(TILE_ROWS);
+        Ok(self.encode(first, rows, engine, sob_lbw))
+    }
+}
+
+/// Host-order dwords for one engine. COut1 is disabled and its address is zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Descriptor([u32; WORDS]);
+
+impl Descriptor {
+    /// Register values in ascending order from [`REG_BASE`] through `0xb2dc`.
+    pub const fn words(&self) -> &[u32; WORDS] {
+        &self.0
+    }
+
+    /// The 728-byte descriptor payload for a little-endian QMAN write.
+    pub fn to_le_bytes(&self) -> [u8; WORDS * 4] {
+        let mut bytes = [0; WORDS * 4];
+        for (dst, word) in bytes.chunks_exact_mut(4).zip(&self.0) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+}

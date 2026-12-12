@@ -1,0 +1,600 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Single-context SCAL owner for the Gaudi 2 compute scheduler. All handles
+//! and mappings belong to one Device. No packet is sent during discovery.
+
+mod compute;
+mod control;
+mod edma;
+mod sched;
+mod submit;
+mod sync;
+use crate::arena::{Arena, SRAM_BYTES, Span};
+use crate::scal::{
+    self, Api, BufferInfo, ClusterInfo, CompletionGroupInfoV3, Handle, PoolInfo, StreamInfo,
+};
+use std::{env, ffi::CStr, fs, path::Path, ptr};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const CCB: u64 = 64 << 10;
+const STAGING: u64 = 8 << 20;
+const CONFIG: &[u8] = include_bytes!("../full-sram.json");
+
+fn check(action: &str, status: i32) -> Result<()> {
+    if status == scal::SCAL_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("{action} returned {status}").into())
+    }
+}
+
+fn holder_matches(record: &str, owner: &str) -> bool {
+    !owner.is_empty()
+        && record
+            .lines()
+            .filter_map(|l| l.strip_prefix("owner="))
+            .eq([owner])
+}
+
+fn lease() -> Result<()> {
+    let owner = env::var("GAUDI_CARD_OWNER")?;
+    let dir = env::var_os("GAUDI_CARDLOCK_DIR").ok_or("no card queue directory")?;
+    if !holder_matches(&fs::read_to_string(Path::new(&dir).join("holder"))?, &owner) {
+        return Err("exclusive gaudi-card lease required".into());
+    }
+    Ok(())
+}
+
+#[derive(Copy, Clone)]
+enum Images {
+    Stock,
+    Tpc,
+    Edma,
+    Scheduler,
+}
+
+fn check_image(dir: &Path, name: &str, digest: &str) -> Result<()> {
+    if !dir.is_absolute() || dir.to_string_lossy().contains(';') {
+        return Err("expected one absolute image directory".into());
+    }
+    let image = dir.join(name);
+    if !fs::symlink_metadata(&image)?.is_file() {
+        return Err("expected private image file".into());
+    }
+    let out = std::process::Command::new("sha256sum")
+        .arg(&image)
+        .output()?;
+    if !out.status.success() || out.stdout.split(|&b| b == b' ').next() != Some(digest.as_bytes()) {
+        return Err(format!("unexpected digest for {name}").into());
+    }
+    // Only unchanged stock symlinks may accompany the audited image.
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let n = item.file_name();
+        if n != name
+            && (!item.file_type()?.is_symlink()
+                || fs::read_link(item.path())? != Path::new("/opt/habanalabs/engines_fw").join(&n))
+        {
+            return Err("unexpected file in private image directory".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_environment(images: Images) -> Result<()> {
+    let image: Option<(&[u8], &str, &str)> = match images {
+        Images::Stock => None,
+        Images::Tpc => Some((
+            include_bytes!("../tpc.json"),
+            "eng_g2cf_tpc.bin",
+            "34fda775ab09be8e554d4a7103b1854d5351112b6b62d88f826092df982c974e",
+        )),
+        Images::Scheduler => Some((
+            include_bytes!("../sched.json"),
+            "sched_g2cf_cmpt.bin",
+            "c675f34e09a3e086e3b4ebbcf96fb1931270cd2135a7bca057d2b9ed780d6a0b",
+        )),
+        Images::Edma => Some((
+            include_bytes!("../edma.json"),
+            "eng_g2cf_edma.bin",
+            "89032636a1af6f96680ded862823f15288d7d04b114b1145aae06c3299928f67",
+        )),
+    };
+    if let Some((expected, name, digest)) = image {
+        let dir = env::var_os("HABANA_SCAL_BIN_PATH").ok_or("no private image directory")?;
+        let cfg = env::var_os("SCAL_CFG_OVERRIDE_PATH").ok_or("no SCAL override")?;
+        if env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some() || fs::read(cfg)? != expected {
+            return Err("unexpected Stage 5 configuration".into());
+        }
+        return check_image(Path::new(&dir), name, digest);
+    }
+    if env::var_os("HABANA_SCAL_BIN_PATH").is_some()
+        || env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some()
+    {
+        return Err("direct benchmark requires stock engine image paths".into());
+    }
+    let cfg = env::var_os("SCAL_CFG_OVERRIDE_PATH")
+        .ok_or("set SCAL_CFG_OVERRIDE_PATH to full-sram.json")?;
+    if fs::read(cfg)? != CONFIG {
+        return Err("unrecognized SCAL override".into());
+    }
+    Ok(())
+}
+
+fn libraries() -> Result<Api> {
+    let api = Api::load()?;
+    let maps = fs::read_to_string("/proc/self/maps")?;
+    if maps.contains("libSynapse.so") {
+        return Err("unexpected Synapse mapping".into());
+    }
+    for (name, expected) in [
+        (
+            "libscal.so",
+            "14f8b63e2592569a7b79ddd5215382d9ac959416f759bc34112e348343cccaa0",
+        ),
+        (
+            "libhl-thunk.so",
+            "2ce07b127bdb39f558a7b8e90b98ea7e86a1e844be48203279dbe9bf51683628",
+        ),
+    ] {
+        let paths: std::collections::BTreeSet<_> = maps
+            .lines()
+            .filter_map(|l| l.split_whitespace().nth(5))
+            .filter(|p| Path::new(p).file_name().is_some_and(|n| n == name))
+            .collect();
+        if paths.len() != 1 {
+            return Err(format!("unexpected mapping for {name}").into());
+        }
+        let digest = std::process::Command::new("sha256sum")
+            .arg(paths.first().unwrap())
+            .output()?;
+        if !digest.status.success()
+            || digest.stdout.split(|&b| b == b' ').next() != Some(expected.as_bytes())
+        {
+            return Err(
+                format!("unverified {name} build, check ABI and default configuration").into(),
+            );
+        }
+    }
+    Ok(api)
+}
+
+/// Check the loader, ABI version pins and local SCAL patch without opening a card.
+pub fn preflight() -> Result<()> {
+    validate_environment(Images::Stock)?;
+    drop(libraries()?);
+    Ok(())
+}
+
+struct Device {
+    api: Api,
+    fd: i32,
+    scal: Handle,
+    buffers: Vec<Handle>,
+    firmware: Box<[u32; 16]>,
+}
+
+impl Device {
+    fn open(images: Images) -> Result<Self> {
+        validate_environment(images)?;
+        let api = libraries()?;
+        lease()?;
+        // SAFETY: a single device lease is held. NULL selects the first Gaudi 2.
+        let fd = unsafe { (api.hlthunk_open)(scal::HLTHUNK_DEVICE_GAUDI2, ptr::null()) };
+        if fd < 0 {
+            return Err(format!("hlthunk_open failed ({fd})").into());
+        }
+        let mut dev = Self {
+            api,
+            fd,
+            scal: ptr::null_mut(),
+            buffers: Vec::new(),
+            firmware: Box::new(scal::GAUDI2_COMPUTE_CONFIG),
+        };
+        // SAFETY: fd is live. The fw configuration has the full union size,
+        // stable storage through scal_destroy, and the Gaudi 2 sync scheme.
+        unsafe {
+            let model = (dev.api.hlthunk_get_device_name_from_fd)(fd);
+            if model != scal::HLTHUNK_DEVICE_GAUDI2 {
+                return Err(format!("expected Gaudi 2, got device enum {model}").into());
+            }
+            let mut handle = ptr::null_mut();
+            check(
+                "scal_init",
+                (dev.api.scal_init)(
+                    fd,
+                    c":/default.json".as_ptr(),
+                    &mut handle,
+                    dev.firmware.as_mut_ptr().cast(),
+                ),
+            )?;
+            if handle.is_null() {
+                return Err("null SCAL handle".into());
+            }
+            dev.scal = handle;
+        }
+        Ok(dev)
+    }
+
+    fn find(
+        &self,
+        name: &CStr,
+        lookup: unsafe extern "C" fn(Handle, *const std::ffi::c_char, *mut Handle) -> i32,
+    ) -> Result<Handle> {
+        let mut h = ptr::null_mut();
+        // SAFETY: private lookups take a live SCAL instance and a terminated name.
+        check(&name.to_string_lossy(), unsafe {
+            lookup(self.scal, name.as_ptr(), &mut h)
+        })?;
+        if h.is_null() {
+            return Err(format!("null {name:?} handle").into());
+        }
+        Ok(h)
+    }
+
+    fn cluster(&self, name: &CStr, expected: u32) -> Result<ClusterInfo> {
+        let handle = self.find(name, self.api.scal_get_cluster_handle_by_name)?;
+        let mut info = ClusterInfo::default();
+        // SAFETY: the cluster belongs to this instance, with a full LP64 output buffer.
+        check("scal_cluster_get_info", unsafe {
+            (self.api.scal_cluster_get_info)(handle, &mut info)
+        })?;
+        eprintln!(
+            "{name:?} engines={} completions={}",
+            info.num_engines, info.num_completions
+        );
+        if info.num_engines != expected
+            || info.num_completions == 0
+            || info.engines[..expected as usize]
+                .iter()
+                .any(|h| h.is_null())
+        {
+            return Err("unexpected compute cluster geometry".into());
+        }
+        Ok(info)
+    }
+
+    fn allocate(&mut self, name: &CStr, bytes: u64, align: u64) -> Result<Allocation> {
+        let pool = self.find(name, self.api.scal_get_pool_handle_by_name)?;
+        let mut p = PoolInfo::default();
+        let mut h = ptr::null_mut();
+        let mut info = BufferInfo::default();
+        // SAFETY: these calls use one live pool. Track the allocation before
+        // any later fallible operation, including buffer discovery.
+        unsafe {
+            check(
+                "scal_pool_get_info",
+                (self.api.scal_pool_get_info)(pool, &mut p),
+            )?;
+            if p.scal != self.scal || p.free_size < bytes || !align.is_power_of_two() {
+                return Err(format!("invalid or insufficient pool {name:?}").into());
+            }
+            check(
+                "scal_allocate_aligned_buffer",
+                (self.api.scal_allocate_aligned_buffer)(pool, bytes, align, &mut h),
+            )?;
+            if h.is_null() {
+                return Err("null SCAL allocation".into());
+            }
+            self.buffers.push(h);
+            check(
+                "scal_buffer_get_info",
+                (self.api.scal_buffer_get_info)(h, &mut info),
+            )?;
+        }
+        // TODO(rusty-bends-overhaul): The whole allocation lies within its actual SCAL pool.
+        let Some(offset) = info.device_address.checked_sub(p.device_base_address) else {
+            return Err("buffer below pool".into());
+        };
+        if info.pool != pool
+            || info.device_address == 0
+            || info.device_address & (align - 1) != 0
+            || bytes > p.total_size
+            || offset > p.total_size - bytes
+            || info.device_address.checked_add(bytes).is_none()
+        {
+            return Err(format!(
+                "invalid allocation in {name:?}, offset {offset:#x}, size {bytes}, pool size {}",
+                p.total_size
+            )
+            .into());
+        }
+        if name == c"host_shared" {
+            if info.host_address.is_null()
+                || p.host_base_address.is_null()
+                || (p.host_base_address as usize).checked_add(offset as usize)
+                    != Some(info.host_address as usize)
+            {
+                return Err("host mapping does not match pool".into());
+            }
+        } else {
+            Arena::hbm(info.device_address, bytes)?;
+        }
+        if name == c"hbm_shared"
+            && (info.core_address == 0
+                || p.core_base_address.checked_add(u32::try_from(offset)?)
+                    != Some(info.core_address)
+                || info.core_address != info.device_address as u32
+                || info.core_address.checked_add((bytes - 1) as u32).is_none())
+        {
+            return Err("invalid HBM shared ARC mapping".into());
+        }
+        Ok(Allocation {
+            handle: h,
+            info,
+            bytes,
+        })
+    }
+
+    fn close(&mut self) -> Result<()> {
+        let mut failure = None;
+        // SAFETY: runtime methods are synchronous. All work has drained before
+        // either mappings or their parent instance can be destroyed.
+        unsafe {
+            for h in self.buffers.drain(..).rev() {
+                let rc = (self.api.scal_free_buffer)(h);
+                if rc != 0 {
+                    failure = Some(format!("scal_free_buffer returned {rc}"));
+                }
+            }
+            if !self.scal.is_null() {
+                (self.api.scal_destroy)(self.scal);
+                self.scal = ptr::null_mut();
+            }
+            if self.fd >= 0 {
+                let rc = (self.api.hlthunk_close)(self.fd);
+                self.fd = -1;
+                if rc != 0 {
+                    failure = Some(format!("hlthunk_close returned {rc}"));
+                }
+            }
+        }
+        if let Some(msg) = failure {
+            return Err(msg.into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        if let Err(e) = self.close() {
+            eprintln!("device cleanup failed {e}");
+        }
+    }
+}
+
+struct Allocation {
+    handle: Handle,
+    info: BufferInfo,
+    bytes: u64,
+}
+
+struct Port {
+    stream: Handle,
+    cg: Handle,
+    ring: Allocation,
+    info: StreamInfo,
+    state: CompletionGroupInfoV3,
+}
+
+impl Port {
+    fn bind(dev: &mut Device, name: &CStr, group: &CStr, index: u32) -> Result<Self> {
+        let stream = dev.find(name, dev.api.scal_get_stream_handle_by_name)?;
+        let cg = dev.find(group, dev.api.scal_get_completion_group_handle_by_name)?;
+        let mut align = 0;
+        // SAFETY: stream was resolved on this live scheduler.
+        check("CCB alignment", unsafe {
+            (dev.api.scal_stream_get_commands_buffer_alignment)(stream, &mut align)
+        })?;
+        if !align.is_power_of_two() || u64::from(align) > CCB {
+            return Err("unknown CCB alignment".into());
+        }
+        let ring = dev.allocate(c"host_shared", CCB, CCB)?;
+        let mut info = StreamInfo::default();
+        let mut state = CompletionGroupInfoV3::default();
+        // SAFETY: the host allocation stays bound for the lifetime of this stream.
+        unsafe {
+            check(
+                "bind CCB",
+                (dev.api.scal_stream_set_commands_buffer)(stream, ring.handle),
+            )?;
+            check(
+                "stream info",
+                (dev.api.scal_stream_get_info)(stream, &mut info),
+            )?;
+            check(
+                "completion info",
+                (dev.api.scal_completion_group_get_infoV3)(cg, &mut state),
+            )?;
+        }
+        eprintln!(
+            "{name:?} index={} pi={} command={} submission={} cg={} depth={} tdr={} current={} force_order={} credit={}",
+            info.index,
+            info.current_pi,
+            info.command_alignment,
+            info.submission_alignment,
+            state.index_in_scheduler,
+            state.sos_num,
+            state.tdr_enabled,
+            state.current_value,
+            state.force_order,
+            state.force_order_inc_value
+        );
+        if info.index != index
+            || info.current_pi != 0
+            || info.control_core_buffer != ring.handle
+            || info.scheduler_handle.is_null()
+            || info.scheduler_handle != state.scheduler_handle
+            || info.is_direct_mode != 0
+            || state.is_direct_mode != 0
+            || state.tdr_enabled > 1
+            || !info.command_alignment.is_power_of_two()
+            || !info.submission_alignment.is_power_of_two()
+            || info.command_alignment > CCB as u32
+            || info.submission_alignment > info.command_alignment
+            || state.num_slave_schedulers != 0
+            || state.sos_num == 0
+            || state.index_in_scheduler != index
+            || state.force_order > 1
+            || state.current_value != 0
+        {
+            return Err(format!("unsupported stream binding {name:?}").into());
+        }
+        Ok(Self {
+            stream,
+            cg,
+            ring,
+            info,
+            state,
+        })
+    }
+}
+
+struct Session {
+    compute: Port,
+    tx: Port,
+    rx: Port,
+    staging: Allocation,
+    shared: Allocation,
+    hbm: Span,
+    sram: Span,
+    mme: ClusterInfo,
+    tpc: ClusterInfo,
+    dev: Device,
+}
+
+impl Session {
+    fn acquire(images: Images) -> Result<Self> {
+        let mut dev = Device::open(images)?;
+        // SAFETY: the call returns the available SRAM of this initialized instance.
+        let bytes = u64::from(unsafe { (dev.api.scal_get_sram_size)(dev.scal) });
+        let sram = Arena::sram(bytes)?.backing();
+        if bytes != SRAM_BYTES {
+            return Err(format!("SCAL reserves SRAM, only {bytes} usable").into());
+        }
+        let mme = dev.cluster(c"mme", 2)?;
+        let tpc = dev.cluster(c"compute_tpc", 24)?;
+        let compute = Port::bind(&mut dev, c"compute1", c"compute_completion_queue1", 1)?;
+        let tx = Port::bind(&mut dev, c"pdma_tx0", c"pdma_tx_completion_queue0", 6)?;
+        let rx = Port::bind(&mut dev, c"pdma_rx0", c"pdma_rx_completion_queue0", 3)?;
+        let staging = dev.allocate(c"host_shared", STAGING, 4096)?;
+        let shared = dev.allocate(c"hbm_shared", 1 << 20, 4096)?;
+        let global = dev.allocate(c"global_hbm", 32 << 20, 4096)?;
+        let hbm = Arena::hbm(global.info.device_address, global.bytes)?.backing();
+        println!(
+            "Direct SCAL ready, SRAM {bytes}, HBM {}, shared {}, staging {}, libSynapse absent",
+            global.bytes, shared.bytes, staging.bytes
+        );
+        Ok(Self {
+            compute,
+            tx,
+            rx,
+            staging,
+            shared,
+            hbm,
+            sram,
+            mme,
+            tpc,
+            dev,
+        })
+    }
+}
+
+/// Discover real allocations, streams and completions. This opens the card.
+pub fn probe() -> Result<()> {
+    with_session(|session| session.inspect_sync())
+}
+
+fn with_session(run: impl FnOnce(&mut Session) -> Result<()>) -> Result<()> {
+    with_images(Images::Stock, run)
+}
+
+fn with_images(images: Images, run: impl FnOnce(&mut Session) -> Result<()>) -> Result<()> {
+    let mut session = Session::acquire(images)?;
+    let result = run(&mut session);
+    session.dev.close()?;
+    result
+}
+
+/// Exercise static QMAN notifications and the optional cross-engine fence.
+pub fn signals(fenced: bool) -> Result<()> {
+    with_session(|s| s.signal_test(fenced))
+}
+
+/// Check the HBM mapping and the full usable SRAM range with guarded PDMA.
+pub fn roundtrip() -> Result<()> {
+    with_session(Session::transfers)
+}
+
+/// Run the first BF16 canary, or the complete BF16 and FP8 test matrix.
+pub fn gemms(smoke: bool) -> Result<()> {
+    with_session(|s| s.gemms(smoke))
+}
+
+/// Compare resident BF16 GEMM and broadcast TPC copy submissions.
+pub fn overlap(path: &Path) -> Result<()> {
+    let kernel = crate::tpc::kernel_image(&fs::read(path)?)?;
+    with_session(|s| s.overlap(&kernel))
+}
+
+/// Load only the pinned TPC engine override, with a separate boot check.
+pub fn tpc_engine(path: Option<&Path>) -> Result<()> {
+    let kernel = match path {
+        Some(path) => crate::tpc::kernel_image(&fs::read(path)?)?,
+        None => Vec::new(),
+    };
+    with_images(Images::Tpc, |s| s.tpc_live(&kernel, path.is_none()))
+}
+
+/// Check the entire isolated TPC loader configuration offline.
+pub fn tpc_preflight() -> Result<()> {
+    validate_environment(Images::Tpc)?;
+    drop(libraries()?);
+    Ok(())
+}
+
+/// Check the pinned compute eDMA override offline.
+pub fn edma_preflight() -> Result<()> {
+    validate_environment(Images::Edma)?;
+    drop(libraries()?);
+    Ok(())
+}
+
+/// Test eDMA boot alone or the two-bank HBM to SRAM round trip.
+pub fn edma_engine(boot_only: bool) -> Result<()> {
+    with_images(Images::Edma, |s| s.edma_live(boot_only))
+}
+
+/// Validate the isolated compute scheduler image and config without a card.
+pub fn scheduler_preflight() -> Result<()> {
+    validate_environment(Images::Scheduler)?;
+    drop(libraries()?);
+    Ok(())
+}
+
+/// Verify ARCFARM_0 boot or run the autonomous conditional commands.
+pub fn scheduler(boot_only: bool) -> Result<()> {
+    let mut dev = Device::open(Images::Scheduler)?;
+    let result = sched::run(&mut dev, boot_only);
+    dev.close()?;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_queue_authority() {
+        assert!(holder_matches("owner=dev/x\nnote=dry\n", "dev/x"));
+        for s in [
+            "",
+            "owner=dev/xx",
+            "note=owner=dev/x",
+            "owner=dev/x\nowner=dev/y",
+        ] {
+            assert!(!holder_matches(s, "dev/x"));
+        }
+        assert!(!holder_matches("owner=", ""));
+    }
+}
