@@ -12,13 +12,15 @@ use crate::{
 use submit::Timing;
 use sync::Resources;
 mod fixture;
+mod large;
 mod resident;
 mod session;
 mod slices;
+pub use large::large_sweep;
 pub use resident::resident_sweep;
 pub use session::{
-    DagBinder, DagConfig, DagSession, MAX_HBM_BYTES, MAX_SHARED_BYTES, MIN_HBM_BYTES,
-    MIN_SHARED_BYTES, PreparedDag, ResidentBuffer, RunReport, StagedKernel,
+    DagBinder, DagConfig, DagSession, HBM_APERTURE_BYTES, MAX_HBM_BYTES, MAX_SHARED_BYTES,
+    MIN_HBM_BYTES, MIN_SHARED_BYTES, PreparedDag, ResidentBuffer, RunReport, StagedKernel,
 };
 
 /// One complete allocation, including any guards. Supply expected final

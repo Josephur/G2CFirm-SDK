@@ -269,21 +269,39 @@ impl Device {
         Ok(info)
     }
 
-    fn allocate(&mut self, name: &CStr, bytes: u64, align: u64) -> Result<Allocation> {
+    fn pool_info(&self, name: &CStr) -> Result<(Handle, PoolInfo)> {
         let pool = self.find(name, self.api.scal_get_pool_handle_by_name)?;
         let mut p = PoolInfo::default();
-        let mut h = ptr::null_mut();
-        let mut info = BufferInfo::default();
-        // SAFETY: these calls use one live pool. Track the allocation before
-        // any later fallible operation, including buffer discovery.
+        // SAFETY: pool belongs to this live SCAL instance and p is LP64-sized.
         unsafe {
             check(
                 "scal_pool_get_info",
                 (self.api.scal_pool_get_info)(pool, &mut p),
             )?;
-            if p.scal != self.scal || p.free_size < bytes || !align.is_power_of_two() {
-                return Err(format!("invalid or insufficient pool {name:?}").into());
-            }
+        }
+        if p.scal != self.scal || p.free_size > p.total_size {
+            return Err(format!("invalid pool metadata for {name:?}").into());
+        }
+        Ok((pool, p))
+    }
+
+    fn allocate(&mut self, name: &CStr, bytes: u64, align: u64) -> Result<Allocation> {
+        if bytes == 0 || !align.is_power_of_two() {
+            return Err(format!("invalid allocation request {bytes} align {align} in {name:?}").into());
+        }
+        let (pool, p) = self.pool_info(name)?;
+        if p.free_size < bytes {
+            return Err(format!(
+                "insufficient pool {name:?}: requested {bytes} bytes, available {} bytes (total {})",
+                p.free_size, p.total_size
+            )
+            .into());
+        }
+        let mut h = ptr::null_mut();
+        let mut info = BufferInfo::default();
+        // SAFETY: these calls use one live pool. Track the allocation before
+        // any later fallible operation, including buffer discovery.
+        unsafe {
             check(
                 "scal_allocate_aligned_buffer",
                 (self.api.scal_allocate_aligned_buffer)(pool, bytes, align, &mut h),
@@ -473,6 +491,7 @@ struct Session {
     staging: Allocation,
     shared: Allocation,
     hbm: Span,
+    hbm_segments: Vec<Span>,
     sram: Span,
     mme: ClusterInfo,
     tpc: ClusterInfo,
@@ -526,11 +545,154 @@ impl Session {
             staging,
             shared,
             hbm,
+            hbm_segments: vec![hbm],
             sram,
             mme,
             tpc,
             dev,
         })
+    }
+
+    /// Acquire a stock-SCAL session for [`dag::DagSession`] with an isolated
+    /// private H6 reservation and one or more checked caller HBM data segments.
+    ///
+    /// When `segment_plan` is `None`, tries a single contiguous caller HBM
+    /// allocation first and falls back to checked 4 KiB-aligned segments if
+    /// `global_hbm` is fragmented. When `segment_plan` is `Some(sizes)`,
+    /// allocates each checked segment explicitly.
+    fn acquire_dag(
+        h6_bytes: u64,
+        hbm_bytes: u64,
+        shared_bytes: u64,
+        segment_plan: Option<&[u64]>,
+    ) -> Result<(Self, Span, Vec<Span>)> {
+        const PAGE: u64 = 4096;
+        let total_needed = h6_bytes
+            .checked_add(hbm_bytes)
+            .ok_or("HBM capacity overflow")?;
+        if let Some(sizes) = segment_plan {
+            let planned_sum = sizes
+                .iter()
+                .try_fold(0u64, |acc, &sz| acc.checked_add(sz))
+                .ok_or("segment plan overflow")?;
+            if sizes.is_empty()
+                || planned_sum != hbm_bytes
+                || sizes.iter().any(|&sz| sz < PAGE || !sz.is_multiple_of(PAGE))
+            {
+                return Err("invalid HBM segment plan".into());
+            }
+        }
+        let mut dev = Device::open(Images::Stock)?;
+        // SAFETY: the call returns the available SRAM of this initialized instance.
+        let bytes = u64::from(unsafe { (dev.api.scal_get_sram_size)(dev.scal) });
+        let sram = Arena::sram(bytes)?.backing();
+        if bytes != SRAM_BYTES {
+            return Err(format!("SCAL reserves SRAM, only {bytes} usable").into());
+        }
+        let mme = dev.cluster(c"mme", 2)?;
+        let tpc = dev.cluster(c"compute_tpc", 24)?;
+        let compute = Port::bind(&mut dev, c"compute1", c"compute_completion_queue1", 1)?;
+        let tx = Port::bind(&mut dev, c"pdma_tx0", c"pdma_tx_completion_queue0", 6)?;
+        let rx = Port::bind(&mut dev, c"pdma_rx0", c"pdma_rx_completion_queue0", 3)?;
+        let staging = dev.allocate(c"host_shared", STAGING, PAGE)?;
+        let shared = dev.allocate(c"hbm_shared", shared_bytes, PAGE)?;
+        let shared_span = Arena::hbm(shared.info.device_address, shared.bytes)?.backing();
+
+        let (_, pool) = dev.pool_info(c"global_hbm")?;
+        if pool.free_size < total_needed {
+            return Err(format!(
+                "insufficient global_hbm free memory: requested {total_needed} bytes ({hbm_bytes} user + {h6_bytes} H6), available {} bytes (total {})",
+                pool.free_size, pool.total_size
+            )
+            .into());
+        }
+
+        // Reserve private H6 storage in its own dedicated SCAL buffer so it is
+        // structurally separate from all caller data segments.
+        let h6_alloc = dev.allocate(c"global_hbm", h6_bytes, PAGE)?;
+        let h6_span = Arena::hbm(h6_alloc.info.device_address, h6_alloc.bytes)?.backing();
+
+        let mut user_segments = Vec::new();
+        if let Some(sizes) = segment_plan {
+            for &seg_bytes in sizes {
+                let alloc = dev.allocate(c"global_hbm", seg_bytes, PAGE)?;
+                user_segments.push(Arena::hbm(alloc.info.device_address, alloc.bytes)?.backing());
+            }
+        } else {
+            match dev.allocate(c"global_hbm", hbm_bytes, PAGE) {
+                Ok(alloc) => {
+                    user_segments
+                        .push(Arena::hbm(alloc.info.device_address, alloc.bytes)?.backing());
+                }
+                Err(first_err) => {
+                    let (_, after) = dev.pool_info(c"global_hbm")?;
+                    if after.free_size < hbm_bytes {
+                        return Err(first_err);
+                    }
+                    // Fragmented global_hbm fallback: carve 4 KiB-aligned segments
+                    // greedily down to MIN_HBM_BYTES.
+                    let mut remaining = hbm_bytes;
+                    let mut chunk = (hbm_bytes / 2) & !(PAGE - 1);
+                    while remaining > 0 {
+                        let try_bytes = remaining.min(chunk.max(dag::MIN_HBM_BYTES));
+                        match dev.allocate(c"global_hbm", try_bytes, PAGE) {
+                            Ok(alloc) => {
+                                user_segments.push(
+                                    Arena::hbm(alloc.info.device_address, alloc.bytes)?.backing(),
+                                );
+                                remaining -= try_bytes;
+                            }
+                            Err(_) => {
+                                if try_bytes <= dag::MIN_HBM_BYTES {
+                                    return Err(format!(
+                                        "fragmented global_hbm could not satisfy {hbm_bytes} bytes ({remaining} bytes short; initial error: {first_err})"
+                                    )
+                                    .into());
+                                }
+                                chunk = ((try_bytes / 2) & !(PAGE - 1)).max(dag::MIN_HBM_BYTES);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut all_regions = Vec::with_capacity(user_segments.len() + 3);
+        all_regions.push(shared_span);
+        all_regions.push(sram);
+        all_regions.push(h6_span);
+        all_regions.extend_from_slice(&user_segments);
+        if !Span::disjoint(&all_regions) {
+            return Err("overlapping live SCAL HBM segments or reservations".into());
+        }
+
+        let mut hbm_segments = Vec::with_capacity(user_segments.len() + 1);
+        hbm_segments.push(h6_span);
+        hbm_segments.extend_from_slice(&user_segments);
+
+        println!(
+            "Direct SCAL ready, SRAM {bytes}, HBM {hbm_bytes} ({} segment(s)) + H6 {h6_bytes}, shared {}, staging {}, libSynapse absent",
+            user_segments.len(),
+            shared.bytes,
+            staging.bytes
+        );
+        Ok((
+            Self {
+                compute,
+                tx,
+                rx,
+                staging,
+                shared,
+                hbm: h6_span,
+                hbm_segments,
+                sram,
+                mme,
+                tpc,
+                dev,
+            },
+            h6_span,
+            user_segments,
+        ))
     }
 
     fn install_h6(

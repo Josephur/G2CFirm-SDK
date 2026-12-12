@@ -144,7 +144,10 @@ impl Session {
     }
 
     fn owned(&self, span: Span) -> Result<()> {
-        if self.sram.contains(span) || self.hbm.contains(span) || self.shared_span()?.contains(span)
+        if self.sram.contains(span)
+            || self.hbm.contains(span)
+            || self.hbm_segments.iter().any(|s| s.contains(span))
+            || self.shared_span()?.contains(span)
         {
             Ok(())
         } else {
@@ -183,7 +186,8 @@ impl Session {
 
     pub(super) fn download(&mut self, src: Span) -> Result<Vec<u8>> {
         self.owned(src)?;
-        let mut result = vec![0; src.bytes() as usize];
+        let len = usize::try_from(src.bytes()).map_err(|_| "download size overflow")?;
+        let mut result = vec![0; len];
         for (i, part) in result.chunks_mut(STAGING as usize).enumerate() {
             let source = src.subspan(i as u64 * STAGING, part.len() as u64)?;
             // Poison host memory so a missing D2H cannot pass after H2D.

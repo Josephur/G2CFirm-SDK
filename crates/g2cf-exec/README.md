@@ -60,6 +60,12 @@ of the same element type. The graph rejects gaps and conflicting writes.
 Keep the session and resources alive until every submission has drained.
 Use selective download for readback.
 
+The runtime checks free capacity in the SCAL pool before reserving
+HBM. It can fall back to multiple segments on fragmentation. For
+a single large allocation, check `hbm_max_alloc()` before binding it.
+Use `open_segmented` to set a segment limit. The H6 table has its own
+allocation outside the caller's segments.
+
 The standalone fixtures accept `--dag ADD`, `--dag-resident ADD SPECIAL H6`
 or `--dag-slices PAIR`. Use a separate exclusive lease for each mode.
 Build the packed pair with `crates/g2cf-exec/tpc/build-pair.sh target/pair.bin`.
