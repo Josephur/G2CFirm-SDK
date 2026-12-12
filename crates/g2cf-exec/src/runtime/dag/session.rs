@@ -278,9 +278,10 @@ pub struct RunReport {
     pub sobs: [u32; 8],
     /// Total compute CG increments, including any cursor reset (TX and RX are 0).
     pub compute_increments: u32,
-    /// Host doorbell duration (`scal_stream_submit`).
+    /// Sum of host doorbell durations (`scal_stream_submit`) across windows.
     pub doorbell: Duration,
-    /// Host submit-to-drain duration including the final V3 CG check.
+    /// Sum of submit-to-drain durations including each V3 CG check.
+    /// Excludes intermediate SOB and MME checks between windows.
     pub submit_to_drain: Duration,
     /// Per-MME-ARC patched Compact activations (`0` on stock sessions/DAGs).
     pub mme_patched: u32,
@@ -368,6 +369,24 @@ pub struct PreparedDag {
 impl PreparedDag {
     pub fn increments(&self) -> u32 {
         self.graph.increments()
+    }
+
+    /// Exact graph credits per synchronous publication in order. An optional
+    /// cursor reset before the graph is separate from these increments.
+    pub fn window_increments(&self) -> Vec<u32> {
+        if self.graph.windows.is_empty() {
+            return vec![self.increments()];
+        }
+        let mut start = 0;
+        self.graph
+            .windows
+            .iter()
+            .map(|w| {
+                let n = w.end - start;
+                start = w.end;
+                n
+            })
+            .collect()
     }
 
     pub fn counters(&self) -> [u32; 2] {
@@ -1114,6 +1133,9 @@ impl ResidentState {
             pool,
             h6,
             match (compact_table, signaling) {
+                (Some(table), Signaling::Windowed(depth)) => {
+                    Signaling::CompactWindowed(table, depth)
+                }
                 (Some(table), Signaling::Grouped) => Signaling::CompactGrouped(table),
                 (Some(table), _) => Signaling::Compact(table),
                 (None, _) => signaling,
@@ -1657,6 +1679,21 @@ impl DagSession {
         self.prepare_with(Signaling::Grouped, bind)
     }
 
+    /// Group independent producers and partition one Compact schedule into
+    /// complete synchronous windows below the live completion depth. One
+    /// table, command allocation and set of SOB thresholds span all windows.
+    /// Requires at least one Compact train. An indivisible group that needs
+    /// the full depth or more is rejected before any command upload.
+    pub fn prepare_windowed(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_with(
+            Signaling::Windowed(self.session.compute.state.sos_num),
+            bind,
+        )
+    }
+
     fn prepare_with(
         &mut self,
         signaling: Signaling,
@@ -1670,7 +1707,7 @@ impl DagSession {
         let (first_page, pages, compact_slot, graph) =
             self.state.plan_dag(&nodes, &self.sync.pool, signaling)?;
         // Verify CCB encoding and CG depth fit before any command-page DMA.
-        self.session.dag_ccb(&graph)?;
+        self.session.preflight_graph(&graph)?;
         let (span, image) = graph.image();
         let stage = (|| -> Result<()> {
             self.session.upload(span, image)?;
@@ -1845,7 +1882,7 @@ impl DagSession {
         }
     }
 
-    /// Execute a prepared DAG in a single compute publication with zero data
+    /// Execute a prepared DAG in one or more drained windows with zero data
     /// uploads or downloads, wait synchronously for exact V3 CG drain, verify
     /// all eight private SM2 SOBs (and per-ARC MME counters when opened with
     /// Compact MME), and reset the two used SOBs to zero. A multi-dispatch
@@ -1858,7 +1895,7 @@ impl DagSession {
     }
 
     /// Execute a nonempty ordered slice, including repeats, with a separate
-    /// synchronous drain and report per graph. Validate every handle before
+    /// synchronous drain per window and report per graph. Validate every handle before
     /// publishing anything. Only within this call, the previous verified
     /// zero readback and ARC snapshots serve as the next idle preflight.
     /// A subsequent multi-dispatch Compact table can align its first slot
@@ -1921,17 +1958,61 @@ impl DagSession {
         let mme_before =
             self.prepare_mme::<PROFILE>(program, prior.and_then(|d| d.mme), &mut profile)?;
         profile.mme_setup = elapsed();
-        let ccb = self.session.dag_ccb(commands)?;
-        let increments = program.graph.increments();
+        // Pre-encode the whole sequence before the first publication. Keep
+        // the common single-CCB path allocation-free outside its builder.
+        let (ccb, prefix) = if commands.windows.is_empty() {
+            (self.session.dag_ccb(commands)?, Vec::new())
+        } else {
+            let mut ccbs = self.session.dag_windows(commands)?;
+            let last = ccbs.pop().ok_or("missing final DAG window")?;
+            (last, ccbs)
+        };
         profile.encoding = elapsed();
-        let timing = self
-            .session
-            .compute
-            .submit(&self.session.dev, ccb, increments)?;
-        profile.submission = elapsed();
+        let mut start = 0;
+        let mut doorbell = Duration::ZERO;
+        let mut drained = Duration::ZERO;
+        // The following CCBs were encoded using this exact CG configuration.
+        let depth = self.session.compute.state.sos_num;
+        let cg = self.session.compute.completion();
+        for (part, w) in prefix.into_iter().zip(&commands.windows) {
+            let timing = self
+                .session
+                .compute
+                .submit(&self.session.dev, part, w.end - start)?;
+            let current = self.session.compute.completion();
+            if depth != self.session.compute.state.sos_num
+                || cg.index != current.index
+                || cg.tdr != current.tdr
+                || cg.force_order_inc != current.force_order_inc
+            {
+                return Err("compute completion configuration changed between windows".into());
+            }
+            start = w.end;
+            doorbell += timing.doorbell;
+            drained += timing.drained;
+            profile.submission += elapsed();
+            // Preserve cumulative thresholds. Later gates can still consume
+            // earlier producers. No reset, table change or SOB clear here.
+            check_sobs(self.sync.all_counters(), w.counters)?;
+            profile.counters += elapsed();
+            let pair = self.mme.as_ref().ok_or("missing Compact MME owner")?;
+            pair::check_progress(
+                mme_before.ok_or("missing activation baseline")?,
+                pair.read()?,
+                Some((false, w.routed, w.stock)),
+                0,
+            )?;
+            profile.mme_check += elapsed();
+        }
+        let timing = self.session.compute.submit(
+            &self.session.dev,
+            ccb,
+            program.graph.increments() - start,
+        )?;
+        profile.submission += elapsed();
         let sobs = self.sync.all_counters();
         check_sobs(sobs, program.graph.counters())?;
-        profile.counters = elapsed();
+        profile.counters += elapsed();
         self.sync.clear_pair(&self.session.dev.api)?;
         profile.clear_readback = elapsed();
         let mme_after = self.mme.as_ref().map(Pair::read).transpose()?;
@@ -1945,12 +2026,12 @@ impl DagSession {
             (None, None) => (0, 0, program.graph.stock_mme_wds()),
             _ => return Err("inconsistent MME ARC ownership".into()),
         };
-        profile.mme_check = elapsed();
+        profile.mme_check += elapsed();
         let report = RunReport {
             sobs,
             compute_increments: u32::try_from(self.session.counts()[0] - before_compute)?,
-            doorbell: timing.doorbell,
-            submit_to_drain: timing.drained,
+            doorbell: doorbell + timing.doorbell,
+            submit_to_drain: drained + timing.drained,
             mme_patched,
             mme_skipped,
             mme_passthrough,

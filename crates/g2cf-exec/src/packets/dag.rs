@@ -16,6 +16,8 @@ mod markers;
 #[cfg(test)]
 mod tests;
 mod validate;
+mod windows;
+use windows::{Partition, Window};
 
 pub(crate) use compact::DagCompactPlan;
 pub use compact::{CompactTrain, MAX_COMPACT_ROWS};
@@ -72,15 +74,18 @@ pub(crate) enum Signaling {
     Grouped,
     Compact(Span),
     CompactGrouped(Span),
+    Windowed(u32),
+    CompactWindowed(Span, u32),
 }
 
-/// Resident pages and immutable monitor configuration for one publication.
+/// Resident pages and immutable monitor configuration for a checked schedule.
 /// Keep the data, code, command allocation and private SM pools exclusive
 /// through the last CG increment.
 pub struct Dag {
     storage: Span,
     image: Vec<u8>,
     dispatches: Vec<Dispatch>,
+    pub(crate) windows: Vec<Window>,
     configuration: Vec<(usize, u32)>,
     counters: [u32; 2],
     needs_h6: bool,
@@ -228,8 +233,13 @@ impl Dag {
     ) -> Result<Self> {
         let compact_table = match signaling {
             Signaling::Compact(table) | Signaling::CompactGrouped(table) => Some(table),
+            Signaling::CompactWindowed(table, depth) if depth > 1 => Some(table),
+            Signaling::Windowed(_) | Signaling::CompactWindowed(..) => {
+                return Err(PacketError::Sync);
+            }
             _ => None,
         };
+        let mut partition = Partition::new(signaling);
         let validated = validate::order(
             nodes,
             buffers,
@@ -256,7 +266,10 @@ impl Dag {
             return Err(PacketError::Sync);
         }
         dag.configuration.extend_from_slice(config.configuration());
-        let grouped = matches!(signaling, Signaling::Grouped | Signaling::CompactGrouped(_));
+        let grouped = matches!(
+            signaling,
+            Signaling::Grouped | Signaling::CompactGrouped(_) | Signaling::CompactWindowed(..)
+        );
         let mut schedule = validated.schedule.as_slice();
         let mut consumed = Vec::new();
         if grouped {
@@ -288,7 +301,14 @@ impl Dag {
                     })
                     .count();
                 if len != 0 {
-                    dag.grouped(nodes, &schedule[..len], pool, &mut signals, &consumed)?;
+                    dag.grouped(
+                        nodes,
+                        &schedule[..len],
+                        pool,
+                        &mut signals,
+                        &consumed,
+                        &mut partition,
+                    )?;
                     schedule = &schedule[len..];
                     continue;
                 }
@@ -300,6 +320,9 @@ impl Dag {
                     let gates = build_gates(pool, &node.after, &signals, None)?;
                     let group = dag.work(&node.op, gates)?;
                     dag.emit_signal(pool, group, id, &mut signals)?;
+                    if let Operation::CompactMme(train) = &node.op {
+                        partition.boundary(&dag, train.slots())?;
+                    }
                 }
                 validate::ScheduleStep::FusedTpcCompact { tpc, compact } => {
                     let Operation::Tpc(tpc_launch) = &nodes[tpc].op else {
@@ -336,9 +359,11 @@ impl Dag {
                     // Signal both groups on their private SM2 SOBs after the fused barrier.
                     dag.emit_signal(pool, Group::Tpc, tpc, &mut signals)?;
                     dag.emit_signal(pool, Group::Mme, compact, &mut signals)?;
+                    partition.boundary(&dag, train.slots())?;
                 }
             }
         }
+        partition.finish(&mut dag)?;
         Ok(dag)
     }
 
@@ -349,6 +374,7 @@ impl Dag {
         pool: &SyncPool,
         signals: &mut [(u32, u32)],
         consumed: &[bool],
+        partition: &mut Partition,
     ) -> Result<()> {
         // The validated order is topological. An edge inside the current
         // run (including a control edge) must end it before the consumer.
@@ -371,10 +397,12 @@ impl Dag {
                     // B2B fence. A single signal after its last tile covers
                     // the entire run. Sinks never need a monitor target.
                     self.flush_group(pool, prev, &mut pending, signals)?;
+                    partition.boundary(self, 0)?;
                 }
             }
             let gates = build_gates(pool, &node.after, signals, None)?;
             self.work(&node.op, gates)?;
+            partition.stock(&node.op);
             if consumed[id] {
                 pending.push(id);
             }
@@ -382,6 +410,7 @@ impl Dag {
         }
         if let Some(last) = group {
             self.flush_group(pool, last, &mut pending, signals)?;
+            partition.boundary(self, 0)?;
         }
         Ok(())
     }
@@ -428,6 +457,7 @@ impl Dag {
             storage,
             image: Vec::new(),
             dispatches: Vec::new(),
+            windows: Vec::new(),
             configuration: vec![],
             counters: [0; 2],
             needs_h6,
@@ -484,6 +514,17 @@ impl Dag {
     /// [MME, TPC] and CG depth. Reserve one fetch and one CG slot.
     pub fn enqueue(
         &self,
+        ccb: Ccb,
+        stream: u32,
+        cg: Completion,
+        counts: [u32; 2],
+        depth: u32,
+    ) -> Result<Ccb> {
+        Self::encode(&self.dispatches, ccb, stream, cg, counts, depth)
+    }
+
+    fn encode(
+        lists: &[Dispatch],
         mut ccb: Ccb,
         stream: u32,
         cg: Completion,
@@ -493,10 +534,14 @@ impl Dag {
         if !ccb.words.is_empty() || ccb.requires_drain {
             return Err(PacketError::Sync);
         }
-        if cg.force_order_inc != 1 || counts != [4, 24] || self.increments() >= depth {
+        if cg.force_order_inc != 1
+            || counts != [4, 24]
+            || lists.is_empty()
+            || lists.len() >= depth as usize
+        {
             return Err(PacketError::Completion);
         }
-        for dispatch in &self.dispatches {
+        for dispatch in lists {
             match dispatch {
                 Dispatch::Single(job, dyn_c, st_c) => {
                     ccb.compute_lists_dispatch(stream, cg, &[(*job, *dyn_c, *st_c)])?;

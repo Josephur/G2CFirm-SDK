@@ -17,7 +17,7 @@ mod large;
 mod resident;
 mod session;
 mod slices;
-pub use compact::{compact_sweep, grouped_sweep, reduction_sweep, route_slice_sweep};
+pub use compact::{compact_sweep, grouped_sweep, reduction_sweep, route_slice_sweep, window_sweep};
 pub use large::large_sweep;
 pub use resident::resident_sweep;
 pub use session::{
@@ -103,6 +103,30 @@ impl Session {
             self.tx.state.current_value,
             self.rx.state.current_value,
         ]
+    }
+
+    fn preflight_graph(&self, graph: &Dag) -> Result<()> {
+        if graph.windows.is_empty() {
+            self.dag_ccb(graph)?;
+        } else {
+            self.dag_windows(graph)?;
+        }
+        Ok(())
+    }
+
+    fn dag_windows(&self, graph: &Dag) -> Result<Vec<Ccb>> {
+        self.compute
+            .state
+            .current_value
+            .checked_add(u64::from(graph.increments()))
+            .ok_or("DAG target overflow")?;
+        Ok(graph.window_ccbs(
+            self.compute.builder()?,
+            self.compute.info.index,
+            self.compute.completion(),
+            [self.mme.num_completions, self.tpc.num_completions],
+            self.compute.state.sos_num,
+        )?)
     }
 
     fn dag_ccb(&self, graph: &Dag) -> Result<Ccb> {

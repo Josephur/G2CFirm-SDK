@@ -85,6 +85,7 @@ impl Dag {
             storage: page,
             image,
             dispatches,
+            windows: self.windows.clone(),
             configuration: self.configuration.clone(),
             counters: self.counters,
             needs_h6: self.needs_h6,

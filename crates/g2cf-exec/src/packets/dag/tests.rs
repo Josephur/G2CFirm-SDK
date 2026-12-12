@@ -1528,6 +1528,73 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
         pool().signal(0).unwrap()
     );
     assert!(optimized.marked(span(8 << 20, 4096)).is_ok());
+    // Tiny depth forces cuts at every boundary. The writer relay,
+    // fused work and both signals always occupy four credits together.
+    let windowed = |nodes: &[Node], depth| {
+        Dag::new_with_capabilities(
+            nodes,
+            &[data()],
+            commands(),
+            &[KernelBinding::from_authenticated(code(), &auth)],
+            &pool(),
+            None,
+            Signaling::CompactWindowed(table, depth),
+        )
+    };
+    let split = windowed(&mixed, 5).unwrap();
+    assert_eq!(split.image(), optimized.image());
+    assert_eq!(split.compact_plan().unwrap().table_bytes, after.table_bytes);
+    assert_eq!(
+        split
+            .windows
+            .iter()
+            .map(|w| (w.end, w.counters, w.stock, w.routed))
+            .collect::<Vec<_>>(),
+        [
+            (3, [2, 0], 2, 0),
+            (7, [4, 24], 2, 8),
+            (9, [6, 24], 2, 16),
+            (13, [8, 48], 2, 24),
+            (17, [12, 48], 3, 32)
+        ]
+    );
+    assert!(matches!(windowed(&mixed, 4), Err(PacketError::Completion)));
+    assert!(windowed(&mixed, 0).is_err());
+    assert!(windowed(&mixed, 18).unwrap().windows.is_empty());
+    let marked = split.marked(span(8 << 20, 4096)).unwrap();
+    assert_eq!(marked.windows, split.windows);
+    for d in [&split, &marked] {
+        let ccb = || Ccb::new(0, 256, 4).unwrap();
+        assert!(d.enqueue(ccb(), 1, CG, [4, 24], 5).is_err());
+        assert!(d.window_ccbs(ccb(), 1, CG, [4, 24], 4).is_err());
+        assert!(d.window_ccbs(ccb(), 1, CG, [4, 23], 5).is_err());
+        for quantum in [1, 4, 16, 64, 256] {
+            for offset in (0..256).step_by(quantum.max(4) as usize) {
+                let mut pi = (u32::MAX - 255) + offset;
+                let windows = d
+                    .window_ccbs(Ccb::new(pi, 256, quantum).unwrap(), 1, CG, [4, 24], 5)
+                    .unwrap();
+                let mut start = 0;
+                for (ccb, w) in windows.into_iter().zip(&d.windows) {
+                    let actual = ccb.finish().unwrap();
+                    let expected = Dag::encode(
+                        &d.dispatches[start..w.end as usize],
+                        Ccb::new(pi, 256, quantum).unwrap(),
+                        1,
+                        CG,
+                        [4, 24],
+                        5,
+                    )
+                    .unwrap()
+                    .finish()
+                    .unwrap();
+                    assert_eq!(actual, expected);
+                    pi = pi.wrapping_add(4 * actual.len() as u32);
+                    start = w.end as usize;
+                }
+            }
+        }
+    }
     mixed[1].after.push(0);
     let serial = grouped(&mixed).unwrap();
     assert_eq!(serial.image(), build(&mixed, &[data()]).unwrap().image());

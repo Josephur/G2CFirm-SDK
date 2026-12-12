@@ -48,7 +48,7 @@ fn axes(dims: impl IntoIterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
 
 // (Cursor positions, MME work dispatches). Both K slices must bypass
 // Compact patching, even though they share one scheduler barrier.
-fn stock_counts(op: &Operation) -> (u32, u32) {
+pub(super) fn stock_counts(op: &Operation) -> (u32, u32) {
     match op {
         Operation::Gemm(g) => (g.tile_count(), g.tile_count()),
         Operation::Fp32(g) => (g.tile_count(), g.tile_count()),

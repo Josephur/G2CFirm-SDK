@@ -71,7 +71,7 @@ impl DagSession {
         let mut bytes = Vec::with_capacity(scratch.bytes() as usize);
         for (i, p) in programs.iter().enumerate() {
             let marked = p.graph.marked(scratch.subspan(i as u64 * PAGE, PAGE)?)?;
-            self.session.dag_ccb(&marked)?;
+            self.session.preflight_graph(&marked)?;
             bytes.extend_from_slice(marked.image().1);
             commands.push(marked);
         }

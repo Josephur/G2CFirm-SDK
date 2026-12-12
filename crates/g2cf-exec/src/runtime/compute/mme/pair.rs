@@ -58,28 +58,50 @@ pub(in crate::runtime) fn check_dag_counters(
     plan: Option<&DagCompactPlan>,
     stock_mme_wds: u32,
 ) -> Result<(u32, u32, u32)> {
+    if plan.is_some_and(|p| p.compact_wds.checked_add(p.passthrough_wds) != Some(p.total_mme_wds)) {
+        return Err("inconsistent Compact WD totals".into());
+    }
+    check_progress(
+        before,
+        after,
+        plan.map(|p| (p.resets_wd_seq, p.compact_wds, p.passthrough_wds)),
+        stock_mme_wds,
+    )
+}
+
+// The activation baseline is unchanged until the complete graph drains.
+// Intermediate windows use the same exact checks with cumulative WD totals.
+pub(in crate::runtime) fn check_progress(
+    before: Cores,
+    after: Cores,
+    compact: Option<(bool, u32, u32)>,
+    stock_mme_wds: u32,
+) -> Result<(u32, u32, u32)> {
     let mut totals = [(0u32, 0u32, 0u32); 2];
     for (i, (a, b)) in before.iter().zip(after).enumerate() {
         let patched = b.patched_count.wrapping_sub(a.patched_count);
         let skipped = b.skipped_count.wrapping_sub(a.skipped_count);
         let passthrough = b.passthrough_count.wrapping_sub(a.passthrough_count);
-        match plan {
-            Some(p) => {
-                let expected_wd_seq = if p.resets_wd_seq {
+        match compact {
+            Some((reset, routed, bypass)) => {
+                let expected_wd_seq = if reset {
                     // Trailing static-only Group::Mme signal page dispatches a
                     // 0-WD ECB that resets wd_seq back to 0 when
                     // CTRL_FLAG_RESET_ON_DISPATCH_ECB is set.
                     0
                 } else {
-                    a.wd_seq.wrapping_add(p.total_mme_wds)
+                    a.wd_seq
+                        .checked_add(routed)
+                        .and_then(|v| v.checked_add(bypass))
+                        .ok_or("unreset Compact cursor wrap")?
                 };
                 if b.wd_seq != expected_wd_seq
-                    || patched.checked_add(skipped) != Some(p.compact_wds)
-                    || passthrough != p.passthrough_wds
+                    || patched.checked_add(skipped) != Some(routed)
+                    || passthrough != bypass
                 {
                     return Err(format!(
                         "ARC {} compact DAG counters {a:?} -> {b:?} (expected compact={}, pass={}, wd_seq={expected_wd_seq})",
-                        b.arc_num, p.compact_wds, p.passthrough_wds
+                        b.arc_num, routed, bypass
                     )
                     .into());
                 }
@@ -275,6 +297,41 @@ mod tests {
             bad[i].passthrough_count += 1;
             assert!(counters(before, bad, 64, 35, 2).is_err());
         }
+    }
+
+    #[test]
+    fn window_progress_tracks_cumulative_work_and_rejects_cursor_wrap() {
+        let mut before = cores(CAP_ALL);
+        for c in &mut before {
+            c.wd_seq = 100;
+            c.patched_count = u32::MAX - 5;
+        }
+        let after = before.map(|mut c| {
+            c.patched_count = c.patched_count.wrapping_add(14);
+            c.skipped_count = 2;
+            c.passthrough_count = 18;
+            c.wd_seq += 34;
+            c
+        });
+        let check = |a, b| check_progress(a, b, Some((false, 16, 18)), 0);
+        assert_eq!(check(before, after).unwrap(), (14, 2, 18));
+        for i in 0..2 {
+            let mut bad = after;
+            bad[i].patched_count += 1;
+            bad[i].skipped_count -= 1;
+            assert!(check(before, bad).is_err());
+            let mut bad = after;
+            bad[i].wd_seq -= 1;
+            assert!(check(before, bad).is_err());
+        }
+        for c in &mut before {
+            c.wd_seq = u32::MAX - 33;
+        }
+        let wrapped = after.map(|mut c| {
+            c.wd_seq = 0;
+            c
+        });
+        assert!(check(before, wrapped).is_err());
     }
 
     #[test]

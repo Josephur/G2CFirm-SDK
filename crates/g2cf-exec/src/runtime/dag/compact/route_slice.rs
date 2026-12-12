@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Exact partial-store qualification with a reviewed one-point TPC image.
 mod grouped;
+mod windows;
 use super::*;
 use crate::tpc::{Element, KernelSpec, Operand, U32Slice};
 pub use grouped::grouped_sweep;
+pub use windows::window_sweep;
 
 const SLICE: U32Slice = U32Slice {
     output: 1,
