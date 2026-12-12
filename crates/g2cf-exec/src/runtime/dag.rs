@@ -11,11 +11,13 @@ use crate::{
 };
 use submit::Timing;
 use sync::Resources;
+mod compact;
 mod fixture;
 mod large;
 mod resident;
 mod session;
 mod slices;
+pub use compact::compact_sweep;
 pub use large::large_sweep;
 pub use resident::resident_sweep;
 pub use session::{

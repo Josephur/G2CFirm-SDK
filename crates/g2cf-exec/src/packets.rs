@@ -14,7 +14,6 @@ mod chain;
 pub mod dag;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) mod h6;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod train;
 pub use chain::MmeTpcMme;
 
@@ -292,31 +291,51 @@ impl Ccb {
 
     // Only the checked DAG encoder also emits paired static-only MME lists.
     fn compute_lists(&mut self, stream_index: u32, cg: Completion, jobs: &[Job]) -> Result<()> {
-        self.compute_lists_chunked(stream_index, cg, jobs, 1, 1)
+        match jobs {
+            [a] => self.compute_lists_dispatch(stream_index, cg, &[(*a, 1, 1)]),
+            [a, b] => self.compute_lists_dispatch(stream_index, cg, &[(*a, 1, 1), (*b, 1, 1)]),
+            _ => Err(PacketError::Job),
+        }
     }
 
-    fn compute_lists_chunked(
+    pub(crate) fn compute_lists_dispatch(
         &mut self,
         stream_index: u32,
         cg: Completion,
-        jobs: &[Job],
-        dynamic_chunks: u32,
-        static_chunks: u32,
+        jobs: &[(Job, u32, u32)],
     ) -> Result<()> {
         if self.requires_drain {
             return Err(PacketError::Sync);
         }
         if stream_index >= 3
             || !(1..=2).contains(&jobs.len())
-            || (jobs.len() == 2 && jobs[0].group == jobs[1].group)
+            || (jobs.len() == 2 && jobs[0].0.group == jobs[1].0.group)
         {
             return Err(PacketError::Job);
         }
         let mut groups = 0;
         // TODO(rusty-bends-overhaul): Include the predecessor credit exactly once and fit 14 bits.
         let mut target = cg.force_order_inc;
-        for (i, job) in jobs.iter().enumerate() {
+        for (i, &(job, dynamic_chunks, static_chunks)) in jobs.iter().enumerate() {
             job.validate()?;
+            if dynamic_chunks == 0
+                || static_chunks == 0
+                || dynamic_chunks > 0xffff
+                || static_chunks > 0xffff
+            {
+                return Err(PacketError::Length);
+            }
+            let ecb_chunks = dynamic_chunks
+                .checked_add(
+                    static_chunks
+                        .checked_mul(if job.per_engine { 2 } else { 1 })
+                        .ok_or(PacketError::Length)?,
+                )
+                .ok_or(PacketError::Length)?;
+            let ecb_bytes = ecb_chunks.checked_mul(256).ok_or(PacketError::Length)?;
+            if !core_span(job.ecb, ecb_bytes) {
+                return Err(PacketError::Address);
+            }
             if cg.index >= 16 || job.completions != job.group.expected_completions() {
                 return Err(PacketError::Completion);
             }
@@ -326,7 +345,7 @@ impl Ccb {
                 .filter(|&n| n < 0x4000)
                 .ok_or(PacketError::Completion)?;
         }
-        for job in jobs {
+        for &(job, _, _) in jobs {
             // TODO(rusty-bends-overhaul): Initialize the static CQ upper
             // word via PATCHING (0) even without a separate patching blob.
             // EXECUTE (1) shares the full VA. DYNAMIC (2) is ARC-readable.
@@ -352,7 +371,7 @@ impl Ccb {
         let count = jobs.len() as u32;
         // Allocate and release a firmware-owned SO set for WD jobs. Leave
         // b2b_exec_with_no_fence clear. Watchdog advances on dispatch only.
-        let so_set = if jobs.iter().any(|j| j.context.is_some()) {
+        let so_set = if jobs.iter().any(|(j, _, _)| j.context.is_some()) {
             3 << 23
         } else {
             0
@@ -362,7 +381,7 @@ impl Ccb {
             groups,
             0,
         ]);
-        for job in jobs {
+        for &(job, dynamic_chunks, static_chunks) in jobs {
             let single = u32::from(static_chunks == 1) | (u32::from(dynamic_chunks == 1) << 1);
             self.push(&[
                 7 | (stream_index << 7) | ((job.group as u32) << 10) | (single << 14),

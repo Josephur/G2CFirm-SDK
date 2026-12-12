@@ -150,6 +150,68 @@ impl Gemm {
         Self::checked_bf16([m, k, n], a, b, (c.address, c.bytes, c.row_stride), None)
     }
 
+    /// Plan a contiguous row-major `C[m,n] = A[m,k] × B[k,n]` for either BF16
+    /// or FP8-143 inputs with BF16 output.
+    ///
+    /// For [`Input::Bf16`], supports the full [`Self::bf16`] geometry with
+    /// packed row strides `[k, n, n]`. For [`Input::Fp8_143`], requires `m` in
+    /// `1..=2048`, `k` a multiple of 128 in `128..=2048` (covering both `512`
+    /// and `2048`), and `n` a multiple of 1024 in `1024..=4096` (covering both
+    /// `1024` and `2048`).
+    pub fn contiguous(
+        m: u32,
+        k: u32,
+        n: u32,
+        input: Input,
+        a: u64,
+        b: u64,
+        c: u64,
+    ) -> Result<Self, LayoutError> {
+        if input == Input::Bf16 {
+            let bytes = |rows: u32, cols: u32| {
+                (u64::from(rows) * u64::from(cols))
+                    .checked_mul(2)
+                    .ok_or(LayoutError::Overflow)
+            };
+            let a_bytes = bytes(m, k)?;
+            let b_bytes = bytes(k, n)?;
+            let c_bytes = bytes(m, n)?;
+            return Self::bf16(
+                m,
+                k,
+                n,
+                Bf16Matrix::new(a, a_bytes, k),
+                Bf16Matrix::new(b, b_bytes, n),
+                Bf16Matrix::new(c, c_bytes, n),
+            );
+        }
+        if !(1..=MAX_M).contains(&m) {
+            return Err(Error::Rows.into());
+        }
+        if !(128..=K).contains(&k) || !k.is_multiple_of(128) {
+            return Err(LayoutError::Reduction);
+        }
+        if !(N..=4 * N).contains(&n) || !n.is_multiple_of(N) {
+            return Err(LayoutError::Columns);
+        }
+        let plan = Self {
+            m,
+            input,
+            bias: input.bias()?,
+            a,
+            b,
+            c,
+            layout: Layout {
+                fp32: None,
+                k,
+                n,
+                strides: [k, n, n],
+            },
+        };
+        plan.check_spans()?;
+        Ok(plan)
+    }
+
     pub(super) fn checked_bf16(
         [m, k, n]: [u32; 3],
         a: Bf16Matrix,

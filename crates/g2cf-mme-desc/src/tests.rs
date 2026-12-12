@@ -272,3 +272,81 @@ fn checks_whole_spans_alignment_and_aliases() {
     assert_eq!(Gemm::new(1, FP8, A, B, B - 2046), Err(Error::Overlap));
     assert!(Gemm::new(1, FP8, A, B, A + 2048).is_ok());
 }
+
+#[test]
+fn contiguous_matches_fixed_and_supports_512x2048_in_bf16_and_fp8() {
+    for input in [
+        Input::Bf16,
+        FP8,
+        Input::Fp8_143 {
+            bias_a: 7,
+            bias_b: 11,
+        },
+        Input::Fp8_143 {
+            bias_a: 3,
+            bias_b: 7,
+        },
+    ] {
+        // 2048x1024 matches Gemm::new bit-for-bit across both engines.
+        for m in [1, 8, 16, 64] {
+            let legacy = Gemm::new(m, input, A, B, C).unwrap();
+            let contig = Gemm::contiguous(m, 2048, 1024, input, A, B, C).unwrap();
+            assert_eq!(contig, legacy);
+            for engine in 0..2 {
+                assert_eq!(
+                    contig.descriptor(0, engine, 0).unwrap(),
+                    legacy.descriptor(0, engine, 0).unwrap()
+                );
+            }
+        }
+        // 512x2048 fits a single tile for M in 1..=64 with 2 N loops and full K.
+        for m in [1, 7, 8, 16, 64] {
+            let g = Gemm::contiguous(m, 512, 2048, input, A, B, C).unwrap();
+            assert_eq!(g.dimensions(), [m, 512, 2048]);
+            assert_eq!(g.row_strides(), [512, 2048, 2048]);
+            assert_eq!(g.tile_count(), 1);
+            for engine in 0..2 {
+                let d = g.descriptor(0, engine, 0).unwrap();
+                let w = d.words();
+                assert_eq!(w[15], m * 512); // A validElements[1]
+                assert_eq!(w[37], 512 * 2048); // B validElements[1]
+                assert_eq!(w[59], m * 2048); // C validElements[1]
+                assert_eq!(w[158], 1); // 2 N loops (inner loop)
+                assert_eq!(w[163], 1); // repeatAMinus1 = 1
+                assert_eq!(w[136], if input == Input::Bf16 { 511 } else { 255 });
+            }
+        }
+    }
+    assert_eq!(
+        Gemm::contiguous(u32::MAX, u32::MAX, 1, Input::Bf16, A, B, C),
+        Err(LayoutError::Overflow)
+    );
+    // Reject invalid FP8 K/N/bias/rows.
+    assert_eq!(
+        Gemm::contiguous(8, 64, 1024, FP8, A, B, C),
+        Err(LayoutError::Reduction)
+    );
+    assert_eq!(
+        Gemm::contiguous(8, 512, 512, FP8, A, B, C),
+        Err(LayoutError::Columns)
+    );
+    assert_eq!(
+        Gemm::contiguous(0, 512, 2048, FP8, A, B, C),
+        Err(LayoutError::Matrix(Error::Rows))
+    );
+    assert_eq!(
+        Gemm::contiguous(
+            8,
+            512,
+            2048,
+            Input::Fp8_143 {
+                bias_a: 5,
+                bias_b: 7
+            },
+            A,
+            B,
+            C
+        ),
+        Err(LayoutError::Matrix(Error::Bias))
+    );
+}

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
+use crate::packets::dag::DagCompactPlan;
 use crate::runtime::control::Mme;
 use std::time::Instant;
 
@@ -51,7 +52,66 @@ pub(super) fn counters(
     Ok(())
 }
 
-pub(super) struct Pair {
+pub(in crate::runtime) fn check_dag_counters(
+    before: Cores,
+    after: Cores,
+    plan: Option<&DagCompactPlan>,
+    stock_mme_wds: u32,
+) -> Result<(u32, u32, u32)> {
+    let mut totals = [(0u32, 0u32, 0u32); 2];
+    for (i, (a, b)) in before.iter().zip(after).enumerate() {
+        let patched = b.patched_count.wrapping_sub(a.patched_count);
+        let skipped = b.skipped_count.wrapping_sub(a.skipped_count);
+        let passthrough = b.passthrough_count.wrapping_sub(a.passthrough_count);
+        match plan {
+            Some(p) => {
+                let expected_wd_seq = if p.resets_wd_seq {
+                    // Trailing static-only Group::Mme signal page dispatches a
+                    // 0-WD ECB that resets wd_seq back to 0 when
+                    // CTRL_FLAG_RESET_ON_DISPATCH_ECB is set.
+                    0
+                } else {
+                    a.wd_seq.wrapping_add(p.total_mme_wds)
+                };
+                if b.wd_seq != expected_wd_seq
+                    || patched.checked_add(skipped) != Some(p.compact_wds)
+                    || passthrough != p.passthrough_wds
+                {
+                    return Err(format!(
+                        "ARC {} compact DAG counters {a:?} -> {b:?} (expected compact={}, pass={}, wd_seq={expected_wd_seq})",
+                        b.arc_num, p.compact_wds, p.passthrough_wds
+                    )
+                    .into());
+                }
+            }
+            None => {
+                let expected_wd_seq = a.wd_seq.wrapping_add(stock_mme_wds);
+                if b.wd_seq != expected_wd_seq
+                    || patched != 0
+                    || skipped != 0
+                    || passthrough != stock_mme_wds
+                {
+                    return Err(format!(
+                        "ARC {} stock DAG counters {a:?} -> {b:?} (expected pass={stock_mme_wds}, wd_seq={expected_wd_seq})",
+                        b.arc_num
+                    )
+                    .into());
+                }
+            }
+        }
+        totals[i] = (patched, skipped, passthrough);
+    }
+    if totals[0] != totals[1] || after[0].wd_seq != after[1].wd_seq {
+        return Err(format!(
+            "MME ARC 31/32 counter divergence: {:?} vs {:?}",
+            totals[0], totals[1]
+        )
+        .into());
+    }
+    Ok(totals[0])
+}
+
+pub(in crate::runtime) struct Pair {
     arcs: [Mme; 2],
     layout: MmeLayout,
     boot: Cores,
@@ -88,9 +148,22 @@ impl Pair {
         Ok(cores)
     }
 
+    pub fn active_config(&self) -> G2cfMmeCtrlV1 {
+        self.config
+    }
+
+    /// True if the active configuration matches `cfg` in all host control
+    /// fields (excluding `cfg_seq`).
+    pub fn same_active_config(&self, cfg: G2cfMmeCtrlV1) -> bool {
+        let cur = self.config.to_le_bytes();
+        let want = cfg.to_le_bytes();
+        cur[0x24..0x48] == want[0x24..0x48]
+            && self.config.sync_sob_lbu_addr == cfg.sync_sob_lbu_addr
+    }
+
     // Called only on a drained stream. Restoration must still publish after
     // a refusal or a partial acknowledgement, even with a latched fault.
-    fn apply(&mut self, mut cfg: G2cfMmeCtrlV1) -> Result<Cores> {
+    pub fn apply(&mut self, mut cfg: G2cfMmeCtrlV1) -> Result<Cores> {
         cfg.cfg_seq = self
             .config
             .cfg_seq
@@ -110,6 +183,12 @@ impl Pair {
             }
         }
         self.read()
+    }
+
+    /// Restore both MME ARCs to `MODE_PASSTHROUGH` (`mode == 0`, `flags == 0`)
+    /// and verify original `ARC_REGION6_HBM2` windows and zero faults.
+    pub fn restore_passthrough(&mut self) -> Result<Cores> {
+        self.apply(G2cfMmeCtrlV1::default())
     }
 
     pub fn configured<T>(
@@ -196,5 +275,77 @@ mod tests {
             bad[i].passthrough_count += 1;
             assert!(counters(before, bad, 64, 35, 2).is_err());
         }
+    }
+
+    #[test]
+    fn dag_counter_conservation_single_multi_and_stock() {
+        let dummy_span = crate::arena::Arena::hbm(0x1001_6000_8000_0000, 4096)
+            .unwrap()
+            .backing();
+        let before = cores(CAP_ALL);
+
+        // 1. Single-dispatch Compact DAG (resets_wd_seq = true -> trailing signal resets wd_seq to 0).
+        let single_plan = DagCompactPlan {
+            cfg: G2cfMmeCtrlV1::default(),
+            table_span: dummy_span,
+            table_bytes: vec![],
+            total_mme_wds: 64,
+            compact_wds: 64,
+            passthrough_wds: 0,
+            resets_wd_seq: true,
+            passthrough_zero_spans: vec![],
+        };
+        let after_single = before.map(|mut c| {
+            c.patched_count = 35;
+            c.skipped_count = 29;
+            c.wd_seq = 0;
+            c
+        });
+        assert_eq!(
+            check_dag_counters(before, after_single, Some(&single_plan), 0).unwrap(),
+            (35, 29, 0)
+        );
+        // Divergent core 1 fails closed.
+        let mut div = after_single;
+        div[1].patched_count = 34;
+        div[1].skipped_count = 30;
+        assert!(check_dag_counters(before, div, Some(&single_plan), 0).is_err());
+
+        // 2. Multi-dispatch Compact + passthrough DAG (resets_wd_seq = false).
+        let multi_plan = DagCompactPlan {
+            total_mme_wds: 129,
+            compact_wds: 128,
+            passthrough_wds: 1,
+            resets_wd_seq: false,
+            ..single_plan
+        };
+        let after_multi = before.map(|mut c| {
+            c.patched_count = 70;
+            c.skipped_count = 58;
+            c.passthrough_count = 1;
+            c.wd_seq = 129;
+            c
+        });
+        assert_eq!(
+            check_dag_counters(before, after_multi, Some(&multi_plan), 1).unwrap(),
+            (70, 58, 1)
+        );
+        let mut bad_seq = after_multi;
+        bad_seq[0].wd_seq = 128;
+        assert!(check_dag_counters(before, bad_seq, Some(&multi_plan), 1).is_err());
+
+        // 3. Stock DAG on a Compact-capable session (mode 0 passthrough only).
+        let after_stock = before.map(|mut c| {
+            c.passthrough_count = 3;
+            c.wd_seq = 3;
+            c
+        });
+        assert_eq!(
+            check_dag_counters(before, after_stock, None, 3).unwrap(),
+            (0, 0, 3)
+        );
+        let mut bad_patch = after_stock;
+        bad_patch[0].patched_count = 1;
+        assert!(check_dag_counters(before, bad_patch, None, 3).is_err());
     }
 }

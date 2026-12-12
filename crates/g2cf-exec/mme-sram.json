@@ -1,0 +1,13 @@
+[
+  {"op":"test","path":"/gaudi2/cores/engine_clusters/0/binary_name","value":"eng_tpc_cmpt"},
+  {"op":"test","path":"/gaudi2/cores/engine_clusters/1/binary_name","value":"eng_mme_cmpt"},
+  {"op":"test","path":"/gaudi2/memory/tpc_barrier_in_sram","value":true},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/2/dcore","value":2},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/2/map_to_userspace","value":true},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/2/sos_pools/3","value":{"base_index":318,"name":"host_fence_counters_sos","size":16}},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/2/monitors_pools/3","value":{"base_index":570,"name":"host_fence_counters_monitors","size":48}},
+  {"op":"add","path":"/gaudi2/sync/sync_managers/2/sos_pools/-","value":{"base_index":512,"name":"g2cf_sos","size":8}},
+  {"op":"add","path":"/gaudi2/sync/sync_managers/2/monitors_pools/-","value":{"base_index":640,"name":"g2cf_monitors","size":24}},
+  {"op":"replace","path":"/gaudi2/memory/tpc_barrier_in_sram","value":false},
+  {"op":"replace","path":"/gaudi2/cores/engine_clusters/1/binary_name","value":"eng_g2cf_mme"}
+]

@@ -5,7 +5,7 @@ use crate::packets::train::{MAX_WDS, Train};
 use g2cf_mme_desc::K;
 use g2cf_proto::mme_indirect::*;
 mod fixture;
-mod pair;
+pub(in crate::runtime) mod pair;
 pub use fixture::mme_check;
 use pair::Pair;
 

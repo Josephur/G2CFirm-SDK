@@ -161,9 +161,13 @@ fn thirty_one_edges_two_rows_and_one_sealed_ccb() {
             assert_eq!(row[j + 4..j + 6], qman_fence3());
         }
     }
+    let first_job = match d.dispatches[0] {
+        Dispatch::Single(job, _, _) => job,
+        Dispatch::Fused([(job, _, _), _]) => job,
+    };
     let ccb = || Ccb::new(252, 256, 4).unwrap();
     let mut valid = d.enqueue(ccb(), 1, CG, [4, 24], 65).unwrap();
-    assert!(valid.compute(1, CG, &d.jobs[..1]).is_err());
+    assert!(valid.compute(1, CG, &[first_job]).is_err());
     assert_eq!(valid.finish().unwrap()[0], 5);
     assert!(d.enqueue(ccb(), 1, CG, [4, 24], 64).is_err());
     assert!(d.enqueue(ccb(), 1, CG, [2, 24], 65).is_err());
@@ -181,7 +185,7 @@ fn thirty_one_edges_two_rows_and_one_sealed_ccb() {
         .is_err()
     );
     let mut used = ccb();
-    used.compute(1, CG, &d.jobs[..1]).unwrap();
+    used.compute(1, CG, &[first_job]).unwrap();
     assert!(d.enqueue(used, 1, CG, [4, 24], 65).is_err());
 }
 
@@ -460,10 +464,16 @@ fn reject_holes_conflicts_omitted_edges_mismatches_and_races() {
                 &[data(), code()],
                 code(),
                 &[
-                    Tensor::dense(mid1.subspan(0, u64::from(rows) * 256).unwrap(), &[128, rows])
-                        .unwrap(),
-                    Tensor::dense(mid2.subspan(0, u64::from(rows) * 256).unwrap(), &[128, rows])
-                        .unwrap(),
+                    Tensor::dense(
+                        mid1.subspan(0, u64::from(rows) * 256).unwrap(),
+                        &[128, rows],
+                    )
+                    .unwrap(),
+                    Tensor::dense(
+                        mid2.subspan(0, u64::from(rows) * 256).unwrap(),
+                        &[128, rows],
+                    )
+                    .unwrap(),
                 ],
                 &[0x4000],
                 IndexSpace {
@@ -566,11 +576,7 @@ fn reject_holes_conflicts_omitted_edges_mismatches_and_races() {
         ),
         after: vec![],
     };
-    check_err(&[
-        slice_prod(0, vec![]),
-        fp32_slice,
-        packed_tpc(2, vec![0, 1]),
-    ]);
+    check_err(&[slice_prod(0, vec![]), fp32_slice, packed_tpc(2, vec![0, 1])]);
     let fp32_full = Node {
         op: Operation::Fp32(
             Fp32Gemm::new(
@@ -783,5 +789,363 @@ fn verified_h6_admits_mixed_dag_and_rejects_overlap_or_mismatch() {
     assert!(dag.needs_h6());
     assert_eq!(dag.counters(), [4, 24]);
     assert_eq!(dag.increments() as usize, Dag::page_count(&nodes).unwrap());
-    assert_eq!(dag.image().0.bytes() as usize, Dag::page_count(&nodes).unwrap() * PAGE);
+    assert_eq!(
+        dag.image().0.bytes() as usize,
+        Dag::page_count(&nodes).unwrap() * PAGE
+    );
+}
+
+#[test]
+fn compact_train_256_bank_both_geometries_and_tpc_producer_fences() {
+    use crate::tpc::U32_ROUTE;
+    use g2cf_proto::mme_indirect::{
+        CTRL_FLAG_COMPACT_BUCKETS, CTRL_FLAG_RESET_ON_DISPATCH_ECB, CTRL_FLAG_WAIT_VIRT_TPC_SOB,
+        G2cfMmeCompactRun, G2cfMmeCompactSlot, MODE_BUCKET_V2,
+    };
+
+    // Offline placeholder for U32_ROUTE text pin.
+    static ROUTE_TEXT: [u8; 32] = [0; 32];
+    let mut spec = U32_ROUTE;
+    spec.text_sha384 = sha384(&ROUTE_TEXT);
+    let route_auth = spec
+        .authenticate(Kernel::binary(&ROUTE_TEXT).unwrap())
+        .unwrap();
+    let route_binding = KernelBinding::from_authenticated(code(), &route_auth);
+
+    // 2 GiB HBM arena above shared HBM (first 256 MiB window holds
+    // private compact table + route buffers, followed by 256-matrix weight banks).
+    let mut hbm = Arena::hbm(0x1001_6000_8000_0000, 2 << 30).unwrap();
+    let compact_table = hbm.persistent(4096, 4096).unwrap();
+    let route_src = hbm.persistent(1024, 128).unwrap();
+    let route_buf = hbm.persistent(1024, 128).unwrap();
+    let a1 = hbm.persistent(64 * 8 * 2048 * 2, 128).unwrap();
+    let c1 = hbm.persistent(64 * 8 * 1024 * 2, 128).unwrap();
+    let a2 = hbm.persistent(64 * 8 * 512 * 2, 128).unwrap();
+    let c2 = hbm.persistent(64 * 8 * 2048 * 2, 128).unwrap();
+    let stock_a = hbm.persistent(64 * 64 * 2, 128).unwrap();
+    let stock_b = hbm.persistent(64 * 64 * 2, 128).unwrap();
+    let stock_c = hbm.persistent(64 * 64 * 2, 128).unwrap();
+    // 256-matrix banks: 2048x1024 BF16 (1 GiB) and 512x2048 BF16 (512 MiB).
+    let b1 = hbm.persistent(256 * 2048 * 1024 * 2, 4096).unwrap();
+    let b2 = hbm.persistent(256 * 512 * 2048 * 2, 4096).unwrap();
+    let buffers = [
+        route_src, route_buf, a1, c1, a2, c2, stock_a, stock_b, stock_c, b1, b2,
+    ];
+
+    let routes_64 = route_buf.subspan(0, 64 * 4).unwrap();
+    let routes_64_b = route_buf.subspan(64 * 4, 64 * 4).unwrap();
+
+    // 1. Validate 256-matrix strided bank for both 2048x1024 and 512x2048 (IDs 0, 64, 255 ok; 256 err).
+    let train_up = CompactTrain::packed(
+        2048,
+        1024,
+        8,
+        64,
+        &[(64, Input::Bf16)],
+        a1,
+        b1,
+        256,
+        c1,
+        routes_64,
+    )
+    .unwrap();
+    let train_down = CompactTrain::packed(
+        512,
+        2048,
+        8,
+        64,
+        &[(64, Input::Bf16)],
+        a2,
+        b2,
+        256,
+        c2,
+        routes_64_b,
+    )
+    .unwrap();
+    for id in [0u16, 64, 255] {
+        assert!(
+            G2cfMmeCompactSlot {
+                expert_id: id,
+                m_rows: 8
+            }
+            .validate(&train_up.runs()[0])
+            .is_ok()
+        );
+        assert!(
+            G2cfMmeCompactSlot {
+                expert_id: id,
+                m_rows: 1
+            }
+            .validate(&train_down.runs()[0])
+            .is_ok()
+        );
+    }
+    assert!(
+        G2cfMmeCompactSlot {
+            expert_id: 256,
+            m_rows: 8
+        }
+        .validate(&train_up.runs()[0])
+        .is_err()
+    );
+    assert!(
+        G2cfMmeCompactSlot {
+            expert_id: 0,
+            m_rows: 0
+        }
+        .validate(&train_up.runs()[0])
+        .is_ok()
+    );
+
+    // 2. Single-dispatch TPC -> CompactMme fuses into ONE ALLOC_BARRIER_V2 with VIRTUAL_SOB_INDEX_TPC.
+    let mut owned = buffers.to_vec();
+    owned.push(code());
+    let tpc_1 = route_auth
+        .launch(
+            &owned,
+            code(),
+            &[
+                Tensor::dense(route_src.subspan(0, 256).unwrap(), &[64, 1]).unwrap(),
+                Tensor::dense(routes_64, &[64, 1]).unwrap(),
+            ],
+            &[64, 255],
+            IndexSpace {
+                base: [0; 5],
+                grid: [1, 1, 1, 1, 1],
+                box_size: [1; 5],
+                first_tpc: 0,
+            },
+            Cache::Prefetch,
+        )
+        .unwrap();
+    let fused_nodes = [
+        Node {
+            op: Operation::Tpc(tpc_1),
+            after: vec![],
+        },
+        Node {
+            op: Operation::CompactMme(train_up.clone()),
+            after: vec![0],
+        },
+    ];
+    // Capability gating: offline Dag::new and None compact_table reject CompactMme.
+    assert!(matches!(
+        Dag::new(
+            &fused_nodes,
+            &buffers,
+            commands(),
+            &[(code(), &route_auth)],
+            &pool()
+        ),
+        Err(PacketError::Sync)
+    ));
+    assert!(matches!(
+        Dag::new_with_capabilities(
+            &fused_nodes,
+            &buffers,
+            commands(),
+            &[route_binding],
+            &pool(),
+            None,
+            None,
+        ),
+        Err(PacketError::Sync)
+    ));
+    // Omitting the dependency edge from TPC route writer to CompactMme fails closed!
+    let tpc_missing_dep = route_auth
+        .launch(
+            &owned,
+            code(),
+            &[
+                Tensor::dense(route_src.subspan(0, 256).unwrap(), &[64, 1]).unwrap(),
+                Tensor::dense(routes_64, &[64, 1]).unwrap(),
+            ],
+            &[64, 255],
+            IndexSpace {
+                base: [0; 5],
+                grid: [1, 1, 1, 1, 1],
+                box_size: [1; 5],
+                first_tpc: 0,
+            },
+            Cache::Prefetch,
+        )
+        .unwrap();
+    let missing_edge = [
+        Node {
+            op: Operation::Tpc(tpc_missing_dep),
+            after: vec![],
+        },
+        Node {
+            op: Operation::CompactMme(train_up.clone()),
+            after: vec![],
+        },
+    ];
+    assert!(matches!(
+        Dag::new_with_capabilities(
+            &missing_edge,
+            &buffers,
+            commands(),
+            &[route_binding],
+            &pool(),
+            None,
+            Some(compact_table),
+        ),
+        Err(PacketError::Address)
+    ));
+
+    // Valid fused TPC -> CompactMme DAG succeeds!
+    let fused = Dag::new_with_capabilities(
+        &fused_nodes,
+        &buffers,
+        commands(),
+        &[route_binding],
+        &pool(),
+        None,
+        Some(compact_table),
+    )
+    .unwrap();
+    assert!(fused.uses_compact_mme());
+    assert_eq!(fused.counters(), [2, 24]);
+    // 1 fused barrier + 1 TPC signal + 1 MME signal = 3 CG increments!
+    assert_eq!(fused.increments(), 3);
+    let plan = fused.compact_plan().unwrap();
+    assert_eq!(plan.cfg.mode, MODE_BUCKET_V2);
+    assert_eq!(
+        plan.cfg.flags,
+        CTRL_FLAG_COMPACT_BUCKETS | CTRL_FLAG_RESET_ON_DISPATCH_ECB | CTRL_FLAG_WAIT_VIRT_TPC_SOB
+    );
+    assert_eq!(plan.total_mme_wds, 64);
+    assert_eq!(plan.compact_wds, 64);
+    assert_eq!(plan.passthrough_wds, 0);
+    assert!(plan.resets_wd_seq);
+    assert!(plan.passthrough_zero_spans.is_empty());
+    // Enqueues into CCB cleanly with target=29 (1 + 24 + 4) and so_set = 3<<23.
+    let ccb = fused
+        .enqueue(Ccb::new(0, 256, 4).unwrap(), 1, CG, [4, 24], 128)
+        .unwrap();
+    let ccb_words = ccb.finish().unwrap();
+    assert!(ccb_words.contains(&(6 | (1 << 5) | (29 << 9) | (3 << 23) | (2 << 28))));
+
+    // 3. Multi-projection + stock bypass in ONE publication:
+    // TPC(128 words) -> CompactMme 2048x1024 + CompactMme 512x2048 + stock Gemm bypass!
+    let tpc_128 = route_auth
+        .launch(
+            &owned,
+            code(),
+            &[
+                Tensor::dense(route_src.subspan(0, 512).unwrap(), &[64, 2]).unwrap(),
+                Tensor::dense(route_buf.subspan(0, 512).unwrap(), &[64, 2]).unwrap(),
+            ],
+            &[0, 255],
+            IndexSpace {
+                base: [0; 5],
+                grid: [1, 2, 1, 1, 1],
+                box_size: [1; 5],
+                first_tpc: 0,
+            },
+            Cache::Prefetch,
+        )
+        .unwrap();
+    let stock_gemm = Gemm::bf16(
+        64,
+        64,
+        64,
+        Bf16Matrix::new(stock_a.address(), stock_a.bytes(), 64),
+        Bf16Matrix::new(stock_b.address(), stock_b.bytes(), 64),
+        Bf16Matrix::new(stock_c.address(), stock_c.bytes(), 64),
+    )
+    .unwrap();
+    let multi_nodes = [
+        Node {
+            op: Operation::Tpc(tpc_128),
+            after: vec![],
+        },
+        Node {
+            op: Operation::CompactMme(train_up.clone()),
+            after: vec![0],
+        },
+        Node {
+            op: Operation::CompactMme(train_down),
+            after: vec![0, 1],
+        },
+        Node {
+            op: Operation::Gemm(stock_gemm),
+            after: vec![2],
+        },
+    ];
+    let multi = Dag::new_with_capabilities(
+        &multi_nodes,
+        &buffers,
+        commands(),
+        &[route_binding],
+        &pool(),
+        None,
+        Some(compact_table),
+    )
+    .unwrap();
+    let mplan = multi.compact_plan().unwrap();
+    assert_eq!(mplan.total_mme_wds, 129);
+    assert_eq!(mplan.compact_wds, 128);
+    assert_eq!(mplan.passthrough_wds, 1);
+    assert!(!mplan.resets_wd_seq);
+    assert_eq!(
+        mplan.cfg.flags,
+        CTRL_FLAG_COMPACT_BUCKETS | CTRL_FLAG_WAIT_VIRT_TPC_SOB
+    );
+    assert_eq!(mplan.cfg.table_entries, 3);
+    assert_eq!(mplan.passthrough_zero_spans.len(), 1);
+    assert_eq!(
+        mplan.passthrough_zero_spans[0],
+        route_buf.subspan(128 * 4, 4).unwrap()
+    );
+    let r2 = G2cfMmeCompactRun::from_le_bytes(&mplan.table_bytes[128..192]).unwrap();
+    assert_eq!(r2, G2cfMmeCompactRun::passthrough(129));
+    // Verify page_count upper bound covers the actual encoded image size.
+    assert!(multi.image().0.bytes() <= (Dag::page_count(&multi_nodes).unwrap() * PAGE) as u64);
+
+    // 4. Unpairable TPC -> stock MME -> CompactMme (no TPC barrier before Compact) fails closed!
+    let tpc_unpairable = route_auth
+        .launch(
+            &owned,
+            code(),
+            &[
+                Tensor::dense(route_src.subspan(0, 256).unwrap(), &[64, 1]).unwrap(),
+                Tensor::dense(routes_64, &[64, 1]).unwrap(),
+            ],
+            &[0, 255],
+            IndexSpace {
+                base: [0; 5],
+                grid: [1, 1, 1, 1, 1],
+                box_size: [1; 5],
+                first_tpc: 0,
+            },
+            Cache::Prefetch,
+        )
+        .unwrap();
+    let unpairable = [
+        Node {
+            op: Operation::Tpc(tpc_unpairable),
+            after: vec![],
+        },
+        Node {
+            op: Operation::Gemm(stock_gemm),
+            after: vec![0],
+        },
+        Node {
+            op: Operation::CompactMme(train_up),
+            after: vec![1],
+        },
+    ];
+    assert!(matches!(
+        Dag::new_with_capabilities(
+            &unpairable,
+            &buffers,
+            commands(),
+            &[route_binding],
+            &pool(),
+            None,
+            Some(compact_table),
+        ),
+        Err(PacketError::Sync)
+    ));
 }

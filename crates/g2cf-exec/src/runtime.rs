@@ -54,6 +54,7 @@ fn lease() -> Result<()> {
 enum Images {
     Stock,
     Mme(MmeLayout),
+    DagCompactMme,
     Tpc,
     Edma,
     Scheduler,
@@ -98,6 +99,11 @@ fn validate_environment(images: Images) -> Result<()> {
             include_bytes!("../mme.json"),
             "eng_g2cf_mme.bin",
             layout.pins(),
+        )),
+        Images::DagCompactMme => Some((
+            include_bytes!("../mme-sram.json"),
+            "eng_g2cf_mme.bin",
+            MmeLayout::Compact.pins(),
         )),
         Images::Tpc => Some((
             include_bytes!("../tpc.json"),
@@ -177,6 +183,14 @@ fn libraries() -> Result<Api> {
 /// Check the loader, ABI version pins and local SCAL patch without opening a card.
 pub fn preflight() -> Result<()> {
     validate_environment(Images::Stock)?;
+    drop(libraries()?);
+    Ok(())
+}
+
+/// Check the combined full-SRAM + pinned Compact MME (`caps 0x1ff`) override
+/// (`mme-sram.json`) and libraries without opening a card.
+pub fn dag_compact_preflight() -> Result<()> {
+    validate_environment(Images::DagCompactMme)?;
     drop(libraries()?);
     Ok(())
 }
@@ -287,7 +301,9 @@ impl Device {
 
     fn allocate(&mut self, name: &CStr, bytes: u64, align: u64) -> Result<Allocation> {
         if bytes == 0 || !align.is_power_of_two() {
-            return Err(format!("invalid allocation request {bytes} align {align} in {name:?}").into());
+            return Err(
+                format!("invalid allocation request {bytes} align {align} in {name:?}").into(),
+            );
         }
         let (pool, p) = self.pool_info(name)?;
         if p.free_size < bytes {
@@ -553,21 +569,22 @@ impl Session {
         })
     }
 
-    /// Acquire a stock-SCAL session for [`dag::DagSession`] with an isolated
-    /// private H6 reservation and one or more checked caller HBM data segments.
+    /// Acquire a SCAL session for [`dag::DagSession`] with an isolated
+    /// private H6 and optional Compact reservation and one or more checked caller HBM data segments.
     ///
     /// When `segment_plan` is `None`, tries a single contiguous caller HBM
     /// allocation first and falls back to checked 4 KiB-aligned segments if
     /// `global_hbm` is fragmented. When `segment_plan` is `Some(sizes)`,
     /// allocates each checked segment explicitly.
     fn acquire_dag(
-        h6_bytes: u64,
+        images: Images,
+        private_bytes: u64,
         hbm_bytes: u64,
         shared_bytes: u64,
         segment_plan: Option<&[u64]>,
     ) -> Result<(Self, Span, Vec<Span>)> {
         const PAGE: u64 = 4096;
-        let total_needed = h6_bytes
+        let total_needed = private_bytes
             .checked_add(hbm_bytes)
             .ok_or("HBM capacity overflow")?;
         if let Some(sizes) = segment_plan {
@@ -577,12 +594,14 @@ impl Session {
                 .ok_or("segment plan overflow")?;
             if sizes.is_empty()
                 || planned_sum != hbm_bytes
-                || sizes.iter().any(|&sz| sz < PAGE || !sz.is_multiple_of(PAGE))
+                || sizes
+                    .iter()
+                    .any(|&sz| sz < PAGE || !sz.is_multiple_of(PAGE))
             {
                 return Err("invalid HBM segment plan".into());
             }
         }
-        let mut dev = Device::open(Images::Stock)?;
+        let mut dev = Device::open(images)?;
         // SAFETY: the call returns the available SRAM of this initialized instance.
         let bytes = u64::from(unsafe { (dev.api.scal_get_sram_size)(dev.scal) });
         let sram = Arena::sram(bytes)?.backing();
@@ -601,16 +620,17 @@ impl Session {
         let (_, pool) = dev.pool_info(c"global_hbm")?;
         if pool.free_size < total_needed {
             return Err(format!(
-                "insufficient global_hbm free memory: requested {total_needed} bytes ({hbm_bytes} user + {h6_bytes} H6), available {} bytes (total {})",
+                "insufficient global_hbm free memory: requested {total_needed} bytes ({hbm_bytes} user + {private_bytes} private), available {} bytes (total {})",
                 pool.free_size, pool.total_size
             )
             .into());
         }
 
-        // Reserve private H6 storage in its own dedicated SCAL buffer so it is
+        // Reserve private session storage in its own dedicated SCAL buffer so it is
         // structurally separate from all caller data segments.
-        let h6_alloc = dev.allocate(c"global_hbm", h6_bytes, PAGE)?;
-        let h6_span = Arena::hbm(h6_alloc.info.device_address, h6_alloc.bytes)?.backing();
+        let private_alloc = dev.allocate(c"global_hbm", private_bytes, PAGE)?;
+        let private_span =
+            Arena::hbm(private_alloc.info.device_address, private_alloc.bytes)?.backing();
 
         let mut user_segments = Vec::new();
         if let Some(sizes) = segment_plan {
@@ -660,18 +680,18 @@ impl Session {
         let mut all_regions = Vec::with_capacity(user_segments.len() + 3);
         all_regions.push(shared_span);
         all_regions.push(sram);
-        all_regions.push(h6_span);
+        all_regions.push(private_span);
         all_regions.extend_from_slice(&user_segments);
         if !Span::disjoint(&all_regions) {
             return Err("overlapping live SCAL HBM segments or reservations".into());
         }
 
         let mut hbm_segments = Vec::with_capacity(user_segments.len() + 1);
-        hbm_segments.push(h6_span);
+        hbm_segments.push(private_span);
         hbm_segments.extend_from_slice(&user_segments);
 
         println!(
-            "Direct SCAL ready, SRAM {bytes}, HBM {hbm_bytes} ({} segment(s)) + H6 {h6_bytes}, shared {}, staging {}, libSynapse absent",
+            "Direct SCAL ready, SRAM {bytes}, HBM {hbm_bytes} ({} segment(s)) + private {private_bytes}, shared {}, staging {}, libSynapse absent",
             user_segments.len(),
             shared.bytes,
             staging.bytes
@@ -683,14 +703,14 @@ impl Session {
                 rx,
                 staging,
                 shared,
-                hbm: h6_span,
+                hbm: private_span,
                 hbm_segments,
                 sram,
                 mme,
                 tpc,
                 dev,
             },
-            h6_span,
+            private_span,
             user_segments,
         ))
     }

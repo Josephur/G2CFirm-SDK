@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Checked stock compute DAGs. Node numbers are indices in the input slice.
+//! Checked Direct-SCAL compute DAGs. Node numbers are indices in the input slice.
 //! A single CCB holds multiple fenced lists. No host wait occurs between them.
 
 use super::*;
 use crate::{
     arena::{Arena, Span},
+    packets::train::Train,
     tpc::{Authenticated, Cache, Element, Launch},
 };
 use g2cf_mme_desc::{BLayout, CMD_COMMIT, Fp32Gemm, Gemm, Input};
 
+mod compact;
 #[cfg(test)]
 mod tests;
 mod validate;
+
+pub(crate) use compact::DagCompactPlan;
+pub use compact::{CompactTrain, MAX_COMPACT_ROWS};
 
 const PAGE: usize = 4096;
 const CONTEXT: usize = 3072;
@@ -23,6 +28,7 @@ pub enum Operation {
     Gemm(Gemm),
     Fp32(Fp32Gemm),
     Tpc(Launch),
+    CompactMme(CompactTrain),
 }
 
 pub struct Node {
@@ -48,25 +54,33 @@ impl KernelBinding {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Dispatch {
+    Single(Job, u32, u32),
+    Fused([(Job, u32, u32); 2]),
+}
+
 /// Resident pages and immutable monitor configuration for one publication.
 /// Keep the data, code, command allocation and private SM pools exclusive
 /// through the last CG increment.
 pub struct Dag {
     storage: Span,
     image: Vec<u8>,
-    jobs: Vec<Job>,
+    dispatches: Vec<Dispatch>,
     configuration: Vec<(usize, u32)>,
     counters: [u32; 2],
     needs_h6: bool,
+    compact: Option<DagCompactPlan>,
+    stock_mme_wds: u32,
 }
 
 impl Dag {
     /// Data, command capacity and authenticated code windows must be separate
     /// live suballocations. Upload and verify all images before submission.
     ///
-    /// Table-free offline constructor: rejects any H6-requiring TPC kernel.
-    /// Mixed MME + H6-requiring TPC DAGs must be prepared through an owning
-    /// live runtime session with a verified H6 installation.
+    /// Table-free, stock-MME offline constructor: rejects any H6-requiring TPC
+    /// kernel and any Compact MME train. Mixed H6 and Compact MME DAGs must be
+    /// prepared through an owning live runtime session with verified capabilities.
     pub fn new(
         nodes: &[Node],
         buffers: &[Span],
@@ -78,10 +92,11 @@ impl Dag {
             .iter()
             .map(|&(w, k)| KernelBinding::from_authenticated(w, k))
             .collect();
-        Self::build(nodes, buffers, commands, &bindings, pool, None)
+        Self::build(nodes, buffers, commands, &bindings, pool, None, None)
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    #[allow(dead_code)]
     pub(crate) fn new_with_h6(
         nodes: &[Node],
         buffers: &[Span],
@@ -89,6 +104,19 @@ impl Dag {
         kernels: &[KernelBinding],
         pool: &SyncPool,
         h6: Option<(&h6::VerifiedH6, Span)>,
+    ) -> Result<Self> {
+        Self::new_with_capabilities(nodes, buffers, commands, kernels, pool, h6, None)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub(crate) fn new_with_capabilities(
+        nodes: &[Node],
+        buffers: &[Span],
+        commands: Span,
+        kernels: &[KernelBinding],
+        pool: &SyncPool,
+        h6: Option<(&h6::VerifiedH6, Span)>,
+        compact_table: Option<Span>,
     ) -> Result<Self> {
         let verified_table = match h6 {
             Some((proof, table)) => {
@@ -99,9 +127,18 @@ impl Dag {
             }
             None => None,
         };
-        Self::build(nodes, buffers, commands, kernels, pool, verified_table)
+        Self::build(
+            nodes,
+            buffers,
+            commands,
+            kernels,
+            pool,
+            verified_table,
+            compact_table,
+        )
     }
 
+    /// Upper bound on 4 KiB command pages needed to compile `nodes`.
     #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     pub(crate) fn page_count(nodes: &[Node]) -> Result<usize> {
         if nodes.is_empty() {
@@ -110,15 +147,19 @@ impl Dag {
         let mut pages = 0usize;
         for node in nodes {
             let add = match &node.op {
-                Operation::Gemm(g) => g
-                    .tile_count()
-                    .checked_add(1)
-                    .ok_or(PacketError::Length)? as usize,
-                Operation::Fp32(g) => g
-                    .tile_count()
-                    .checked_add(1)
-                    .ok_or(PacketError::Length)? as usize,
+                Operation::Gemm(g) => {
+                    g.tile_count().checked_add(1).ok_or(PacketError::Length)? as usize
+                }
+                Operation::Fp32(g) => {
+                    g.tile_count().checked_add(1).ok_or(PacketError::Length)? as usize
+                }
                 Operation::Tpc(_) => usize::from(!node.after.is_empty()) + 2,
+                Operation::CompactMme(t) => {
+                    let gate_words = node.after.len().checked_mul(6).ok_or(PacketError::Length)?;
+                    Train::pages(t.slots() as usize, gate_words, true)?
+                        .checked_add(1)
+                        .ok_or(PacketError::Length)?
+                }
             };
             pages = pages.checked_add(add).ok_or(PacketError::Length)?;
         }
@@ -132,11 +173,23 @@ impl Dag {
         kernels: &[KernelBinding],
         pool: &SyncPool,
         verified_h6_table: Option<Span>,
+        compact_table: Option<Span>,
     ) -> Result<Self> {
-        let (order, needs_h6) =
-            validate::order(nodes, buffers, commands, kernels, verified_h6_table)?;
-        let mut dag = Self::empty(commands, needs_h6);
-        let mut signals = vec![(0, 0); nodes.len()];
+        let validated = validate::order(
+            nodes,
+            buffers,
+            commands,
+            kernels,
+            verified_h6_table,
+            compact_table,
+        )?;
+        let mut dag = Self::empty(
+            commands,
+            validated.needs_h6,
+            validated.compact,
+            validated.stock_mme_wds,
+        );
+        let mut signals = vec![(0u32, 0u32); nodes.len()];
         // The two fixed rows can watch either counter without changing
         // MSB_SID. Configure while idle. Only the owning CP writes MON_ARM.
         let config = pool.monitor_plan(0, 0, 1, Group::Mme, None)?;
@@ -148,43 +201,107 @@ impl Dag {
             return Err(PacketError::Sync);
         }
         dag.configuration.extend_from_slice(config.configuration());
-        for id in order {
-            let node = &nodes[id];
-            let mut gates = [Vec::new(), Vec::new()];
-            for &dep in &node.after {
-                let (sob, target) = signals[dep];
-                let plan = pool.monitor_plan(sob, 0, target, Group::Mme, None)?;
-                for (engine, gate) in gates.iter_mut().enumerate() {
-                    gate.extend(pool.arm_message(&plan, engine));
-                    gate.extend(qman_fence3());
+        for step in validated.schedule {
+            match step {
+                validate::ScheduleStep::Single(id) => {
+                    let node = &nodes[id];
+                    let gates = build_gates(pool, &node.after, &signals, None)?;
+                    let group = dag.work(&node.op, gates)?;
+                    dag.emit_signal(pool, group, id, &mut signals)?;
+                }
+                validate::ScheduleStep::FusedTpcCompact { tpc, compact } => {
+                    let Operation::Tpc(tpc_launch) = &nodes[tpc].op else {
+                        return Err(PacketError::Job);
+                    };
+                    let Operation::CompactMme(train) = &nodes[compact].op else {
+                        return Err(PacketError::Job);
+                    };
+                    // Emit any incoming SM2 relay for the TPC producer first.
+                    let mut tpc_gates = build_gates(pool, &nodes[tpc].after, &signals, None)?;
+                    let mut tpc_program = Vec::new();
+                    if !tpc_gates[0].is_empty() {
+                        for (engine, gate) in tpc_gates.iter_mut().enumerate() {
+                            for i in (engine as u32..Group::Tpc.engines()).step_by(2) {
+                                gate.extend(sync::message(sync::fence_address(Group::Tpc, i), 1));
+                            }
+                        }
+                        dag.page(Group::Mme, &tpc_gates.concat(), true, None)?;
+                        tpc_program.extend(qman_fence3());
+                    }
+                    tpc_program.extend(tpc_launch.program());
+                    let tpc_job = dag.stage_page(
+                        Group::Tpc,
+                        &tpc_program,
+                        false,
+                        Some(tpc_launch.context()),
+                    )?;
+                    // Compact MME waits on the fused TPC via VIRTUAL_SOB_INDEX_TPC,
+                    // and on any other predecessors via SM2 monitors + CP_FENCE3.
+                    let mme_gates = build_gates(pool, &nodes[compact].after, &signals, Some(tpc))?;
+                    let mme_dispatch = dag.stage_train(train, &mme_gates, true)?;
+                    dag.dispatches
+                        .push(Dispatch::Fused([(tpc_job, 1, 1), mme_dispatch]));
+                    // Signal both groups on their private SM2 SOBs after the fused barrier.
+                    dag.emit_signal(pool, Group::Tpc, tpc, &mut signals)?;
+                    dag.emit_signal(pool, Group::Mme, compact, &mut signals)?;
                 }
             }
-            let group = dag.work(&node.op, gates)?;
-            // A WD's static descriptor precedes the dynamic commit. Signal
-            // from a subsequent B2B-fenced list on the SAME producer group.
-            let sob = group as u32;
-            let total = &mut dag.counters[sob as usize];
-            *total = advance(*total, group)?;
-            signals[id] = (sob, *total);
-            dag.page(group, &pool.signal(sob)?, false, None)?;
         }
         Ok(dag)
     }
 
-    fn empty(storage: Span, needs_h6: bool) -> Self {
+    fn emit_signal(
+        &mut self,
+        pool: &SyncPool,
+        group: Group,
+        id: usize,
+        signals: &mut [(u32, u32)],
+    ) -> Result<()> {
+        // A WD's static descriptor precedes the dynamic commit. Signal
+        // from a subsequent B2B-fenced list on the SAME producer group.
+        let sob = group as u32;
+        let total = &mut self.counters[sob as usize];
+        *total = advance(*total, group)?;
+        signals[id] = (sob, *total);
+        self.page(group, &pool.signal(sob)?, false, None)
+    }
+
+    fn empty(
+        storage: Span,
+        needs_h6: bool,
+        compact: Option<DagCompactPlan>,
+        stock_mme_wds: u32,
+    ) -> Self {
         Self {
             storage,
             image: Vec::new(),
-            jobs: Vec::new(),
+            dispatches: Vec::new(),
             configuration: vec![],
             counters: [0; 2],
             needs_h6,
+            compact,
+            stock_mme_wds,
         }
     }
 
     /// True if any TPC node in this DAG uses an H6-requiring lookup kernel.
     pub fn needs_h6(&self) -> bool {
         self.needs_h6
+    }
+
+    /// True if any node in this DAG uses Compact MME Mode 3.
+    pub fn uses_compact_mme(&self) -> bool {
+        self.compact.is_some()
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub(crate) fn compact_plan(&self) -> Option<&DagCompactPlan> {
+        self.compact.as_ref()
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub(crate) fn stock_mme_wds(&self) -> u32 {
+        self.stock_mme_wds
     }
 
     /// Read back all of these SM word offsets after configuration. The
@@ -199,7 +316,7 @@ impl Dag {
     }
 
     pub fn increments(&self) -> u32 {
-        self.jobs.len() as u32
+        self.dispatches.len() as u32
     }
 
     pub fn image(&self) -> (Span, &[u8]) {
@@ -227,8 +344,15 @@ impl Dag {
         if cg.force_order_inc != 1 || counts != [4, 24] || self.increments() >= depth {
             return Err(PacketError::Completion);
         }
-        for job in &self.jobs {
-            ccb.compute_lists(stream, cg, std::slice::from_ref(job))?;
+        for dispatch in &self.dispatches {
+            match dispatch {
+                Dispatch::Single(job, dyn_c, st_c) => {
+                    ccb.compute_lists_dispatch(stream, cg, &[(*job, *dyn_c, *st_c)])?;
+                }
+                Dispatch::Fused(pair) => {
+                    ccb.compute_lists_dispatch(stream, cg, pair)?;
+                }
+            }
         }
         if (ccb.words.len() * 4).next_multiple_of(ccb.quantum as usize) > RING - 256 {
             return Err(PacketError::Length);
@@ -241,6 +365,11 @@ impl Dag {
         let tiles = match op {
             Operation::Gemm(g) => g.tile_count(),
             Operation::Fp32(g) => g.tile_count(),
+            Operation::CompactMme(t) => {
+                let (job, dyn_c, st_c) = self.stage_train(t, &gates, false)?;
+                self.dispatches.push(Dispatch::Single(job, dyn_c, st_c));
+                return Ok(Group::Mme);
+            }
             Operation::Tpc(t) => {
                 let mut program = Vec::new();
                 if !gates[0].is_empty() {
@@ -269,7 +398,7 @@ impl Dag {
                 let desc = match op {
                     Operation::Gemm(g) => g.descriptor(tile, engine as u32, 0),
                     Operation::Fp32(g) => g.descriptor(tile, engine as u32, 0),
-                    Operation::Tpc(_) => unreachable!(),
+                    Operation::Tpc(_) | Operation::CompactMme(_) => unreachable!(),
                 }
                 .map_err(|_| PacketError::Job)?;
                 programs.extend(mme_program(desc.words())?);
@@ -279,13 +408,31 @@ impl Dag {
         Ok(Group::Mme)
     }
 
-    fn page(
+    fn stage_train(
+        &mut self,
+        train: &CompactTrain,
+        gates: &[Vec<u32>; 2],
+        wait_virt_tpc_sob: bool,
+    ) -> Result<(Job, u32, u32)> {
+        let offset = self.image.len();
+        let pages = Train::pages(train.slots() as usize, gates[0].len(), wait_virt_tpc_sob)?;
+        let span = self
+            .storage
+            .subspan(offset as u64, (pages * PAGE) as u64)
+            .map_err(|_| PacketError::Length)?;
+        let encoded = Train::new_fenced(span, train.plans(), None, gates, wait_virt_tpc_sob)?;
+        self.image.resize(offset + pages * PAGE, 0);
+        self.image[offset..offset + encoded.image.len()].copy_from_slice(&encoded.image);
+        Ok(encoded.dispatch())
+    }
+
+    fn stage_page(
         &mut self,
         group: Group,
         words: &[u32],
         paired: bool,
         context: Option<&[u32]>,
-    ) -> Result<()> {
+    ) -> Result<Job> {
         let offset = self.image.len();
         let span = self
             .storage
@@ -312,7 +459,18 @@ impl Dag {
         chain::write_words(&mut page[..CONTEXT], words)?;
         chain::write_words(&mut page[CONTEXT..ECB], context.unwrap_or_default())?;
         chain::write_words(&mut page[ECB..], &lists)?;
-        self.jobs.push(job);
+        Ok(job)
+    }
+
+    fn page(
+        &mut self,
+        group: Group,
+        words: &[u32],
+        paired: bool,
+        context: Option<&[u32]>,
+    ) -> Result<()> {
+        let job = self.stage_page(group, words, paired, context)?;
+        self.dispatches.push(Dispatch::Single(job, 1, 1));
         Ok(())
     }
 
@@ -327,13 +485,46 @@ impl Dag {
             .iter()
             .map(|&(w, k)| KernelBinding::from_authenticated(w, k))
             .collect();
-        let (order, needs_h6) = validate::order(nodes, buffers, commands, &bindings, None)?;
-        let mut plan = Self::empty(commands, needs_h6);
-        for id in order {
+        let validated = validate::order(nodes, buffers, commands, &bindings, None, None)?;
+        let mut plan = Self::empty(commands, validated.needs_h6, None, validated.stock_mme_wds);
+        for step in validated.schedule {
+            let validate::ScheduleStep::Single(id) = step else {
+                return Err(PacketError::Job);
+            };
             plan.work(&nodes[id].op, [vec![], vec![]])?;
         }
-        Ok((plan.image().0, plan.image, plan.jobs))
+        let span = plan.image().0;
+        let jobs = plan
+            .dispatches
+            .into_iter()
+            .map(|d| match d {
+                Dispatch::Single(job, 1, 1) => Ok(job),
+                _ => Err(PacketError::Job),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((span, plan.image, jobs))
     }
+}
+
+fn build_gates(
+    pool: &SyncPool,
+    after: &[usize],
+    signals: &[(u32, u32)],
+    skip: Option<usize>,
+) -> Result<[Vec<u32>; 2]> {
+    let mut gates = [Vec::new(), Vec::new()];
+    for &dep in after {
+        if skip == Some(dep) {
+            continue;
+        }
+        let (sob, target) = signals[dep];
+        let plan = pool.monitor_plan(sob, 0, target, Group::Mme, None)?;
+        for (engine, gate) in gates.iter_mut().enumerate() {
+            gate.extend(pool.arm_message(&plan, engine));
+            gate.extend(qman_fence3());
+        }
+    }
+    Ok(gates)
 }
 
 fn advance(total: u32, group: Group) -> Result<u32> {

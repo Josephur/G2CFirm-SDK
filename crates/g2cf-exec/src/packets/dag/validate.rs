@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
+use g2cf_proto::mme_indirect::{
+    COMPACT_MAX_RUNS, COMPACT_RUN_BYTES, COMPACT_SLOT_BYTES, CTRL_FLAG_COMPACT_BUCKETS,
+    CTRL_FLAG_RESET_ON_DISPATCH_ECB, CTRL_FLAG_WAIT_VIRT_TPC_SOB, G2cfMmeCompactRun, G2cfMmeCtrlV1,
+    MODE_BUCKET_V2, validate_compact_runs, validate_ctrl_config,
+};
 
 struct Access {
     span: Span,
@@ -9,6 +14,19 @@ struct Access {
     // Merge contiguous dimensions so dense edges can reshape, while
     // preserving every physical gap of a strided view.
     axes: Vec<(u32, u32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScheduleStep {
+    Single(usize),
+    FusedTpcCompact { tpc: usize, compact: usize },
+}
+
+pub(super) struct ValidatedGraph {
+    pub(super) schedule: Vec<ScheduleStep>,
+    pub(super) needs_h6: bool,
+    pub(super) compact: Option<DagCompactPlan>,
+    pub(super) stock_mme_wds: u32,
 }
 
 fn axes(dims: impl IntoIterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
@@ -49,6 +67,51 @@ fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> {
             Element::F32,
             g.b_layout(),
         ),
+        Operation::CompactMme(t) => {
+            let a = t.a();
+            let b = t.b_accessed();
+            let c = t.c();
+            let routes = t.routes();
+            for s in [a, b, c, routes] {
+                if !buffers.iter().any(|buf| buf.contains(s)) {
+                    return Err(PacketError::Address);
+                }
+            }
+            let kind = t.input_element();
+            let matrix_bytes = u64::from(t.k()) * u64::from(t.n()) * u64::from(t.input_width());
+            let b_dense = u64::from(t.stride_bytes()) == matrix_bytes;
+            let b_stride_elems = t.stride_bytes() / t.input_width();
+            return Ok(vec![
+                Access {
+                    span: a,
+                    write: false,
+                    kind,
+                    dense: true,
+                    axes: axes([(t.slots() * t.rows() * t.k(), 1)]),
+                },
+                Access {
+                    span: b,
+                    write: false,
+                    kind,
+                    dense: b_dense,
+                    axes: axes([(t.k() * t.n(), 1), (t.count(), b_stride_elems)]),
+                },
+                Access {
+                    span: routes,
+                    write: false,
+                    kind: Element::U32,
+                    dense: true,
+                    axes: axes([(t.slots(), 1)]),
+                },
+                Access {
+                    span: c,
+                    write: true,
+                    kind: Element::Bf16,
+                    dense: true,
+                    axes: axes([(t.slots() * t.rows() * t.n(), 1)]),
+                },
+            ]);
+        }
         Operation::Tpc(t) => {
             return t
                 .views
@@ -113,10 +176,7 @@ fn check_read(v: &Access, ancestors: &[bool], previous: &[(usize, Access)]) -> R
     }
     if writers.len() == 1 && writers[0].1.span == v.span {
         let (id, old) = writers[0];
-        if !ancestors[id]
-            || old.kind != v.kind
-            || (!(old.dense && v.dense) && old.axes != v.axes)
-        {
+        if !ancestors[id] || old.kind != v.kind || (!(old.dense && v.dense) && old.axes != v.axes) {
             return Err(PacketError::Address);
         }
         return Ok(());
@@ -162,7 +222,8 @@ pub(super) fn order(
     commands: Span,
     kernels: &[KernelBinding],
     verified_h6_table: Option<Span>,
-) -> Result<(Vec<usize>, bool)> {
+    compact_table: Option<Span>,
+) -> Result<ValidatedGraph> {
     // Even the shortest list consumes at least 56 CCB bytes. Bound graph
     // scratch before allocating the transitive closure.
     let n = nodes.len();
@@ -173,9 +234,7 @@ pub(super) fn order(
         return Err(PacketError::Length);
     }
     for &KernelBinding {
-        window,
-        needs_h6,
-        ..
+        window, needs_h6, ..
     } in kernels
     {
         if needs_h6 && verified_h6_table.is_none() {
@@ -187,11 +246,21 @@ pub(super) fn order(
         }
         Arena::hbm(window.address(), size).map_err(|_| PacketError::Address)?;
     }
+    if let Some(tbl) = compact_table {
+        if !tbl.address().is_multiple_of(COMPACT_RUN_BYTES as u64)
+            || !compact::in_single_hbm2_window(tbl.address(), tbl.bytes())
+        {
+            return Err(PacketError::Address);
+        }
+    }
     let base = commands.address();
     let mut owned = buffers.to_vec();
     owned.extend(kernels.iter().map(|k| k.window));
     owned.push(commands);
     if let Some(table) = verified_h6_table {
+        owned.push(table);
+    }
+    if let Some(table) = compact_table {
         owned.push(table);
     }
     if !Span::disjoint(&owned)
@@ -220,9 +289,10 @@ pub(super) fn order(
     }
     let mut order = Vec::with_capacity(n);
     let mut done = vec![false; n];
-    let mut resident = None;
     let mut graph_needs_h6 = false;
+    let mut has_compact = false;
     let mut previous: Vec<(usize, Access)> = Vec::new();
+    let mut route_writers: Vec<Vec<usize>> = vec![Vec::new(); n];
     while order.len() < n {
         let i = (0..n)
             .find(|&i| !done[i] && nodes[i].after.iter().all(|&p| done[p]))
@@ -236,18 +306,26 @@ pub(super) fn order(
                 *flag |= *inherited;
             }
         }
-        if let Operation::Tpc(t) = &node.op {
-            if t.needs_h6 && verified_h6_table.is_none() {
-                return Err(PacketError::Sync);
+        match &node.op {
+            Operation::Tpc(t) => {
+                if t.needs_h6 && verified_h6_table.is_none() {
+                    return Err(PacketError::Sync);
+                }
+                if !kernels
+                    .iter()
+                    .any(|k| k.window == t.code && k.digest == t.digest && k.needs_h6 == t.needs_h6)
+                {
+                    return Err(PacketError::Job);
+                }
+                graph_needs_h6 |= t.needs_h6;
             }
-            if !kernels.iter().any(|k| {
-                k.window == t.code && k.digest == t.digest && k.needs_h6 == t.needs_h6
-            }) || (t.cache == Cache::Resident && resident != Some(t.code))
-            {
-                return Err(PacketError::Job);
+            Operation::CompactMme(_) => {
+                if compact_table.is_none() {
+                    return Err(PacketError::Sync);
+                }
+                has_compact = true;
             }
-            graph_needs_h6 |= t.needs_h6;
-            resident = Some(t.code);
+            Operation::Gemm(_) | Operation::Fp32(_) => {}
         }
         let views = accesses(&node.op, buffers)?;
         for v in &views {
@@ -261,11 +339,326 @@ pub(super) fn order(
                 check_read(v, &parents[i], &previous)?;
             }
         }
+        if let Operation::CompactMme(t) = &node.op {
+            for (writer_id, old) in &previous {
+                if old.write && old.span.overlaps(t.routes()) {
+                    if !matches!(nodes[*writer_id].op, Operation::Tpc(_)) {
+                        return Err(PacketError::Sync);
+                    }
+                    if !route_writers[i].contains(writer_id) {
+                        route_writers[i].push(*writer_id);
+                    }
+                }
+            }
+        }
         previous.extend(views.into_iter().map(|v| (i, v)));
         done[i] = true;
         order.push(i);
     }
-    Ok((order, graph_needs_h6))
+
+    // Determine fused (TPC route producer, Compact MME consumer) pairs so the
+    // MME Engine ARC CPU blocks on VIRTUAL_SOB_INDEX_TPC before reading any
+    // device-published route word.
+    let mut pair_for_compact: Vec<Option<usize>> = vec![None; n];
+    let mut pair_for_tpc: Vec<Option<usize>> = vec![None; n];
+    let mut covered_by: Vec<Option<usize>> = vec![None; n];
+    let mut extra_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for &m in &order {
+        if !matches!(nodes[m].op, Operation::CompactMme(_)) || route_writers[m].is_empty() {
+            continue;
+        }
+        let uncovered: Vec<usize> = route_writers[m]
+            .iter()
+            .copied()
+            .filter(|&w| covered_by[w].is_none())
+            .collect();
+        if uncovered.is_empty() {
+            for &w in &route_writers[m] {
+                if let Some(m_prev) = covered_by[w] {
+                    if !extra_deps[m].contains(&m_prev) {
+                        extra_deps[m].push(m_prev);
+                    }
+                }
+            }
+            continue;
+        }
+        // Find an unpaired TPC ancestor `t` covering all uncovered route
+        // writers with no intermediate node `x` on any path `t -> x -> m`.
+        let mut candidate = None;
+        for &t in &order {
+            if !matches!(nodes[t].op, Operation::Tpc(_))
+                || !parents[m][t]
+                || pair_for_tpc[t].is_some()
+            {
+                continue;
+            }
+            if !uncovered.iter().all(|&w| w == t || parents[t][w]) {
+                continue;
+            }
+            let has_between = (0..n).any(|x| parents[x][t] && parents[m][x]);
+            if !has_between {
+                candidate = Some(t);
+                // Prefer the exact route writer itself when there is a single direct writer.
+                if uncovered.len() == 1 && uncovered[0] == t {
+                    break;
+                }
+            }
+        }
+        let t = candidate.ok_or(PacketError::Sync)?;
+        pair_for_compact[m] = Some(t);
+        pair_for_tpc[t] = Some(m);
+        for a in 0..n {
+            if (a == t || parents[t][a]) && covered_by[a].is_none() {
+                covered_by[a] = Some(m);
+            }
+        }
+    }
+
+    // Schedule units in deterministic topological order (contracting each fused
+    // (tpc, compact) pair into one atomic step).
+    let mut unit_of = vec![0usize; n];
+    let mut units: Vec<ScheduleStep> = Vec::new();
+    for i in 0..n {
+        if let Some(m) = pair_for_tpc[i] {
+            let idx = units.len();
+            units.push(ScheduleStep::FusedTpcCompact { tpc: i, compact: m });
+            unit_of[i] = idx;
+            unit_of[m] = idx;
+        } else if pair_for_compact[i].is_none() {
+            let idx = units.len();
+            units.push(ScheduleStep::Single(i));
+            unit_of[i] = idx;
+        }
+    }
+    let u = units.len();
+    let mut unit_deps: Vec<Vec<usize>> = vec![Vec::new(); u];
+    for (idx, &step) in units.iter().enumerate() {
+        let members: &[usize] = match step {
+            ScheduleStep::Single(i) => &[i][..],
+            ScheduleStep::FusedTpcCompact { tpc, compact } => &[tpc, compact][..],
+        };
+        for &member in members {
+            for &dep in nodes[member].after.iter().chain(&extra_deps[member]) {
+                let dep_u = unit_of[dep];
+                if dep_u != idx && !unit_deps[idx].contains(&dep_u) {
+                    unit_deps[idx].push(dep_u);
+                }
+            }
+        }
+    }
+    let mut schedule = Vec::with_capacity(u);
+    let mut u_done = vec![false; u];
+    while schedule.len() < u {
+        let next = (0..u)
+            .find(|&idx| !u_done[idx] && unit_deps[idx].iter().all(|&d| u_done[d]))
+            .ok_or(PacketError::Job)?;
+        u_done[next] = true;
+        schedule.push(units[next]);
+    }
+
+    // Verify TPC Cache::Resident strictly against the actual execution order.
+    let mut resident = None;
+    for &step in &schedule {
+        let tpc_id = match step {
+            ScheduleStep::Single(i) if matches!(nodes[i].op, Operation::Tpc(_)) => Some(i),
+            ScheduleStep::FusedTpcCompact { tpc, .. } => Some(tpc),
+            _ => None,
+        };
+        if let Some(id) = tpc_id {
+            if let Operation::Tpc(t) = &nodes[id].op {
+                if t.cache == Cache::Resident && resident != Some(t.code) {
+                    return Err(PacketError::Job);
+                }
+                resident = Some(t.code);
+            }
+        }
+    }
+
+    // Count stock MME WDs and build the checked Compact Mode 3 run table plan
+    // if any CompactMme node is present.
+    let mut stock_mme_wds = 0u32;
+    let compact = if has_compact {
+        let table_span = compact_table.ok_or(PacketError::Sync)?;
+        let mut wd_offset = 0u32;
+        let mut compact_wds = 0u32;
+        let mut passthrough_wds = 0u32;
+        let mut mme_wd_dispatches = 0u32;
+        let mut any_tpc_wait = false;
+        let mut route_base: Option<u64> = None;
+        let mut runs: Vec<G2cfMmeCompactRun> = Vec::new();
+        let mut passthrough_ranges: Vec<(u32, u32)> = Vec::new();
+
+        for &step in &schedule {
+            let (id, fused) = match step {
+                ScheduleStep::Single(i) => (i, false),
+                ScheduleStep::FusedTpcCompact { compact, .. } => (compact, true),
+            };
+            match &nodes[id].op {
+                Operation::Gemm(g) => {
+                    let tiles = g.tile_count();
+                    let start = wd_offset;
+                    wd_offset = wd_offset.checked_add(tiles).ok_or(PacketError::Length)?;
+                    passthrough_wds = passthrough_wds
+                        .checked_add(tiles)
+                        .ok_or(PacketError::Length)?;
+                    stock_mme_wds = stock_mme_wds
+                        .checked_add(tiles)
+                        .ok_or(PacketError::Length)?;
+                    mme_wd_dispatches = mme_wd_dispatches
+                        .checked_add(tiles)
+                        .ok_or(PacketError::Length)?;
+                    runs.push(G2cfMmeCompactRun::passthrough(wd_offset));
+                    passthrough_ranges.push((start, wd_offset));
+                }
+                Operation::Fp32(g) => {
+                    let tiles = g.tile_count();
+                    let start = wd_offset;
+                    wd_offset = wd_offset.checked_add(tiles).ok_or(PacketError::Length)?;
+                    passthrough_wds = passthrough_wds
+                        .checked_add(tiles)
+                        .ok_or(PacketError::Length)?;
+                    stock_mme_wds = stock_mme_wds
+                        .checked_add(tiles)
+                        .ok_or(PacketError::Length)?;
+                    mme_wd_dispatches = mme_wd_dispatches
+                        .checked_add(tiles)
+                        .ok_or(PacketError::Length)?;
+                    runs.push(G2cfMmeCompactRun::passthrough(wd_offset));
+                    passthrough_ranges.push((start, wd_offset));
+                }
+                Operation::CompactMme(t) => {
+                    any_tpc_wait |= fused;
+                    let start = wd_offset;
+                    let expected_base = t
+                        .routes()
+                        .address()
+                        .checked_sub(u64::from(start) * COMPACT_SLOT_BYTES as u64)
+                        .ok_or(PacketError::Address)?;
+                    match route_base {
+                        None => route_base = Some(expected_base),
+                        Some(prev) if prev == expected_base => {}
+                        Some(_) => return Err(PacketError::Address),
+                    }
+                    for &run in t.runs() {
+                        let shifted_end = start.checked_add(run.end).ok_or(PacketError::Length)?;
+                        runs.push(G2cfMmeCompactRun {
+                            end: shifted_end,
+                            ..run
+                        });
+                    }
+                    wd_offset = wd_offset
+                        .checked_add(t.slots())
+                        .ok_or(PacketError::Length)?;
+                    compact_wds = compact_wds
+                        .checked_add(t.slots())
+                        .ok_or(PacketError::Length)?;
+                    mme_wd_dispatches = mme_wd_dispatches
+                        .checked_add(1)
+                        .ok_or(PacketError::Length)?;
+                }
+                Operation::Tpc(_) => {}
+            }
+        }
+
+        if runs.len() > COMPACT_MAX_RUNS as usize {
+            return Err(PacketError::Length);
+        }
+        validate_compact_runs(&runs, wd_offset).map_err(|_| PacketError::Job)?;
+        let route_base = route_base.ok_or(PacketError::Address)?;
+        let total_route_bytes = u64::from(wd_offset) * COMPACT_SLOT_BYTES as u64;
+        let route_span = buffers
+            .iter()
+            .find_map(|b| {
+                let off = route_base.checked_sub(b.address())?;
+                b.subspan(off, total_route_bytes).ok()
+            })
+            .ok_or(PacketError::Address)?;
+        if !compact::share_hbm2_window(table_span, route_span) {
+            return Err(PacketError::Address);
+        }
+
+        let mut passthrough_zero_spans = Vec::with_capacity(passthrough_ranges.len());
+        for (p_start, p_end) in passthrough_ranges {
+            let p_span = route_span
+                .subspan(
+                    u64::from(p_start) * COMPACT_SLOT_BYTES as u64,
+                    u64::from(p_end - p_start) * COMPACT_SLOT_BYTES as u64,
+                )
+                .map_err(|_| PacketError::Address)?;
+            if previous
+                .iter()
+                .any(|(_, acc)| acc.write && acc.span.overlaps(p_span))
+            {
+                return Err(PacketError::Address);
+            }
+            passthrough_zero_spans.push(p_span);
+        }
+
+        let mut table_bytes = Vec::with_capacity(runs.len() * COMPACT_RUN_BYTES);
+        for run in &runs {
+            table_bytes.extend_from_slice(&run.to_le_bytes());
+        }
+        let used_table = table_span
+            .subspan(0, table_bytes.len() as u64)
+            .map_err(|_| PacketError::Length)?;
+
+        let resets_wd_seq = mme_wd_dispatches == 1;
+        let mut flags = CTRL_FLAG_COMPACT_BUCKETS;
+        if resets_wd_seq {
+            flags |= CTRL_FLAG_RESET_ON_DISPATCH_ECB;
+        }
+        if any_tpc_wait {
+            flags |= CTRL_FLAG_WAIT_VIRT_TPC_SOB;
+        }
+        let cfg = G2cfMmeCtrlV1 {
+            mode: MODE_BUCKET_V2,
+            flags,
+            table_hbm_addr_lo: used_table.address() as u32,
+            table_hbm_addr_hi: (used_table.address() >> 32) as u32,
+            table_entries: runs.len() as u32,
+            router_hbm_off: DagCompactPlan::router_hbm_off(route_span.address()),
+            router_entries: wd_offset,
+            ..Default::default()
+        };
+        validate_ctrl_config(&cfg).map_err(|_| PacketError::Job)?;
+        Some(DagCompactPlan {
+            cfg,
+            table_span: used_table,
+            table_bytes,
+            total_mme_wds: wd_offset,
+            compact_wds,
+            passthrough_wds,
+            resets_wd_seq,
+            passthrough_zero_spans,
+        })
+    } else {
+        for &step in &schedule {
+            if let ScheduleStep::Single(i) = step {
+                match &nodes[i].op {
+                    Operation::Gemm(g) => {
+                        stock_mme_wds = stock_mme_wds
+                            .checked_add(g.tile_count())
+                            .ok_or(PacketError::Length)?;
+                    }
+                    Operation::Fp32(g) => {
+                        stock_mme_wds = stock_mme_wds
+                            .checked_add(g.tile_count())
+                            .ok_or(PacketError::Length)?;
+                    }
+                    Operation::Tpc(_) | Operation::CompactMme(_) => {}
+                }
+            }
+        }
+        None
+    };
+
+    Ok(ValidatedGraph {
+        schedule,
+        needs_h6: graph_needs_h6,
+        compact,
+        stock_mme_wds,
+    })
 }
 
 #[cfg(test)]
@@ -294,7 +687,14 @@ mod tests {
         let writer = vec![(0, dense_access(0, 64, true, Element::F32))];
         let ancestors = [true, false];
         // Aligned 4-byte subview passes.
-        assert!(check_read(&dense_access(4, 16, false, Element::F32), &ancestors, &writer).is_ok());
+        assert!(
+            check_read(
+                &dense_access(4, 16, false, Element::F32),
+                &ancestors,
+                &writer
+            )
+            .is_ok()
+        );
         // Half-element offset (+2 bytes into F32) fails.
         assert!(
             check_read(

@@ -70,6 +70,20 @@ The standalone fixtures accept `--dag ADD`, `--dag-resident ADD SPECIAL H6`
 or `--dag-slices PAIR`. Use a separate exclusive lease for each mode.
 Build the packed pair with `crates/g2cf-exec/tpc/build-pair.sh target/pair.bin`.
 
+## Resident Compact MME
+
+Use `DagSession::open_compact_mme` with [the combined override](mme-sram.json)
+and the pinned MME image. Keep route words inside `alloc_compact_routes`.
+Pass the bound train from `DagBinder::compact_train` to `Operation::CompactMme`.
+Order the words by descriptor, including zero words for stock work. A TPC
+publisher needs an explicit edge to the first consumer. Each strided bank
+must fit a single checked buffer and a 32-bit byte span. Keep inputs,
+commands, routes and outputs live through drain. Verify programs and
+call `close` to check that both cores return to passthrough.
+
+The included `tpc/build-route.sh` builds the generic publisher. Use
+`--dag-compact-preflight` before the guarded `--dag-compact` fixture.
+
 ## Checked TPC special functions
 
 `KernelSpec::authenticate` scans full and paired compressed Gaudi 2 bundles.
