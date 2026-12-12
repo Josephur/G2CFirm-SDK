@@ -35,10 +35,34 @@ const SETUP_PAGES: u64 = 2;
 const COMPACT_SETUP_PAGES: u64 = 3;
 const RESET_ECB_OFFSET: usize = 2304;
 
-// The firmware treats sequence zero as the start of the table. A wrap
-// inside a multi-dispatch graph would silently select the wrong slot.
-fn needs_cursor_reset(seq: u32, wds: u32) -> bool {
-    !seq.is_multiple_of(wds) || seq.checked_add(wds).is_none()
+// For a multi-dispatch table the firmware selects (wd_seq - start) % wds.
+// Within one checked sequence we can change its origin at the ordinary
+// config handshake. A full traversal leaves the same origin on replay.
+// None requests the drained zero-WD reset, including before any u32 wrap.
+fn cursor_start(seq: u32, wds: u32, continuing: bool) -> Option<u32> {
+    seq.checked_add(wds)?;
+    let start = seq % wds;
+    (continuing || start == 0).then_some(start)
+}
+
+fn check_activation(
+    before: [G2cfMmeCtrlV1; 2],
+    after: [G2cfMmeCtrlV1; 2],
+    reset: bool,
+) -> Result<()> {
+    for (a, b) in before.iter().zip(after) {
+        let expected = if reset { 0 } else { a.wd_seq };
+        if b.wd_seq != expected
+            || b.patched_count != a.patched_count
+            || b.skipped_count != a.skipped_count
+            || b.passthrough_count != a.passthrough_count
+        {
+            return Err(
+                format!("MME cursor or counters changed during activation {a:?} -> {b:?}").into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 // Host-side capacity only. The ARCs see one immutable run table at a time.
@@ -1741,15 +1765,7 @@ impl DagSession {
         )?;
         let timing = self.session.compute.submit(&self.session.dev, ccb, 1)?;
         let after = self.mme.as_ref().ok_or("missing MME ARC pair")?.read()?;
-        for (a, b) in before.iter().zip(after) {
-            if b.wd_seq != 0
-                || b.patched_count != a.patched_count
-                || b.skipped_count != a.skipped_count
-                || b.passthrough_count != a.passthrough_count
-            {
-                return Err(format!("MME wd_seq reset unexpected counters {a:?} -> {b:?}").into());
-            }
-        }
+        check_activation(before, after, true)?;
         Ok(timing.drained)
     }
 
@@ -1781,7 +1797,19 @@ impl DagSession {
         if cur[0].wd_seq != cur[1].wd_seq {
             return Err("MME ARC 31/32 wd_seq diverged before submission".into());
         }
-        if !plan.resets_wd_seq && needs_cursor_reset(cur[0].wd_seq, plan.total_mme_wds) {
+        let mut cfg = plan.cfg;
+        let origin = if plan.resets_wd_seq {
+            // Single-dispatch plans reset at every ECB, including the final signal.
+            Some(0)
+        } else {
+            cursor_start(cur[0].wd_seq, plan.total_mme_wds, prior.is_some())
+        };
+        if let Some(start) = origin {
+            cfg.wd_seq_start = start;
+            if self.active_compact_program == Some(key) && pair.same_active_config(cfg) {
+                return Ok(Some(cur));
+            }
+        } else {
             self.active_compact_program = None;
             let start = PROFILE.then(Instant::now);
             let drained = self.reset_mme_wd_seq()?;
@@ -1789,15 +1817,14 @@ impl DagSession {
                 profile.reset_submit_to_drain = drained;
                 profile.mme_reset = t.elapsed();
             }
-        } else if self.active_compact_program == Some(key) && pair.same_active_config(plan.cfg) {
-            return Ok(Some(cur));
         }
         let start = PROFILE.then(Instant::now);
         let applied = self
             .mme
             .as_mut()
             .ok_or("missing MME ARC pair")?
-            .apply(plan.cfg)?;
+            .apply(cfg)?;
+        check_activation(cur, applied, origin.is_none())?;
         if let Some(t) = start {
             profile.mme_apply = t.elapsed();
         }
@@ -1829,6 +1856,9 @@ impl DagSession {
     /// synchronous drain and report per graph. Validate every handle before
     /// publishing anything. Only within this call, the previous verified
     /// zero readback and ARC snapshots serve as the next idle preflight.
+    /// A subsequent multi-dispatch Compact table can align its first slot
+    /// during activation. The first graph and an impending cursor wrap may
+    /// still require a reset credit, included in the affected report.
     ///
     /// Stops at the first error. Already executed graphs are not rolled back.
     /// Use separate [`Self::run`] calls for intervening host operations.
@@ -2976,12 +3006,50 @@ mod tests {
 
     #[test]
     fn realign_before_sequence_wrap_or_a_partial_run() {
-        assert!(!needs_cursor_reset(0, 129));
-        assert!(!needs_cursor_reset(258, 129));
-        assert!(needs_cursor_reset(1, 129));
-        let last = u32::MAX - u32::MAX % 129;
-        assert!(!needs_cursor_reset(last - 129, 129));
-        assert!(needs_cursor_reset(last, 129));
+        assert_eq!(cursor_start(0, 129, false), Some(0));
+        assert_eq!(cursor_start(258, 129, false), Some(0));
+        assert_eq!(cursor_start(1, 129, false), None);
+        assert_eq!(cursor_start(1, 129, true), Some(1));
+        for width in [1, 2, 16, 17, 18, 64, 129, 4096] {
+            for seq in [0, 1, width - 1, width, width + 1, u32::MAX - width] {
+                let start = cursor_start(seq, width, true).unwrap();
+                assert!(start < width && start <= seq);
+                // Mirror firmware poll_indirect_cfg and claim_index. Include
+                // the first WD and traversal back to slot zero on replay.
+                for slot in 0..=width {
+                    assert_eq!((seq + slot - start) % width, slot % width);
+                }
+                if seq + width <= u32::MAX - width {
+                    assert_eq!(cursor_start(seq + width, width, true), Some(start));
+                }
+            }
+            for prior in [false, true] {
+                assert_eq!(cursor_start(u32::MAX - width + 1, width, prior), None);
+            }
+        }
+    }
+
+    #[test]
+    fn activation_requires_stable_cursor_and_all_counters_on_both_cores() {
+        let before = [G2cfMmeCtrlV1 {
+            wd_seq: 7,
+            ..Default::default()
+        }; 2];
+        check_activation(before, before, false).unwrap();
+        assert!(check_activation(before, before, true).is_err());
+        check_activation(before, [G2cfMmeCtrlV1::default(); 2], true).unwrap();
+        for i in 0..2 {
+            for field in 0..4 {
+                let mut after = before;
+                match field {
+                    0 => after[i].wd_seq += 1,
+                    1 => after[i].patched_count += 1,
+                    2 => after[i].skipped_count += 1,
+                    _ => after[i].passthrough_count += 1,
+                }
+                assert!(check_activation(before, after, false).is_err());
+            }
+        }
     }
 
     #[test]

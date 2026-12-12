@@ -16,6 +16,7 @@
 //!   optional mixed H6-TPC coexistence, per-ARC counter conservation, and clean
 //!   mode-0 restoration + post-restore stock canary.
 
+mod transitions;
 use super::*;
 use crate::{
     kernel::Kernel,
@@ -34,7 +35,7 @@ const SWEEP_ROWS: u32 = 16;
 const GUARD: usize = 4096;
 const POISON: u8 = 0xa5;
 const HBM_POOL_BYTES: u64 = 2560 << 20; // 2.5 GiB for four 256-matrix banks + A/C/guards
-const SHARED_POOL_BYTES: u64 = 4 << 20;
+const SHARED_POOL_BYTES: u64 = 12 << 20;
 const WARMUP: usize = 4;
 const TIMED: usize = 128;
 const FP8_NEUTRAL: Input = Input::Fp8_143 {
@@ -1079,6 +1080,19 @@ pub fn compact_sweep(route_path: &Path, special_and_h6: Option<(&Path, &Path)>) 
         }
         session.verify_program(&fused_multi)?;
         session.release(fused_multi)?;
+        if let (Some(staged), Some((special, _))) = (staged_special, &special_h6) {
+            transitions::Fixture {
+                route: (staged_route, &route_auth),
+                special: (staged, special),
+                stock_inputs: [stock_a, stock_b],
+                stock_reference: &x_ref,
+                projections: [
+                    (spec_up_bf16, &ds_up_bf16, a_up_span, b_up_bf16),
+                    (spec_dn_bf16, &ds_dn_bf16, a_dn_span, b_dn_bf16),
+                ],
+            }
+            .run(&mut session)?;
+        }
         println!(
             "PASS single-publication multi-projection (TPC -> 2048x1024 + 512x2048 + stock Fp32Gemm{}) x2",
             if staged_special.is_some() {

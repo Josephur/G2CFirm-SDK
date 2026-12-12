@@ -195,6 +195,15 @@ impl Mme {
             .ok_or("MME index")?;
         Mapping::query(dev, addr).map(Self)
     }
+    /// Wait for publication before reading the whole control block.
+    /// The acknowledgement alone never admits any work.
+    pub(super) fn ack_seq(&self) -> u32 {
+        const ACK: usize = G2CF_MME_CTRL_DCCM_OFF as usize + offset_of!(G2cfMmeCtrlV1, ack_seq);
+        const _: () = assert!(ACK.is_multiple_of(4) && ACK + 4 <= ENGINE_ARC_DCCM_SIZE as usize);
+        // SAFETY: aligned ABI word inside the live MME engine mapping.
+        unsafe { self.0.base.as_ptr().byte_add(ACK).read_volatile() }
+    }
+
     pub(super) fn snapshot(&self) -> Result<G2cfMmeCtrlV1> {
         let mut bytes = [0; size_of::<G2cfMmeCtrlV1>()];
         for (i, dst) in bytes.chunks_exact_mut(4).enumerate() {
@@ -318,5 +327,25 @@ mod tests {
                 .map(u32::to_le_bytes)
                 .as_flattened()
         );
+
+        file.set_len(4096 + u64::from(ENGINE_ARC_DCCM_SIZE))
+            .unwrap();
+        // SAFETY: same anonymous file, with a full engine block again.
+        let m =
+            unsafe { Mapping::map_block(file.as_raw_fd(), ENGINE_ARC_DCCM_SIZE, 4096) }.unwrap();
+        let mme = Mme(m);
+        // Emulate firmware acknowledging a different generation. A host
+        // publication must never write ack_seq or consume cfg_seq as ack.
+        let ack_off = 4096 + u64::from(G2CF_MME_CTRL_DCCM_OFF) + 0x48;
+        file.write_all_at(&17u32.to_le_bytes(), ack_off).unwrap();
+        mme.publish(G2cfMmeCtrlV1 {
+            cfg_seq: 18,
+            ..Default::default()
+        });
+        assert_eq!(mme.ack_seq(), 17);
+        file.write_all_at(&18u32.to_le_bytes(), ack_off).unwrap();
+        assert_eq!(mme.ack_seq(), 18);
+        assert_eq!(mme.snapshot().unwrap().ack_seq, 18);
+        drop(mme);
     }
 }

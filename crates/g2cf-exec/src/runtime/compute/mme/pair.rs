@@ -176,7 +176,7 @@ impl Pair {
         }
         let start = Instant::now();
         for arc in &self.arcs {
-            while arc.snapshot()?.ack_seq != cfg.cfg_seq {
+            while arc.ack_seq() != cfg.cfg_seq {
                 if start.elapsed() > Duration::from_secs(2) {
                     return Err(format!("MME acknowledgement timeout {:?}", arc.snapshot()?).into());
                 }

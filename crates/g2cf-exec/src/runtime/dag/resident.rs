@@ -280,7 +280,12 @@ fn build_mixed_h6(
     ])
 }
 
-fn check_h6_output(label: &str, got: &[u8], expected_x: &[f32], f: fn(f64) -> f64) -> Result<u32> {
+pub(super) fn check_h6_output(
+    label: &str,
+    got: &[u8],
+    expected_x: &[f32],
+    f: fn(f64) -> f64,
+) -> Result<u32> {
     if got.len() != MIX_F32_BYTES + 2 * GUARD {
         return Err(format!("{label} length mismatch").into());
     }

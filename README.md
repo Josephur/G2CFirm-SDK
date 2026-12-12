@@ -41,6 +41,8 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
+`DagSession::run_sequence` can align the next Compact table during activation. The runtime checks both cores and retains reset handling for the first graph and cursor wrap.
+
 Verified H6 sessions admit the immediate BF16 exponential and reciprocal lookups emitted by the supported TPC compiler.
 
 Checked sequences can report host phases and optional device publication boundaries for each entry.
@@ -77,7 +79,7 @@ corresponds to upstream revision `44437fa4`. All eight snapshots use the same fi
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`1ae531c80ebba44ba6912f11e1f3bd25e16be192`. The SDK ships their Rust
+`7a8622da0f49d53945586ff9ac8132814e3f4a24`. The SDK ships their Rust
 implementation and tests. The checks against the four matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.
