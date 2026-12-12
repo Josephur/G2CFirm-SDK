@@ -17,6 +17,7 @@
 //!   mode-0 restoration + post-restore stock canary.
 
 mod reduction;
+mod route_slice;
 mod transitions;
 use super::*;
 use crate::{
@@ -27,6 +28,7 @@ use crate::{
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm, Input};
 use g2cf_proto::mme_indirect::G2cfMmeCompactSlot;
 pub use reduction::reduction_sweep;
+pub use route_slice::route_slice_sweep;
 use std::time::{Duration, Instant};
 
 const BANKS: u32 = 256;
@@ -184,20 +186,21 @@ fn build_dataset(spec: ShapeSpec) -> ExactDataset {
 }
 
 impl ExactDataset {
-    /// Upload a full 256-matrix strided bank directly into `dst`, rotating each
+    /// Upload a strided bank directly into `dst`, rotating each
     /// matrix `id` by `id * 4` columns with zero multi-gigabyte host allocation.
     fn upload_bank(
         &self,
         session: &mut DagSession,
         dst: ResidentBuffer,
         spec: ShapeSpec,
+        count: u32,
     ) -> Result<()> {
         let n = spec.n as usize;
         let k = spec.k as usize;
         let w = spec.width();
         let mat_bytes = spec.matrix_bytes();
         let mut mat = vec![0u8; mat_bytes];
-        for id in 0..BANKS as usize {
+        for id in 0..count as usize {
             let shift = ((id * 4) % n) * w;
             for row in 0..k {
                 let src_row = &self.b_base[row * n * w..(row + 1) * n * w];
@@ -562,10 +565,10 @@ pub fn compact_sweep(route_path: &Path, special_and_h6: Option<(&Path, &Path)>) 
     let ds_dn_fp8 = build_dataset(spec_dn_fp8);
 
     let t_up = Instant::now();
-    ds_up_bf16.upload_bank(&mut session, b_up_bf16, spec_up_bf16)?;
-    ds_dn_bf16.upload_bank(&mut session, b_dn_bf16, spec_dn_bf16)?;
-    ds_up_fp8.upload_bank(&mut session, b_up_fp8, spec_up_fp8)?;
-    ds_dn_fp8.upload_bank(&mut session, b_dn_fp8, spec_dn_fp8)?;
+    ds_up_bf16.upload_bank(&mut session, b_up_bf16, spec_up_bf16, BANKS)?;
+    ds_dn_bf16.upload_bank(&mut session, b_dn_bf16, spec_dn_bf16, BANKS)?;
+    ds_up_fp8.upload_bank(&mut session, b_up_fp8, spec_up_fp8, BANKS)?;
+    ds_dn_fp8.upload_bank(&mut session, b_dn_fp8, spec_dn_fp8, BANKS)?;
     println!(
         "Uploaded four 256-matrix strided banks (2.25 GiB payload, 4 KiB gaps) in {:.3} ms",
         t_up.elapsed().as_secs_f64() * 1e3

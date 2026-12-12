@@ -1264,3 +1264,241 @@ fn reduction_is_one_dispatch_with_two_ordered_wds_and_one_store() {
     let gated = Train::reduction(commands(), r, &[vec![0; 6 * 64], vec![0; 6 * 64]]).unwrap();
     assert_eq!(gated.image.len().div_ceil(PAGE), 2);
 }
+
+#[test]
+fn compact_table_tracks_contiguous_stock_positions_across_tpc_work() {
+    use g2cf_proto::mme_indirect::{COMPACT_RUN_BYTES, G2cfMmeCompactRun};
+    let k = kernel(&[0; 32]);
+    let binding = KernelBinding::from_authenticated(code(), &k);
+    let table = span(10 << 20, PAGE as u64);
+    let routes = matrix(32);
+    let build = |nodes: &[Node], table| {
+        Dag::new_with_capabilities(
+            nodes,
+            &[data()],
+            commands(),
+            &[binding],
+            &pool(),
+            None,
+            Signaling::Compact(table),
+        )
+    };
+    let make = |slots: u32| {
+        let mut nodes = Vec::new();
+        for i in 0..66 {
+            if i == 33 {
+                nodes.push(Node {
+                    op: add(&k, 6, Cache::Prefetch),
+                    after: vec![],
+                });
+            }
+            if i % 2 == 0 {
+                nodes.push(product(0, 1, 100 + i, vec![]));
+            } else {
+                let dst = Fp32Matrix::new(matrix(100 + i).address(), 16384, 64);
+                nodes.push(Node {
+                    op: Operation::Fp32(
+                        Fp32Gemm::new(64, 64, 64, BLayout::Kn, bf(0), bf(1), dst).unwrap(),
+                    ),
+                    after: vec![],
+                });
+            }
+        }
+        // Identical routed runs stay distinct, even when the surrounding
+        // stock intervals would otherwise fill more than one table page.
+        let runs = (1..=slots)
+            .map(|end| (end, Input::Bf16))
+            .collect::<Vec<_>>();
+        let bytes = u64::from(slots) * 128;
+        let train = CompactTrain::packed(
+            64,
+            64,
+            1,
+            slots,
+            &runs,
+            matrix(7).subspan(0, bytes).unwrap(),
+            matrix(8),
+            1,
+            matrix(9).subspan(0, bytes).unwrap(),
+            routes.subspan(66 * 4, u64::from(slots) * 4).unwrap(),
+        )
+        .unwrap();
+        nodes.push(Node {
+            op: Operation::CompactMme(train),
+            after: vec![],
+        });
+        nodes.extend([product(0, 1, 10, vec![]), product(0, 1, 11, vec![])]);
+        nodes
+    };
+    let small = build(&make(1), table).unwrap();
+    assert_eq!(small.compact_plan().unwrap().cfg.table_entries, 3);
+    assert_eq!(small.stock_mme_wds(), 68);
+    let mut nodes = make(62);
+    let d = build(&nodes, table).unwrap();
+    let p = d.compact_plan().unwrap();
+    assert_eq!((p.cfg.table_entries, p.table_span.bytes()), (64, 4096));
+    assert_eq!(
+        (p.total_mme_wds, p.passthrough_wds, p.compact_wds),
+        (130, 68, 62)
+    );
+    assert_eq!(d.stock_mme_wds(), 68);
+    assert_eq!(
+        p.passthrough_zero_spans,
+        [
+            routes.subspan(0, 66 * 4).unwrap(),
+            routes.subspan(128 * 4, 8).unwrap()
+        ]
+    );
+    let runs = p
+        .table_bytes
+        .chunks_exact(COMPACT_RUN_BYTES)
+        .map(|b| G2cfMmeCompactRun::from_le_bytes(b).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(runs[0], G2cfMmeCompactRun::passthrough(66));
+    assert_eq!(runs[63], G2cfMmeCompactRun::passthrough(130));
+    for (i, r) in runs[1..63].iter().enumerate() {
+        assert_eq!((r.flags, r.end), (0, 67 + i as u32));
+    }
+    // Table capacity and live completion depth are independent limits.
+    assert_eq!(d.increments(), 140);
+    assert!(matches!(
+        d.enqueue(Ccb::new(0, 256, 4).unwrap(), 1, CG, [4, 24], 128),
+        Err(PacketError::Completion)
+    ));
+    assert!(matches!(build(&make(63), table), Err(PacketError::Length)));
+    assert!(matches!(
+        build(&nodes, table.subspan(0, 4095).unwrap()),
+        Err(PacketError::Length)
+    ));
+    // A write wholly inside the merged bypass range must still be refused.
+    nodes[0].op = Operation::Gemm(
+        Gemm::contiguous(
+            1,
+            64,
+            64,
+            Input::Bf16,
+            matrix(0).address(),
+            matrix(1).address(),
+            routes.address() + 64,
+        )
+        .unwrap(),
+    );
+    assert!(matches!(build(&nodes, table), Err(PacketError::Address)));
+}
+
+#[test]
+fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
+    use crate::tpc::{KernelSpec, Operand, U32Slice};
+    static TEXT: [u8; 32] = [0; 32];
+    let slice = U32Slice {
+        output: 0,
+        offset_scalar: 0,
+        words: 16,
+    };
+    let auth = KernelSpec {
+        text_sha384: sha384(&TEXT),
+        operands: &[Operand::Output(Element::U32)],
+        scalar_words: 1,
+        validate: |_, _, _| Ok(()),
+    }
+    .authenticate_u32_slice(Kernel::binary(&TEXT).unwrap(), slice)
+    .unwrap();
+    let routes = matrix(32);
+    let writer = |word: u64| {
+        let (dst, off) = slice
+            .descriptor(routes, routes.subspan(word * 4, 64).unwrap())
+            .unwrap();
+        Node {
+            op: Operation::Tpc(
+                auth.launch(
+                    &[data(), code()],
+                    code(),
+                    &[dst],
+                    &[off],
+                    IndexSpace {
+                        base: [0; 5],
+                        grid: [1; 5],
+                        box_size: [1; 5],
+                        first_tpc: 0,
+                    },
+                    Cache::Prefetch,
+                )
+                .unwrap(),
+            ),
+            after: vec![],
+        }
+    };
+    let train = |i: usize, parent| Node {
+        op: Operation::CompactMme(
+            CompactTrain::packed(
+                64,
+                64,
+                1,
+                8,
+                &[(8, Input::Bf16)],
+                matrix(7).subspan(0, 1024).unwrap(),
+                matrix(8),
+                1,
+                matrix(9 + i).subspan(0, 1024).unwrap(),
+                routes.subspan(4 + i as u64 * 32, 32).unwrap(),
+            )
+            .unwrap(),
+        ),
+        after: vec![parent],
+    };
+    let build = |nodes: &[Node], buffers: &[Span]| {
+        Dag::new_with_capabilities(
+            nodes,
+            buffers,
+            commands(),
+            &[KernelBinding::from_authenticated(code(), &auth)],
+            &pool(),
+            None,
+            Signaling::Compact(span(10 << 20, 4096)),
+        )
+    };
+    let mut nodes = [
+        product(0, 1, 2, vec![]),
+        writer(1),
+        train(0, 1),
+        train(1, 1),
+        writer(17),
+        train(2, 4),
+        train(3, 4),
+    ];
+    let dag = build(&nodes, &[data()]).unwrap();
+    assert_eq!(
+        dag.dispatches
+            .iter()
+            .filter(|d| matches!(d, Dispatch::Fused(_)))
+            .count(),
+        2
+    );
+    assert_eq!(
+        dag.compact_plan().unwrap().passthrough_zero_spans,
+        [routes.subspan(0, 4).unwrap()]
+    );
+    nodes[6].after.clear();
+    assert!(matches!(
+        build(&nodes, &[data()]),
+        Err(PacketError::Address)
+    ));
+    // The last word of the first writer cannot be overwritten.
+    assert!(matches!(
+        build(&[writer(1), writer(16)], &[data()]),
+        Err(PacketError::Address)
+    ));
+    // A subrange containing the exact write still lacks the descriptor prefix.
+    assert!(matches!(
+        build(&[writer(1)], &[routes.subspan(4, 64).unwrap()]),
+        Err(PacketError::Address)
+    ));
+    // A writer touching the stock zero word is invalid even outside the trains.
+    assert!(matches!(
+        build(
+            &[product(0, 1, 2, vec![]), writer(0), train(0, 1)],
+            &[data()]
+        ),
+        Err(PacketError::Address)
+    ));
+}

@@ -21,7 +21,8 @@ mod route;
 mod scan;
 pub use add::BF16_ADD;
 pub use launch::{
-    Authenticated, Cache, Element, IndexSpace, KernelSpec, Launch, Operand, Tensor, ValidateArgs,
+    Authenticated, Cache, Element, IndexSpace, KernelSpec, Launch, Operand, Tensor, U32Slice,
+    ValidateArgs,
 };
 pub use pair::BF16_PAIR;
 pub use route::U32_ROUTE;

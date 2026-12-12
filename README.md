@@ -41,6 +41,8 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
+Use `KernelSpec::authenticate_u32_slice` and `U32Slice::descriptor` to bind a checked output interval inside an aligned TPC descriptor. The authenticated code must limit writes to that interval. Compact tables can combine adjacent stock descriptors across TPC work.
+
 Use `Operation::Reduction` with `PairedReduction` to accumulate a packed 4096 × 2048 product in two K slices and store once. The two descriptors share one dispatch and support BF16 or FP32 output.
 
 `DagSession::run_sequence` can align the next Compact table during activation. The runtime checks both cores and retains reset handling for the first graph and cursor wrap.
@@ -81,7 +83,7 @@ corresponds to upstream revision `44437fa4`. All eight snapshots use the same fi
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`8d3750c207f33f2b69e2f8eb32eb9d02347c5e6e`. The SDK ships their Rust
+`c54148542f38ab972e5a1133acebc6bfee70cd9a`. The SDK ships their Rust
 implementation and tests. The checks against the four matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.

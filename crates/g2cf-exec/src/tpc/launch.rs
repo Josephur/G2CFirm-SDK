@@ -182,14 +182,92 @@ pub struct KernelSpec<'a> {
     pub validate: ValidateArgs,
 }
 
+/// Trusted contract for a single partial U32 output. The reviewed code must
+/// write exactly `words` consecutive elements starting at the coordinate in
+/// `offset_scalar` and leave all other elements untouched. Both indices are
+/// zero based. Use only with a separately reviewed instruction digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct U32Slice {
+    pub output: usize,
+    pub offset_scalar: usize,
+    pub words: u32,
+}
+
+impl U32Slice {
+    /// Build the aligned descriptor and word coordinate for an exact write.
+    /// The parent must contain the entire descriptor, including its prefix.
+    pub fn descriptor(self, parent: Span, destination: Span) -> Result<(Tensor, u32), Error> {
+        if !(1..=64).contains(&self.words) || destination.bytes() != u64::from(self.words) * 4 {
+            return Err(Error::Length);
+        }
+        if !destination.address().is_multiple_of(4) {
+            return Err(Error::Alignment);
+        }
+        let prefix = destination.address() % CACHE_LINE;
+        let base = destination.address() - prefix;
+        let offset = (prefix / 4) as u32;
+        let start = base.checked_sub(parent.address()).ok_or(Error::Address)?;
+        let span = parent
+            .subspan(start, prefix + destination.bytes())
+            .map_err(|_| Error::Address)?;
+        Arena::hbm(span.address(), span.bytes()).map_err(|_| Error::Address)?;
+        Ok((Tensor::dense(span, &[offset + self.words])?, offset))
+    }
+
+    fn written(
+        self,
+        tensor: Tensor,
+        full: Span,
+        scalars: &[u32],
+        space: &IndexSpace,
+    ) -> Result<Span, Error> {
+        let offset = scalars[self.offset_scalar];
+        if offset >= 32
+            || space.base != [0; 5]
+            || space.grid != [1; 5]
+            || space.box_size != [1; 5]
+            || tensor != Tensor::dense(tensor.buffer, &[offset + self.words])?
+        {
+            return Err(Error::Job);
+        }
+        Arena::hbm(full.address(), full.bytes()).map_err(|_| Error::Address)?;
+        full.subspan(u64::from(offset) * 4, u64::from(self.words) * 4)
+            .map_err(|_| Error::Address)
+    }
+}
+
 /// An immutable reviewed instruction stream and its argument contract.
 pub struct Authenticated<'a> {
     kernel: Kernel<'a>,
     spec: KernelSpec<'a>,
+    slice: Option<U32Slice>,
     needs_h6: bool,
 }
 
 impl<'a> KernelSpec<'a> {
+    /// Authenticate a single-point kernel with one exact partial U32 store
+    /// interval. Supply an aligned HBM tensor of shape [offset + words] at
+    /// the selected output slot. Offset is a word coordinate in 0..32.
+    /// The ordinary validator sees the original descriptor and scalars.
+    /// The DAG sees only the written interval for dependencies and aliases.
+    /// As with the rest of KernelSpec, the footprint is a trusted assertion
+    /// about the pinned code. The digest alone cannot prove that assertion.
+    pub fn authenticate_u32_slice(
+        self,
+        kernel: Kernel<'a>,
+        slice: U32Slice,
+    ) -> Result<Authenticated<'a>, Error> {
+        if self.operands.get(slice.output) != Some(&Operand::Output(Element::U32))
+            || slice.offset_scalar >= self.scalar_words
+            || !(1..=64).contains(&slice.words)
+        {
+            return Err(Error::Job);
+        }
+        let mut auth = self.authenticate(kernel)?;
+        auth.slice = Some(slice);
+        Ok(auth)
+    }
+
     /// Only raw instruction bytes are pinned, including for an ELF input.
     pub fn authenticate(self, kernel: Kernel<'a>) -> Result<Authenticated<'a>, Error> {
         if !(1..=MAX_TENSORS).contains(&self.operands.len())
@@ -205,6 +283,7 @@ impl<'a> KernelSpec<'a> {
         Ok(Authenticated {
             kernel,
             spec: self,
+            slice: None,
             needs_h6,
         })
     }
@@ -236,6 +315,9 @@ pub struct Launch {
 pub(crate) struct View {
     pub(crate) span: Span,
     pub(crate) operand: Operand,
+    // Retain the whole bound buffer for ownership checks. The tensor
+    // describes the logical access, which can be a strict subrange.
+    pub(crate) buffer: Span,
     pub(crate) tensor: Tensor,
 }
 
@@ -337,10 +419,17 @@ impl Authenticated<'_> {
         }
         Arena::hbm(code.address(), KERNEL_BYTES).map_err(|_| Error::Address)?;
         let mut views: Vec<View> = Vec::with_capacity(tensors.len());
-        for (&tensor, &operand) in tensors.iter().zip(self.spec.operands) {
-            let span = tensor.footprint(operand.element())?;
+        for (i, (&tensor, &operand)) in tensors.iter().zip(self.spec.operands).enumerate() {
+            let full = tensor.footprint(operand.element())?;
+            let (span, access) = match self.slice {
+                Some(slice) if slice.output == i => {
+                    let written = slice.written(tensor, full, scalars, &space)?;
+                    (written, Tensor::dense(written, &[slice.words])?)
+                }
+                _ => (full, tensor),
+            };
             if !owned.iter().any(|s| s.contains(tensor.buffer))
-                || span.overlaps(code)
+                || full.overlaps(code)
                 || views.iter().any(|other| {
                     (other.operand.writes() || operand.writes()) && span.overlaps(other.span)
                 })
@@ -350,7 +439,8 @@ impl Authenticated<'_> {
             views.push(View {
                 span,
                 operand,
-                tensor,
+                buffer: tensor.buffer,
+                tensor: access,
             });
         }
         (self.spec.validate)(tensors, scalars, &space)?;

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
 use g2cf_proto::mme_indirect::{
-    COMPACT_MAX_RUNS, COMPACT_RUN_BYTES, COMPACT_SLOT_BYTES, CTRL_FLAG_COMPACT_BUCKETS,
-    CTRL_FLAG_RESET_ON_DISPATCH_ECB, CTRL_FLAG_WAIT_VIRT_TPC_SOB, G2cfMmeCompactRun, G2cfMmeCtrlV1,
-    MODE_BUCKET_V2, validate_compact_runs, validate_ctrl_config,
+    COMPACT_MAX_RUNS, COMPACT_PASSTHROUGH, COMPACT_RUN_BYTES, COMPACT_SLOT_BYTES,
+    CTRL_FLAG_COMPACT_BUCKETS, CTRL_FLAG_RESET_ON_DISPATCH_ECB, CTRL_FLAG_WAIT_VIRT_TPC_SOB,
+    G2cfMmeCompactRun, G2cfMmeCtrlV1, MODE_BUCKET_V2, validate_compact_runs, validate_ctrl_config,
 };
 
 struct Access {
@@ -143,7 +143,7 @@ fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> {
                 .views
                 .iter()
                 .map(|v| {
-                    if !buffers.iter().any(|b| b.contains(v.tensor.buffer)) {
+                    if !buffers.iter().any(|b| b.contains(v.buffer)) {
                         return Err(PacketError::Address);
                     }
                     let kind = v.operand.element();
@@ -513,7 +513,6 @@ pub(super) fn order(
         let mut any_tpc_wait = false;
         let mut route_base: Option<u64> = None;
         let mut runs: Vec<G2cfMmeCompactRun> = Vec::new();
-        let mut passthrough_ranges: Vec<(u32, u32)> = Vec::new();
 
         for &step in &schedule {
             let (id, fused) = match step {
@@ -523,7 +522,6 @@ pub(super) fn order(
             match &nodes[id].op {
                 op @ (Operation::Gemm(_) | Operation::Fp32(_) | Operation::Reduction(_)) => {
                     let (wds, dispatches) = stock_counts(op);
-                    let start = wd_offset;
                     wd_offset = wd_offset.checked_add(wds).ok_or(PacketError::Length)?;
                     passthrough_wds = passthrough_wds
                         .checked_add(wds)
@@ -532,8 +530,13 @@ pub(super) fn order(
                     mme_wd_dispatches = mme_wd_dispatches
                         .checked_add(dispatches)
                         .ok_or(PacketError::Length)?;
-                    runs.push(G2cfMmeCompactRun::passthrough(wd_offset));
-                    passthrough_ranges.push((start, wd_offset));
+                    // TPC-only steps consume no MME positions. Extend the
+                    // previous bypass interval until a routed train intervenes.
+                    if let Some(last) = runs.last_mut().filter(|r| r.flags == COMPACT_PASSTHROUGH) {
+                        last.end = wd_offset;
+                    } else {
+                        runs.push(G2cfMmeCompactRun::passthrough(wd_offset));
+                    }
                 }
                 Operation::CompactMme(t) => {
                     any_tpc_wait |= fused;
@@ -586,12 +589,20 @@ pub(super) fn order(
             return Err(PacketError::Address);
         }
 
-        let mut passthrough_zero_spans = Vec::with_capacity(passthrough_ranges.len());
-        for (p_start, p_end) in passthrough_ranges {
+        // Derive the exact zero checks from the same validated exclusive
+        // ends the firmware consumes, including a trailing stock interval.
+        let mut passthrough_zero_spans = Vec::new();
+        let mut start = 0;
+        for run in &runs {
+            let first = start;
+            start = run.end;
+            if run.flags != COMPACT_PASSTHROUGH {
+                continue;
+            }
             let p_span = route_span
                 .subspan(
-                    u64::from(p_start) * COMPACT_SLOT_BYTES as u64,
-                    u64::from(p_end - p_start) * COMPACT_SLOT_BYTES as u64,
+                    u64::from(first) * COMPACT_SLOT_BYTES as u64,
+                    u64::from(run.end - first) * COMPACT_SLOT_BYTES as u64,
                 )
                 .map_err(|_| PacketError::Address)?;
             if previous

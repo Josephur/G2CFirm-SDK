@@ -203,9 +203,9 @@ fn mixed(
 ) -> Result<()> {
     let code = s.stage_kernel(auth)?;
     let src = s.alloc_hbm(256)?;
-    let routes = s.alloc_compact_routes(512)?;
-    s.upload(routes, &[0; 512])?;
-    let target = routes.subspan(128, 256)?;
+    let routes = s.alloc_compact_routes(1024)?;
+    s.upload(routes, &[0; 1024])?;
+    let target = routes.subspan(512, 256)?;
     let bank = s.alloc_hbm(8 << 20)?;
     // Two projection matrices select opposite halves of the reduction.
     let mut weights = vec![0; 8 << 20];
@@ -215,55 +215,76 @@ fn mixed(
     }
     s.upload(bank, &weights)?;
     let dst = s.alloc_sram(2048 + 2 * GUARD as u64)?;
-    let p = s.prepare(|binder| {
-        let route = binder.tpc_launch(
-            code,
-            auth,
-            &[
-                Tensor::dense(src.span(), &[64, 1])?,
-                Tensor::dense(target, &[64, 1])?,
-            ],
-            &[0, 1],
-            IndexSpace {
-                base: [0; 5],
-                grid: [1; 5],
-                box_size: [1; 5],
-                first_tpc: 0,
-            },
-            Cache::Prefetch,
-        )?;
-        let projection = binder.compact_train(
-            2048,
-            1024,
-            1,
-            1,
-            &[(1, Input::Bf16)],
-            interior(c)?,
-            bank.span(),
-            2,
-            4 << 20,
-            interior(dst)?,
-            target.subspan(0, 4)?,
-        )?;
-        Ok(vec![
-            Node {
-                op: product(1, interior(a)?, interior(b)?, interior(fp)?, 3)?,
-                after: vec![],
-            },
-            Node {
-                op: product(1, interior(a)?, interior(b)?, interior(c)?, 1)?,
-                after: vec![0],
-            },
-            Node {
-                op: Operation::Tpc(route),
-                after: vec![1],
-            },
-            Node {
-                op: Operation::CompactMme(projection),
-                after: vec![1, 2],
-            },
-        ])
-    })?;
+    let prepare = |s: &mut DagSession, extra: &[ResidentBuffer]| {
+        s.prepare(|binder| {
+            let route = binder.tpc_launch(
+                code,
+                auth,
+                &[
+                    Tensor::dense(src.span(), &[64, 1])?,
+                    Tensor::dense(target, &[64, 1])?,
+                ],
+                &[0, 1],
+                IndexSpace {
+                    base: [0; 5],
+                    grid: [1; 5],
+                    box_size: [1; 5],
+                    first_tpc: 0,
+                },
+                Cache::Prefetch,
+            )?;
+            let projection = binder.compact_train(
+                2048,
+                1024,
+                1,
+                1,
+                &[(1, Input::Bf16)],
+                interior(c)?,
+                bank.span(),
+                2,
+                4 << 20,
+                interior(dst)?,
+                target.subspan(0, 4)?,
+            )?;
+            let mut nodes = Vec::new();
+            for &buf in extra {
+                nodes.push(Node {
+                    op: product(1, interior(a)?, interior(b)?, interior(buf)?, 1)?,
+                    after: vec![],
+                });
+            }
+            let base = nodes.len();
+            nodes.extend([
+                Node {
+                    op: product(1, interior(a)?, interior(b)?, interior(fp)?, 3)?,
+                    after: vec![],
+                },
+                Node {
+                    op: product(1, interior(a)?, interior(b)?, interior(c)?, 1)?,
+                    after: vec![base],
+                },
+                Node {
+                    op: Operation::Tpc(route),
+                    after: vec![base + 1],
+                },
+                Node {
+                    op: Operation::CompactMme(projection),
+                    after: vec![base + 1, base + 2],
+                },
+            ]);
+            Ok(nodes)
+        })
+    };
+    let p = prepare(s, &[])?;
+    // Stay below the 128-increment limit with per-node signaling. Each
+    // additional paired product consumes two WDs and two increments.
+    let extra = (0..58)
+        .map(|_| s.alloc_sram(c.bytes()))
+        .collect::<Result<Vec<_>>>()?;
+    let mut prep = Vec::new();
+    let mut drain = Vec::new();
+    let mut verify = Vec::new();
+    let mut transfers = None;
     for (i, (row, want)) in inputs
         .chunks_exact(8192)
         .zip(expected.chunks_exact(4096))
@@ -274,42 +295,72 @@ fn mixed(
         words[..4].copy_from_slice(&(0x10000u32 + id as u32).to_le_bytes());
         s.upload(src, &words)?;
         s.upload(a, &guarded(row))?;
-        for out in [fp, c, dst] {
-            s.upload(out, &vec![POISON; out.bytes() as usize])?;
+        let start = Instant::now();
+        let counts = s.completions();
+        let large = prepare(s, &extra)?;
+        prep.push(start.elapsed());
+        let after = s.completions();
+        let delta = std::array::from_fn::<_, 3, _>(|j| after[j] - counts[j]);
+        if transfers.replace(delta).is_some_and(|prev| prev != delta) || large.increments() != 124 {
+            return Err("inconsistent long-prefix preparation".into());
         }
-        let before = s.completions();
-        let r = s.run(&p)?;
-        if !(p.increments()..=p.increments() + 1).contains(&r.compute_increments)
-            || s.completions()
-                != [
-                    before[0] + u64::from(r.compute_increments),
-                    before[1],
-                    before[2],
-                ]
-        {
-            return Err("mixed reduction credit mismatch".into());
+        for (program, prefix) in [(&p, &[][..]), (&large, extra.as_slice())] {
+            for out in [fp, c, dst].into_iter().chain(prefix.iter().copied()) {
+                s.upload(out, &vec![POISON; out.bytes() as usize])?;
+            }
+            let before = s.completions();
+            let r = s.run(program)?;
+            if !(program.increments()..=program.increments() + 1).contains(&r.compute_increments)
+                || s.completions()
+                    != [
+                        before[0] + u64::from(r.compute_increments),
+                        before[1],
+                        before[2],
+                    ]
+            {
+                return Err("mixed reduction credit mismatch".into());
+            }
+            if (r.mme_passthrough, r.mme_patched, r.mme_skipped)
+                != (4 + 2 * prefix.len() as u32, 1, 0)
+            {
+                return Err("mixed cursor mismatch".into());
+            }
+            let mut published = [0; 1024];
+            published[512..768].copy_from_slice(&words);
+            if s.download(routes)? != published {
+                return Err("mixed publication mismatch".into());
+            }
+            check_guarded(&s.download(a)?, row, "mixed input")?;
+            check_guarded(
+                &s.download(fp)?,
+                &fp_expected[i * 8192..][..8192],
+                "mixed FP32",
+            )?;
+            check_guarded(&s.download(c)?, want, "mixed reduction")?;
+            check_guarded(
+                &s.download(dst)?,
+                &want[id * 2048..][..2048],
+                "projected half",
+            )?;
+            if !prefix.is_empty() {
+                drain.push(r.submit_to_drain);
+            }
+            for &out in prefix {
+                check_guarded(&s.download(out)?, want, "stock prefix")?;
+            }
         }
-        if (r.mme_passthrough, r.mme_patched, r.mme_skipped) != (4, 1, 0) {
-            return Err("mixed cursor mismatch".into());
-        }
-        let mut published = [0; 512];
-        published[128..384].copy_from_slice(&words);
-        if s.download(routes)? != published {
-            return Err("mixed publication mismatch".into());
-        }
-        check_guarded(&s.download(a)?, row, "mixed input")?;
-        check_guarded(
-            &s.download(fp)?,
-            &fp_expected[i * 8192..][..8192],
-            "mixed FP32",
-        )?;
-        check_guarded(&s.download(c)?, want, "mixed reduction")?;
-        check_guarded(
-            &s.download(dst)?,
-            &want[id * 2048..][..2048],
-            "projected half",
-        )?;
+        let start = Instant::now();
+        s.verify_program(&large)?;
+        verify.push(start.elapsed());
+        s.release(large)?;
     }
+    println!(
+        "PASS 60 stock products + TPC + Compact x16, 120 bypass WDs, 124 graph increments, prepare CG {:?}, p50 us prepare {:.3} drain {:.3} verify {:.3}",
+        transfers.unwrap(),
+        percentiles(&mut prep).0,
+        percentiles(&mut drain).0,
+        percentiles(&mut verify).0
+    );
     s.verify_program(&p)?;
     if s.download(bank)? != weights {
         return Err("projection bank changed".into());

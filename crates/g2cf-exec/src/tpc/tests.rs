@@ -443,3 +443,114 @@ fn kernel_config_small_vlm_tracks_h6_requirement() {
         }
     }
 }
+
+#[test]
+fn partial_u32_contract_preserves_descriptors_and_narrows_only_the_selected_store() {
+    // A custom four-tensor signature with an output in the middle.
+    use Element::{I32, U32};
+    use Operand::{Input, Output};
+    let operands = [Input(I32), Output(I32), Output(U32), Output(I32)];
+    let spec = contract(&operands, 2);
+    let slice = U32Slice {
+        output: 2,
+        offset_scalar: 1,
+        words: 16,
+    };
+    let file = || Kernel::binary(&TEXT).unwrap();
+    let auth = spec.authenticate_u32_slice(file(), slice).unwrap();
+    let ordinary = spec.authenticate(file()).unwrap();
+    let (owned, code, [data, sram]) = allocations();
+    let dst = data.buffer;
+    let side = |i: u64| Tensor::dense(sram.buffer.subspan(i * 128, 32).unwrap(), &[8]).unwrap();
+    let space = IndexSpace {
+        grid: [1; 5],
+        box_size: [1; 5],
+        ..SPACE
+    };
+    let tensors = |span, n| {
+        [
+            side(0),
+            side(1),
+            Tensor::dense(span, &[n]).unwrap(),
+            side(2),
+        ]
+    };
+    let launch =
+        |t: &[Tensor], off, space| auth.launch(&owned, code, t, &[0, off], space, Cache::Prefetch);
+    for offset in 0..32 {
+        let len = u64::from(offset + 16) * 4;
+        let t = tensors(dst.subspan(0, len).unwrap(), offset + 16);
+        let checked = launch(&t, offset, space).unwrap();
+        let full = ordinary
+            .launch(&owned, code, &t, &[0, offset], space, Cache::Prefetch)
+            .unwrap();
+        assert_eq!(checked.program(), full.program());
+        assert_eq!(checked.context(), full.context());
+        let actual = dst.subspan(len - 64, 64).unwrap();
+        assert_eq!(checked.views[2].span, actual);
+        assert_eq!(slice.descriptor(dst, actual).unwrap(), (t[2], offset));
+        assert_eq!(full.views[2].span, t[2].buffer);
+        for i in [0, 1, 3] {
+            assert_eq!(checked.views[i].span, t[i].buffer);
+        }
+    }
+    for bad in [
+        U32Slice { output: 0, ..slice },
+        U32Slice { output: 1, ..slice },
+        U32Slice { output: 4, ..slice },
+        U32Slice {
+            offset_scalar: 2,
+            ..slice
+        },
+        U32Slice { words: 0, ..slice },
+        U32Slice { words: 65, ..slice },
+    ] {
+        assert!(spec.authenticate_u32_slice(file(), bad).is_err());
+    }
+    for (span, n, offset) in [
+        (dst, 48, 32),
+        (dst, 16, u32::MAX),
+        (dst, 31, 16),
+        (dst, 33, 16),
+        (dst.subspan(0, 127).unwrap(), 32, 16),
+        (dst.subspan(1, 128).unwrap(), 32, 16),
+        (dst.subspan(4, 128).unwrap(), 32, 16),
+        (sram.buffer.subspan(1024, 128).unwrap(), 32, 16),
+        (code, 32, 16),
+    ] {
+        assert!(launch(&tensors(span, n), offset, space).is_err());
+    }
+    let mut t = tensors(dst, 32);
+    assert!(launch(&t, 16, SPACE).is_err());
+    t[0] = Tensor::dense(dst, &[32]).unwrap();
+    assert!(launch(&t, 16, space).is_err());
+}
+
+#[test]
+fn slice_descriptor_checks_both_the_prefix_and_destination() {
+    let (_, _, [data, sram]) = allocations();
+    let slice = U32Slice {
+        output: 1,
+        offset_scalar: 0,
+        words: 16,
+    };
+    let target = data.buffer.subspan(124, 64).unwrap();
+    assert!(slice.descriptor(target, target).is_err());
+    assert!(
+        slice
+            .descriptor(data.buffer.subspan(0, 187).unwrap(), target)
+            .is_err()
+    );
+    for (offset, len) in [(1, 64), (2, 64), (3, 64), (4, 60), (4, 68)] {
+        assert!(
+            slice
+                .descriptor(data.buffer, data.buffer.subspan(offset, len).unwrap())
+                .is_err()
+        );
+    }
+    assert!(
+        slice
+            .descriptor(sram.buffer, sram.buffer.subspan(0, 64).unwrap())
+            .is_err()
+    );
+}
