@@ -33,7 +33,7 @@ struct Fixture {
     guarded: Vec<u8>,
 }
 
-fn sample(state: &mut u32) -> i32 {
+pub(super) fn sample(state: &mut u32) -> i32 {
     *state ^= *state << 13;
     *state ^= *state >> 17;
     *state ^= *state << 5;
@@ -45,7 +45,7 @@ fn sample(state: &mut u32) -> i32 {
     }
 }
 
-fn store(data: &mut [u8], index: usize, value: f32) {
+pub(super) fn store(data: &mut [u8], index: usize, value: f32) {
     let bits = value.to_bits();
     let rounded = (bits + 0x7fff + ((bits >> 16) & 1)) >> 16;
     data[index * 2..][..2].copy_from_slice(&(rounded as u16).to_le_bytes());

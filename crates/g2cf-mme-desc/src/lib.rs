@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 //! Gaudi 2 HL-225 two-engine GEMM, with no allocation or runtime dependencies.
 //!
+//! [Fp32Gemm] supports either B layout and a direct FP32 store.
+//! [Fp32Batch] validates independent products before submission.
 //! [`Gemm::bf16`] accepts row-major BF16 matrices with independent strides,
 //! variable K and partial N tiles. [`Gemm::new`] retains the fixed contiguous
 //! path for `C[M,1024] = A[M,2048] × B[2048,1024]`. The two inputs
@@ -42,7 +44,9 @@ use g2cf_proto::{
 };
 
 mod encode;
+mod fp32;
 mod geometry;
+pub use fp32::{BLayout, BatchError, Fp32Batch, Fp32Gemm, Fp32Matrix};
 use geometry::Layout;
 pub use geometry::{Bf16Matrix, LayoutError, MAX_BF16_K};
 
@@ -174,7 +178,7 @@ impl Gemm {
         let [(a, a_bytes), (b, b_bytes), (c, c_bytes)] = self.matrix_spans();
         let a_end = matrix_end(a, a_bytes, self.input.bytes())?;
         let b_end = matrix_end(b, b_bytes, self.input.bytes())?;
-        let c_end = matrix_end(c, c_bytes, 2)?;
+        let c_end = matrix_end(c, c_bytes, self.layout.c_bytes())?;
         if (a < c_end && c < a_end) || (b < c_end && c < b_end) {
             return Err(Error::Overlap);
         }

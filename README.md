@@ -41,16 +41,18 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
-The current snapshot adds strided BF16 geometry, checked TPC kernel launches
-and MME → TPC → MME command chains. The [initial SDK snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/c8bf06ee4aadae4f42b8da4e71012e0ac598ba06)
-corresponds to upstream revision `44437fa4`. Pin that SDK commit to keep
-the earlier descriptor and execution APIs. Both snapshots use the same
-`g2cf-proto` tree.
+The current snapshot adds BF16 products with direct FP32 output, independent
+batches and an explicit choice of physical B layout. The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/043adcce66e66b1cea8e54d5784e6b68c28dc041)
+corresponds to upstream revision `2594ffd5` and introduced strided BF16
+geometry, checked TPC launches and MME → TPC → MME chains.
+The [initial snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/c8bf06ee4aadae4f42b8da4e71012e0ac598ba06)
+corresponds to upstream revision `44437fa4`. All three snapshots use the
+same `g2cf-proto` tree.
 
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`2594ffd5bad03182d06bc0b1b10ac3aa3c6acfcf`. The SDK ships their Rust
+`8c3b33dfa6df3d3c4b5c2a196bc53b7e73af76b0`. The SDK ships their Rust
 implementation and tests. The checks against the four matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.

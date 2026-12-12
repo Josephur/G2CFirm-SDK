@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
 
+mod fp32;
 mod geometry;
 
 const FP8: Input = Input::Fp8_143 {

@@ -77,8 +77,12 @@ impl Gemm {
         // All tile starts are within the checked spans. A logical row
         // displacement can exceed a dword even when the tile fields fit.
         let a = self.a + u64::from(first) * u64::from(lda) * u64::from(bytes);
-        let b = self.b + u64::from(first_col) * u64::from(bytes);
-        let c = self.c + (u64::from(first) * u64::from(ldc) + u64::from(first_col)) * 2;
+        let trans_b = self.layout.trans_b();
+        let b_step = if trans_b { ldb } else { 1 };
+        let b = self.b + u64::from(first_col) * u64::from(b_step) * u64::from(bytes);
+        let c = self.c
+            + (u64::from(first) * u64::from(ldc) + u64::from(first_col))
+                * u64::from(self.layout.c_bytes());
         // COut1 disabled. Both engines share the same COut0, A and B bases.
         for (i, addr) in [c, a, b].into_iter().enumerate() {
             d[2 + 2 * i] = addr as u32;
@@ -137,8 +141,16 @@ impl Gemm {
             Input::Fp8_143 { .. } => 12,
         };
         let (read_a, read_b) = if wide { (1, 0x1e) } else { (0x11, 0x0c) };
-        d[HEADER] =
-            1 | (read_a << 11) | (read_b << 16) | (1 << 21) | (1 << 22) | (dtype << 24) | (9 << 28);
+        // Gaudi 2 MmeHeader.dataTypeOut: BF16=9, FP32=10.
+        let output = if self.layout.fp32.is_some() { 10 } else { 9 };
+        d[HEADER] = 1
+            | (u32::from(trans_b) << 1)
+            | (read_a << 11)
+            | (read_b << 16)
+            | (1 << 21)
+            | (1 << 22)
+            | (dtype << 24)
+            | (output << 28);
         let (m_loop, n_loop) = if n_inner { (2, 1) } else { (1, 2) };
         d[HEADER + 1] = m_loop << 16 | n_loop << 24;
         d[ROUTING] = route(wide, 0);
@@ -156,16 +168,32 @@ impl Gemm {
             start: start * lda,
         }
         .write(&mut d, TENSOR_A, planes);
-        Tensor {
-            width: cols,
-            valid: k * ldb,
-            plane: k * ldb,
-            step: [n_step, 0],
-            roi: [64 * pack, k * ldb],
-            spatial: pack * ldb,
-            start: 0,
-        }
-        .write(&mut d, TENSOR_B, planes);
+        // Nk consumes K densely. N advances in the spatial dimension,
+        // including the N loop, individual ports and the clipped plane.
+        let b_rows = if trans_b { cols } else { k };
+        let b_plane = b_rows * ldb;
+        let b_tensor = if trans_b {
+            Tensor {
+                width: k,
+                valid: b_plane,
+                plane: b_plane,
+                step: [0, n_step * ldb],
+                roi: [k, b_plane],
+                spatial: ldb,
+                start: 0,
+            }
+        } else {
+            Tensor {
+                width: cols,
+                valid: b_plane,
+                plane: b_plane,
+                step: [n_step, 0],
+                roi: [64 * pack, b_plane],
+                spatial: pack * ldb,
+                start: 0,
+            }
+        };
+        b_tensor.write(&mut d, TENSOR_B, planes);
         Tensor {
             width: cols,
             valid: rows * ldc,
@@ -204,9 +232,14 @@ impl Gemm {
             for port in ports {
                 let lane = if wide { (port + 2) % 4 } else { port - 2 };
                 let i = input + 10 * port as usize;
-                d[i] = b_col + (lane / pack) * 64 * pack;
-                d[i + 1] = (lane % pack) * ldb;
-                d[i + 2] = batch * k * ldb;
+                let offset = b_col + (lane / pack) * 64 * pack;
+                if trans_b {
+                    d[i + 1] = offset * ldb;
+                } else {
+                    d[i] = offset;
+                    d[i + 1] = (lane % pack) * ldb;
+                }
+                d[i + 2] = batch * b_plane;
             }
             for port in 0..2 {
                 let i = output + 10 * port as usize;
@@ -216,11 +249,11 @@ impl Gemm {
             }
         }
         d[135] = per_port - 1; // A spatial size minus one
-        d[136] = k / pack - 1; // B
+        d[136] = if trans_b { out_roi.min(64) } else { k / pack } - 1; // B
         d[157] = 2 * per_port - 1; // C
 
         // MmeConvDesc, outer loop, numIterationsMinus1 and MmeSBRepeat.
-        let along_n = dims(5, 0, 0);
+        let along_n = dims(5, u32::from(trans_b), 0);
         let along_m = dims(1, 5, 1);
         d[CONV] = (loops - 1) << if n_inner { 0 } else { 8 };
         d[CONV + 1] = if n_inner {

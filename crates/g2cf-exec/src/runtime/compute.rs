@@ -4,6 +4,7 @@
 
 use super::*;
 mod chain;
+pub(super) mod fp32;
 mod geometry;
 mod overlap;
 mod tpc_live;

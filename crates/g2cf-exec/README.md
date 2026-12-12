@@ -38,10 +38,17 @@ gaudi-card run --owner dev/g2cf-direct --note 'Stock SCAL probe' --lease 10 --wa
 | `--canary` | BF16 M=16 HBM, exact BF16 output, complete destination guard check |
 | `--gemm` | 208 checked HBM and SRAM products, including prefill tails and three hardware FP8 bias pairs |
 | `--geometry` | Variable BF16 GEMMs with independent pitches, tails, four placements and both engine assignments |
+| `--fp32` | BF16 inputs, direct FP32 output, both B layouts, independent batches and guarded tails |
 | `--chain target/g2cf-add.bin` | Authenticated scalar BF16 add and a resident MME → TPC → MME chain, with independent and host-fenced controls |
 | `--signals` | Static QMAN notifications and two private monitor writes into a third short SOB |
 | `--fence` | 24 TPC notifications release both MME CP4 fence 3 waits. Run after `--signals` passes. |
 | `--overlap target/g2cf-copy.bin` | Independent and paired GEMM and TPC copies with persistent jobs, readback and matched host timings |
+
+Use `runtime::fp32_batch` with `Fp32Request` and `Fp32Binding` for independent
+products. Supply matrix pitches in elements. Choose `BLayout::Kn` for physical
+K × N storage or `BLayout::Nk` for N × K storage. Outputs must be disjoint from
+all other bindings. Members execute in order and both engines drain before
+the command page is reused.
 
 ## Isolated firmware tests
 

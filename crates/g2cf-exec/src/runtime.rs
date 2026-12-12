@@ -3,6 +3,7 @@
 //! and mappings belong to one Device. No packet is sent during discovery.
 
 mod compute;
+pub use compute::fp32::{Fp32Binding, Fp32Request, Memory, fp32_batch, fp32_sweep};
 mod control;
 mod edma;
 mod sched;
@@ -505,11 +506,11 @@ pub fn probe() -> Result<()> {
     with_session(|session| session.inspect_sync())
 }
 
-fn with_session(run: impl FnOnce(&mut Session) -> Result<()>) -> Result<()> {
+fn with_session<T>(run: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
     with_images(Images::Stock, run)
 }
 
-fn with_images(images: Images, run: impl FnOnce(&mut Session) -> Result<()>) -> Result<()> {
+fn with_images<T>(images: Images, run: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
     let mut session = Session::acquire(images)?;
     let result = run(&mut session);
     session.dev.close()?;

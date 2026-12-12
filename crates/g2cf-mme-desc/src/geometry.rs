@@ -2,7 +2,7 @@
 //! Checked row-major BF16 views. Sizes in the descriptor are in elements,
 //! while the host owns byte ranges.
 
-use super::{Error, Gemm, Input, K, MAX_M, N, TILE_ROWS, matrix_end};
+use super::{BLayout, Error, Gemm, Input, K, MAX_M, N, TILE_ROWS, matrix_end};
 use core::fmt;
 
 /// Longest single BF16 reduction qualified by this encoder.
@@ -67,22 +67,32 @@ impl From<Error> for LayoutError {
 pub(super) struct Layout {
     pub k: u32,
     pub n: u32,
+    pub fp32: Option<BLayout>,
     pub strides: [u32; 3],
 }
 
 impl Layout {
     pub const FIXED: Self = Self {
+        fp32: None,
         k: K,
         n: N,
         strides: [K, N, N],
     };
+
+    pub const fn trans_b(self) -> bool {
+        matches!(self.fp32, Some(BLayout::Nk))
+    }
+
+    pub const fn c_bytes(self) -> u32 {
+        if self.fp32.is_some() { 4 } else { 2 }
+    }
 
     // The existing contiguous shape keeps its original geometry at every
     // height. All other layouts use the short-row mapping, slicing M as
     // needed. Bound A reuse to four N iterations within the observed range.
     pub const fn tile_shape(self, m: u32) -> (u32, u32) {
         let [a, b, c] = self.strides;
-        if self.k == K && self.n == N && a == K && b == N && c == N {
+        if self.fp32.is_none() && self.k == K && self.n == N && a == K && b == N && c == N {
             (TILE_ROWS, N)
         } else if self.k <= K && (self.k <= 1024 || m <= 32) && a == self.k {
             (64, 4 * N)
@@ -137,6 +147,16 @@ impl Gemm {
         b: Bf16Matrix,
         c: Bf16Matrix,
     ) -> Result<Self, LayoutError> {
+        Self::checked_bf16([m, k, n], a, b, (c.address, c.bytes, c.row_stride), None)
+    }
+
+    pub(super) fn checked_bf16(
+        [m, k, n]: [u32; 3],
+        a: Bf16Matrix,
+        b: Bf16Matrix,
+        (c, capacity, ldc): (u64, u64, u32),
+        fp32: Option<BLayout>,
+    ) -> Result<Self, LayoutError> {
         if !(1..=MAX_M).contains(&m) {
             return Err(Error::Rows.into());
         }
@@ -146,14 +166,19 @@ impl Gemm {
         if n == 0 {
             return Err(LayoutError::Columns);
         }
-        if a.row_stride < k || b.row_stride < n || c.row_stride < n {
+        let trans_b = matches!(fp32, Some(BLayout::Nk));
+        let b_width = if trans_b { k } else { n };
+        if a.row_stride < k || b.row_stride < b_width || ldc < n {
             return Err(LayoutError::Stride);
         }
         // MmeTensorDesc::loopStride and roiSize are signed. In the short
         // mapping A and C move at most 256 rows per loop. A narrow final
         // tile can use a two-plane B stride to suppress the unused engine.
         let max = i32::MAX as u32;
-        if a.row_stride > max / 256 || c.row_stride > max / 256 || b.row_stride > max / 2 / k {
+        // A transposed B advances up to 1024 rows per loop and spans
+        // at most 4096 rows per tile (at most 256 with two planes).
+        let b_limit = if trans_b { max / 4096 } else { max / 2 / k };
+        if a.row_stride > max / 256 || ldc > max / 256 || b.row_stride > b_limit {
             return Err(LayoutError::Overflow);
         }
         let plan = Self {
@@ -162,18 +187,24 @@ impl Gemm {
             bias: 0,
             a: a.address,
             b: b.address,
-            c: c.address,
+            c,
             layout: Layout {
+                fp32,
                 k,
                 n,
-                strides: [a.row_stride, b.row_stride, c.row_stride],
+                strides: [a.row_stride, b.row_stride, ldc],
             },
         };
-        for (view, (_, used)) in [a, b, c].into_iter().zip(plan.matrix_spans()) {
-            if view.bytes < used {
+        let views = [
+            (a.bytes, 2),
+            (b.bytes, 2),
+            (capacity, plan.layout.c_bytes()),
+        ];
+        for ((bytes, alignment), (address, used)) in views.into_iter().zip(plan.matrix_spans()) {
+            if bytes < used {
                 return Err(LayoutError::Capacity);
             }
-            matrix_end(view.address, view.bytes, 2)?;
+            matrix_end(address, bytes, alignment)?;
         }
         plan.check_spans()?;
         Ok(plan)
@@ -187,14 +218,20 @@ impl Gemm {
             k,
             n,
             strides: [a, b, c],
+            ..
         } = self.layout;
+        let (b_rows, b_width) = if self.layout.trans_b() {
+            (n, k)
+        } else {
+            (k, n)
+        };
         let span = |rows: u32, stride: u32, width: u32, bytes: u32| {
             (u64::from(rows - 1) * u64::from(stride) + u64::from(width)) * u64::from(bytes)
         };
         [
             (self.a, span(self.m, a, k, self.input.bytes())),
-            (self.b, span(k, b, n, self.input.bytes())),
-            (self.c, span(self.m, c, n, 2)),
+            (self.b, span(b_rows, b, b_width, self.input.bytes())),
+            (self.c, span(self.m, c, n, self.layout.c_bytes())),
         ]
     }
 }
