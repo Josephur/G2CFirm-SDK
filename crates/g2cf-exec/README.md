@@ -80,6 +80,14 @@ with the four input file paths. Use a fresh exclusive lease for each live
 mode, `--h6-setup H6`, `--special-control CONTROL` or `--special SPECIAL H6`.
 Keep the owner alive until all jobs have drained.
 
+Authenticated launches enable `KERNEL_CONFIG.small_vlm` for H6 programs
+in both standalone and mixed graph sessions. These kernels have 16 KiB
+of vector local memory. Check the setting with `Authenticated::small_vlm()`
+or `Launch::small_vlm()`. The special-function build script also produces
+`vlm-rmsnorm.bin` for the `--special-vlm VLM_RMSNORM.bin H6` and
+`--dag-vlm ADD.bin VLM_RMSNORM.bin H6` checks. Both use 12 KiB of static
+vector local memory and a reciprocal square root lookup.
+
 ## Isolated firmware tests
 
 Each of the following suites has its own configuration patch, image

@@ -19,6 +19,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [mode, text, table] if mode == "--special" => {
             runtime::special_test(Some(text.as_ref()), Some(table.as_ref()))?
         }
+        [mode, text, table] if mode == "--special-vlm" => {
+            runtime::special_vlm_test(text.as_ref(), table.as_ref())?
+        }
+        [mode, add, vlm, table] if mode == "--dag-vlm" => {
+            runtime::dag_vlm_test(add.as_ref(), vlm.as_ref(), table.as_ref())?
+        }
         [mode] if mode == "--mme-preflight" => runtime::mme_preflight(runtime::MmeLayout::Compact)?,
         [mode] if mode == "--mme-compact" => {
             runtime::mme_check(runtime::MmeLayout::Compact, false)?
@@ -52,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [mode] if mode == "--sched" => runtime::scheduler(false)?,
         _ => {
             return Err(
-                "usage: g2cf-direct --mme-preflight | --mme-compact | --mme-v2 | --mme-trace | --special-check ADD CONTROL SPECIAL H6 | --h6-setup H6 | --special-control CONTROL | --special SPECIAL H6 | --preflight | --probe | --signals | --fence | --copy | --canary | --gemm | --geometry | --fp32 | --dag ADD.bin | --dag-resident ADD.bin SPECIAL.bin H6 | --dag-slices PAIR.bin | --chain ADD.bin | --overlap COPY.bin | --tpc-preflight | --tpc-boot | --tpc COPY.bin | --edma-preflight | --edma-boot | --edma | --sched-preflight | --sched-boot | --sched".into(),
+                "usage: g2cf-direct --mme-preflight | --mme-compact | --mme-v2 | --mme-trace | --special-check ADD CONTROL SPECIAL H6 | --h6-setup H6 | --special-control CONTROL | --special SPECIAL H6 | --special-vlm VLM_RMSNORM H6 | --dag-vlm ADD VLM_RMSNORM H6 | --preflight | --probe | --signals | --fence | --copy | --canary | --gemm | --geometry | --fp32 | --dag ADD.bin | --dag-resident ADD.bin SPECIAL.bin H6 | --dag-slices PAIR.bin | --chain ADD.bin | --overlap COPY.bin | --tpc-preflight | --tpc-boot | --tpc COPY.bin | --edma-preflight | --edma-boot | --edma | --sched-preflight | --sched-boot | --sched".into(),
             );
         }
     }

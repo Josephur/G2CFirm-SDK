@@ -41,7 +41,10 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
-The current snapshot adds resident MME and TPC graphs, checked dense
+The current snapshot sets the small VLM mode on authenticated H6
+launches in standalone and resident graph sessions. The
+[resident graph snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/b9dc7a7b17ce4c4a47d466ab54a43638dd6e8cd5)
+corresponds to upstream revision `c7c5682e` and added resident MME and TPC graphs, checked dense
 slices, mixed H6 execution, reciprocal and exponential lookup support
 and a separate Compact Mode 3 MME runtime. The
 [H6 snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/dbccdf95311e05fd089cb9b59994b664a0a38768)
@@ -53,12 +56,12 @@ independent batches and explicit physical B layout. The [chain snapshot](https:/
 corresponds to upstream revision `2594ffd5` and introduced strided BF16
 geometry, checked TPC launches and MME → TPC → MME chains.
 The [initial snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/c8bf06ee4aadae4f42b8da4e71012e0ac598ba06)
-corresponds to upstream revision `44437fa4`. All five snapshots use the same firmware ABI.
+corresponds to upstream revision `44437fa4`. All six snapshots use the same firmware ABI.
 
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`c7c5682e42d0537b9d316d17c77f7f9ddf839866`. The SDK ships their Rust
+`6e075caff31d37f7a8dd912e9bdcf52b613f0956`. The SDK ships their Rust
 implementation and tests. The checks against the four matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.

@@ -159,7 +159,7 @@ fn program(src: u64, dst: u64, kernel: u64, first: bool) -> Result<Vec<u32>, Pac
             Element::Bf16,
         );
     }
-    Ok(finish(out, &[]))
+    Ok(finish(out, &[], false))
 }
 
 fn prefetch(out: &mut Vec<u32>, kernel: u64) {
@@ -191,6 +191,7 @@ fn encode(
     operands: &[Operand],
     scalars: &[u32],
     cache: Cache,
+    small_vlm: bool,
 ) -> Vec<u32> {
     let mut out = Vec::with_capacity(50 + 26 * tensors.len() + 2 * scalars.len());
     if cache == Cache::Prefetch {
@@ -203,13 +204,21 @@ fn encode(
         absolute(&mut out, reg, t.buffer.address());
         tensor(&mut out, reg, t, operand.element());
     }
-    finish(out, scalars)
+    finish(out, scalars, small_vlm)
 }
 
-fn finish(mut out: Vec<u32>, scalars: &[u32]) -> Vec<u32> {
+fn finish(mut out: Vec<u32>, scalars: &[u32], small_vlm: bool) -> Vec<u32> {
     write(&mut out, 0xbadc, (1 << 31) | 1, MB); // SYNC_OBJECT_MESSAGE += 1
-    // ASO_EVICT_L0, NUM_VALID_SRFS, read/write tokens, IRF_32BIT_COMPATIBILITY.
-    let config = (1 << 1) | ((scalars.len() as u32) << 2) | (32 << 8) | (6 << 16) | (1 << 24);
+    // SMALL_VLM, ASO_EVICT_L0, NUM_VALID_SRFS, read/write tokens, IRF_32BIT_COMPATIBILITY.
+    // Tier B: specs/gaudi2/asic_reg_structs/tpc_non_tensor_descriptor_regs.h +
+    // synapse/src/platform/gaudi2/graph_compiler/tpc_descriptor_generator.cpp.
+    // Special-function kernels partition 80 KiB VLM SRAM into 16 KiB VLM + 64 KiB LUT cache.
+    let config = u32::from(small_vlm)
+        | (1 << 1)
+        | ((scalars.len() as u32) << 2)
+        | (32 << 8)
+        | (6 << 16)
+        | (1 << 24);
     write(&mut out, 0xbb14, config, MB);
     write(&mut out, 0xbb18, 0, MB); // KERNEL_ID
     for i in 0..scalars.len().max(1) {

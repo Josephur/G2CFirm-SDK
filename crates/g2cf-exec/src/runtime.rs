@@ -7,6 +7,7 @@ pub use compute::fp32::{Fp32Binding, Fp32Request, Memory, fp32_batch, fp32_sweep
 pub use compute::lookup::{PreparedTpc, TpcContext};
 pub use compute::mme::{MmeLayout, MmeOutput, MmeTrain, mme_check, mme_preflight, mme_train};
 pub use compute::special::{special_check, special_test};
+pub use compute::vlm::{dag_vlm_test, special_vlm_test};
 mod control;
 pub mod dag;
 mod edma;

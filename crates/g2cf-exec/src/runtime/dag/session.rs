@@ -1229,6 +1229,14 @@ mod tests {
                 Cache::Prefetch,
             )
             .unwrap();
+        assert!(!add_launch.needs_h6());
+        assert!(!add_launch.small_vlm());
+        let add_cfg = add_launch
+            .program()
+            .windows(2)
+            .find(|w| w[1] == 0x81bb_1400)
+            .unwrap()[0];
+        assert_eq!(add_cfg, 0x0106_2006);
         let tf_nodes = vec![
             Node {
                 op: Operation::Gemm(
@@ -1285,6 +1293,19 @@ mod tests {
             .bind_tpc_launch(staged_h6, &h6_k, &h6_tensors, &[], h6_space, Cache::Prefetch)
             .unwrap();
         assert!(h6_launch.needs_h6());
+        assert!(h6_launch.small_vlm());
+        let h6_warm = state
+            .bind_tpc_launch(staged_h6, &h6_k, &h6_tensors, &[], h6_space, Cache::Resident)
+            .unwrap();
+        for launch in [&h6_launch, &h6_warm] {
+            assert!(launch.small_vlm());
+            let cfg = launch
+                .program()
+                .windows(2)
+                .find(|w| w[1] == 0x81bb_1400)
+                .unwrap()[0];
+            assert_eq!(cfg, 0x0106_2003);
+        }
         let mixed_nodes = vec![
             Node {
                 op: Operation::Fp32(

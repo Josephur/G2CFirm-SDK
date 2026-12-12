@@ -395,3 +395,49 @@ fn pair_contract_checks_shapes_bias_and_grid() {
             .is_err()
     );
 }
+
+#[test]
+fn kernel_config_small_vlm_tracks_h6_requirement() {
+    let (owned, code, views) = allocations();
+    let kernel_config_word = |program: &[u32]| -> u32 {
+        program
+            .windows(2)
+            .find(|pair| pair[1] == 0x81bb_1400)
+            .expect("KERNEL_CONFIG write")[0]
+    };
+
+    // H6-free kernel keeps small_vlm (bit 0) clear across prefetch and resident launches.
+    let tf = addon();
+    assert!(!tf.needs_h6());
+    assert!(!tf.small_vlm());
+    for cache in [Cache::Prefetch, Cache::Resident] {
+        let launch = tf
+            .launch(&owned, code, &views, &[BIAS], SPACE, cache)
+            .unwrap();
+        assert!(!launch.small_vlm());
+        assert_eq!(kernel_config_word(launch.program()), 0x0106_2006);
+    }
+
+    // H6-requiring kernel sets small_vlm (bit 0) across prefetch and resident launches.
+    let mut text = [0u8; 32];
+    let lookup_rsqrt: u128 = (9 << 18) | (1 << 23); // LOOKUP_1C BV32 id=1 (rsqrt)
+    text[16..].copy_from_slice(&lookup_rsqrt.to_le_bytes());
+    let mut spec = BF16_ADD;
+    spec.text_sha384 = sha384(&text);
+    let h6 = spec.authenticate(Kernel::binary(&text).unwrap()).unwrap();
+    assert!(h6.needs_h6());
+    assert!(h6.small_vlm());
+    // Standalone launch still fails closed without verified H6 tables.
+    assert!(matches!(
+        h6.launch(&owned, code, &views, &[BIAS], SPACE, Cache::Prefetch),
+        Err(Error::Sync)
+    ));
+    for cache in [Cache::Prefetch, Cache::Resident] {
+        let launch = h6
+            .bind(&owned, code, &views, &[BIAS], SPACE, cache)
+            .unwrap();
+        assert!(launch.needs_h6());
+        assert!(launch.small_vlm());
+        assert_eq!(kernel_config_word(launch.program()), 0x0106_2007);
+    }
+}

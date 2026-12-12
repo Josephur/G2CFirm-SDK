@@ -11,6 +11,7 @@ pub(crate) mod mme;
 mod overlap;
 pub(crate) mod special;
 mod tpc_live;
+pub(crate) mod vlm;
 use crate::golden::Golden;
 use crate::packets::{self, Group, Job};
 use g2cf_mme_desc::{CMD_COMMIT, Gemm, Input, MAX_M, N};

@@ -277,7 +277,37 @@ mod tests {
             tables.verified = Some(proof(data.subspan(0, H6_BYTES).unwrap()));
             assert!(launch(&tables).is_err());
             tables.verified = Some(proof(tables.reserved));
-            launch(&tables).unwrap();
+            let [cold, warm] = launch(&tables).unwrap();
+            for item in [&cold, &warm] {
+                assert!(item.needs_h6());
+                assert!(item.small_vlm());
+                let cfg = item
+                    .program()
+                    .windows(2)
+                    .find(|w| w[1] == 0x81bb_1400)
+                    .unwrap()[0];
+                assert_eq!(cfg, 0x0106_2007);
+            }
+            // Table-free launches on the same verified context keep small_vlm clear.
+            let mut tf_spec = BF16_ADD;
+            let tf_text = [0u8; 32];
+            tf_spec.text_sha384 = sha384(&tf_text);
+            let tf_kernel = tf_spec
+                .authenticate(Kernel::binary(&tf_text).unwrap())
+                .unwrap();
+            let [tf_cold, tf_warm] = tables
+                .launches(&tf_kernel, data, code, &tensors, &[0], space)
+                .unwrap();
+            for item in [&tf_cold, &tf_warm] {
+                assert!(!item.needs_h6());
+                assert!(!item.small_vlm());
+                let cfg = item
+                    .program()
+                    .windows(2)
+                    .find(|w| w[1] == 0x81bb_1400)
+                    .unwrap()[0];
+                assert_eq!(cfg, 0x0106_2006);
+            }
             assert!(
                 tables
                     .launches(&lookup, hbm, code, &tensors, &[0], space)

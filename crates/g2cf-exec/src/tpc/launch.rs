@@ -226,6 +226,7 @@ pub struct Launch {
     pub(crate) code: Span,
     pub(crate) digest: [u8; 48],
     pub(crate) needs_h6: bool,
+    pub(crate) small_vlm: bool,
     pub(crate) cache: Cache,
     pub(crate) views: Vec<View>,
     program: Vec<u32>,
@@ -266,6 +267,11 @@ impl Launch {
     pub fn needs_h6(&self) -> bool {
         self.needs_h6
     }
+    /// True when `KERNEL_CONFIG.small_vlm` (bit 0 at `0xbb14`) is set so
+    /// special-function LUT cache fills do not alias static vector local memory.
+    pub fn small_vlm(&self) -> bool {
+        self.small_vlm
+    }
 }
 
 impl Authenticated<'_> {
@@ -298,6 +304,11 @@ impl Authenticated<'_> {
 
     /// Lookup kernels must run through a context with verified H6 state.
     pub fn needs_h6(&self) -> bool {
+        self.needs_h6
+    }
+
+    /// True when launches of this kernel set `KERNEL_CONFIG.small_vlm` (bit 0).
+    pub fn small_vlm(&self) -> bool {
         self.needs_h6
     }
 
@@ -343,11 +354,20 @@ impl Authenticated<'_> {
             });
         }
         (self.spec.validate)(tensors, scalars, &space)?;
-        let program = encode(code.address(), tensors, self.spec.operands, scalars, cache);
+        let small_vlm = self.needs_h6;
+        let program = encode(
+            code.address(),
+            tensors,
+            self.spec.operands,
+            scalars,
+            cache,
+            small_vlm,
+        );
         Ok(Launch {
             code,
             digest: self.digest(),
             needs_h6: self.needs_h6,
+            small_vlm,
             cache,
             views,
             program,
