@@ -18,14 +18,16 @@ target/release/g2cf-direct --preflight
 ```
 
 Preflight needs the pinned 1.24.2 libraries, and does no device I/O. The
-[copy kernel build](tpc/README.md) is needed only for the paired benchmark.
+[copy kernel build](tpc/README.md) is needed for the legacy overlap and
+isolated TPC fixtures. The [add kernel](tpc/add.c)
+has a separate pin. Build it with `crates/g2cf-exec/tpc/build-add.sh target/g2cf-add.bin`.
 The other modes below each require a fresh exclusive lease. Set
 `GAUDI_CARDLOCK_DIR` to the directory containing the queue's holder
 record. The queue must export `GAUDI_CARD_OWNER` for its child.
 Run one mode at a time. For example, on the leased SDK host use
 
 ```sh
-gaudi-card run --owner dev/g2cf-direct --lease 10 --wait 240 -- \
+gaudi-card run --owner dev/g2cf-direct --note 'Stock SCAL probe' --lease 10 --wait 240 -- \
   target/release/g2cf-direct --probe
 ```
 
@@ -35,6 +37,8 @@ gaudi-card run --owner dev/g2cf-direct --lease 10 --wait 240 -- \
 | `--copy` | 4 KiB HBM and 48 MiB SRAM byte comparisons after independent uploads and downloads |
 | `--canary` | BF16 M=16 HBM, exact BF16 output, complete destination guard check |
 | `--gemm` | 208 checked HBM and SRAM products, including prefill tails and three hardware FP8 bias pairs |
+| `--geometry` | Variable BF16 GEMMs with independent pitches, tails, four placements and both engine assignments |
+| `--chain target/g2cf-add.bin` | Authenticated scalar BF16 add and a resident MME → TPC → MME chain, with independent and host-fenced controls |
 | `--signals` | Static QMAN notifications and two private monitor writes into a third short SOB |
 | `--fence` | 24 TPC notifications release both MME CP4 fence 3 waits. Run after `--signals` passes. |
 | `--overlap target/g2cf-copy.bin` | Independent and paired GEMM and TPC copies with persistent jobs, readback and matched host timings |
@@ -60,9 +64,10 @@ configuration and reserves eight SOBs and 24 monitors in SM2. The runtime
 requires all 50,331,648 SRAM bytes from SCAL. The caller owns the data
 lifetimes. The direct fixture binds one 64 KiB CCB to each of three streams,
 one for compute and two for staging. It reads back every command page
-before dispatch. The compute CCB uses one outer barrier for either one
-job or an independent pair. Only the private dependency test arms the
-extra monitors. The normal pair has no inter-engine dependency.
+before dispatch. An independent MME/TPC pair shares an outer
+barrier and has no inter-engine ordering. `packets::MmeTpcMme` programs
+two virtual waits inside a single firmware-managed SO set. The separate
+static fence diagnostic uses the extra private monitors.
 
 `scal_stream_submit` time excludes CPU assembly and completion.
 Submit-to-drain includes the V3 completion check. During an incomplete

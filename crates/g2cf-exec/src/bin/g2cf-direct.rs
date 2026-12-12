@@ -11,6 +11,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [mode] if mode == "--copy" => runtime::roundtrip()?,
         [mode] if mode == "--canary" => runtime::gemms(true)?,
         [mode] if mode == "--gemm" => runtime::gemms(false)?,
+        [mode] if mode == "--geometry" => runtime::geometry()?,
+        [mode, path] if mode == "--chain" => runtime::chain(path.as_ref())?,
         [mode, path] if mode == "--overlap" => runtime::overlap(path.as_ref())?,
         [mode] if mode == "--tpc-preflight" => runtime::tpc_preflight()?,
         [mode] if mode == "--tpc-boot" => runtime::tpc_engine(None)?,
@@ -23,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [mode] if mode == "--sched" => runtime::scheduler(false)?,
         _ => {
             return Err(
-                "usage: g2cf-direct --preflight | --probe | --signals | --fence | --copy | --canary | --gemm | --overlap COPY.bin | --tpc-preflight | --tpc-boot | --tpc COPY.bin | --edma-preflight | --edma-boot | --edma | --sched-preflight | --sched-boot | --sched".into(),
+                "usage: g2cf-direct --preflight | --probe | --signals | --fence | --copy | --canary | --gemm | --geometry | --chain ADD.bin | --overlap COPY.bin | --tpc-preflight | --tpc-boot | --tpc COPY.bin | --edma-preflight | --edma-boot | --edma | --sched-preflight | --sched-boot | --sched".into(),
             );
         }
     }

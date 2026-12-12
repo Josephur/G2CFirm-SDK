@@ -531,6 +531,25 @@ pub fn gemms(smoke: bool) -> Result<()> {
     with_session(|s| s.gemms(smoke))
 }
 
+/// Sweep checked BF16 geometries and memory placements on both engines.
+pub fn geometry() -> Result<()> {
+    with_session(Session::geometry)
+}
+
+/// Authenticate the BF16 add fixture before acquiring a stock context.
+/// Accept its pinned raw text or the matching relocation-free ELF section.
+pub fn chain(path: &Path) -> Result<()> {
+    use crate::{kernel::Kernel, tpc::BF16_ADD};
+    let data = fs::read(path)?;
+    let kernel = if data.starts_with(b"\x7fELF") {
+        Kernel::elf(&data, ".text")?
+    } else {
+        Kernel::binary(&data)?
+    };
+    let add = BF16_ADD.authenticate(kernel)?;
+    with_session(|s| s.chain(&add))
+}
+
 /// Compare resident BF16 GEMM and broadcast TPC copy submissions.
 pub fn overlap(path: &Path) -> Result<()> {
     let kernel = crate::tpc::kernel_image(&fs::read(path)?)?;

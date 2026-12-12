@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Checked, single-WD launches for the stock Gaudi 2 compute TPC group.
+//! All shapes and strides use elements, fastest dimension first. Only
+//! explicitly authenticated 32-bit index kernels can enter this encoder.
+
+use super::{KERNEL_BYTES, TPCS, encode};
+use crate::{
+    arena::{Arena, CACHE_LINE, Span},
+    kernel::Kernel,
+    packets::PacketError as Error,
+};
+use g2cf_proto::crypto::sha384;
+
+const MAX_TENSORS: usize = 16;
+const MAX_SCALARS: usize = 32;
+
+/// Tensor format codes from the Gaudi 2 TPC descriptor generator (Tier B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Element {
+    I8 = 0,
+    I16 = 1,
+    I32 = 2,
+    U8 = 3,
+    U16 = 4,
+    U32 = 5,
+    Bf16 = 6,
+    F32 = 7,
+    F16 = 8,
+    Fp8_152 = 9,
+    Fp8_143 = 10,
+}
+
+impl Element {
+    fn bytes(self) -> u64 {
+        match self {
+            Self::I8 | Self::U8 | Self::Fp8_152 | Self::Fp8_143 => 1,
+            Self::I16 | Self::U16 | Self::Bf16 | Self::F16 => 2,
+            Self::I32 | Self::U32 | Self::F32 => 4,
+        }
+    }
+}
+
+/// Slot order, access and format are part of the trusted kernel contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operand {
+    Input(Element),
+    Output(Element),
+}
+
+impl Operand {
+    pub(super) fn element(self) -> Element {
+        match self {
+            Self::Input(t) | Self::Output(t) => t,
+        }
+    }
+
+    pub(crate) fn writes(self) -> bool {
+        matches!(self, Self::Output(_))
+    }
+}
+
+/// A view starting at the first byte of a caller-owned buffer. Trailing
+/// inactive dimensions use size one and stride zero. No negative strides,
+/// broadcast writes, overlapping rows or 44-bit indexing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tensor {
+    pub buffer: Span,
+    pub size: [u32; 5],
+    pub stride: [u32; 5],
+}
+
+impl Tensor {
+    /// Set canonical strides for a dense 1–5D view. The launch checks the
+    /// required capacity against the format in the kernel contract.
+    pub fn dense(buffer: Span, dims: &[u32]) -> Result<Self, Error> {
+        if !(1..=5).contains(&dims.len()) || dims.contains(&0) {
+            return Err(Error::Length);
+        }
+        let mut tensor = Self {
+            buffer,
+            size: [1; 5],
+            stride: [0; 5],
+        };
+        let mut step = 1u32;
+        for (i, &dim) in dims.iter().enumerate() {
+            tensor.size[i] = dim;
+            if dim > 1 || i == 0 {
+                tensor.stride[i] = step;
+            }
+            step = step.checked_mul(dim).ok_or(Error::Length)?;
+        }
+        Ok(tensor)
+    }
+
+    fn footprint(self, kind: Element) -> Result<Span, Error> {
+        if !self.buffer.address().is_multiple_of(CACHE_LINE) {
+            return Err(Error::Alignment);
+        }
+        if self.stride[0] != 1 {
+            return Err(Error::Job);
+        }
+        // Last reachable element plus one. Include row padding between
+        // accessed rows, never charge an unaccessed gap after the last row.
+        let mut end = 1u64;
+        for (i, (dim, step)) in self.size.into_iter().zip(self.stride).enumerate() {
+            if dim == 0 || dim > i32::MAX as u32 || step > i32::MAX as u32 {
+                return Err(Error::Length);
+            }
+            if dim == 1 && i != 0 && step != 0 {
+                return Err(Error::Job);
+            }
+            if dim > 1 {
+                if u64::from(step) < end {
+                    return Err(Error::Job);
+                }
+                end = end
+                    .checked_add(u64::from(dim - 1) * u64::from(step))
+                    .filter(|&n| n <= i32::MAX as u64)
+                    .ok_or(Error::Length)?;
+            }
+        }
+        let bytes = end * kind.bytes();
+        self.buffer.subspan(0, bytes).map_err(|_| Error::Address)
+    }
+}
+
+/// A single distribution round. The last box on each axis can be short.
+/// Unused TPCs participate in the firmware completion protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexSpace {
+    pub base: [u32; 5],
+    pub grid: [u32; 5],
+    pub box_size: [u32; 5],
+    pub first_tpc: u32,
+}
+
+impl IndexSpace {
+    fn context(self) -> Result<[u32; 22], Error> {
+        if self.first_tpc >= TPCS {
+            return Err(Error::Job);
+        }
+        let mut count = 1u32;
+        for i in 0..5 {
+            let (grid, width) = (self.grid[i], self.box_size[i]);
+            if width == 0 || width > grid {
+                return Err(Error::Length);
+            }
+            // The untrimmed final box must also fit signed coordinate
+            // arithmetic, even when only a short tail is dispatched.
+            let boxes = grid.div_ceil(width);
+            if u64::from(self.base[i]) + u64::from(boxes) * u64::from(width) > i32::MAX as u64 {
+                return Err(Error::Length);
+            }
+            count = count
+                .checked_mul(boxes)
+                .filter(|&n| n <= TPCS)
+                .ok_or(Error::Length)?;
+        }
+        let mut wd = [0; 22];
+        wd[..5].copy_from_slice(&self.base);
+        wd[5..10].copy_from_slice(&self.grid);
+        wd[10..15].copy_from_slice(&self.box_size);
+        wd[15] = (1 << 8) | self.first_tpc;
+        wd[16] = 32 << 16;
+        Ok(wd)
+    }
+}
+
+/// Check kernel-specific access patterns against the bound arguments.
+pub type ValidateArgs = fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), Error>;
+
+/// Trusted metadata distributed separately from the untrusted kernel file.
+/// The validator must check the kernel-specific relationship between the
+/// index space, tensor shapes and scalar values (including vector tails).
+/// Authentication cannot prove what arbitrary machine code will access.
+#[derive(Clone, Copy)]
+pub struct KernelSpec<'a> {
+    pub text_sha384: [u8; 48],
+    pub operands: &'a [Operand],
+    pub scalar_words: usize,
+    pub validate: ValidateArgs,
+}
+
+/// An immutable reviewed instruction stream and its argument contract.
+pub struct Authenticated<'a> {
+    kernel: Kernel<'a>,
+    spec: KernelSpec<'a>,
+}
+
+impl<'a> KernelSpec<'a> {
+    /// Only raw instruction bytes are pinned, including for an ELF input.
+    pub fn authenticate(self, kernel: Kernel<'a>) -> Result<Authenticated<'a>, Error> {
+        if !(1..=MAX_TENSORS).contains(&self.operands.len())
+            || self.scalar_words > MAX_SCALARS
+            || !kernel.text().len().is_multiple_of(32)
+        {
+            return Err(Error::Length);
+        }
+        if sha384(kernel.text()) != self.text_sha384 {
+            return Err(Error::Job);
+        }
+        Ok(Authenticated { kernel, spec: self })
+    }
+}
+
+/// Which program to materialize for a checked launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cache {
+    /// Include instruction prefetch and the CP fence before first use.
+    Prefetch,
+    /// Only after a successful prefetch launch with identical, immutable
+    /// code at the same address on this device and no intervening eviction.
+    Resident,
+}
+
+/// Fully validated TPC work. The stock ARC supplies TID ranges and the
+/// completion address using its allocated SO set. No raw SOB is accepted.
+pub struct Launch {
+    pub(crate) code: Span,
+    pub(crate) views: Vec<View>,
+    program: Vec<u32>,
+    context: [u32; 22],
+}
+
+pub(crate) struct View {
+    pub(crate) span: Span,
+    pub(crate) operand: Operand,
+    tensor: Tensor,
+}
+
+impl View {
+    /// With equal byte ranges, dense views may reshape. A pitched edge
+    /// must preserve the row boundaries, including every unaccessed gap.
+    pub(crate) fn matches_matrix(&self, kind: Element, rows: u32, cols: u32, pitch: u32) -> bool {
+        if self.operand.element() != kind {
+            return false;
+        }
+        if rows == 1 || pitch == cols {
+            // Footprint validation bounds the product and rules out
+            // overlapping elements. Equality excludes any internal gaps.
+            let elements: u64 = self.tensor.size.map(u64::from).into_iter().product();
+            elements == u64::from(rows) * u64::from(cols)
+        } else {
+            self.tensor.size == [cols, rows, 1, 1, 1] && self.tensor.stride[1] == pitch
+        }
+    }
+}
+
+impl Launch {
+    pub fn program(&self) -> &[u32] {
+        &self.program
+    }
+    pub fn context(&self) -> &[u32; 22] {
+        &self.context
+    }
+}
+
+impl Authenticated<'_> {
+    /// Upload this entire zero-padded window once, then verify readback.
+    pub fn image(&self) -> Vec<u8> {
+        self.kernel.image()
+    }
+
+    /// Bind a kernel to live allocation ranges from a single context.
+    /// Keep those allocations and the command buffers mapped and immutable
+    /// (except outputs) until the enclosing compute barrier drains.
+    pub fn launch(
+        &self,
+        owned: &[Span],
+        code: Span,
+        tensors: &[Tensor],
+        scalars: &[u32],
+        space: IndexSpace,
+        cache: Cache,
+    ) -> Result<Launch, Error> {
+        if tensors.len() != self.spec.operands.len() || scalars.len() != self.spec.scalar_words {
+            return Err(Error::Length);
+        }
+        let context = space.context()?;
+        if !code.address().is_multiple_of(KERNEL_BYTES) {
+            return Err(Error::Alignment);
+        }
+        if code.bytes() != KERNEL_BYTES
+            || !Span::disjoint(owned)
+            || !owned.iter().any(|s| s.contains(code))
+        {
+            return Err(Error::Address);
+        }
+        Arena::hbm(code.address(), KERNEL_BYTES).map_err(|_| Error::Address)?;
+        let mut views: Vec<View> = Vec::with_capacity(tensors.len());
+        for (&tensor, &operand) in tensors.iter().zip(self.spec.operands) {
+            let span = tensor.footprint(operand.element())?;
+            if !owned.iter().any(|s| s.contains(tensor.buffer))
+                || span.overlaps(code)
+                || views.iter().any(|other| {
+                    (other.operand.writes() || operand.writes()) && span.overlaps(other.span)
+                })
+            {
+                return Err(Error::Address);
+            }
+            views.push(View {
+                span,
+                operand,
+                tensor,
+            });
+        }
+        (self.spec.validate)(tensors, scalars, &space)?;
+        let program = encode(code.address(), tensors, self.spec.operands, scalars, cache);
+        Ok(Launch {
+            code,
+            views,
+            program,
+            context,
+        })
+    }
+}

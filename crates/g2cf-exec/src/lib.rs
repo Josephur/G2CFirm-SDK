@@ -2,6 +2,7 @@
 //! Direct execution on Gaudi 2. Importing this crate never acquires a device.
 pub mod arena;
 pub mod golden;
+pub mod kernel;
 pub mod packets;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod runtime;

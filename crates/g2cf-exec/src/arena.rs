@@ -66,6 +66,19 @@ impl Span {
         })
     }
 
+    /// Half-open overlap. Arena construction already checked both ends.
+    pub fn overlaps(self, other: Self) -> bool {
+        self.start < other.start + other.bytes && other.start < self.start + self.bytes
+    }
+
+    /// Check that supplied live allocations describe disjoint VA ranges.
+    pub(crate) fn disjoint(spans: &[Self]) -> bool {
+        spans
+            .iter()
+            .enumerate()
+            .all(|(i, &span)| spans[..i].iter().all(|&other| !span.overlaps(other)))
+    }
+
     pub fn contains(self, other: Self) -> bool {
         other.start >= self.start && other.start + other.bytes <= self.start + self.bytes
     }

@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 //! Gaudi 2 HL-225 two-engine GEMM, with no allocation or runtime dependencies.
 //!
-//! Compute row-major `C[M,1024] = A[M,2048] × B[2048,1024]`. The two inputs
+//! [`Gemm::bf16`] accepts row-major BF16 matrices with independent strides,
+//! variable K and partial N tiles. [`Gemm::new`] retains the fixed contiguous
+//! path for `C[M,1024] = A[M,2048] × B[2048,1024]`. The two inputs
 //! use the same format, and C is BF16. Each tile requires one descriptor on
 //! **each** engine. Keep the same tile order on both. A descriptor starts at
 //! `0xb008`, after the status and command registers. Write the command separately
@@ -29,7 +31,7 @@
 //! Field definitions come from Gaudi Grimoire's Gaudi 2 vendor headers
 //! (`specs/gaudi2/mme.h`, `MmeDescWrapper`, `Desc`, `MmeCmd` and the
 //! `dcore0_mme_ctrl_lo*_regs.h` register maps). Geometry is derived from
-//! first-party offline observations of this fixed GEMM on both engines.
+//! first-party offline register observations and HL-225 measurements.
 
 use core::fmt;
 use g2cf_proto::{
@@ -40,13 +42,16 @@ use g2cf_proto::{
 };
 
 mod encode;
+mod geometry;
+use geometry::Layout;
+pub use geometry::{Bf16Matrix, LayoutError, MAX_BF16_K};
 
 #[cfg(test)]
 mod tests;
 
-/// Inner dimension, in elements.
+/// Inner dimension of [`Gemm::new`], in elements.
 pub const K: u32 = 2048;
-/// Output width, in elements.
+/// Output width of [`Gemm::new`], in elements.
 pub const N: u32 = 1024;
 /// Largest supported GEMM height, in rows.
 pub const MAX_M: u32 = G2CF_MME_MAX_ROWS_V2;
@@ -131,16 +136,14 @@ pub struct Gemm {
     a: u64,
     b: u64,
     c: u64,
+    layout: Layout,
 }
 
-// TODO(rusty-bends-overhaul): The aligned half-open matrix span stays in one aperture.
-fn matrix_end(base: u64, elements: u32, bytes: u32) -> Result<u64, Error> {
-    let end = base
-        .checked_add(u64::from(elements) * u64::from(bytes))
-        .ok_or(Error::Address)?;
+fn matrix_end(base: u64, bytes: u64, alignment: u32) -> Result<u64, Error> {
+    let end = base.checked_add(bytes).ok_or(Error::Address)?;
     let hbm = is_valid_user_hbm_va(base) && is_valid_user_hbm_va(end - 1);
     let sram = base >= SRAM_BASE_ADDR && end <= SRAM_BASE_ADDR + SRAM_SIZE;
-    if !base.is_multiple_of(u64::from(bytes)) || !(hbm || sram) {
+    if !base.is_multiple_of(u64::from(alignment)) || !(hbm || sram) {
         return Err(Error::Address);
     }
     Ok(end)
@@ -151,30 +154,39 @@ impl Gemm {
     /// and output aliasing. The runtime must additionally verify allocation
     /// ownership, capacity, physical aliases and lifetime through completion.
     pub fn new(m: u32, input: Input, a: u64, b: u64, c: u64) -> Result<Self, Error> {
-        // TODO(rusty-bends-overhaul): All products fit u32 and C is disjoint from A and B.
         if !(1..=MAX_M).contains(&m) {
             return Err(Error::Rows);
         }
-        let bias = input.bias()?;
-        let a_end = matrix_end(a, m * K, input.bytes())?;
-        let b_end = matrix_end(b, K * N, input.bytes())?;
-        let c_end = matrix_end(c, m * N, 2)?;
-        if (a < c_end && c < a_end) || (b < c_end && c < b_end) {
-            return Err(Error::Overlap);
-        }
-        Ok(Self {
+        let plan = Self {
             m,
             input,
-            bias,
+            bias: input.bias()?,
             a,
             b,
             c,
-        })
+            layout: Layout::FIXED,
+        };
+        plan.check_spans()?;
+        Ok(plan)
     }
 
-    /// Number of activations per engine, including the final partial tile.
+    fn check_spans(&self) -> Result<(), Error> {
+        let [(a, a_bytes), (b, b_bytes), (c, c_bytes)] = self.matrix_spans();
+        let a_end = matrix_end(a, a_bytes, self.input.bytes())?;
+        let b_end = matrix_end(b, b_bytes, self.input.bytes())?;
+        let c_end = matrix_end(c, c_bytes, 2)?;
+        if (a < c_end && c < a_end) || (b < c_end && c < b_end) {
+            return Err(Error::Overlap);
+        }
+        Ok(())
+    }
+
+    /// Number of activations per engine, including partial tiles. Tiles
+    /// advance across columns first, then rows. Both engines participate
+    /// in completion even if a narrow tile has no data on one engine.
     pub const fn tile_count(&self) -> u32 {
-        self.m.div_ceil(TILE_ROWS)
+        let (height, width) = self.layout.tile_shape(self.m);
+        self.m.div_ceil(height) * self.layout.n.div_ceil(width)
     }
 
     /// Encode one tile on engine 0 (DCORE0) or 1 (DCORE2).
@@ -184,7 +196,6 @@ impl Gemm {
     /// Zero is a placeholder **only** for a work-distribution path that
     /// patches the address before commit. Never commit it directly.
     pub fn descriptor(&self, tile: u32, engine: u32, sob_lbw: u32) -> Result<Descriptor, Error> {
-        // TODO(rusty-bends-overhaul): Valid tile indices partition the checked A/C ranges.
         if tile >= self.tile_count() {
             return Err(Error::Tile);
         }
@@ -192,7 +203,6 @@ impl Gemm {
             return Err(Error::Engine);
         }
         // DCOREn_SYNC_MNGR_OBJS_SOB_OBJ_0, LBW low word, 8192 dwords per DCORE.
-        // TODO(rusty-bends-overhaul): Reject all non-SOB and misaligned MMIO writes.
         if sob_lbw != 0 {
             let offset = sob_lbw.checked_sub(0xfc10_0000).ok_or(Error::Sob)?;
             if offset % 4 != 0
@@ -202,9 +212,13 @@ impl Gemm {
                 return Err(Error::Sob);
             }
         }
-        let first = tile * TILE_ROWS;
-        let rows = (self.m - first).min(TILE_ROWS);
-        Ok(self.encode(first, rows, engine, sob_lbw))
+        let (height, width) = self.layout.tile_shape(self.m);
+        let across = self.layout.n.div_ceil(width);
+        let first = tile / across * height;
+        let col = tile % across * width;
+        let rows = (self.m - first).min(height);
+        let cols = (self.layout.n - col).min(width);
+        Ok(self.encode(first, rows, col, cols, engine, sob_lbw))
     }
 }
 

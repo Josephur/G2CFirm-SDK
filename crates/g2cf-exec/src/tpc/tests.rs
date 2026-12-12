@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+use super::*;
+use crate::{
+    arena::{SRAM_BYTES, Span},
+    kernel::Kernel,
+    packets::PacketError as Error,
+};
+
+const TEXT: [u8; 32] = [61; 32]; // offline stand-in, never a live pin
+const SPACE: IndexSpace = IndexSpace {
+    base: [0; 5],
+    grid: [1, 376, 1, 1, 1],
+    box_size: [1, 16, 1, 1, 1],
+    first_tpc: 0,
+};
+const BIAS: u32 = 0x4000;
+
+fn addon() -> Authenticated<'static> {
+    let mut spec = BF16_ADD;
+    spec.text_sha384 = sha384(&TEXT);
+    spec.authenticate(Kernel::binary(&TEXT).unwrap()).unwrap()
+}
+
+fn allocations() -> ([Span; 2], Span, [Tensor; 2]) {
+    let mut h = Arena::hbm(0x1001_6000_5000_0000, 1 << 20).unwrap();
+    let mut s = Arena::sram(SRAM_BYTES).unwrap();
+    let code = h.persistent(KERNEL_BYTES, KERNEL_BYTES).unwrap();
+    let take = |a: &mut Arena| {
+        Tensor::dense(a.persistent(128 * 376 * 2, 128).unwrap(), &[128, 376]).unwrap()
+    };
+    let tensors = [take(&mut h), take(&mut s)];
+    ([h.backing(), s.backing()], code, tensors)
+}
+
+#[test]
+fn pin_and_contract_precede_any_code_or_argument_emission() {
+    let file = Kernel::binary(&TEXT).unwrap();
+    assert!(BF16_ADD.authenticate(file).is_err());
+    assert!(kernel_image(&TEXT).is_err());
+    let mut bad = TEXT;
+    bad[31] ^= 1;
+    let mut spec = BF16_ADD;
+    spec.text_sha384 = sha384(&TEXT);
+    assert!(spec.authenticate(Kernel::binary(&bad).unwrap()).is_err());
+    let image = addon().image();
+    assert_eq!(image.len(), KERNEL_BYTES as usize);
+    assert_eq!(&image[..32], &TEXT);
+    assert!(image[32..].iter().all(|&x| x == 0));
+    let (owned, code, views) = allocations();
+    let kernel = addon();
+    let make = |args: &[Tensor], words: &[u32], space| {
+        kernel.launch(&owned, code, args, words, space, Cache::Prefetch)
+    };
+    for invalid in [&[][..], &[BIAS, 0], &[0x1_4000], &[0x7fc1], &[0xff80]] {
+        assert!(make(&views, invalid, SPACE).is_err());
+    }
+    assert!(make(&views[..1], &[BIAS], SPACE).is_err());
+    assert!(make(&[views[0], views[0]], &[BIAS], SPACE).is_err());
+    let mut wrong = views;
+    wrong[1].size[0] = 127;
+    assert!(make(&wrong, &[BIAS], SPACE).is_err());
+    let mut space = SPACE;
+    space.grid[1] -= 1;
+    assert!(make(&views, &[BIAS], space).is_err());
+    for (reg, value) in [(0, 1), (1, u32::MAX)] {
+        let mut space = SPACE;
+        space.base[reg] = value;
+        assert!(make(&views, &[BIAS], space).is_err());
+    }
+}
+
+#[test]
+fn partial_box_and_scalar_fields_are_exact() {
+    let (owned, code, views) = allocations();
+    let kernel = addon();
+    let cold = kernel
+        .launch(&owned, code, &views, &[BIAS], SPACE, Cache::Prefetch)
+        .unwrap();
+    let warm = kernel
+        .launch(&owned, code, &views, &[BIAS], SPACE, Cache::Resident)
+        .unwrap();
+    let wd = warm.context();
+    assert_eq!(wd, cold.context());
+    assert_eq!(wd[6], 23 * wd[11] + 8);
+    assert_eq!(wd[15..18], [0x100, 32 << 16, 0]);
+    assert_eq!(cold.program().len(), 102);
+    assert_eq!(warm.program().len(), 66);
+    assert_eq!(cold.program()[36..], *warm.program());
+    assert_eq!(
+        warm.program()[..8],
+        [
+            0x1001_6000,
+            0x81bae800,
+            0x5000_0000,
+            0x81bae400,
+            0x1001_6000,
+            0x81b5e000,
+            0x5001_0000,
+            0x81b5dc00
+        ]
+    );
+    let w = warm.program();
+    assert_eq!(
+        &w[w.len() - 10..],
+        &[
+            0x80000001, 0x81badc00, 0x01062006, 0x81bb1400, 0, 0x81bb1800, BIAS, 0x81bb2000, 0,
+            0xc1bba000
+        ]
+    );
+    assert_eq!(&w[12..23], &[0x11f06, 128, 1, 376, 128, 1, 0, 1, 0, 1, 0]);
+}
+
+#[test]
+fn every_launch_rewrites_both_halves_before_any_tensor_fields() {
+    let (owned, code, [hbm, sram]) = allocations();
+    let kernel = addon();
+    for args in [[hbm, sram], [sram, hbm], [hbm, sram]] {
+        let launch = kernel
+            .launch(&owned, code, &args, &[BIAS], SPACE, Cache::Resident)
+            .unwrap();
+        let words = launch.program();
+        for (offset, reg, span) in [
+            (0, 0xbae4, code),
+            (4, 0xb5dc, args[0].buffer),
+            (30, 0xb62c, args[1].buffer),
+        ] {
+            assert_eq!(
+                words[offset..offset + 4],
+                [
+                    (span.address() >> 32) as u32,
+                    0x8100_0000 | ((reg + 4) << 8),
+                    span.address() as u32,
+                    0x8100_0000 | (reg << 8)
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn bad_apertures_capacity_overlap_or_ownership_fail_closed() {
+    let (owned, code, views) = allocations();
+    let kernel = addon();
+    let make = |pools: &[Span], image, args: &[Tensor]| {
+        kernel.launch(pools, image, args, &[BIAS], SPACE, Cache::Resident)
+    };
+    for wrong in [
+        code.subspan(0, KERNEL_BYTES - 1).unwrap(),
+        owned[0].subspan(128, KERNEL_BYTES).unwrap(),
+        owned[1].subspan(0, KERNEL_BYTES).unwrap(),
+        owned[0].subspan(KERNEL_BYTES, KERNEL_BYTES).unwrap(),
+    ] {
+        assert!(make(&owned, wrong, &views).is_err());
+    }
+    assert!(make(&owned[..1], code, &views).is_err());
+    assert!(make(&owned[1..], code, &views).is_err());
+    assert!(make(&[owned[0], owned[1], code], code, &views).is_err());
+    assert!(make(&[code, views[1].buffer], code, &views).is_err());
+    let mut wrong = views;
+    for span in [
+        views[0]
+            .buffer
+            .subspan(0, views[0].buffer.bytes() - 1)
+            .unwrap(),
+        owned[0]
+            .subspan(KERNEL_BYTES + 2, views[0].buffer.bytes())
+            .unwrap(),
+        owned[1].subspan(128, views[0].buffer.bytes()).unwrap(),
+        owned[0]
+            .subspan(KERNEL_BYTES - 128, views[0].buffer.bytes())
+            .unwrap(),
+    ] {
+        wrong[0].buffer = span;
+        assert!(make(&owned, code, &wrong).is_err());
+    }
+    assert!(make(&[code, views[0].buffer, views[1].buffer], code, &views).is_ok());
+}
+
+fn contract(operands: &[Operand], scalar_words: usize) -> KernelSpec<'_> {
+    KernelSpec {
+        text_sha384: sha384(&TEXT),
+        operands,
+        scalar_words,
+        validate: |_, _, _| Ok(()),
+    }
+}
+
+#[test]
+fn independent_kernel_arity_and_register_limits() {
+    let (owned, code, [src, dst]) = allocations();
+    let data = || Kernel::binary(&TEXT).unwrap();
+    let mut slots = [Operand::Input(Element::Bf16); 16];
+    slots[15] = Operand::Output(Element::Bf16);
+    let mut tensors = [src; 16];
+    tensors[15] = dst;
+    let scalars: [u32; 32] = std::array::from_fn(|i| 99 + i as u32);
+    let kernel = contract(&slots, 32).authenticate(data()).unwrap();
+    let launch = kernel
+        .launch(&owned, code, &tensors, &scalars, SPACE, Cache::Prefetch)
+        .unwrap();
+    let program = launch.program();
+    assert_eq!(program[36 + 4 + 15 * 26 + 1], 0x81ba9000);
+    assert!(program.windows(4).any(|words| words
+        == [
+            (dst.buffer.address() >> 32) as u32,
+            0x81ba9000,
+            dst.buffer.address() as u32,
+            0x81ba8c00
+        ]));
+    assert_eq!(
+        &program[program.len() - 4..],
+        &[130, 0x81bb9c00, 0, 0xc1bba000]
+    );
+    assert!(crate::packets::tpc_ecb(std::mem::size_of_val(program) as u32).is_ok());
+    for bad in [
+        contract(&[], 1),
+        contract(&[Operand::Input(Element::I8); 17], 1),
+        contract(&slots, 33),
+    ] {
+        assert!(bad.authenticate(data()).is_err());
+    }
+    let bytes = [1; 4];
+    let mut short = contract(&slots, 0);
+    short.text_sha384 = sha384(&bytes);
+    assert!(short.authenticate(Kernel::binary(&bytes).unwrap()).is_err());
+}
+
+#[test]
+fn pitched_views_use_the_final_element_and_must_fit_irf32() {
+    let (owned, code, [src, dst]) = allocations();
+    let operands = [Operand::Input(Element::I8), Operand::Output(Element::F32)];
+    let kernel = contract(&operands, 0)
+        .authenticate(Kernel::binary(&TEXT).unwrap())
+        .unwrap();
+    let pitched = Tensor {
+        buffer: dst.buffer.subspan(0, 4 * (128 + 2 * 192 + 640)).unwrap(),
+        size: [128, 3, 1, 1, 2],
+        stride: [1, 192, 0, 0, 640],
+    };
+    let make = |view| kernel.launch(&owned, code, &[src, view], &[], SPACE, Cache::Resident);
+    let launch = make(pitched).unwrap();
+    assert_eq!(launch.views[0].span.bytes(), 128 * 376);
+    assert_eq!(launch.views[1].span, pitched.buffer);
+    assert_eq!(launch.program()[38], 0x41f07); // last active axis 4, F32
+    let mut bad = pitched;
+    bad.buffer = pitched
+        .buffer
+        .subspan(0, pitched.buffer.bytes() - 1)
+        .unwrap();
+    assert!(matches!(make(bad), Err(Error::Address)));
+    for stride in [
+        [0, 192, 0, 0, 640],
+        [1, 127, 0, 0, 640],
+        [1, 192, 0, 0, 511],
+        [1, 192, 1, 0, 640],
+        [1, 192, 0, 0, i32::MAX as u32],
+        [1, 192, 0, 0, u32::MAX],
+    ] {
+        assert!(make(Tensor { stride, ..pitched }).is_err());
+    }
+    for dims in [
+        &[][..],
+        &[1, 2, 3, 4, 5, 6],
+        &[128, 0],
+        &[u32::MAX, u32::MAX],
+    ] {
+        assert!(Tensor::dense(dst.buffer, dims).is_err());
+    }
+    let mut bad = pitched;
+    bad.size[2] = 0;
+    assert!(make(bad).is_err());
+}
+
+#[test]
+fn work_distribution_checks_every_axis_and_total_boxes() {
+    let (owned, code, views) = allocations();
+    let kernel = contract(BF16_ADD.operands, 0)
+        .authenticate(Kernel::binary(&TEXT).unwrap())
+        .unwrap();
+    let submit = |space| kernel.launch(&owned, code, &views, &[], space, Cache::Resident);
+    let space = IndexSpace {
+        base: [1, 2, 3, 4, 5],
+        grid: [4, 6, 1, 1, 1],
+        box_size: [1; 5],
+        first_tpc: 23,
+    };
+    let good = submit(space).unwrap();
+    assert_eq!(good.context()[..5], space.base);
+    assert_eq!(good.context()[15], 0x117);
+    for invalid in [
+        IndexSpace {
+            first_tpc: 24,
+            ..space
+        },
+        IndexSpace {
+            grid: [5, 5, 1, 1, 1],
+            ..space
+        },
+        IndexSpace {
+            grid: [1, 1, 1, 1, 0],
+            ..space
+        },
+        IndexSpace {
+            box_size: [1, 1, 0, 1, 1],
+            ..space
+        },
+        IndexSpace {
+            box_size: [1, 1, 1, 2, 1],
+            ..space
+        },
+        IndexSpace {
+            base: [0, 0, 0, 0, i32::MAX as u32],
+            ..space
+        },
+        IndexSpace {
+            grid: [1, u32::MAX, 1, 1, 1],
+            ..space
+        },
+        IndexSpace {
+            base: [i32::MAX as u32 - 4, 0, 0, 0, 0],
+            box_size: [3, 1, 1, 1, 1],
+            ..space
+        },
+    ] {
+        assert!(submit(invalid).is_err());
+    }
+}

@@ -10,6 +10,9 @@
 
 use std::fmt;
 
+mod chain;
+pub use chain::MmeTpcMme;
+
 #[path = "packets/engine.rs"]
 mod engine;
 #[path = "packets/sync.rs"]
@@ -185,6 +188,7 @@ pub struct Ccb {
     words: Vec<u32>,
     start: u32,
     quantum: u32,
+    requires_drain: bool,
 }
 
 impl Ccb {
@@ -201,6 +205,7 @@ impl Ccb {
             words: Vec::new(),
             start: pi % 256,
             quantum: submission_alignment.max(4),
+            requires_drain: false,
         })
     }
 
@@ -226,6 +231,9 @@ impl Ccb {
     /// USER_DATA uses fragmentation. Both D2D and D2H use PDMA_RX in the
     /// stock Gaudi 2 configuration. Use matching stream and CG handles.
     pub fn pdma(&mut self, dir: Direction, cg: Completion, transfers: &[Transfer]) -> Result<()> {
+        if self.requires_drain {
+            return Err(PacketError::Sync);
+        }
         if cg.index >= 16 {
             return Err(PacketError::Completion);
         }
@@ -269,8 +277,11 @@ impl Ccb {
 
     /// Dispatch once per group inside one outer barrier. Wait for one CG
     /// increment regardless of job count. No inter-group ordering is
-    /// implied. Use an owned monitor and CP fence for a true dependency.
+    /// implied. Use [`MmeTpcMme`] for the dependent three-stage sequence.
     pub fn compute(&mut self, stream_index: u32, cg: Completion, jobs: &[Job]) -> Result<()> {
+        if self.requires_drain {
+            return Err(PacketError::Sync);
+        }
         if stream_index >= 3
             || !(1..=2).contains(&jobs.len())
             || (jobs.len() == 2 && jobs[0].group == jobs[1].group)

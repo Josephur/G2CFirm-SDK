@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
 
+mod geometry;
+
 const FP8: Input = Input::Fp8_143 {
     bias_a: 7,
     bias_b: 7,
@@ -39,19 +41,20 @@ const OBSERVED: &[(u32, [u64; 4])] = &[
     (512, [0x50f7c7f038776870, 0xbfda0f4f6840fb94, 0xcb3afb55efe33368, 0x23f99973b111f60c]),
 ];
 
+fn fingerprint(desc: Descriptor) -> u64 {
+    let mut bytes = desc.to_le_bytes();
+    bytes[8..32].fill(0);
+    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
 #[test]
 fn matches_offline_register_observations() {
     for &(m, expected) in OBSERVED {
         for (i, input) in [Input::Bf16, FP8].into_iter().enumerate() {
             for engine in 0..2 {
-                let mut bytes = plan(m, input)
-                    .descriptor(0, engine, 0)
-                    .unwrap()
-                    .to_le_bytes();
-                bytes[8..32].fill(0);
-                let hash = bytes.into_iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-                    (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-                });
+                let hash = fingerprint(plan(m, input).descriptor(0, engine, 0).unwrap());
                 assert_eq!(
                     hash,
                     expected[i * 2 + engine as usize],

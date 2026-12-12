@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! One two-tensor BF16 copy on all 24 compute TPCs. The kernel, index
+//! Stock Gaudi 2 TPC launches on the 24-engine compute group.
+//! Use [`KernelSpec`] for separately pinned programs and argument contracts.
+//!
+//! The legacy BF16 copy API below retains its own kernel pin. Its index
 //! space and tensor descriptors form a fixed contract. See `tpc/README.md`
 //! for the source pin, field provenance and offline observations.
 //!
@@ -8,6 +11,13 @@
 //! the same resident kernel. Both use [`copy_context`] and
 //! [`crate::packets::tpc_ecb`] in a broadcast TPC job with a firmware SO set.
 //! The TPC ARC owns the TID ranges, completion address and execute command.
+
+mod add;
+mod launch;
+pub use add::BF16_ADD;
+pub use launch::{
+    Authenticated, Cache, Element, IndexSpace, KernelSpec, Launch, Operand, Tensor, ValidateArgs,
+};
 
 use crate::{arena::Arena, packets::PacketError};
 use g2cf_proto::crypto::sha384;
@@ -30,7 +40,6 @@ const TEXT_SHA384: [u8; 48] = [
 /// Check the extracted kernel text before any DMA. Zero the entire prefetch
 /// window. The input is raw `.text` produced by `tpc/build-copy.sh`.
 pub fn kernel_image(text: &[u8]) -> Result<Vec<u8>, PacketError> {
-    // TODO(rusty-bends-overhaul): Pin the exact instruction stream and bound every prefetch.
     if text.len() != TEXT_BYTES {
         return Err(PacketError::Length);
     }
@@ -90,13 +99,15 @@ fn pointer(out: &mut Vec<u32>, reg: u32, slot: u32) {
     out.extend([0, MB | WR64_SHORT | (reg << 8) | (slot << 5)]);
 }
 
-fn tensor(out: &mut Vec<u32>, base: u32) {
-    // CFG_QM_TENSOR_n. Skip base_addr_low/high already set by WREG_64_SHORT.
+fn tensor(out: &mut Vec<u32>, base: u32, t: &Tensor, element: Element) {
+    // CFG_QM_TENSOR_n. The low/high base words are already populated.
     write(out, base + 8, 0, MB); // padding value
-    const BF16: u32 = 6;
-    const CONFIG: u32 = BF16 | (0x1f << 8) | (1 << 16); // valid mask and last dimension
-    out.extend([8, MB | BULK | ((base + 12) << 8), CONFIG]);
-    out.extend([WIDTH, 1, ROWS, WIDTH, 1, 0, 1, 0, 1, 0]); // size/stride pairs
+    let last = t.size.iter().rposition(|&size| size > 1).unwrap_or(0) as u32;
+    let config = element as u32 | (0x1f << 8) | (last << 16);
+    out.extend([8, MB | BULK | ((base + 12) << 8), config]);
+    for dim in 0..5 {
+        out.extend([t.size[dim], t.stride[dim]]);
+    }
     out.push(0); // PREF_STRIDE
     // Preserve the observed 32-bit compatibility values for all five
     // DIM_n_SIZE_STRIDE_HIGH registers. The last is outside the bulk write.
@@ -105,56 +116,108 @@ fn tensor(out: &mut Vec<u32>, base: u32) {
 }
 
 fn program(src: u64, dst: u64, kernel: u64, first: bool) -> Result<Vec<u32>, PacketError> {
-    // TODO(rusty-bends-overhaul): Full prefetch and both copy spans are disjoint user HBM.
-    for (base, len) in [(src, COPY_BYTES), (dst, COPY_BYTES), (kernel, KERNEL_BYTES)] {
-        Arena::hbm(base, len).map_err(|_| PacketError::Address)?;
-    }
-    if !(src | dst).is_multiple_of(128) || !kernel.is_multiple_of(KERNEL_BYTES) {
+    let hbm = |addr, len| {
+        Arena::hbm(addr, len)
+            .map(|a| a.backing())
+            .map_err(|_| PacketError::Address)
+    };
+    let src = hbm(src, COPY_BYTES)?;
+    let dst = hbm(dst, COPY_BYTES)?;
+    let code = hbm(kernel, KERNEL_BYTES)?;
+    if !(src.address() | dst.address()).is_multiple_of(128) || !kernel.is_multiple_of(KERNEL_BYTES)
+    {
         return Err(PacketError::Alignment);
     }
-    if src.abs_diff(dst) < COPY_BYTES
-        || [src, dst]
-            .iter()
-            .any(|&p| p < kernel + KERNEL_BYTES && kernel < p + COPY_BYTES)
-    {
+    if src.overlaps(dst) || src.overlaps(code) || dst.overlaps(code) {
         return Err(PacketError::Address);
     }
+    // Preserve the audited all-HBM address table and WR64 relocations.
     let mut out = Vec::with_capacity(if first { 104 } else { 68 });
     if first {
-        // Preserve the observed 128-byte topology setup exactly, including
-        // the repeated zero writes to TSB_CFG_MTRR_2_0 and the final EB.
-        for _ in 0..13 {
-            write(&mut out, 0xbc38, 0, 0);
-        }
-        write(&mut out, 0xbda0, kernel as u32, 0);
-        write(&mut out, 0xbda4, (kernel >> 32) as u32, 0);
-        write(&mut out, 0xbd94, 1 << 4, EB); // TPC_CMD.ICACHE_PREFETCH_64KB
+        prefetch(&mut out, kernel);
     }
-    // QMAN_WR64_BASE_ADDR[0..3] is local to the TPC QMAN.
     out.extend([3, MB | BULK | (0xa900 << 8)]);
-    for base in [kernel, src, dst] {
+    for base in [kernel, src.address(), dst.address()] {
         out.extend([base as u32, (base >> 32) as u32]);
     }
     if first {
-        write(&mut out, 0xa2c8, 1, MB); // CP_FENCE2_RDATA_4
-        out.extend([(2 << 30) | (1 << 16) | 1, 8 << 24]);
+        wait_prefetch(&mut out);
     }
-    // Use the queued descriptor bank (CFG_QM) throughout.
-    let t0 = 0xb5dc;
-    let t1 = t0 + 0x50;
-    pointer(&mut out, t0, 1);
-    pointer(&mut out, t1, 2);
-    pointer(&mut out, 0xbae4, 0); // KERNEL_BASE_ADDRESS
-    tensor(&mut out, t0);
-    tensor(&mut out, t1);
+    pointer(&mut out, 0xb5dc, 1);
+    pointer(&mut out, 0xb62c, 2);
+    pointer(&mut out, 0xbae4, 0);
+    for (reg, span) in [(0xb5dc, src), (0xb62c, dst)] {
+        tensor(
+            &mut out,
+            reg,
+            &Tensor::dense(span, &[WIDTH, ROWS])?,
+            Element::Bf16,
+        );
+    }
+    Ok(finish(out, &[]))
+}
+
+fn prefetch(out: &mut Vec<u32>, kernel: u64) {
+    // Preserve the observed 128-byte topology setup, including the
+    // repeated zero writes to TSB_CFG_MTRR_2_0 and final engine barrier.
+    for _ in 0..13 {
+        write(out, 0xbc38, 0, 0);
+    }
+    write(out, 0xbda0, kernel as u32, 0);
+    write(out, 0xbda4, (kernel >> 32) as u32, 0);
+    write(out, 0xbd94, 1 << 4, EB); // TPC_CMD.ICACHE_PREFETCH_64KB
+}
+
+fn wait_prefetch(out: &mut Vec<u32>) {
+    write(out, 0xa2c8, 1, MB); // CP_FENCE2_RDATA_4
+    out.extend([(2 << 30) | (1 << 16) | 1, 8 << 24]);
+}
+
+// Do not use successive WR64 base-table patches across address spaces.
+// Write the complete CFG_QM pointer with the upper half first to avoid mixing address halves.
+fn absolute(out: &mut Vec<u32>, reg: u32, base: u64) {
+    write(out, reg + 4, (base >> 32) as u32, MB);
+    write(out, reg, base as u32, MB);
+}
+
+fn encode(
+    kernel: u64,
+    tensors: &[Tensor],
+    operands: &[Operand],
+    scalars: &[u32],
+    cache: Cache,
+) -> Vec<u32> {
+    let mut out = Vec::with_capacity(50 + 26 * tensors.len() + 2 * scalars.len());
+    if cache == Cache::Prefetch {
+        prefetch(&mut out, kernel);
+        wait_prefetch(&mut out);
+    }
+    absolute(&mut out, 0xbae4, kernel);
+    for (i, (t, operand)) in tensors.iter().zip(operands).enumerate() {
+        let reg = 0xb5dc + i as u32 * 0x50;
+        absolute(&mut out, reg, t.buffer.address());
+        tensor(&mut out, reg, t, operand.element());
+    }
+    finish(out, scalars)
+}
+
+fn finish(mut out: Vec<u32>, scalars: &[u32]) -> Vec<u32> {
     write(&mut out, 0xbadc, (1 << 31) | 1, MB); // SYNC_OBJECT_MESSAGE += 1
-    // ASO_EVICT_L0, read/write token limits, IRF_32BIT_COMPATIBILITY.
-    let config = (1 << 1) | (32 << 8) | (6 << 16) | (1 << 24);
+    // ASO_EVICT_L0, NUM_VALID_SRFS, read/write tokens, IRF_32BIT_COMPATIBILITY.
+    let config = (1 << 1) | ((scalars.len() as u32) << 2) | (32 << 8) | (6 << 16) | (1 << 24);
     write(&mut out, 0xbb14, config, MB);
     write(&mut out, 0xbb18, 0, MB); // KERNEL_ID
-    write(&mut out, 0xbb20, 0, MB); // SRF_0
+    for i in 0..scalars.len().max(1) {
+        // The zero-argument copy's audited program explicitly clears SRF_0.
+        write(
+            &mut out,
+            0xbb20 + 4 * i as u32,
+            scalars.get(i).copied().unwrap_or(0),
+            MB,
+        );
+    }
     write(&mut out, 0xbba0, 0, MB | SWITCH); // KERNEL_ID_INC, return to ARC
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -255,3 +318,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tpc/tests.rs"]
+mod launch_tests;

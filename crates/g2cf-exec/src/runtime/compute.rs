@@ -3,6 +3,8 @@
 //! in hbm_shared and are read back before the first compute submission.
 
 use super::*;
+mod chain;
+mod geometry;
 mod overlap;
 mod tpc_live;
 use crate::golden::Golden;
@@ -206,7 +208,7 @@ fn report_distribution(label: &str, mut samples: Vec<Duration>) {
     let us = |i: usize| samples[i].as_secs_f64() * 1e6;
     println!(
         "{label} n={n} p50={:.3} p95={:.3} max={:.3} us",
-        us((n - 1) / 2),
+        (us((n - 1) / 2) + us(n / 2)) * 0.5,
         us((n * 95).div_ceil(100) - 1),
         us(n - 1)
     );

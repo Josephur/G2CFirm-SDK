@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Checked row-major BF16 views. Sizes in the descriptor are in elements,
+//! while the host owns byte ranges.
+
+use super::{Error, Gemm, Input, K, MAX_M, N, TILE_ROWS, matrix_end};
+use core::fmt;
+
+/// Longest single BF16 reduction qualified by this encoder.
+pub const MAX_BF16_K: u32 = 8192;
+
+/// One caller-owned row-major BF16 view with unit column stride.
+///
+/// `bytes` is available capacity **starting at** `address`. A submatrix can
+/// keep the original leading dimension. Supply the remaining capacity after
+/// moving its base. Construction is inert until checked by [`Gemm::bf16`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bf16Matrix {
+    pub address: u64,
+    pub bytes: u64,
+    /// Distance between adjacent rows in BF16 elements, not bytes.
+    pub row_stride: u32,
+}
+
+impl Bf16Matrix {
+    pub const fn new(address: u64, bytes: u64, row_stride: u32) -> Self {
+        Self {
+            address,
+            bytes,
+            row_stride,
+        }
+    }
+}
+
+/// Invalid geometry, capacity, or address supplied to [`Gemm::bf16`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutError {
+    Reduction,
+    Columns,
+    Stride,
+    Overflow,
+    Capacity,
+    Matrix(Error),
+}
+
+impl fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Reduction => "BF16 K must be a multiple of 64 in 64..=8192",
+            Self::Columns => "BF16 N must be positive",
+            Self::Stride => "row stride is smaller than the active width",
+            Self::Overflow => "stride or extent exceeds a signed MME field",
+            Self::Capacity => "matrix exceeds the supplied byte capacity",
+            Self::Matrix(e) => return e.fmt(f),
+        })
+    }
+}
+
+impl core::error::Error for LayoutError {}
+
+impl From<Error> for LayoutError {
+    fn from(value: Error) -> Self {
+        Self::Matrix(value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Layout {
+    pub k: u32,
+    pub n: u32,
+    pub strides: [u32; 3],
+}
+
+impl Layout {
+    pub const FIXED: Self = Self {
+        k: K,
+        n: N,
+        strides: [K, N, N],
+    };
+
+    // The existing contiguous shape keeps its original geometry at every
+    // height. All other layouts use the short-row mapping, slicing M as
+    // needed. Bound A reuse to four N iterations within the observed range.
+    pub const fn tile_shape(self, m: u32) -> (u32, u32) {
+        let [a, b, c] = self.strides;
+        if self.k == K && self.n == N && a == K && b == N && c == N {
+            (TILE_ROWS, N)
+        } else if self.k <= K && (self.k <= 1024 || m <= 32) && a == self.k {
+            (64, 4 * N)
+        } else {
+            (64, N)
+        }
+    }
+}
+
+impl Gemm {
+    /// Logical dimensions [M, K, N] before tiling.
+    pub const fn dimensions(&self) -> [u32; 3] {
+        [self.m, self.layout.k, self.layout.n]
+    }
+
+    /// Element format of A and B, including the two biases for FP8.
+    /// C is always BF16.
+    pub const fn input(&self) -> Input {
+        self.input
+    }
+
+    /// Leading dimensions of A, B and C, in elements.
+    pub const fn row_strides(&self) -> [u32; 3] {
+        self.layout.strides
+    }
+
+    /// Plan `C[m,n] = A[m,k] × B[k,n]` without splitting the reduction.
+    ///
+    /// M is 1..=2048. K is 64..=8192 in steps of 64. N may end in a
+    /// partial cache line. All views are row-major with independent row
+    /// strides. Addresses must be BF16 aligned and complete declared spans
+    /// must fit user HBM or device SRAM. Physical ownership and lifetime
+    /// through completion remain the caller's responsibility.
+    ///
+    /// ```
+    /// use g2cf_mme_desc::{Bf16Matrix, Gemm};
+    /// let a = 0x1001_6000_0010_0000;
+    /// let b = a + 0x1000;
+    /// let c = b + 0x20_0000;
+    /// let g = Gemm::bf16(1, 512, 2048,
+    ///     Bf16Matrix::new(a, 1024, 512),
+    ///     Bf16Matrix::new(b, 2 * 512 * 2048, 2048),
+    ///     Bf16Matrix::new(c, 4096, 2048))?;
+    /// assert_eq!(g.tile_count(), 1);
+    /// # Ok::<(), g2cf_mme_desc::LayoutError>(())
+    /// ```
+    pub fn bf16(
+        m: u32,
+        k: u32,
+        n: u32,
+        a: Bf16Matrix,
+        b: Bf16Matrix,
+        c: Bf16Matrix,
+    ) -> Result<Self, LayoutError> {
+        if !(1..=MAX_M).contains(&m) {
+            return Err(Error::Rows.into());
+        }
+        if !(64..=MAX_BF16_K).contains(&k) || !k.is_multiple_of(64) {
+            return Err(LayoutError::Reduction);
+        }
+        if n == 0 {
+            return Err(LayoutError::Columns);
+        }
+        if a.row_stride < k || b.row_stride < n || c.row_stride < n {
+            return Err(LayoutError::Stride);
+        }
+        // MmeTensorDesc::loopStride and roiSize are signed. In the short
+        // mapping A and C move at most 256 rows per loop. A narrow final
+        // tile can use a two-plane B stride to suppress the unused engine.
+        let max = i32::MAX as u32;
+        if a.row_stride > max / 256 || c.row_stride > max / 256 || b.row_stride > max / 2 / k {
+            return Err(LayoutError::Overflow);
+        }
+        let plan = Self {
+            m,
+            input: Input::Bf16,
+            bias: 0,
+            a: a.address,
+            b: b.address,
+            c: c.address,
+            layout: Layout {
+                k,
+                n,
+                strides: [a.row_stride, b.row_stride, c.row_stride],
+            },
+        };
+        for (view, (_, used)) in [a, b, c].into_iter().zip(plan.matrix_spans()) {
+            if view.bytes < used {
+                return Err(LayoutError::Capacity);
+            }
+            matrix_end(view.address, view.bytes, 2)?;
+        }
+        plan.check_spans()?;
+        Ok(plan)
+    }
+
+    /// Byte ranges `(base, length)` for A, B and C in that order. Includes
+    /// all gaps between rows but excludes padding after the last active row.
+    /// A caller can check these against live allocations before submitting.
+    pub fn matrix_spans(&self) -> [(u64, u64); 3] {
+        let Layout {
+            k,
+            n,
+            strides: [a, b, c],
+        } = self.layout;
+        let span = |rows: u32, stride: u32, width: u32, bytes: u32| {
+            (u64::from(rows - 1) * u64::from(stride) + u64::from(width)) * u64::from(bytes)
+        };
+        [
+            (self.a, span(self.m, a, k, self.input.bytes())),
+            (self.b, span(k, b, n, self.input.bytes())),
+            (self.c, span(self.m, c, n, 2)),
+        ]
+    }
+}
