@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Two independent, full-size Compact tables followed by a stock projection.
+use super::*;
+
+fn tail(s: &mut DagSession, d: &Data<'_>, dst: ResidentBuffer) -> Result<PreparedDag> {
+    s.prepare(|_| {
+        Ok(vec![Node {
+            op: Operation::Fp32(Fp32Gemm::new(
+                1,
+                64,
+                64,
+                BLayout::Kn,
+                Bf16Matrix::new(d.train_output(STAGES - 1, 1)?.address(), 128, 64),
+                Bf16Matrix::new(d.identity.address(), 8192, 64),
+                Fp32Matrix::new(dst.address() + GUARD as u64, 256, 64),
+            )?),
+            after: vec![],
+        }])
+    })
+}
+
+pub(super) fn compare(mut s: DagSession, mut first: Data<'_>, free: usize) -> Result<()> {
+    // Keep both programs live. Vary only the number of auxiliary producers
+    // to change the natural cuts without changing WD counts or bypass slots.
+    first.additions = |i| 12 + usize::from(i.is_multiple_of(4));
+    // Shift the second bank by one column, distinct from any route's
+    // four-column rotation. A stale table would select the wrong weights.
+    let bank = s.alloc_hbm(first.bank.bytes())?;
+    let mut ds = build_dataset(SHAPE);
+    for row in ds.b_base.chunks_exact_mut(SHAPE.n as usize * 2) {
+        row.rotate_left(2);
+    }
+    for row in ds.c_base.chunks_exact_mut(SHAPE.n as usize) {
+        row.rotate_left(1);
+    }
+    ds.upload_bank(&mut s, bank, SHAPE, 16)?;
+    let source_buf = s.alloc_hbm(256)?;
+    let second = Data {
+        additions: |_| 11,
+        writer: Writer {
+            source: source_buf,
+            routes: s.alloc_compact_routes(first.writer.routes.bytes())?,
+            ..first.writer
+        },
+        aux: Writer {
+            source: source_buf,
+            routes: s.alloc_hbm(first.aux.routes.bytes())?,
+            ..first.aux
+        },
+        ds,
+        stock: s.alloc_sram(first.stock.bytes())?,
+        out: s.alloc_sram(first.out.bytes())?,
+        a: first.a,
+        bank,
+        identity: first.identity,
+    };
+    let mut initial = vec![POISON; second.writer.routes.bytes() as usize];
+    initial[ORIGIN..target(STAGES - 1) + 64].fill(0);
+    s.upload(second.writer.routes, &initial)?;
+    let data = [first, second];
+    let dst = s.alloc_sram((2 * GUARD + 256) as u64)?;
+    let mut plans = Vec::new();
+    for (i, d) in data.iter().enumerate() {
+        let p = s.prepare_windowed(|b| d.bind(b, 0..STAGES))?;
+        let windows = p.window_increments();
+        println!("SNAPSHOT windows={windows:?} CG={}", p.increments());
+        if windows.len() != 14 - i || p.compact_records() != Some(60) {
+            return Err("unexpected window or record count".into());
+        }
+        plans.push((p, tail(&mut s, d, dst)?));
+    }
+    let pi = s.compute_pi();
+    let mut samples: [Samples; 2] = Default::default();
+    for step in 0..36u32 {
+        let parity = (step as usize / 2) % 2;
+        let seq = [&plans[parity].0, &plans[1 - parity].0, &plans[1 - parity].1];
+        let inputs = [source(step), source(step + 7)];
+        let profiled = step % 2 == 1;
+        for arm in [0, 1].map(|i| i ^ ((step as usize / 4) % 2)) {
+            s.set_parallel_mme_readback(arm == 1)?;
+            for (d, src) in data.iter().zip(&inputs) {
+                // Both arms start from zeros, even for the same input IDs.
+                // A missed publication cannot inherit the prior arm's words.
+                s.upload(d.writer.routes, &initial)?;
+                s.upload(d.writer.source, &encode_slots(src))?;
+                for buf in [d.stock, d.out, d.aux.routes] {
+                    s.upload(buf, &vec![POISON; buf.bytes() as usize])?;
+                }
+            }
+            let mut want = vec![POISON; dst.bytes() as usize];
+            s.upload(dst, &want)?;
+            samples[arm].run(&mut s, &seq, profiled, step >= 4)?;
+            for (d, src) in data.iter().zip(&inputs) {
+                d.check(&mut s, src, STAGES)?;
+            }
+            let d = &data[1 - parity];
+            let offset = d.train_output(STAGES - 1, 1)?.address() - d.out.address();
+            let row = s.download_range(d.out, offset, 128)?;
+            for (v, chunk) in row.chunks_exact(2).zip(want[GUARD..].chunks_exact_mut(4)) {
+                chunk.copy_from_slice(&[0, 0, v[0], v[1]]);
+            }
+            if s.download(dst)? != want {
+                return Err("stock projection or guard mismatch".into());
+            }
+        }
+    }
+    s.set_parallel_mme_readback(false)?;
+    for (i, a) in samples.iter_mut().enumerate() {
+        a.report(i);
+    }
+    for (p, t) in plans {
+        for program in [p, t] {
+            s.verify_program(&program)?;
+            s.release(program)?;
+        }
+    }
+    let bytes = s.compute_pi().wrapping_sub(pi);
+    if u64::from(bytes) < 2 * CCB
+        || s.free_command_pages() != free
+        || s.mme_counters()?
+            .ok_or("missing ARC pair")?
+            .iter()
+            .any(|c| c.mode != 0 || c.flags != 0 || c.fault_code != 0)
+    {
+        return Err("snapshot cleanup or ring rollover".into());
+    }
+    println!("PASS alternating snapshots CCB bytes={bytes}");
+    s.close()
+}
+
+#[derive(Default)]
+struct Samples {
+    plain: Vec<Duration>,
+    profiled: Vec<[Duration; 7]>,
+}
+
+impl Samples {
+    fn run(
+        &mut self,
+        s: &mut DagSession,
+        seq: &[&PreparedDag],
+        profiled: bool,
+        measure: bool,
+    ) -> Result<()> {
+        let cursor = s.mme_counters()?.ok_or("missing ARC pair")?[0].wd_seq;
+        let reset = !cursor.is_multiple_of(720);
+        if measure && !reset {
+            return Err("stock tail did not require a cursor reset".into());
+        }
+        let before = s.completions();
+        let reports = if profiled {
+            let p = s.run_sequence_profiled(seq)?;
+            let mut a = [Duration::ZERO; 7];
+            a[0] = p.wall;
+            for r in &p.runs {
+                a[1] += r.host.mme_check;
+                a[2] += r.host.mme_readback;
+                a[3] += r.host.mme_check - r.host.mme_readback;
+                a[4] += r.host.counters;
+                a[5] += r.host.clear_readback;
+                a[6] += r.report.submit_to_drain;
+            }
+            if measure {
+                self.profiled.push(a);
+            }
+            p.runs.into_iter().map(|r| r.report).collect()
+        } else {
+            let start = Instant::now();
+            let reports = s.run_sequence(seq)?;
+            if measure {
+                self.plain.push(start.elapsed());
+            }
+            reports
+        };
+        let mut credits = 0;
+        for (i, (r, p)) in reports.iter().zip(seq).enumerate() {
+            let totals = if i == 2 { (0, 0, 1) } else { (320, 0, 400) };
+            if r.sobs[..2] != p.counters()
+                || (r.mme_patched, r.mme_skipped, r.mme_passthrough) != totals
+                || r.compute_increments != p.increments() + u32::from(i == 0 && reset)
+            {
+                return Err(format!("snapshot report {i} {r:?}").into());
+            }
+            credits += u64::from(r.compute_increments);
+        }
+        if reports.len() != seq.len()
+            || s.completions() != [before[0] + credits, before[1], before[2]]
+        {
+            return Err("snapshot credit mismatch".into());
+        }
+        Ok(())
+    }
+    fn report(&mut self, arm: usize) {
+        let medians: [f64; 7] = std::array::from_fn(|i| {
+            percentiles(&mut self.profiled.iter().map(|a| a[i]).collect::<Vec<_>>()).0
+        });
+        println!(
+            "SNAPSHOT arm={arm} us plain={:.3} [profiled, checks, readback, validation, counters, clear, drain]={medians:.3?}",
+            percentiles(&mut self.plain).0
+        );
+    }
+}

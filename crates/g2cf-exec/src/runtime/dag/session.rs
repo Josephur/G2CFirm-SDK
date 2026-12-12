@@ -327,7 +327,10 @@ pub struct RunProfile {
     pub submission: Duration,
     pub counters: Duration,
     pub clear_readback: Duration,
+    /// Full per-window MME readback, configuration and progress checks.
     pub mme_check: Duration,
+    /// Time acquiring both raw control blocks, included in `mme_check`.
+    pub mme_readback: Duration,
 }
 
 /// A compiled, uploaded, readback-verified DAG resident in its owning
@@ -403,6 +406,10 @@ impl PreparedDag {
 
     pub fn needs_h6(&self) -> bool {
         self.graph.needs_h6()
+    }
+
+    pub(super) fn compact_records(&self) -> Option<u32> {
+        self.graph.compact_plan().map(|plan| plan.cfg.table_entries)
     }
 
     pub fn uses_compact_mme(&self) -> bool {
@@ -1405,6 +1412,19 @@ impl DagSession {
         Self::open_inner(config, None, true)
     }
 
+    /// Opt into one sleeping helper thread for drained MME window checks.
+    /// Each request reads all 32 words on each ARC before checking either
+    /// result. Setup, resets, explicit snapshots and teardown stay serial.
+    /// Enabling requires a Compact owner and two available CPUs. A failed
+    /// enable leaves serial readback in place. Disable to join the helper.
+    pub fn set_parallel_mme_readback(&mut self, enabled: bool) -> Result<()> {
+        self.state.check_healthy()?;
+        self.mme
+            .as_mut()
+            .ok_or("parallel readback requires a Compact MME session")?
+            .set_parallel_readback(enabled)
+    }
+
     fn open_inner(config: DagConfig, segment_plan: Option<&[u64]>, compact: bool) -> Result<Self> {
         let (images, private_bytes, total_shared) = if compact {
             let total = config.total_hbm_bytes_compact()?;
@@ -2015,10 +2035,10 @@ impl DagSession {
             // earlier producers. No reset, table change or SOB clear here.
             check_sobs(self.sync.all_counters(), w.counters)?;
             profile.counters += elapsed();
-            let pair = self.mme.as_ref().ok_or("missing Compact MME owner")?;
+            let pair = self.mme.as_mut().ok_or("missing Compact MME owner")?;
             pair::check_progress(
                 mme_before.ok_or("missing activation baseline")?,
-                pair.read()?,
+                pair.read_boundary::<PROFILE>(&mut profile.mme_readback)?,
                 Some((false, w.routed, w.stock)),
                 0,
             )?;
@@ -2035,7 +2055,11 @@ impl DagSession {
         profile.counters += elapsed();
         self.sync.clear_pair(&self.session.dev.api)?;
         profile.clear_readback = elapsed();
-        let mme_after = self.mme.as_ref().map(Pair::read).transpose()?;
+        let mme_after = self
+            .mme
+            .as_mut()
+            .map(|pair| pair.read_boundary::<PROFILE>(&mut profile.mme_readback))
+            .transpose()?;
         let (mme_patched, mme_skipped, mme_passthrough) = match (mme_before, mme_after) {
             (Some(before), Some(after)) => pair::check_dag_counters(
                 before,

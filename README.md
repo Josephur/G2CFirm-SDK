@@ -41,6 +41,8 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
+`DagSession::set_parallel_mme_readback(true)` enables a second reader for paired MME snapshots on an idle Compact owner with at least two available CPUs. The default is serial. `RunProfile::mme_readback` is included in `mme_check`. Measure whole-sequence latency before enabling the helper.
+
 `DagSession::run_sequence_queues` executes a resident sequence once with per-worker queue markers. Reserve the sum of `PreparedDag::queue_trace_pages` in contiguous trailing command space. `trace::analyze` reports queue coverage including waits and ranks with no assigned data. Uncovered intervals can include control work. Arithmetic activity and true hardware idle time are unknown.
 
 `DagSession::prepare_paired_relays` can combine an eligible TPC signal and the following MME relay in a single dispatch. It preserves the producer and consumer work and all fences. Compare `window_increments()` and elapsed time against `prepare_windowed` on the intended workload. Fewer increments can still cost more time.
@@ -91,7 +93,7 @@ corresponds to upstream revision `44437fa4`. All eight snapshots use the same fi
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`c3ecd54fc61c765d8d0af1e63505d9376cdf89b6`. The SDK ships their Rust
+`e23882a76008f0dc7b5ba7d44c8bb17066e4981a`. The SDK ships their Rust
 implementation and tests. The checks against the four matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.

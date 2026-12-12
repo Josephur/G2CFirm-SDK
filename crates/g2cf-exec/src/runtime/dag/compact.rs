@@ -28,7 +28,9 @@ use crate::{
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm, Input};
 use g2cf_proto::mme_indirect::G2cfMmeCompactSlot;
 pub use reduction::reduction_sweep;
-pub use route_slice::{grouped_sweep, queue_sweep, relay_sweep, route_slice_sweep, window_sweep};
+pub use route_slice::{
+    grouped_sweep, queue_sweep, relay_sweep, route_slice_sweep, snapshot_sweep, window_sweep,
+};
 use std::time::{Duration, Instant};
 
 const BANKS: u32 = 256;

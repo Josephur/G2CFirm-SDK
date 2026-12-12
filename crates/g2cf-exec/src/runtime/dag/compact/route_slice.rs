@@ -7,7 +7,7 @@ mod windows;
 use super::*;
 use crate::tpc::{Element, KernelSpec, Operand, U32Slice};
 pub use grouped::grouped_sweep;
-pub use windows::{queue_sweep, window_sweep};
+pub use windows::{queue_sweep, snapshot_sweep, window_sweep};
 
 const SLICE: U32Slice = U32Slice {
     output: 1,

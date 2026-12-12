@@ -2,7 +2,10 @@
 use super::*;
 use crate::packets::dag::DagCompactPlan;
 use crate::runtime::control::Mme;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
+mod reader;
+use reader::Reader;
 
 type Cores = [G2cfMmeCtrlV1; 2];
 
@@ -134,7 +137,9 @@ pub(in crate::runtime) fn check_progress(
 }
 
 pub(in crate::runtime) struct Pair {
-    arcs: [Mme; 2],
+    // Join before either mapping is released, including on early drop.
+    reader: Option<Reader>,
+    arcs: [Arc<Mutex<Mme>>; 2],
     layout: MmeLayout,
     boot: Cores,
     config: G2cfMmeCtrlV1,
@@ -145,7 +150,8 @@ impl Pair {
         let arcs = [Mme::open(dev, 0)?, Mme::open(dev, 1)?];
         let boot = [arcs[0].snapshot()?, arcs[1].snapshot()?];
         let pair = Self {
-            arcs,
+            reader: None,
+            arcs: arcs.map(|arc| Arc::new(Mutex::new(arc))),
             layout,
             boot,
             config: Default::default(),
@@ -164,8 +170,49 @@ impl Pair {
         Ok(pair)
     }
 
+    fn arc(&self, i: usize) -> Result<MutexGuard<'_, Mme>> {
+        self.arcs[i]
+            .lock()
+            .map_err(|_| "MME mapping lock poisoned".into())
+    }
+
+    pub fn set_parallel_readback(&mut self, enabled: bool) -> Result<()> {
+        if !enabled {
+            self.reader = None;
+        } else if self.reader.is_none() {
+            self.reader = Some(Reader::start(self.arcs[1].clone())?);
+        }
+        Ok(())
+    }
+
     pub fn read(&self) -> Result<Cores> {
-        let cores = [self.arcs[0].snapshot()?, self.arcs[1].snapshot()?];
+        let cores = [self.arc(0)?.snapshot()?, self.arc(1)?.snapshot()?];
+        check_pair(self.layout, cores, self.config, self.boot)?;
+        Ok(cores)
+    }
+
+    // Read both complete control blocks after the exact drain. Attribute only
+    // fresh byte acquisition to readback. Configuration and progress checks
+    // stay in the enclosing mme_check interval.
+    pub fn read_boundary<const PROFILE: bool>(&mut self, elapsed: &mut Duration) -> Result<Cores> {
+        let start = PROFILE.then(Instant::now);
+        let bytes = if let Some(reader) = &mut self.reader {
+            reader.both(|| {
+                Ok(self.arcs[0]
+                    .lock()
+                    .map_err(|_| "MME mapping lock poisoned")?
+                    .snapshot_bytes())
+            })?
+        } else {
+            [self.arc(0)?.snapshot_bytes(), self.arc(1)?.snapshot_bytes()]
+        };
+        if let Some(start) = start {
+            *elapsed += start.elapsed();
+        }
+        let cores = [
+            G2cfMmeCtrlV1::from_le_bytes(&bytes[0]).map_err(|e| e.to_string())?,
+            G2cfMmeCtrlV1::from_le_bytes(&bytes[1]).map_err(|e| e.to_string())?,
+        ];
         check_pair(self.layout, cores, self.config, self.boot)?;
         Ok(cores)
     }
@@ -193,11 +240,12 @@ impl Pair {
             .ok_or("MME generation exhausted")?;
         validate_ctrl_config(&cfg).map_err(fault)?;
         self.config = cfg;
-        for arc in &self.arcs {
-            arc.publish(cfg);
+        for i in 0..2 {
+            self.arc(i)?.publish(cfg);
         }
         let start = Instant::now();
-        for arc in &self.arcs {
+        for i in 0..2 {
+            let arc = self.arc(i)?;
             while arc.ack_seq() != cfg.cfg_seq {
                 if start.elapsed() > Duration::from_secs(2) {
                     return Err(format!("MME acknowledgement timeout {:?}", arc.snapshot()?).into());
@@ -274,6 +322,50 @@ mod tests {
                 change(&mut bad[i]);
                 assert!(check_pair(MmeLayout::Compact, bad, cfg, new).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn reject_matching_but_stale_acknowledgements_and_prefixes() {
+        let boot = cores(0x1ff);
+        let cfg = G2cfMmeCtrlV1 {
+            cfg_seq: 7,
+            ..Default::default()
+        };
+        let before = boot.map(|mut c| {
+            c.cfg_seq = 7;
+            c.ack_seq = 7;
+            c
+        });
+        let prior = before.map(|mut c| {
+            c.wd_seq = 18;
+            c.patched_count = 8;
+            c.passthrough_count = 10;
+            c
+        });
+        let current = prior.map(|mut c| {
+            c.wd_seq = 36;
+            c.patched_count = 16;
+            c.passthrough_count = 20;
+            c
+        });
+        let validate = |pair| -> Result<()> {
+            check_pair(MmeLayout::Compact, pair, cfg, boot)?;
+            check_progress(before, pair, Some((false, 16, 20)), 0)?;
+            Ok(())
+        };
+        validate(current).unwrap();
+        assert!(validate(prior).is_err());
+        for i in 0..2 {
+            let mut stale = current;
+            stale[i] = prior[i];
+            assert!(validate(stale).is_err());
+            // An internally consistent reply to an earlier activation
+            // cannot satisfy the current request, even at identical totals.
+            stale[i] = current[i];
+            stale[i].cfg_seq -= 1;
+            stale[i].ack_seq -= 1;
+            assert!(validate(stale).is_err());
         }
     }
 

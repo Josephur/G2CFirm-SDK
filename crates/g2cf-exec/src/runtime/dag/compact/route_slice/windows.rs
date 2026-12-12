@@ -2,6 +2,7 @@
 //! Mixed precision control chains with a data edge across every stage.
 use super::*;
 use std::ops::Range;
+mod snapshots;
 
 const STAGES: usize = 20;
 const ORIGIN: usize = GUARD + 14 * 4;
@@ -20,6 +21,7 @@ fn target(i: usize) -> usize {
 }
 
 struct Data<'a> {
+    additions: fn(usize) -> usize,
     writer: Writer<'a>,
     aux: Writer<'a>,
     a: ResidentBuffer,
@@ -67,7 +69,7 @@ impl Data<'_> {
             }
             // Independent aligned outputs with explicit ordering edges stress
             // short SOB thresholds and complete TPC relays across drains.
-            for j in 0..extra(i) {
+            for j in 0..(self.additions)(i) {
                 let dst = self
                     .aux
                     .routes
@@ -122,7 +124,7 @@ impl Data<'_> {
                 let off = GUARD + i * STOCK_STRIDE + j * 256;
                 expected_stock[off..off + 256].copy_from_slice(&values);
             }
-            for j in 0..extra(i) {
+            for j in 0..(self.additions)(i) {
                 let off = GUARD + i * AUX_STRIDE + j * 128;
                 expected_aux[off..off + 64].copy_from_slice(&encode_slots(&transform_routes(
                     &src[..16],
@@ -163,19 +165,35 @@ impl Data<'_> {
 
 /// Compare individual stages, distinct four-stage tables and one long table.
 pub fn window_sweep(path: &Path) -> Result<()> {
-    sweep(path, false)
+    sweep(path, Sweep::Windows)
 }
 
 /// Compare unmarked execution against coverage of all MME and TPC queues.
 pub fn queue_sweep(path: &Path) -> Result<()> {
-    sweep(path, true)
+    sweep(path, Sweep::Queues)
 }
 
-fn sweep(path: &Path, queues: bool) -> Result<()> {
+/// Compare serial and concurrent readback of both ARC controls at each drain.
+pub fn snapshot_sweep(path: &Path) -> Result<()> {
+    sweep(path, Sweep::Snapshots)
+}
+
+enum Sweep {
+    Windows,
+    Queues,
+    Snapshots,
+}
+
+fn sweep(path: &Path, mode: Sweep) -> Result<()> {
+    let queues = matches!(mode, Sweep::Queues);
     let raw = fs::read(path)?;
     let kernel = SPEC.authenticate_u32_slice(Kernel::binary(&raw)?, SLICE)?;
     let mut s = DagSession::open_compact_mme(DagConfig {
-        hbm_bytes: 64 << 20,
+        hbm_bytes: if matches!(mode, Sweep::Snapshots) {
+            96 << 20
+        } else {
+            64 << 20
+        },
         shared_bytes: 48 << 20,
     })?;
     let code = s.stage_kernel(&kernel)?;
@@ -210,6 +228,7 @@ fn sweep(path: &Path, queues: bool) -> Result<()> {
     }
     s.upload(identity, &weights)?;
     let data = Data {
+        additions: extra,
         writer,
         aux,
         a,
@@ -219,6 +238,9 @@ fn sweep(path: &Path, queues: bool) -> Result<()> {
         stock: s.alloc_sram((2 * GUARD + STAGES * STOCK_STRIDE) as u64)?,
         out: s.alloc_sram((STAGES * OUTPUT_STRIDE) as u64)?,
     };
+    if matches!(mode, Sweep::Snapshots) {
+        return snapshots::compare(s, data, free);
+    }
     let before = s.completions();
     let err = s
         .prepare_grouped(|b| data.bind(b, 0..4))
@@ -338,7 +360,7 @@ fn sweep(path: &Path, queues: bool) -> Result<()> {
 
 #[derive(Default)]
 struct Samples {
-    times: Vec<[Duration; 5]>,
+    times: Vec<[Duration; 7]>,
     traces: Vec<[u64; 2]>,
 }
 impl Samples {
@@ -356,7 +378,7 @@ impl Samples {
         } else {
             s.run_sequence_profiled(seq)?
         };
-        let mut phases = [Duration::ZERO; 5];
+        let mut phases = [Duration::ZERO; 7];
         phases[0] = profile.wall;
         let mut ticks = [0; 2];
         let mut credits = 0;
@@ -376,6 +398,8 @@ impl Samples {
             phases[2] += run.host.mme_apply;
             phases[3] += run.host.mme_reset;
             phases[4] += run.host.mme_check;
+            phases[5] += run.host.mme_readback;
+            phases[6] += run.host.mme_check - run.host.mme_readback;
             if traced {
                 let dev = run.device.ok_or("no window marker")?;
                 ticks[0] += dev.span_ticks;
@@ -396,7 +420,7 @@ impl Samples {
         Ok(())
     }
     fn report(&mut self, arm: usize) {
-        let medians: [f64; 5] = std::array::from_fn(|i| {
+        let medians: [f64; 7] = std::array::from_fn(|i| {
             percentiles(&mut self.times.iter().map(|r| r[i]).collect::<Vec<_>>()).0
         });
         let markers: [f64; 2] = std::array::from_fn(|i| {
@@ -404,7 +428,7 @@ impl Samples {
             (self.traces[1][i] + self.traces[2][i]) as f64 / 100.
         });
         println!(
-            "WINDOW arm={arm} host us [wall, drains, apply, reset, checks]={medians:.3?} device us [spans,gaps]={markers:.3?}"
+            "WINDOW arm={arm} host us [wall, drains, apply, reset, checks, readback, validation]={medians:.3?} device us [spans,gaps]={markers:.3?}"
         );
     }
 }

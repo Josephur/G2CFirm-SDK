@@ -188,6 +188,12 @@ impl Drop for Mapping {
 // the MME host-owned words, independent of the TPC control offsets.
 use g2cf_proto::mme_indirect::{G2CF_MME_CTRL_DCCM_OFF, G2cfMmeCtrlV1};
 pub(super) struct Mme(Mapping);
+
+// SAFETY: this owns a process-wide driver mmap with no thread-local
+// state. Moving the owner transfers exclusive access. Mme is not Sync.
+// The snapshot helper accesses its mapping under the same mutex as the
+// owner and is joined before the mapping and device are released.
+unsafe impl Send for Mme {}
 impl Mme {
     pub(super) fn open(dev: &Device, index: usize) -> Result<Self> {
         let addr = *[0x1000_007f_fc0c_0000, 0x1000_007f_fc4c_0000]
@@ -205,6 +211,10 @@ impl Mme {
     }
 
     pub(super) fn snapshot(&self) -> Result<G2cfMmeCtrlV1> {
+        G2cfMmeCtrlV1::from_le_bytes(&self.snapshot_bytes()).map_err(|e| e.to_string().into())
+    }
+
+    pub(super) fn snapshot_bytes(&self) -> [u8; size_of::<G2cfMmeCtrlV1>()] {
         let mut bytes = [0; size_of::<G2cfMmeCtrlV1>()];
         for (i, dst) in bytes.chunks_exact_mut(4).enumerate() {
             // SAFETY: 32 aligned words of this MME's mapped 32 KiB block.
@@ -217,7 +227,7 @@ impl Mme {
             };
             dst.copy_from_slice(&w.to_le_bytes());
         }
-        G2cfMmeCtrlV1::from_le_bytes(&bytes).map_err(|e| e.to_string().into())
+        bytes
     }
     pub(super) fn publish(&self, ctrl: G2cfMmeCtrlV1) {
         let bytes = ctrl.to_le_bytes();
