@@ -204,6 +204,13 @@ impl Mme {
             .ok_or("MME index")?;
         Mapping::query(dev, addr).map(Self)
     }
+
+    #[cfg(test)]
+    pub(super) fn from_test_fd(fd: c_int, offset: u64) -> Result<Self> {
+        // SAFETY: caller supplies an open anonymous test backing file with a
+        // full ENGINE_ARC_DCCM_SIZE block at `offset`.
+        unsafe { Mapping::map_block(fd, ENGINE_ARC_DCCM_SIZE, offset) }.map(Self)
+    }
     /// Wait for publication before reading the whole control block.
     /// The acknowledgement alone never admits any work.
     pub(super) fn ack_seq(&self) -> u32 {
@@ -313,6 +320,82 @@ impl Mme {
     }
 }
 
+// G2P1 is separate from the original G2M1 block and the G2R1 port.
+// Only the owner of a pinned image with matching capabilities uses it.
+use g2cf_proto::mme_indirect::profile as profiles;
+impl Mme {
+    const PROFILES: usize = profiles::DCCM_OFF as usize;
+
+    pub(super) fn profile_port(&self) -> profiles::PortV1 {
+        const _: () = assert!(
+            profiles::DCCM_OFF.is_multiple_of(4)
+                && profiles::DCCM_OFF as usize >= report::DCCM_OFF as usize + report::PORT_BYTES
+                && profiles::DCCM_OFF as usize + profiles::PORT_BYTES
+                    <= ENGINE_ARC_DCCM_SIZE as usize
+        );
+        profiles::PortV1::from_words(std::array::from_fn(|i| {
+            // SAFETY: fixed 16-word port checked above.
+            u32::from_le(unsafe {
+                self.0
+                    .base
+                    .as_ptr()
+                    .add(Self::PROFILES / 4 + i)
+                    .read_volatile()
+            })
+        }))
+    }
+
+    pub(super) fn request_profile(&self, request: &profiles::PortV1, install: bool) {
+        use profiles::PortV1 as P;
+        let words = request.to_words();
+        let end = if install {
+            offset_of!(P, reserved)
+        } else {
+            offset_of!(P, flags)
+        };
+        // INSTALL owns words 6..14. Other requests write just the expected
+        // cursor at word 6. Neither path writes reserved or firmware words.
+        for i in (offset_of!(P, expected_wd_seq)..end).step_by(4) {
+            // SAFETY: aligned host fields within the checked 64-byte port.
+            unsafe {
+                self.0
+                    .base
+                    .as_ptr()
+                    .byte_add(Self::PROFILES + i)
+                    .write_volatile(words[i / 4].to_le())
+            }
+        }
+        fence(Ordering::SeqCst);
+        // SAFETY: aligned host request word, published last.
+        unsafe {
+            self.0
+                .base
+                .as_ptr()
+                .byte_add(Self::PROFILES + offset_of!(P, cmd))
+                .write_volatile(request.cmd.to_le())
+        }
+    }
+
+    pub(super) fn profile_ack(&self) -> u32 {
+        const ACK: usize = Mme::PROFILES + offset_of!(profiles::PortV1, ack);
+        // SAFETY: aligned acknowledgement in the checked port.
+        u32::from_le(unsafe { self.0.base.as_ptr().byte_add(ACK).read_volatile() })
+    }
+
+    pub(super) fn profile_status(&self) -> [u32; 2] {
+        use profiles::PortV1 as P;
+        // SAFETY: both firmware-owned fields are aligned within the same port.
+        [offset_of!(P, status), offset_of!(P, state_info)].map(|off| {
+            u32::from_le(unsafe {
+                self.0
+                    .base
+                    .as_ptr()
+                    .byte_add(Self::PROFILES + off)
+                    .read_volatile()
+            })
+        })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

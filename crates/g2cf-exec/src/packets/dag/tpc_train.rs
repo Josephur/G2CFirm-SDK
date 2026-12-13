@@ -21,8 +21,18 @@ impl<'a> chains::Grouped<'a> {
     // dependency has already executed. Wait on their union at the head.
     // Internal virtual waits order all work, including independent siblings.
     pub(super) fn tpc_run(&self, schedule: &[ScheduleStep]) -> Option<Run<'a>> {
-        if !matches!(self.fusion, Some((Fusion::Trains | Fusion::Independent, _)))
-            || schedule.len() < 2
+        if !matches!(
+            self.fusion,
+            Some((
+                Fusion::Trains
+                    | Fusion::Independent
+                    | Fusion::FastSync
+                    | Fusion::WidePairs
+                    | Fusion::LongRuns
+                    | Fusion::ShortPrograms,
+                _
+            ))
+        ) || schedule.len() < 2
         {
             return None;
         }
@@ -36,6 +46,12 @@ impl<'a> chains::Grouped<'a> {
             let Operation::Tpc(t) = &self.nodes[id].op else {
                 break;
             };
+            if work
+                .last()
+                .is_some_and(|&previous| t.requires_fresh_list(previous))
+            {
+                break;
+            }
             let old = incoming.len();
             for &dep in &self.nodes[id].after {
                 if !ids.contains(&dep) && !incoming.contains(&dep) {

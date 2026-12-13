@@ -9,20 +9,82 @@ const CHUNK: usize = CHUNK_WORDS * 4;
 
 impl Dag {
     pub(crate) fn independent_endpoints(&self) -> [bool; 2] {
-        [self.dispatches.first(), self.dispatches.last()]
-            .map(|d| matches!(d, Some(Dispatch::Independent(_))))
+        [self.dispatches.first(), self.dispatches.last()].map(|d| {
+            matches!(
+                d,
+                Some(Dispatch::Independent(_) | Dispatch::Pipeline(_) | Dispatch::Prefixed(_))
+            )
+        })
+    }
+
+    pub(crate) fn marker_pages(&self) -> usize {
+        let Some(last) = self.dispatches.len().checked_sub(1) else {
+            return 1;
+        };
+        let extra = self.independent_endpoints();
+        let markers = if extra.contains(&true) {
+            2 * CHUNK
+        } else {
+            CHUNK
+        };
+        let mut offset = markers + CHUNK;
+        let mut count = |job: Job, dyn_chunks: u32, st_chunks: u32, start: bool, end: bool| {
+            let Some(src) = job.ecb.checked_sub(self.storage.address() as u32) else {
+                return;
+            };
+            let dynamic = dyn_chunks as usize * CHUNK;
+            let stride = st_chunks as usize * CHUNK;
+            let engines = if job.per_engine { 2 } else { 1 };
+            let Some(old) = self
+                .image
+                .get(src as usize..src as usize + dynamic + engines * stride)
+            else {
+                return;
+            };
+            let Some(first_list) = old[dynamic..].chunks_exact(stride).next() else {
+                return;
+            };
+            let chunks = static_markers(first_list, 0, start, end)
+                .map_or(st_chunks as usize + 1, |v| v.len() / CHUNK_WORDS);
+            offset += dynamic + engines * chunks * CHUNK;
+        };
+        let endpoints: &[usize] = if last == 0 { &[0] } else { &[0, last] };
+        for &i in endpoints {
+            match self.dispatches[i] {
+                Dispatch::Single(job, d, s) => count(job, d, s, i == 0, i == last),
+                Dispatch::Fused(pair) if i != last || pair[0].0.group == Group::Mme => {
+                    let (job, d, s) = pair[0];
+                    count(job, d, s, i == 0, i == last);
+                }
+                Dispatch::Forward(pair) if i != last => {
+                    let (job, d, s) = pair[0];
+                    count(job, d, s, i == 0, i == last);
+                }
+                Dispatch::Independent(pair)
+                | Dispatch::Pipeline(pair)
+                | Dispatch::Prefixed(pair) => {
+                    for (job, d, s) in pair {
+                        count(job, d, s, i == 0, i == last);
+                    }
+                }
+                _ => {}
+            }
+        }
+        offset.div_ceil(PAGE).max(1)
     }
 
     pub(crate) fn marked(&self, page: Span) -> Result<Self> {
+        let bytes = self.marker_pages() * PAGE;
         let base = page.address();
-        if page.bytes() != PAGE as u64
+        if page.bytes() != bytes as u64
             || !base.is_multiple_of(PAGE as u64)
+            || !core_span(base as u32, bytes as u32)
             || (base as u32) >> 28 != 5
             || page.overlaps(self.image().0)
         {
             return Err(PacketError::Address);
         }
-        let mut image = vec![0; PAGE];
+        let mut image = vec![0; bytes];
         let extra = self.independent_endpoints();
         let markers = if extra.contains(&true) {
             2 * CHUNK
@@ -93,8 +155,16 @@ impl Dag {
                     let (job, d, s) = &mut pair[0];
                     stamp(job, *d, s, false)?;
                 }
-                // Neither independent list is ordered before the other.
-                Dispatch::Independent(pair) => {
+                // Forward pairs always have a trailing TPC signal.
+                Dispatch::Forward(pair) if i != last => {
+                    let (job, d, s) = &mut pair[0];
+                    stamp(job, *d, s, false)?;
+                }
+                // Both lists can start independently. A publication with
+                // a stock lead always ends with separate signal lists.
+                Dispatch::Independent(pair)
+                | Dispatch::Pipeline(pair)
+                | Dispatch::Prefixed(pair) => {
                     for (j, (job, d, s)) in pair.iter_mut().enumerate() {
                         stamp(job, *d, s, j != 0)?;
                     }
@@ -112,6 +182,11 @@ impl Dag {
             needs_h6: self.needs_h6,
             compact: self.compact.clone(),
             stock_mme_wds: self.stock_mme_wds,
+            short_mme_programs: self.short_mme_programs,
+            issued_mme_wds: self.issued_mme_wds,
+            report: None,
+            dispatch_map: Box::default(),
+            linear: Default::default(),
             tpc_train_lengths: self.tpc_train_lengths.clone(),
         })
     }
@@ -124,13 +199,7 @@ fn static_markers(old: &[u8], rel: u32, start: bool, end: bool) -> Result<Vec<u3
     stamp_ranks(old, rel, start, end, 0..1)
 }
 
-pub(super) fn stamp_ranks(
-    old: &[u8],
-    rel: u32,
-    start: bool,
-    end: bool,
-    ranks: std::ops::Range<u32>,
-) -> Result<Vec<u32>> {
+fn walk_static(old: &[u8], mut push: impl FnMut(u32, u32)) -> Result<()> {
     if old.is_empty() || !old.len().is_multiple_of(CHUNK) {
         return Err(PacketError::Length);
     }
@@ -139,22 +208,6 @@ pub(super) fn stamp_ranks(
         .map(|w| u32::from_le_bytes(w.try_into().unwrap()));
     if words.next() != Some(((old.len() as u32) << 8) | (1 << 5)) {
         return Err(PacketError::Job);
-    }
-    let mut out = vec![0];
-    let mut push = |desc, offset| {
-        if out.len() % CHUNK_WORDS == CHUNK_WORDS - 1 {
-            finish_chunk(&mut out);
-        }
-        out.extend([desc, offset]);
-    };
-    const STAMP: u32 = 5 | (16 << 16) | (1 << 29);
-    if start {
-        for rank in ranks.clone() {
-            push(
-                STAMP | (rank << 8),
-                rel.checked_add(rank * 32).ok_or(PacketError::Address)?,
-            );
-        }
     }
     loop {
         let word = words.next().ok_or(PacketError::Length)?;
@@ -180,6 +233,299 @@ pub(super) fn stamp_ranks(
     {
         return Err(PacketError::Job);
     }
+    Ok(())
+}
+
+/// Independent accounting of MME dynamic ECB context loads and WDs decoded
+/// directly from the compiled command image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MmeContextDmaStats {
+    pub wds: u64,
+    pub sched_dmas: u64,
+    pub dma_bytes: u64,
+    pub reused_wds: u64,
+    pub dynamic_chunks: u64,
+}
+
+const MME_CONTEXT_BYTES: u32 = 36;
+const MME_CONTEXT_SLOTS: usize = 8;
+
+/// Where the bytes in one DCCM context slot came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContextSlot {
+    /// Never loaded in this list.
+    Empty,
+    /// A load is queued. The copy may land at any time until a WD retires it.
+    Pending(u32),
+    /// Loaded from this byte offset of the context image and retired.
+    Ready(u32),
+}
+
+/// What one MME dynamic list loads and reads, decoded from its words alone.
+pub(super) struct MmeContextReplay {
+    /// Byte offset in the context image of the context each WD reads.
+    pub sources: Vec<u32>,
+    pub sched_dmas: u64,
+    pub dma_bytes: u64,
+    pub reused_wds: u64,
+}
+
+/// Replay the context slots of one MME dynamic list. A slot is unreadable
+/// from the moment a load is queued until a WD retires that load, which
+/// covers every completion time of the copy. Each retiring WD must pop the
+/// load that filled the slot it reads. A WD that retires nothing must read a
+/// slot with no queued load.
+pub(super) fn replay_mme_contexts(words: &[u32]) -> Result<MmeContextReplay> {
+    if words.is_empty() || !words.len().is_multiple_of(CHUNK_WORDS) {
+        return Err(PacketError::Length);
+    }
+    let bytes = u32::try_from(words.len() * 4).map_err(|_| PacketError::Length)?;
+    if words[0] != ((bytes << 8) | (1 << 5)) || words.get(1) != Some(&(NOP | SWITCH)) {
+        return Err(PacketError::Job);
+    }
+    let mut slots = [ContextSlot::Empty; MME_CONTEXT_SLOTS];
+    // Queued loads in issue order, as (first slot, slot count).
+    let mut queued = std::collections::VecDeque::<(usize, usize)>::new();
+    let mut replay = MmeContextReplay {
+        sources: Vec::new(),
+        sched_dmas: 0,
+        dma_bytes: 0,
+        reused_wds: 0,
+    };
+    let mut pos = 2usize;
+    while pos < words.len() {
+        let word = words[pos];
+        match word & 0xf {
+            1 => {
+                // Padding NOP. Only the leading NOP may switch queues.
+                if word & !(0x7fff_fe00 | YIELD) != 1 {
+                    return Err(PacketError::Job);
+                }
+                let end = pos + 1 + (word >> 9) as usize;
+                if end > words.len() || pos / CHUNK_WORDS != (end - 1) / CHUNK_WORDS {
+                    return Err(PacketError::Length);
+                }
+                if words[pos + 1..end].iter().any(|&v| v != 0) {
+                    return Err(PacketError::Job);
+                }
+                pos = end;
+            }
+            2 => {
+                // WD_FENCE_AND_EXE with yield, dma_completion 0 or 1 and a slot.
+                if word & !(0xf | YIELD | (1 << 5) | (7 << 11)) != 0 {
+                    return Err(PacketError::Job);
+                }
+                let slot = ((word >> 11) & 7) as usize;
+                if (word >> 5) & 1 == 1 {
+                    let (first, count) = queued.pop_front().ok_or(PacketError::Sync)?;
+                    if !(first..first + count).contains(&slot) {
+                        return Err(PacketError::Sync);
+                    }
+                    for s in &mut slots[first..first + count] {
+                        let ContextSlot::Pending(source) = *s else {
+                            return Err(PacketError::Sync);
+                        };
+                        *s = ContextSlot::Ready(source);
+                    }
+                } else {
+                    replay.reused_wds += 1;
+                }
+                let ContextSlot::Ready(source) = slots[slot] else {
+                    return Err(PacketError::Sync);
+                };
+                replay.sources.push(source);
+                pos += 1;
+            }
+            3 => {
+                // SCHED_DMA is two words within one 256-byte chunk.
+                if pos % CHUNK_WORDS == CHUNK_WORDS - 1 || pos + 1 >= words.len() {
+                    return Err(PacketError::Length);
+                }
+                let size = (word >> 8) & 0x3ff;
+                let offset = (word >> 18) & 0x3fff;
+                let source = words[pos + 1];
+                if (word >> 5) & 7 != 2
+                    || size == 0
+                    || !size.is_multiple_of(MME_CONTEXT_BYTES)
+                    || !offset.is_multiple_of(MME_CONTEXT_BYTES)
+                    || !source.is_multiple_of(4)
+                {
+                    return Err(PacketError::Job);
+                }
+                let first = (offset / MME_CONTEXT_BYTES) as usize;
+                let count = (size / MME_CONTEXT_BYTES) as usize;
+                if first + count > MME_CONTEXT_SLOTS || queued.len() == MME_CONTEXT_SLOTS {
+                    return Err(PacketError::Sync);
+                }
+                for (k, s) in slots[first..first + count].iter_mut().enumerate() {
+                    // Two queued loads into one slot have no defined order.
+                    if matches!(*s, ContextSlot::Pending(_)) {
+                        return Err(PacketError::Sync);
+                    }
+                    let k = u32::try_from(k).map_err(|_| PacketError::Length)?;
+                    let at = k
+                        .checked_mul(MME_CONTEXT_BYTES)
+                        .and_then(|d| source.checked_add(d))
+                        .ok_or(PacketError::Length)?;
+                    *s = ContextSlot::Pending(at);
+                }
+                queued.push_back((first, count));
+                replay.sched_dmas += 1;
+                replay.dma_bytes += u64::from(size);
+                pos += 2;
+            }
+            _ => return Err(PacketError::Job),
+        }
+    }
+    if !queued.is_empty() || replay.sources.is_empty() {
+        return Err(PacketError::Sync);
+    }
+    Ok(replay)
+}
+
+/// Require that every WD of a compiled list reads exactly its own logical
+/// context, word for word, from the packed image.
+pub(super) fn check_mme_context_replay(ecb: &[u32], image: &[u32], logical: &[u32]) -> Result<()> {
+    const WORDS: usize = MME_CONTEXT_BYTES as usize / 4;
+    let replay = replay_mme_contexts(ecb)?;
+    if replay.sources.len() * WORDS != logical.len() {
+        return Err(PacketError::Length);
+    }
+    for (source, want) in replay.sources.iter().zip(logical.chunks_exact(WORDS)) {
+        let at = *source as usize / 4;
+        if image.get(at..at + WORDS) != Some(want) {
+            return Err(PacketError::Job);
+        }
+    }
+    Ok(())
+}
+
+fn walk_mme_dynamic(old: &[u8], stats: &mut MmeContextDmaStats) -> Result<()> {
+    if old.is_empty() || !old.len().is_multiple_of(CHUNK) {
+        return Err(PacketError::Length);
+    }
+    let words: Vec<u32> = old
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    let replay = replay_mme_contexts(&words)?;
+    stats.wds += replay.sources.len() as u64;
+    stats.sched_dmas += replay.sched_dmas;
+    stats.dma_bytes += replay.dma_bytes;
+    stats.reused_wds += replay.reused_wds;
+    stats.dynamic_chunks += (old.len() / CHUNK) as u64;
+    Ok(())
+}
+
+impl Dag {
+    // Unmarked lists address the original command arena. A static-only
+    // signal or relay has no WD and must not count toward program length.
+    pub(crate) fn mme_static_program_bytes(&self) -> Result<[u64; 2]> {
+        let mut totals = [0; 2];
+        let mut count = |job: &Job, d: u32, s: u32| -> Result<()> {
+            if job.context.is_none() || job.group != Group::Mme {
+                return Ok(());
+            }
+            if !job.per_engine || d == 0 || s == 0 {
+                return Err(PacketError::Job);
+            }
+            let offset = job
+                .ecb
+                .checked_sub(self.storage.address() as u32)
+                .ok_or(PacketError::Address)? as usize;
+            let start = offset + d as usize * CHUNK;
+            let stride = s as usize * CHUNK;
+            let lists = self
+                .image
+                .get(start..start + 2 * stride)
+                .ok_or(PacketError::Length)?;
+            for (total, list) in totals.iter_mut().zip(lists.chunks_exact(stride)) {
+                walk_static(list, |word, _| *total += u64::from((word >> 16) & 0x1fff))?;
+            }
+            Ok(())
+        };
+        for entry in &self.dispatches {
+            match entry {
+                Dispatch::Single(j, d, s) => count(j, *d, *s)?,
+                Dispatch::Fused(pair)
+                | Dispatch::Pipeline(pair)
+                | Dispatch::Independent(pair)
+                | Dispatch::Prefixed(pair)
+                | Dispatch::Forward(pair) => {
+                    for (j, d, s) in pair {
+                        count(j, *d, *s)?;
+                    }
+                }
+            }
+        }
+        Ok(totals)
+    }
+
+    /// Decode every MME dynamic ECB in this unmarked DAG and report total WDs,
+    /// `SCHED_DMA` count, context DMA bytes, `dma_comp == 0` reused WDs, and
+    /// dynamic ECB chunks. Excludes static-only signals and relays.
+    pub(crate) fn mme_context_dma_stats(&self) -> Result<MmeContextDmaStats> {
+        let mut stats = MmeContextDmaStats::default();
+        let mut count = |job: &Job, d: u32, s: u32| -> Result<()> {
+            if job.context.is_none() || job.group != Group::Mme {
+                return Ok(());
+            }
+            if !job.per_engine || d == 0 || s == 0 {
+                return Err(PacketError::Job);
+            }
+            let offset = job
+                .ecb
+                .checked_sub(self.storage.address() as u32)
+                .ok_or(PacketError::Address)? as usize;
+            let len = d as usize * CHUNK;
+            let dynamic = self
+                .image
+                .get(offset..offset + len)
+                .ok_or(PacketError::Length)?;
+            walk_mme_dynamic(dynamic, &mut stats)
+        };
+        for entry in &self.dispatches {
+            match entry {
+                Dispatch::Single(j, d, s) => count(j, *d, *s)?,
+                Dispatch::Fused(pair)
+                | Dispatch::Pipeline(pair)
+                | Dispatch::Independent(pair)
+                | Dispatch::Prefixed(pair)
+                | Dispatch::Forward(pair) => {
+                    for (j, d, s) in pair {
+                        count(j, *d, *s)?;
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+}
+
+pub(super) fn stamp_ranks(
+    old: &[u8],
+    rel: u32,
+    start: bool,
+    end: bool,
+    ranks: std::ops::Range<u32>,
+) -> Result<Vec<u32>> {
+    let mut out = vec![0];
+    let mut push = |desc, offset| {
+        if out.len() % CHUNK_WORDS == CHUNK_WORDS - 1 {
+            finish_chunk(&mut out);
+        }
+        out.extend([desc, offset]);
+    };
+    const STAMP: u32 = 5 | (16 << 16) | (1 << 29);
+    if start {
+        for rank in ranks.clone() {
+            push(
+                STAMP | (rank << 8),
+                rel.checked_add(rank * 32).ok_or(PacketError::Address)?,
+            );
+        }
+    }
+    walk_static(old, &mut push)?;
     if end {
         for rank in ranks {
             push(

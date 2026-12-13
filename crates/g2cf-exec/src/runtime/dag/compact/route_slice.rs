@@ -3,13 +3,20 @@
 mod grouped;
 mod relays;
 pub use relays::{
-    compact_fusion_sweep, compact_independent_sweep, compact_train_sweep, relay_sweep,
+    compact_branch_sweep, compact_fast_sync_sweep, compact_fusion_sweep, compact_independent_sweep,
+    compact_planned_sweep, compact_planned_sync_sweep, compact_train_sweep, relay_sweep,
 };
 mod windows;
 use super::*;
 use crate::tpc::{Element, KernelSpec, Operand, U32Slice};
 pub use grouped::grouped_sweep;
-pub use windows::{queue_sweep, report_sweep, snapshot_sweep, window_sweep};
+pub use windows::{
+    AlternatingConfig, capacity_sweep, compact_alternating_sweep, compact_mixed_links_sweep,
+    compact_mixed_pipeline_sweep, compact_pipeline_sweep, compact_profiles_sweep,
+    compact_reused_contexts_sweep, compact_routed_pipeline_sweep, compact_setup_sweep,
+    compact_short_sweep, compact_sync_sweep, compact_wide_sweep, queue_replay_sweep, queue_sweep,
+    report_sweep, snapshot_sweep, window_sweep,
+};
 
 const SLICE: U32Slice = U32Slice {
     output: 1,

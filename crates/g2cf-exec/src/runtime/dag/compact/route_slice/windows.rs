@@ -2,7 +2,16 @@
 //! Mixed precision control chains with a data edge across every stage.
 use super::*;
 use std::ops::Range;
+mod alternating;
+mod capacity;
+mod mixed;
+mod profiles;
+mod replay;
+mod setup;
+pub use alternating::{AlternatingConfig, compact_alternating_sweep};
+pub use profiles::compact_profiles_sweep;
 mod snapshots;
+pub use mixed::compact_mixed_links_sweep;
 
 const STAGES: usize = 20;
 const ORIGIN: usize = GUARD + 14 * 4;
@@ -22,6 +31,7 @@ fn target(i: usize) -> usize {
 
 struct Data<'a> {
     additions: fn(usize) -> usize,
+    route_end: usize,
     writer: Writer<'a>,
     aux: Writer<'a>,
     a: ResidentBuffer,
@@ -33,6 +43,27 @@ struct Data<'a> {
 }
 
 impl Data<'_> {
+    fn initial_routes(&self) -> Vec<u8> {
+        let mut routes = vec![POISON; self.writer.routes.bytes() as usize];
+        routes[ORIGIN..self.route_end].fill(0);
+        routes
+    }
+
+    fn tail(&self, stages: usize, dst: ResidentBuffer, after: Vec<usize>) -> Result<Node> {
+        Ok(Node {
+            op: Operation::Fp32(Fp32Gemm::new(
+                1,
+                64,
+                64,
+                BLayout::Kn,
+                Bf16Matrix::new(self.train_output(stages - 1, 1)?.address(), 128, 64),
+                Bf16Matrix::new(self.identity.address(), 8192, 64),
+                Fp32Matrix::new(dst.address() + GUARD as u64, 256, 64),
+            )?),
+            after,
+        })
+    }
+
     fn train_output(&self, i: usize, j: usize) -> Result<Span> {
         Ok(self.out.subspan(
             (i * OUTPUT_STRIDE + j * TRAIN_PITCH + GUARD) as u64,
@@ -108,9 +139,8 @@ impl Data<'_> {
         Ok(nodes)
     }
 
-    fn check(&self, s: &mut DagSession, src: &[G2cfMmeCompactSlot], n: usize) -> Result<()> {
-        let mut expected_routes = vec![POISON; self.writer.routes.bytes() as usize];
-        expected_routes[ORIGIN..target(STAGES - 1) + 64].fill(0);
+    fn check(&self, s: &mut DagSession, src: &[G2cfMmeCompactSlot], n: usize) -> Result<Vec<u8>> {
+        let mut expected_routes = self.initial_routes();
         let mut expected_aux = vec![POISON; self.aux.routes.bytes() as usize];
         let mut expected_stock = vec![POISON; self.stock.bytes() as usize];
         let mut expected_out = vec![POISON; self.out.bytes() as usize];
@@ -159,7 +189,7 @@ impl Data<'_> {
                 .into());
             }
         }
-        Ok(())
+        Ok(row)
     }
 }
 
@@ -173,6 +203,11 @@ pub fn queue_sweep(path: &Path) -> Result<()> {
     sweep(path, Sweep::Queues)
 }
 
+/// Compare unmarked, one-shot and resident worker traces on identical data.
+pub fn queue_replay_sweep(path: &Path, reverse: bool) -> Result<()> {
+    sweep(path, Sweep::Replay(reverse))
+}
+
 /// Compare serial and concurrent readback of both ARC controls at each drain.
 pub fn snapshot_sweep(path: &Path) -> Result<()> {
     sweep(path, Sweep::Snapshots)
@@ -184,27 +219,169 @@ pub fn report_sweep(path: &Path, reverse: bool) -> Result<()> {
     sweep(path, Sweep::Reports(reverse))
 }
 
+/// Compare opt-in Compact setup policies (`allow_nonzero_initial_cursor`,
+/// `parallel_setup_readback`, and both) against default G2R1 `run_sequence`
+/// on alternating unequal-width multi-window tables, a stock tail, and a
+/// same-program repeated control at identical addresses.
+pub fn compact_setup_sweep(path: &Path, reverse: bool, smoke: bool) -> Result<()> {
+    sweep(path, Sweep::Setup { reverse, smoke })
+}
+
+/// Compare the same 40 stages and stock tail in three programs or one,
+/// with guarded G2R1 reports at every completion window in both arms.
+pub fn capacity_sweep(path: &Path, reverse: bool) -> Result<()> {
+    sweep(path, Sweep::Capacity(reverse))
+}
+
+/// Compare independent matrix and TPC branches around routed trains.
+pub fn compact_wide_sweep(path: &Path, reverse: bool, smoke: bool) -> Result<()> {
+    sweep(
+        path,
+        Sweep::Wide {
+            reverse,
+            smoke,
+            trial: PairTrial::Wide,
+        },
+    )
+}
+
+/// Isolate consumer-based routed signals with identical work in both arms.
+pub fn compact_sync_sweep(path: &Path, reverse: bool, smoke: bool) -> Result<()> {
+    sweep(
+        path,
+        Sweep::Wide {
+            reverse,
+            smoke,
+            trial: PairTrial::Sync,
+        },
+    )
+}
+
+/// Compare interleaved ordinary lists against the routed signal policy.
+/// Both use the same Compact publication boundaries and completion reader.
+pub fn compact_pipeline_sweep(path: &Path, reverse: bool, smoke: bool) -> Result<()> {
+    sweep(
+        path,
+        Sweep::Wide {
+            reverse,
+            smoke,
+            trial: PairTrial::Pipeline,
+        },
+    )
+}
+
+/// Compare the same 64-WD ordinary lists with and without the
+/// terminal publisher and its routed train.
+pub fn compact_routed_pipeline_sweep(path: &Path, reverse: bool, smoke: bool) -> Result<()> {
+    sweep(
+        path,
+        Sweep::Wide {
+            reverse,
+            smoke,
+            trial: PairTrial::RoutedPipeline,
+        },
+    )
+}
+
+/// Compare a single terminal train with interleaved complete trains.
+pub fn compact_mixed_pipeline_sweep(path: &Path, reverse: bool, smoke: bool) -> Result<()> {
+    sweep(
+        path,
+        Sweep::Wide {
+            reverse,
+            smoke,
+            trial: PairTrial::MixedPipeline,
+        },
+    )
+}
+
+/// Compare `prepare_mixed_pipeline` with `prepare_reused_contexts` on the exact
+/// same mixed graphs using private paired G2R1 completion reports.
+pub fn compact_reused_contexts_sweep(path: &Path, reverse: bool, smoke: bool) -> Result<()> {
+    sweep(
+        path,
+        Sweep::Wide {
+            reverse,
+            smoke,
+            trial: PairTrial::ReusedContexts,
+        },
+    )
+}
+
+/// Hold all barriers and command list boundaries fixed while changing
+/// the register program. Use the ordinary or the pipelined base policy.
+pub fn compact_short_sweep(path: &Path, reverse: bool, smoke: bool, pipeline: bool) -> Result<()> {
+    let trial = if pipeline {
+        PairTrial::PipelineBytes
+    } else {
+        PairTrial::StockBytes
+    };
+    sweep(
+        path,
+        Sweep::Wide {
+            reverse,
+            smoke,
+            trial,
+        },
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairTrial {
+    Wide,
+    Sync,
+    Pipeline,
+    StockBytes,
+    PipelineBytes,
+    RoutedPipeline,
+    MixedPipeline,
+    ReusedContexts,
+}
+
 enum Sweep {
+    Capacity(bool),
+    Wide {
+        reverse: bool,
+        smoke: bool,
+        trial: PairTrial,
+    },
     Windows,
     Queues,
+    Replay(bool),
     Snapshots,
     Reports(bool),
+    Setup {
+        reverse: bool,
+        smoke: bool,
+    },
 }
 
 fn sweep(path: &Path, mode: Sweep) -> Result<()> {
     let queues = matches!(mode, Sweep::Queues);
+    let large = matches!(mode, Sweep::Capacity(_) | Sweep::Wide { .. });
+    let stages = if large { 2 * STAGES } else { STAGES };
     let raw = fs::read(path)?;
     let kernel = SPEC.authenticate_u32_slice(Kernel::binary(&raw)?, SLICE)?;
     let config = DagConfig {
-        hbm_bytes: if matches!(mode, Sweep::Snapshots | Sweep::Reports(_)) {
+        hbm_bytes: if large
+            || matches!(
+                mode,
+                Sweep::Snapshots | Sweep::Reports(_) | Sweep::Setup { .. }
+            ) {
             96 << 20
         } else {
             64 << 20
         },
         shared_bytes: 48 << 20,
     };
-    let mut s = if matches!(mode, Sweep::Reports(_)) {
-        let mut owner = DagSession::open_compact_mme_reports(config)?;
+    let mut s = if large || matches!(mode, Sweep::Reports(_) | Sweep::Setup { .. }) {
+        let mut owner = if large {
+            // The bank fills one segment, forcing a separate segment for
+            // source data while all route words stay in the private arena.
+            DagSession::open_compact_mme_reports_segmented(config, (16 * SHAPE.stride()) as u64)?
+        } else {
+            DagSession::open_compact_mme_reports(config)?
+        };
         owner.configure_reports(true, true)?;
         if owner.set_parallel_mme_readback(true).is_ok() {
             return Err("concurrent MME readback modes accepted".into());
@@ -223,15 +400,14 @@ fn sweep(path: &Path, mode: Sweep) -> Result<()> {
     };
     let free = s.free_command_pages();
     check_offsets(&mut s, &writer)?;
-    writer.routes = s.alloc_compact_routes((2 * GUARD + 4096) as u64)?;
-    let mut initial = vec![POISON; writer.routes.bytes() as usize];
-    initial[ORIGIN..target(STAGES - 1) + 64].fill(0);
-    s.upload(writer.routes, &initial)?;
+    // The combined graph ends with one extra stock descriptor.
+    let route_end = target(stages - 1) + 64 + 4 * usize::from(large);
+    writer.routes = s.alloc_compact_routes((route_end + GUARD).next_multiple_of(GUARD) as u64)?;
     let aux = Writer {
         kernel: &kernel,
         code,
         source: source_buf,
-        routes: s.alloc_hbm((2 * GUARD + STAGES * AUX_STRIDE) as u64)?,
+        routes: s.alloc_hbm((2 * GUARD + stages * AUX_STRIDE) as u64)?,
     };
     let ds = build_dataset(SHAPE);
     let a = s.alloc_sram(8 * u64::from(SHAPE.k) * 2)?;
@@ -245,19 +421,30 @@ fn sweep(path: &Path, mode: Sweep) -> Result<()> {
     }
     s.upload(identity, &weights)?;
     let data = Data {
-        additions: extra,
+        additions: |i| extra(i % STAGES),
+        route_end,
         writer,
         aux,
         a,
         bank,
         identity,
         ds,
-        stock: s.alloc_sram((2 * GUARD + STAGES * STOCK_STRIDE) as u64)?,
-        out: s.alloc_sram((STAGES * OUTPUT_STRIDE) as u64)?,
+        stock: s.alloc_sram((2 * GUARD + stages * STOCK_STRIDE) as u64)?,
+        out: s.alloc_sram((stages * OUTPUT_STRIDE) as u64)?,
     };
+    s.upload(data.writer.routes, &data.initial_routes())?;
     match mode {
+        Sweep::Wide {
+            reverse,
+            smoke,
+            trial,
+        } => {
+            return capacity::pairs::compare(s, data, free, reverse, smoke, trial);
+        }
+        Sweep::Capacity(reverse) => return capacity::compare(s, data, free, reverse),
         Sweep::Snapshots => return snapshots::compare(s, data, free, None),
         Sweep::Reports(reverse) => return snapshots::compare(s, data, free, Some(reverse)),
+        Sweep::Setup { reverse, smoke } => return setup::compare(s, data, free, reverse, smoke),
         _ => {}
     }
     let before = s.completions();
@@ -308,6 +495,10 @@ fn sweep(path: &Path, mode: Sweep) -> Result<()> {
         return Err("insufficient or inconsistent cumulative credits".into());
     }
     let pi = s.compute_pi();
+    if let Sweep::Replay(reverse) = mode {
+        replay::compare(&mut s, &data, &sets, &data.initial_routes(), reverse)?;
+        return finish(s, sets, free, pi);
+    }
     let mut samples: [Samples; 3] = Default::default();
     let mut worker_samples: [WorkerSamples; 3] = Default::default();
     // First qualify a single four-stage table and its separate controls.
@@ -351,12 +542,18 @@ fn sweep(path: &Path, mode: Sweep) -> Result<()> {
             println!("PASS four-stage 159 nodes 144 WDs");
         }
     }
-    for (arm, plans) in sets.into_iter().enumerate() {
+    for (arm, plans) in sets.iter().enumerate() {
         if queues {
             worker_samples[arm].report(plans.len())?;
         } else {
             samples[arm].report(arm);
         }
+    }
+    finish(s, sets, free, pi)
+}
+
+fn finish(mut s: DagSession, sets: Vec<Vec<PreparedDag>>, free: usize, pi: u32) -> Result<()> {
+    for plans in sets {
         for p in plans {
             s.verify_program(&p)?;
             s.release(p)?;

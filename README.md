@@ -41,16 +41,37 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
-The current snapshot adds optional G2R1 completion reports, checked
-MME → TPC → MME fusion, ordered TPC lists, and scheduling for independent
-MME and TPC work. Both G2R1 images require the reporting session opener.
-The original Compact opener retains its existing image pin. See the
-[execution guide](crates/g2cf-exec/README.md#compact-completion-reports)
-for the readback modes and graph counters.
+The current snapshot makes the faster Compact MME image and setup path
+the default. `DagSession::open_compact_mme_reports` accepts the current
+G2R1 build and a build with the retained profile selector, and still
+accepts the five earlier G2R1 images. A Compact session starts with
+`CompactSetupPolicy::default()`, which shares one table between programs
+with identical Compact records, carries verified idle state between
+programs and uses the fast profile handshake where the image offers it.
+`CompactSetupPolicy::NONE` turns these off. The bounded completion poll
+`set_completion_spin_limit` stays off because it occupies a host CPU.
+See the [execution guide](crates/g2cf-exec/README.md#compact-completion-reports)
+for the image digests.
 
-Other additions include batched stock chains, typed TPC launches, mixed
-scheduler steps and a [native Rust TPC generator](crates/g2cf-exec/tpc/README.md).
-All device features require separate runtime verification. The
+It also adds schedules for resident graphs on one session:
+`prepare_fast_sync`, `prepare_planned`, `prepare_pipelined`,
+`prepare_long_pipeline`, `prepare_long_runs`, `prepare_wide_pairs`,
+`prepare_short_programs`, `prepare_reused_contexts`,
+`prepare_routed_pipeline`, `prepare_mixed_pipeline` and
+`prepare_reduction_pipeline`. Each keeps the same graph, edges and
+completion checks, so compare elapsed time on the intended workload.
+Other additions are retained Compact profiles
+(`install_compact_profiles`), per-dispatch queue attribution
+(`run_attributed_queues`), resident scheduler graphs
+(`runtime::scheduler_graph`) and packed BF16 row kernels in the native
+TPC generator. All device features require separate runtime verification.
+
+The [completion reports snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/81edf6239e58af82d4c4b1b59ecf1cadd0260c73)
+corresponds to upstream revision `a52708d8`. It added optional G2R1
+completion reports, checked MME → TPC → MME fusion, ordered TPC lists,
+scheduling for independent MME and TPC work, batched stock chains, typed
+TPC launches, mixed scheduler steps and a
+[native Rust TPC generator](crates/g2cf-exec/tpc/README.md). The
 [parallel reader snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/7819b9578e797f264ce8bee33904e406dbc74a77)
 corresponds to upstream revision `e23882a7`.
 
@@ -106,8 +127,8 @@ corresponds to upstream revision `44437fa4`. All eight snapshots use the same fi
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`a52708d8f9833d4db4f4e29203a147c11eeed569`. The SDK ships their Rust
-implementation and tests. The checks against the five matching firmware C
+`0bce714642703b94ea6f89599d31375634a303b1`. The SDK ships their Rust
+implementation and tests. The checks against the six matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.
 

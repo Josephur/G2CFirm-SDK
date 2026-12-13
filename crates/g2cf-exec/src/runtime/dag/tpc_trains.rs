@@ -101,6 +101,16 @@ impl Fixture<'_> {
 /// Compare repeated and alternating authenticated kernels, one publication
 /// per arm, with a short final box and a different first TPC on each WD.
 pub fn tpc_train_sweep(add: &Path, route: &Path, reverse: bool) -> Result<()> {
+    sweep(add, route, reverse, false)
+}
+
+/// Compare the same authenticated kernels against the trained control,
+/// preserving the established fully populated rotating grid.
+pub fn tpc_fast_sync_sweep(add: &Path, route: &Path, reverse: bool) -> Result<()> {
+    sweep(add, route, reverse, true)
+}
+
+fn sweep(add: &Path, route: &Path, reverse: bool, fast: bool) -> Result<()> {
     let (a, r) = (fs::read(add)?, fs::read(route)?);
     let add = BF16_ADD.authenticate(Kernel::binary(&a)?)?;
     let route = U32_ROUTE.authenticate(Kernel::binary(&r)?)?;
@@ -125,6 +135,27 @@ pub fn tpc_train_sweep(add: &Path, route: &Path, reverse: bool) -> Result<()> {
         };
         for n in [2usize, 3, 4, 5, 6, 7, 8, 17, N] {
             let bind = |b: &DagBinder<'_>| f.bind(b, n);
+            if fast {
+                if n == 8 || n == 17 || n == N {
+                    println!("TPC alternate={alternate} n={n}");
+                    fast_sync::compare_rows(
+                        &mut s,
+                        rows,
+                        PITCH,
+                        fast_sync::Benchmark {
+                            independent: false,
+                            reverse,
+                            timed: n == N,
+                            workers: n.div_ceil(8) * 24,
+                            stock: 0,
+                            routed: 0,
+                        },
+                        bind,
+                        |seed| f.trial(n, seed),
+                    )?;
+                }
+                continue;
+            }
             let plans = [s.prepare_fused(bind)?, s.prepare_tpc_trains(bind)?];
             let lists = [n, n.div_ceil(8)];
             let widths: Vec<_> = (0..n)

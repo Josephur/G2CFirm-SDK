@@ -80,11 +80,12 @@ impl Pair {
             || self
                 .boot
                 .iter()
-                .any(|c| c.caps != (CAP_ALL | report::CAP_REPORTS))
+                .any(|c| (c.caps & !profile::CAP_PROFILES) != (CAP_ALL | report::CAP_REPORTS))
             || area.bytes() != GUARDED as u64
         {
             return Err("MME reports require fresh G2R1 ports on both Compact ARCs".into());
         }
+        self.probe_profiles()?;
         let reporter = Reporter {
             area,
             last: 0,
@@ -116,7 +117,10 @@ impl Pair {
         if self.reporter.is_none() {
             return Err("open the session with the G2R1 image to request MME reports".into());
         }
-        if self.reader.is_some() {
+        // Only window-boundary parallel MMIO conflicts with G2R1 window
+        // reports. Setup-only parallel MMIO finishes synchronously before
+        // publication and never touches the report window path.
+        if self.parallel_window {
             return Err("disable parallel MME readback first".into());
         }
         Ok(())
@@ -150,8 +154,8 @@ impl Pair {
             }
             r.check_ports(self, true)?;
             // First request is always checked independently over MMIO.
-            let (records, _) = self.fetch_reports(s, |_| Ok(Duration::ZERO))?;
-            let probe = checked_records(&records, 1)?;
+            let mut ignored = Duration::ZERO;
+            let probe = self.fetch_reports(s, None, &mut ignored, |_| Ok(Duration::ZERO))?;
             compare(probe, self.read()?)?;
         }
         let r = self.reporter.as_mut().ok_or("missing report owner")?;
@@ -163,8 +167,10 @@ impl Pair {
     fn fetch_reports(
         &mut self,
         s: &mut Session,
+        start: Option<Instant>,
+        elapsed: &mut Duration,
         check_sobs: impl FnOnce(&Session) -> Result<Duration>,
-    ) -> Result<(Vec<u8>, Duration)> {
+    ) -> Result<Cores> {
         let r = self.reporter.as_ref().ok_or("missing MME report owner")?;
         let seq = end_sequence(r.last, [1])?;
         let area = r.area;
@@ -217,7 +223,12 @@ impl Pair {
             .ok_or("missing MME report owner")?
             .last = seq;
         let spent = checked?;
-        Ok((s.download(area)?, spent))
+        s.consume_download(area, |bytes| {
+            if let Some(start) = start {
+                *elapsed += start.elapsed() - spent;
+            }
+            checked_records(bytes, seq)
+        })
     }
 
     pub(super) fn report_boundary(
@@ -227,17 +238,33 @@ impl Pair {
         elapsed: &mut Duration,
         check_sobs: impl FnOnce(&Session) -> Result<Duration>,
     ) -> Result<Cores> {
-        let (bytes, spent) = self.fetch_reports(s, check_sobs)?;
-        if let Some(start) = start {
-            *elapsed += start.elapsed() - spent;
-        }
-        let r = self.reporter.as_ref().ok_or("missing MME report owner")?;
-        let cores = checked_records(&bytes, r.last)?;
+        let cores = self.fetch_reports(s, start, elapsed, check_sobs)?;
         check_pair(self.layout, cores, self.config, self.boot)?;
-        if r.audit {
+        if self
+            .reporter
+            .as_ref()
+            .ok_or("missing MME report owner")?
+            .audit
+        {
             compare(cores, self.read()?)?;
         }
         Ok(cores)
+    }
+    #[cfg(test)]
+    pub(super) fn install_test_reporter(&mut self, area: Span) {
+        self.reporter = Some(Reporter {
+            area,
+            last: 0,
+            enabled: false,
+            audit: false,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_reports_enabled(&mut self, enabled: bool) {
+        if let Some(r) = self.reporter.as_mut() {
+            r.enabled = enabled;
+        }
     }
 }
 

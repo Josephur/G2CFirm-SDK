@@ -90,21 +90,39 @@ The included `tpc/build-route.sh` builds the generic publisher. Use
 
 ## Compact completion reports
 
-Select the session opener explicitly. All three images use the
+Select the session opener explicitly. All images use the
 [Compact SRAM override](mme-sram.json). Keep the staged image private
 to the process. A failed live check terminates the run.
 
 | Image | SHA-256 | Both MME cores |
 |:--|:--|:--|
 | Original Compact | `ea2502fe92eb28deb6eb275d5452bf463209eed1b05de97644c40f94a73a2269` | `0x1ff` |
+| G2R1, current build | `ff0373702979000347be001e8e23f8721648cb4aeb4d15c769dac179d762419c` | `0x3ff` |
+| G2R1 with retained profiles | `94fb77845f2e5a23443d950b8314be0df42c25642f3727c142c85ce34973e506` | `0x7ff` |
 | G2R1 sequential reads | `645661f15496ea5d652f0845f41354b6336c33255eb4c684fb3a76c38275585c` | `0x3ff` |
 | G2R1 paired reads | `31d2ed263eed0dcb50c8677b93abf11983bd559a4ffc27a0ddf2a50fdda25a8f` | `0x3ff` |
+| G2R1 direct offset | `eb97c311e8fab444fc061b9aa6c33b319b7c62da64b9dc8256a6fd94cd434506` | `0x3ff` |
+| G2R1 deferred waits | `6607b9e1911ac06528fed9d7e7a7f79ceb7ac72954a9e3ef1698615feaadcbf7` | `0x3ff` |
+| G2R1 deferred waits and profiles | `a4b305f4ca1ef57a73af2c7d13889b5bb3c4496629334d494ff2a6bf68c95d0e` | `0x7ff` |
 
 `DagSession::open_compact_mme` accepts only the original image.
-`DagSession::open_compact_mme_reports` accepts the two G2R1 images.
-The image controls initial command fetch order. Both openers start
-with serial MMIO. For parallel MMIO, call
-`set_parallel_mme_readback(true)` on an idle owner with two CPUs.
+`DagSession::open_compact_mme_reports` accepts every G2R1 image. Use
+the current build unless you need the retained profile selector. The
+five older images remain accepted. The image controls initial command
+fetch order. Both openers start with serial MMIO. For parallel MMIO,
+call `set_parallel_mme_readback(true)` on an idle owner with two CPUs.
+
+A Compact session starts with `CompactSetupPolicy::default()`. It
+selects retained profiles with the fast handshake where the image
+offers them, shares one table between programs whose Compact records
+are identical, and carries verified idle state between programs. Call
+`set_compact_setup_policy(CompactSetupPolicy::NONE)` on an idle session
+to turn all of this off. `PreparedDag::shares_compact_table` reports
+whether two prepared programs use the same table.
+
+`set_completion_spin_limit` is off by default. A nonzero limit polls
+for the completion group on the calling thread before it blocks, which
+occupies a host CPU. Measure the intended workload before enabling it.
 
 On G2R1, `set_mme_completion_reports(true)` enables a guarded receive
 of both complete records after each drained window. Disable the other

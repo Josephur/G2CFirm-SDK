@@ -4,11 +4,19 @@
 use super::engine::{ALL, CHUNK_WORDS, NOP, SWITCH, YIELD, finish_chunk};
 use super::{
     Ccb, Completion, Group, Job, PacketError, Result, core_span, mme_context, mme_program,
+    mme_program_after,
 };
 use crate::arena::Span;
 use g2cf_mme_desc::{CMD_COMMIT, Gemm, PairedReduction};
 
 pub(crate) const MAX_WDS: usize = 64;
+/// A complete single-tile pass-through before a publisher-fenced train.
+/// The two static programs must come from checked matrix descriptors.
+pub(super) struct Lead<'a> {
+    pub gates: &'a [Vec<u32>; 2],
+    pub descriptors: [[u32; 182]; 2],
+}
+
 pub(crate) struct Train {
     pub image: Vec<u8>,
     job: Job,
@@ -46,8 +54,39 @@ impl Train {
         gates: &[Vec<u32>; 2],
         wait_virt_tpc_sob: bool,
     ) -> Result<Self> {
+        Self::routed(commands, plans, timestamps, gates, wait_virt_tpc_sob, None)
+    }
+
+    pub(super) fn prefixed(
+        commands: Span,
+        plans: &[Gemm],
+        gates: &[Vec<u32>; 2],
+        lead: &Lead<'_>,
+    ) -> Result<Self> {
+        // Same half-page budget as an ordinary single-tile program.
+        const MAX_GATE_WORDS: usize = (1536 - 736) / 4;
+        if lead.gates[0].len() != lead.gates[1].len() || lead.gates[0].len() > MAX_GATE_WORDS {
+            return Err(PacketError::Length);
+        }
+        Self::routed(commands, plans, None, gates, true, Some(lead))
+    }
+
+    fn routed(
+        commands: Span,
+        plans: &[Gemm],
+        timestamps: Option<Span>,
+        gates: &[Vec<u32>; 2],
+        wait_virt_tpc_sob: bool,
+        lead: Option<&Lead<'_>>,
+    ) -> Result<Self> {
         let base = commands.address();
-        if !(1..=MAX_WDS).contains(&plans.len())
+        let routed_start = usize::from(lead.is_some());
+        let slots = plans
+            .len()
+            .checked_add(routed_start)
+            .ok_or(PacketError::Length)?;
+        if plans.is_empty()
+            || slots > MAX_WDS
             || !base.is_multiple_of(256)
             || (base as u32) >> 28 != 5
             || plans.iter().any(|p| p.tile_count() != 1)
@@ -55,13 +94,14 @@ impl Train {
         {
             return Err(PacketError::Job);
         }
-        // When waiting on a virtual TPC SOB inside the same SO set, DMA two
-        // 36-byte contexts once: slot 0 waits on VIRTUAL_SOB_INDEX_TPC (tpc=32)
-        // for WD 0, and slot 1 is the independent fast compact context for WDs 1..N.
+        // DMA both contexts once. Only the first routed WD uses context
+        // zero and waits on VIRTUAL_SOB_INDEX_TPC (tpc=32). An optional
+        // stock lead and all later routed WDs use the ordinary context.
+        // The channel-2 completion is consumed only by the first WD.
         let ctx_bytes = if wait_virt_tpc_sob { 72u32 } else { 36u32 };
         let mut dynamic = vec![0, NOP | SWITCH, 3 | YIELD | (2 << 5) | (ctx_bytes << 8), 0];
-        for i in 0..plans.len() {
-            let ctxt_id = u32::from(wait_virt_tpc_sob && i > 0);
+        for i in 0..slots {
+            let ctxt_id = u32::from(wait_virt_tpc_sob && i != routed_start);
             dynamic.push(2 | YIELD | (u32::from(i == 0) << 5) | (ctxt_id << 11));
         }
         let dynamic_chunks = seal(&mut dynamic);
@@ -70,6 +110,17 @@ impl Train {
         let mut first_size = 0u32;
         for engine in 0..2 {
             let mut list = vec![0];
+            if let Some(prefix) = lead {
+                let offset = programs.len() as u32 * 4;
+                programs.extend_from_slice(&prefix.gates[engine as usize]);
+                programs.extend(mme_program(&prefix.descriptors[engine as usize])?);
+                first_size = programs.len() as u32 * 4 - offset;
+                super::engine::check_program_length(first_size)?;
+                list.extend([
+                    5 | YIELD | (ALL << 8) | (first_size << 16) | (1 << 29),
+                    offset,
+                ]);
+            }
             let first = plans[0]
                 .descriptor(0, engine as u32, 0)
                 .map_err(|_| PacketError::Job)?;
@@ -87,27 +138,18 @@ impl Train {
                         .address();
                     programs.extend([0, 0x8310_0000, addr as u32, (addr >> 32) as u32]);
                 }
-                let desc = plan
-                    .descriptor(0, engine as u32, 0)
-                    .map_err(|_| PacketError::Job)?;
                 if i == 0 {
                     programs.extend_from_slice(&gates[engine as usize]);
                     programs.extend(mme_program(first.words())?);
                 } else {
-                    // In a homogeneous routed train only COUT0 and A change
-                    // in the static program. Mode 3 replaces B, bounds and
-                    // FP8 bias on every active WD. No passthrough is allowed.
-                    let d = desc.words();
-                    if d[..2] != first.words()[..2] || d[6..] != first.words()[6..] {
-                        return Err(PacketError::Job);
-                    }
-                    // WREG_BULK at 0xb010, two qwords, MB and SWTC.
-                    programs.extend([2, 0xc2b0_1000]);
-                    programs.extend_from_slice(&d[2..6]);
+                    let desc = plan
+                        .descriptor(0, engine as u32, 0)
+                        .map_err(|_| PacketError::Job)?;
+                    Self::routed_update(&mut programs, first.words(), desc.words())?;
                 }
                 let size = programs.len() as u32 * 4 - offset;
                 super::engine::check_program_length(size)?;
-                if i == 0 {
+                if i == 0 && lead.is_none() {
                     first_size = size;
                 }
                 list.extend([5 | YIELD | (ALL << 8) | (size << 16) | (1 << 29), offset]);
@@ -134,6 +176,23 @@ impl Train {
             [dynamic_chunks, static_chunks],
             first_size,
         )
+    }
+
+    /// The routed templates are homogeneous apart from COUT0 and A.
+    /// Mode 3 replaces B, bounds and bias on every active slot. This
+    /// encoding is never used for a passthrough WD.
+    pub(super) fn routed_update(
+        programs: &mut Vec<u32>,
+        first: &[u32; 182],
+        current: &[u32; 182],
+    ) -> Result<()> {
+        if current[..2] != first[..2] || current[6..] != first[6..] {
+            return Err(PacketError::Job);
+        }
+        // WREG_BULK at 0xb010, two qwords, MB and SWTC.
+        programs.extend([2, 0xc2b0_1000]);
+        programs.extend_from_slice(&current[2..6]);
+        Ok(())
     }
 
     /// Two full register writes on each engine. No opportunity for another
@@ -287,6 +346,148 @@ impl Train {
             return Err(PacketError::Completion);
         }
         ccb.compute_lists_dispatch(stream, cg, &[self.dispatch()])
+    }
+}
+
+// Full stock descriptors can share a fenced list only after DAG
+// validation has established a common gate and independent destinations.
+// The dynamic list uses the same single-context schedule as an ordinary
+// Compact train, with a full register program for every activation.
+impl Train {
+    // Paired and sibling lists keep their original width bound. Wide-pairs
+    // matrix runs use one static chunk (31 WDs); long runs extend the same
+    // full-descriptor encoder up to MAX_WDS (64) across multiple ECB chunks.
+    pub(super) const STOCK_LIMIT: usize = 8;
+    pub(super) const RUN_LIMIT: usize = (CHUNK_WORDS - 2) / 2;
+
+    pub(super) fn stock_pages(wds: usize, gate_words: usize) -> Result<usize> {
+        if !(2..=MAX_WDS).contains(&wds) || gate_words > 384 {
+            return Err(PacketError::Length);
+        }
+        let first_size = 736u32 + (4 * gate_words) as u32;
+        super::engine::check_program_length(first_size)?;
+        let dyn_chunks = (4 + wds).div_ceil(CHUNK_WORDS);
+        let mut st_words = 1usize;
+        for _ in 0..wds {
+            if st_words % CHUNK_WORDS == CHUNK_WORDS - 1 {
+                st_words += 1;
+            }
+            st_words += 2;
+        }
+        st_words += 1; // NOP | SWITCH
+        let st_chunks = st_words.div_ceil(CHUNK_WORDS);
+        let bytes = (2 * (wds * 736 + 4 * gate_words) + 36).next_multiple_of(256)
+            + (dyn_chunks + 2 * st_chunks) * 256;
+        Ok(bytes.div_ceil(4096))
+    }
+
+    pub(super) fn stock(
+        commands: Span,
+        wds: usize,
+        gates: &[Vec<u32>; 2],
+        descriptor: impl FnMut(usize, u32) -> Result<[u32; 182]>,
+    ) -> Result<Self> {
+        Self::stock_list(commands, wds, gates, descriptor, false)
+    }
+
+    /// Checked shorter static program encoder for ordinary stock multi-WD MME
+    /// lists (`2..=64` WDs). Preserves the exact dynamic ECB, `mme_context`,
+    /// static chunk boundaries, gate prefixes, and full 736-byte WD 0
+    /// descriptor per engine (no cross-list carry), emitting minimal verified
+    /// QMAN deltas ([`mme_program_after`]) for WDs `1..wds` on each engine.
+    pub(super) fn stock_short(
+        commands: Span,
+        wds: usize,
+        gates: &[Vec<u32>; 2],
+        descriptor: impl FnMut(usize, u32) -> Result<[u32; 182]>,
+    ) -> Result<Self> {
+        Self::stock_list(commands, wds, gates, descriptor, true)
+    }
+
+    fn stock_list(
+        commands: Span,
+        wds: usize,
+        gates: &[Vec<u32>; 2],
+        mut descriptor: impl FnMut(usize, u32) -> Result<[u32; 182]>,
+        short: bool,
+    ) -> Result<Self> {
+        let max_pages = Self::stock_pages(wds, gates[0].len())?;
+        let base = commands.address();
+        if !base.is_multiple_of(4096)
+            || (base as u32) >> 28 != 5
+            || gates[0].len() != gates[1].len()
+            || (!short && commands.bytes() != (max_pages * 4096) as u64)
+        {
+            return Err(PacketError::Job);
+        }
+        let mut dynamic = vec![0, NOP | SWITCH, 3 | YIELD | (2 << 5) | (36 << 8), 0];
+        for i in 0..wds {
+            dynamic.push(2 | YIELD | (u32::from(i == 0) << 5));
+        }
+        let dynamic_chunks = seal(&mut dynamic);
+        let mut programs = Vec::new();
+        let mut static_chunks = 0;
+        let first_size = 736 + (4 * gates[0].len()) as u32;
+        for (engine, gate) in gates.iter().enumerate() {
+            let mut list = vec![0];
+            let mut prev: Option<[u32; 182]> = None;
+            for i in 0..wds {
+                if list.len() % CHUNK_WORDS == CHUNK_WORDS - 1 {
+                    finish_chunk(&mut list);
+                }
+                let offset = (4 * programs.len()) as u32;
+                let desc = descriptor(i, engine as u32)?;
+                if i == 0 {
+                    programs.extend_from_slice(gate);
+                    if short {
+                        super::engine::validate_stock_mme_descriptor(&desc)?;
+                    }
+                }
+                if let Some(previous) = &prev {
+                    programs.extend(mme_program_after(previous, &desc)?);
+                } else {
+                    programs.extend(mme_program(&desc)?);
+                }
+                if short {
+                    prev = Some(desc);
+                }
+                let size = (4 * programs.len()) as u32 - offset;
+                super::engine::check_program_length(size)?;
+                list.extend([5 | YIELD | (ALL << 8) | (size << 16) | (1 << 29), offset]);
+            }
+            list.push(NOP | SWITCH);
+            let chunks = seal(&mut list);
+            if engine != 0 && chunks != static_chunks {
+                return Err(PacketError::Length);
+            }
+            static_chunks = chunks;
+            dynamic.extend(list);
+        }
+        let context = base + 4 * programs.len() as u64;
+        programs.extend(mme_context(CMD_COMMIT));
+        if short {
+            let padded_prog_words = programs.len().next_multiple_of(CHUNK_WORDS);
+            let total_bytes = (padded_prog_words + dynamic.len()) * 4;
+            let pages = total_bytes.div_ceil(4096);
+            if pages > max_pages {
+                return Err(PacketError::Length);
+            }
+            let page_bytes = u32::try_from(pages * 4096).map_err(|_| PacketError::Length)?;
+            if commands.bytes() < u64::from(page_bytes) {
+                return Err(PacketError::Length);
+            }
+            if !core_span(base as u32, page_bytes) {
+                return Err(PacketError::Address);
+            }
+        }
+        Self::finish(
+            commands,
+            programs,
+            context,
+            dynamic,
+            [dynamic_chunks, static_chunks],
+            first_size,
+        )
     }
 }
 

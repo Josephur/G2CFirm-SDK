@@ -71,6 +71,16 @@ impl Mixed {
     /// DCCM. Pass zero for the first cursor, then the exact PAUSED count.
     /// The firmware pins the whole plan through the terminal drain.
     pub fn encode(self, seq: u32, flag: u32, cursor: u32) -> Result<[u32; 64], ProtoError> {
+        self.encode_pages(seq, flag, cursor, self.step.limit)
+    }
+
+    pub(super) fn encode_pages(
+        self,
+        seq: u32,
+        flag: u32,
+        cursor: u32,
+        page_count: u32,
+    ) -> Result<[u32; 64], ProtoError> {
         let mut w = self.step.encode(seq)?;
         let err = ProtoError::OutOfRange;
         let limit = self.step.limit;
@@ -96,7 +106,7 @@ impl Mixed {
             return Err(err);
         }
         let mut page = self.mme_page as u32;
-        for _ in 0..limit {
+        for _ in 0..page_count {
             if !pages.contains(&page) || page == flag || page == self.tpc_ecb {
                 return Err(err);
             }

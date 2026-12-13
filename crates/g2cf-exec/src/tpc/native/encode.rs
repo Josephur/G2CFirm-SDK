@@ -76,34 +76,64 @@ fn memory(b: Bundle) -> u128 {
     load | store
 }
 
-fn full(out: &mut Vec<u8>, b: Bundle) {
-    out.extend((arithmetic(b) | immediate(b)).to_le_bytes());
-    out.extend(memory(b).to_le_bytes());
+/// Encoded slots before packing. Extended vector sources and HALT
+/// require a full word even when there is no load or store.
+#[derive(Clone, Copy)]
+pub(super) struct Issue {
+    pub alu: u128,
+    pub mem: u128,
+    pub imm: u128,
+    pub full: bool,
 }
 
-fn half(b: Bundle) -> Option<u128> {
-    if b.scalar.is_none() && b.vector.is_none() {
-        Some(memory(b) | immediate(b) | 3)
-    } else if b.load.is_none() && b.store.is_none() && b != HALT {
-        Some(arithmetic(b) | immediate(b) | 1)
-    } else {
-        None
+impl From<Bundle> for Issue {
+    fn from(b: Bundle) -> Self {
+        Self {
+            alu: arithmetic(b),
+            mem: memory(b),
+            imm: immediate(b),
+            full: b == HALT,
+        }
+    }
+}
+
+impl Issue {
+    fn write(self, out: &mut Vec<u8>) {
+        out.extend((self.alu | self.imm).to_le_bytes());
+        out.extend(self.mem.to_le_bytes());
+    }
+
+    fn half(self) -> Option<u128> {
+        if self.full {
+            None
+        } else if self.alu == arithmetic(Bundle::default()) {
+            Some(self.mem | self.imm | 3)
+        } else if self.mem == memory(Bundle::default()) {
+            Some(self.alu | self.imm | 1)
+        } else {
+            None
+        }
     }
 }
 
 // A word contains either one full bundle or two compressed issues.
 // Never bridge a label, delay slot or the last four loop instructions.
-fn block(out: &mut Vec<u8>, mut bundles: &[Bundle], packing: Packing, tail: usize) {
+pub(super) fn block<T: Copy + Into<Issue>>(
+    out: &mut Vec<u8>,
+    mut bundles: &[T],
+    packing: Packing,
+    tail: usize,
+) {
     while let Some((&first, rest)) = bundles.split_first() {
         if packing == Packing::Paired && bundles.len() >= tail + 2 {
-            if let (Some(lo), Some(hi)) = (half(first), half(rest[0])) {
+            if let (Some(lo), Some(hi)) = (first.into().half(), rest[0].into().half()) {
                 out.extend(lo.to_le_bytes());
                 out.extend(hi.to_le_bytes());
                 bundles = &rest[1..];
                 continue;
             }
         }
-        full(out, first);
+        first.into().write(out);
         bundles = rest;
     }
 }
@@ -113,11 +143,21 @@ pub(super) fn emit(code: &Code, packing: Packing) -> Result<Vec<u8>> {
     block(&mut text, &code.setup, packing, 0);
     let mut body = Vec::new();
     block(&mut body, &code.body, packing, 4);
+    finish(text, body, code.start, code.step, packing)
+}
+
+pub(super) fn finish(
+    mut text: Vec<u8>,
+    body: Vec<u8>,
+    start: u8,
+    step: u8,
+    packing: Packing,
+) -> Result<Vec<u8>> {
     // LOOP start, end, step, less-than. Its signed relative target is the
     // final full word, measured in physical bytes from the LOOP itself.
     let target = i16::try_from(body.len() + 32).map_err(|_| Error::Length)?;
-    let step = u128::from(code.step);
-    let start = u128::from(code.start);
+    let step = u128::from(step);
+    let start = u128::from(start);
     let lo = (0x22 << 2)
         | (start << 8)
         | ((start + 1) << 15)
@@ -127,10 +167,10 @@ pub(super) fn emit(code: &Code, packing: Packing) -> Result<Vec<u8>> {
     let hi = step | (2 << 32);
     text.extend(lo.to_le_bytes());
     text.extend(hi.to_le_bytes());
-    full(&mut text, Bundle::default());
+    Issue::from(Bundle::default()).write(&mut text);
     text.extend(body);
     block(&mut text, &[Bundle::default(); 2], packing, 0);
-    full(&mut text, HALT);
+    Issue::from(HALT).write(&mut text);
     block(&mut text, &[Bundle::default(); 6], packing, 0);
     Ok(text)
 }

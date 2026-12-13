@@ -11,30 +11,53 @@ use crate::{
 };
 use submit::Timing;
 use sync::Resources;
+pub mod attribution;
 mod compact;
 mod comparison;
+mod fast_sync;
 mod fixture;
 mod fusion;
 mod large;
 mod resident;
 mod session;
 mod slices;
+mod sram_placement;
 mod tpc_trains;
+pub use crate::packets::dag::MmeContextDmaStats;
+pub use crate::runtime::submit::MAX_COMPLETION_SPIN;
 pub use compact::{
-    compact_fusion_sweep, compact_independent_sweep, compact_report_mixed, compact_sweep,
-    compact_train_sweep, grouped_sweep, queue_sweep, reduction_sweep, relay_sweep, report_sweep,
-    route_slice_sweep, snapshot_sweep, window_sweep,
+    AlternatingConfig, capacity_sweep, compact_alternating_sweep, compact_branch_sweep,
+    compact_fast_sync_sweep, compact_fusion_sweep, compact_independent_sweep,
+    compact_mixed_links_sweep, compact_mixed_pipeline_sweep, compact_pipeline_sweep,
+    compact_planned_sweep, compact_planned_sync_sweep, compact_profiles_sweep,
+    compact_report_mixed, compact_reused_contexts_sweep, compact_routed_pipeline_sweep,
+    compact_setup_sweep, compact_short_sweep, compact_sweep, compact_sync_sweep,
+    compact_train_sweep, compact_wide_sweep, grouped_sweep, queue_replay_sweep, queue_sweep,
+    reduction_sweep, relay_sweep, report_sweep, route_slice_sweep, snapshot_sweep, window_sweep,
 };
-pub use fusion::{fusion_sweep, independent_sweep};
+pub use fusion::{
+    branch_sweep, fast_sync_sweep, fusion_sweep, independent_sweep, long_pipeline_sweep,
+    long_run_sweep, matrix_run_sweep, pipeline_sweep, planned_sweep, planned_sync_sweep,
+    reduction_pipeline_sweep, short_program_sweep, wide_pair_sweep,
+};
 pub use large::large_sweep;
 pub use resident::resident_sweep;
 pub use session::{
-    DagBinder, DagConfig, DagSession, DeviceMarkers, HBM_APERTURE_BYTES, MAX_HBM_BYTES,
-    MAX_SHARED_BYTES, MIN_HBM_BYTES, MIN_SHARED_BYTES, PreparedDag, ProfiledRun, QueueProfile,
-    ResidentBuffer, RunProfile, RunReport, SequenceProfile, StagedKernel, WorkerInterval,
+    CompactSetupPolicy, DagBinder, DagConfig, DagSession, DeviceMarkers, HBM_APERTURE_BYTES,
+    MAX_HBM_BYTES, MAX_SHARED_BYTES, MIN_HBM_BYTES, MIN_SHARED_BYTES, PreparedDag,
+    PreparedQueueTrace, ProfiledRun, QueueCapture, QueueProfile, ResidentBuffer, RunProfile,
+    RunReport, SequenceProfile, StagedKernel, WorkerInterval,
 };
 pub use slices::chain_sweep;
-pub use tpc_trains::tpc_train_sweep;
+pub use sram_placement::{SramPlacement, sram_placement_sweep};
+pub use tpc_trains::{tpc_fast_sync_sweep, tpc_train_sweep};
+
+/// Check the pinned Compact override and time-sync entry point offline.
+pub fn queue_trace_preflight() -> Result<()> {
+    validate_environment(Images::DagCompactMme)?;
+    libraries()?.check_time_sync_symbol()?;
+    Ok(())
+}
 
 /// Read-only G2R1 port qualification, optionally followed by a guarded
 /// mode-zero request. No compute work is submitted by this probe.
@@ -154,6 +177,18 @@ impl Session {
             self.dag_windows(graph)?;
         }
         Ok(())
+    }
+
+    // Encode every window before publishing the first. The single-CCB
+    // path allocates only its builder.
+    fn encode_graph(&self, graph: &Dag) -> Result<(Ccb, Vec<Ccb>)> {
+        if graph.windows.is_empty() {
+            Ok((self.dag_ccb(graph)?, Vec::new()))
+        } else {
+            let mut ccbs = self.dag_windows(graph)?;
+            let last = ccbs.pop().ok_or("missing final DAG window")?;
+            Ok((last, ccbs))
+        }
     }
 
     fn dag_windows(&self, graph: &Dag) -> Result<Vec<Ccb>> {

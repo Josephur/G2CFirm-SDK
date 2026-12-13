@@ -195,6 +195,20 @@ fn train_boundaries_keep_exact_cg_depth_and_reject_stale_code() {
         let d = encode(&nodes, &k).unwrap();
         let groups = n.div_ceil(8) as u32;
         assert_eq!(d.increments(), 3 * groups - 2);
+        assert!(d.schedule_report().is_none());
+        let ids = (0..n).collect::<Vec<_>>();
+        for (i, group) in ids.chunks(8).enumerate() {
+            assert_eq!(d.dispatch_nodes(3 * i), Some(group));
+            let map = d.dispatch_map().unwrap();
+            assert_eq!(map[3 * i], DispatchInfo::Work { group: i, tile: 0 });
+            if i > 0 {
+                assert_eq!(map[3 * i - 2], DispatchInfo::Signal(Group::Tpc));
+                assert_eq!(map[3 * i - 1], DispatchInfo::TpcRelay);
+                assert_eq!(d.dispatch_nodes(3 * i - 1), None);
+                assert_eq!(d.dispatch_nodes(3 * i - 2), None);
+            }
+        }
+        worker_trace::check_streams(&d, 24 * groups as usize);
         assert_eq!(d.counters(), [0, 24 * (groups - 1)]);
         assert_eq!(d.tpc_train_lengths().len(), n / 8 + usize::from(n % 8 >= 2));
         let ccb = |depth| {
@@ -298,9 +312,10 @@ fn full_width_descriptors_and_scalars_fit_only_in_checked_multi_page_storage() {
     let mut nodes = Vec::new();
     let mut expected = Vec::new();
     for i in 0..8 {
-        // Force a complete program for each WD by changing the shape.
+        // Force a complete program for each WD. Shrink 15 -> 8 boxes so
+        // all eight descriptors can share a list without adding workers.
         let tensors: [_; 16] = std::array::from_fn(|j| {
-            Tensor::dense(matrix(i * 16 + j), &[128, 8 + i as u32]).unwrap()
+            Tensor::dense(matrix(i * 16 + j), &[128, 15 - i as u32]).unwrap()
         });
         let t = k
             .launch(
@@ -310,7 +325,7 @@ fn full_width_descriptors_and_scalars_fit_only_in_checked_multi_page_storage() {
                 &[i as u32; 32],
                 IndexSpace {
                     base: [0; 5],
-                    grid: [1, 8 + i as u32, 1, 1, 1],
+                    grid: [1, 15 - i as u32, 1, 1, 1],
                     box_size: [1; 5],
                     first_tpc: 0,
                 },
@@ -344,4 +359,210 @@ fn full_width_descriptors_and_scalars_fit_only_in_checked_multi_page_storage() {
     let (marked, workers) = d.worker_markers(span(8 << 20, 8192)).unwrap();
     assert_eq!(workers.len(), 24);
     assert_eq!(marked.tpc_train_lengths(), [8]);
+}
+
+#[test]
+fn rotating_partial_rounds_require_a_separate_prefetch_even_across_a_list_boundary() {
+    let k = kernel(&[0; 32]);
+    let make = |i: usize, first_tpc, cache| {
+        let tensors = [i, i + 1].map(|j| Tensor::dense(matrix(j), &[128, 32]).unwrap());
+        Node {
+            op: Operation::Tpc(
+                k.launch(
+                    &[data(), code()],
+                    code(),
+                    &tensors,
+                    &[0x3f80],
+                    IndexSpace {
+                        base: [0; 5],
+                        grid: [1, 32, 1, 1, 1],
+                        box_size: [1, 2, 1, 1, 1],
+                        first_tpc,
+                    },
+                    cache,
+                )
+                .unwrap(),
+            ),
+            after: i.checked_sub(1).into_iter().collect(),
+        }
+    };
+    for split in [1, 8] {
+        let mut nodes: Vec<_> = (0..9)
+            .map(|i| {
+                make(
+                    i,
+                    if i < split { 0 } else { 23 },
+                    if i == 0 {
+                        Cache::Prefetch
+                    } else {
+                        Cache::Resident
+                    },
+                )
+            })
+            .collect();
+        for result in [
+            encode(&nodes, &k),
+            Dag::new(&nodes, &[data()], commands(), &[(code(), &k)], &pool()),
+        ] {
+            assert!(matches!(result, Err(PacketError::Job)));
+        }
+        let (Operation::Tpc(a), Operation::Tpc(b)) = (&nodes[split - 1].op, &nodes[split].op)
+        else {
+            unreachable!()
+        };
+        assert!(b.requires_fresh_list(a));
+        assert!(matches!(b.program_after(a), Err(PacketError::Job)));
+        nodes[split] = make(split, 23, Cache::Prefetch);
+        let d = encode(&nodes, &k).unwrap();
+        assert_eq!(d.tpc_train_lengths(), [8]);
+        let first = words(&d, 0);
+        if split == 1 {
+            assert_eq!(first[CONTEXT / 4 + 15], 0x100);
+        }
+    }
+    let nodes: Vec<_> = (0..9)
+        .map(|i| make(i, (24 - i as u32) % 24, Cache::Prefetch))
+        .collect();
+    assert!(encode(&nodes, &k).unwrap().tpc_train_lengths().is_empty());
+}
+
+#[test]
+fn growing_a_partial_round_requires_new_prefetch_even_with_fixed_origin() {
+    let k = kernel(&[0; 32]);
+    // Only box height changes. Identical shapes previously permitted
+    // incremental SRF/address updates even for newly active workers.
+    let make = |i: usize, height, first_tpc, cache| Node {
+        op: Operation::Tpc(
+            k.launch(
+                &[data(), code()],
+                code(),
+                &[i, i + 1].map(|j| Tensor::dense(matrix(j), &[128, 48]).unwrap()),
+                &[0x3f80],
+                IndexSpace {
+                    base: [0; 5],
+                    grid: [1, 48, 1, 1, 1],
+                    box_size: [1, height, 1, 1, 1],
+                    first_tpc,
+                },
+                cache,
+            )
+            .unwrap(),
+        ),
+        after: i.checked_sub(1).into_iter().collect(),
+    };
+    for first in [0, 23] {
+        for (prior, next, grows) in [
+            (48, 3, true),
+            (48, 2, true),
+            (3, 2, true),
+            (5, 4, true),
+            (2, 3, false),
+            (3, 48, false),
+            (3, 3, false),
+        ] {
+            for cache in [Cache::Resident, Cache::Prefetch] {
+                let nodes = [
+                    make(0, prior, first, Cache::Prefetch),
+                    make(1, next, first, cache),
+                ];
+                let (Operation::Tpc(a), Operation::Tpc(b)) = (&nodes[0].op, &nodes[1].op) else {
+                    unreachable!()
+                };
+                assert_eq!(b.requires_fresh_list(a), grows);
+                if grows {
+                    assert!(matches!(b.program_after(a), Err(PacketError::Job)));
+                } else if prior != next {
+                    assert_eq!(b.program_after(a).unwrap(), b.program());
+                } else {
+                    assert!(b.program_after(a).unwrap().len() < b.program().len());
+                }
+                for plan in [
+                    Dag::new_tpc_trains,
+                    Dag::new_fast_sync,
+                    Dag::new_pipelined,
+                    Dag::new_pipelined_short,
+                    Dag::new_long_pipeline,
+                ] {
+                    let result = plan(&nodes, &[data()], commands(), &[(code(), &k)], &pool());
+                    if grows && cache == Cache::Resident {
+                        assert!(matches!(result, Err(PacketError::Job)));
+                    } else {
+                        let d = result.unwrap();
+                        assert_eq!(d.tpc_train_lengths().is_empty(), grows);
+                    }
+                }
+            }
+        }
+    }
+    // A fresh list alone cannot prove the extra workers fetched code.
+    let mut nodes = vec![
+        make(0, 3, 0, Cache::Prefetch),
+        product(8, 9, 10, vec![0]),
+        make(1, 2, 0, Cache::Resident),
+    ];
+    nodes[2].after.push(1);
+    assert!(matches!(encode(&nodes, &k), Err(PacketError::Job)));
+}
+
+#[test]
+fn fixed_start_growth_keeps_the_complete_distinct_kernel_prefetch_in_one_list() {
+    let a = kernel(&[0; 32]);
+    let b = kernel(&[0; 64]);
+    let alt = span(13 << 20, 65536);
+    let bindings = [(code(), &a), (alt, &b)];
+    for (first_height, second_height) in [(48, 2), (48, 3), (24, 6), (6, 3)] {
+        let node = |i: usize, height, first_tpc, cache| {
+            let (image, k) = bindings[i];
+            Node {
+                op: Operation::Tpc(
+                    k.launch(
+                        &[data(), image],
+                        image,
+                        &[i, i + 1].map(|j| Tensor::dense(matrix(j), &[128, 48]).unwrap()),
+                        &[0x3f80],
+                        IndexSpace {
+                            base: [0; 5],
+                            grid: [1, 48, 1, 1, 1],
+                            box_size: [1, height, 1, 1, 1],
+                            first_tpc,
+                        },
+                        cache,
+                    )
+                    .unwrap(),
+                ),
+                after: i.checked_sub(1).into_iter().collect(),
+            }
+        };
+        for plan in [
+            Dag::new_tpc_trains,
+            Dag::new_fast_sync,
+            Dag::new_pipelined,
+            Dag::new_pipelined_short,
+            Dag::new_long_pipeline,
+        ] {
+            let mut nodes = [
+                node(0, first_height, 0, Cache::Prefetch),
+                node(1, second_height, 0, Cache::Resident),
+            ];
+            assert!(matches!(
+                plan(&nodes, &[data()], commands(), &bindings, &pool()),
+                Err(PacketError::Job)
+            ));
+            nodes[1] = node(1, second_height, 0, Cache::Prefetch);
+            let d = plan(&nodes, &[data()], commands(), &bindings, &pool()).unwrap();
+            assert_eq!(d.tpc_train_lengths(), [2]);
+            let mut offset = 0;
+            let program = words(&d, 0);
+            for n in &nodes {
+                let Operation::Tpc(t) = &n.op else {
+                    unreachable!()
+                };
+                assert_eq!(&program[offset..offset + t.program().len()], t.program());
+                offset += t.program().len();
+            }
+            nodes[1] = node(1, second_height, 23, Cache::Prefetch);
+            let d = plan(&nodes, &[data()], commands(), &bindings, &pool()).unwrap();
+            assert!(d.tpc_train_lengths().is_empty());
+        }
+    }
 }

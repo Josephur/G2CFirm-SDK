@@ -6,6 +6,12 @@ use g2cf_proto::mme_indirect::{
     G2cfMmeCompactRun, G2cfMmeCtrlV1, MODE_BUCKET_V2, validate_compact_runs, validate_ctrl_config,
 };
 
+mod dataflow;
+
+const MAX_NODES: usize = (RING - 256) / 56;
+const MAX_WINDOWED_NODES: usize = 4096;
+const MAX_EDGES: usize = CONTEXT / (2 * 24);
+
 struct Access {
     span: Span,
     write: bool,
@@ -242,6 +248,17 @@ fn check_read(v: &Access, ancestors: &[bool], previous: &[(usize, Access)]) -> R
     Ok(())
 }
 
+// Pairing a train is deliberately stricter than ordinary DAG validation.
+// Even overlapping reads refuse this optimization. Use the exact checked
+// U32 slice and all possible banks, including the gaps in a pitched view.
+pub(super) fn disjoint(a: &Operation, b: &Operation, buffers: &[Span]) -> Result<bool> {
+    let left = accesses(a, buffers)?;
+    let right = accesses(b, buffers)?;
+    Ok(!left
+        .iter()
+        .any(|x| right.iter().any(|y| x.span.overlaps(y.span))))
+}
+
 pub(super) fn order(
     nodes: &[Node],
     buffers: &[Span],
@@ -249,16 +266,24 @@ pub(super) fn order(
     kernels: &[KernelBinding],
     verified_h6_table: Option<Span>,
     compact_table: Option<Span>,
+    windowed: bool,
 ) -> Result<ValidatedGraph> {
-    // Retain the conservative node cap before allocating the transitive
-    // closure. Up to eight TPC WDs can share one page. Each encoder checks
-    // its actual command footprint before writing the image.
+    // Bound the quadratic ancestor matrix before allocating it. Windowed
+    // Compact graphs have a separate 16 MiB closure budget. Their CCBs are
+    // checked individually at the live PI. All other paths keep the original
+    // single-ring cap, including fused stock graphs.
+    let limit = if windowed {
+        MAX_WINDOWED_NODES
+    } else {
+        MAX_NODES
+    };
     let n = nodes.len();
     if n == 0 {
         return Err(PacketError::Empty);
     }
-    if n > (RING - 256) / 56 || n.div_ceil(tpc_train::SLOTS) as u64 > commands.bytes() / PAGE as u64
-    {
+    // Up to eight TPC WDs can share one page. Each encoder also verifies
+    // its actual command footprint before writing the image.
+    if n > limit || n.div_ceil(tpc_train::SLOTS) as u64 > commands.bytes() / PAGE as u64 {
         return Err(PacketError::Length);
     }
     for &KernelBinding {
@@ -306,7 +331,7 @@ pub(super) fn order(
     for (i, node) in nodes.iter().enumerate() {
         // Each edge costs at least one MSG_LONG and one FENCE on each
         // of two CPs. Reject impossible fan-in before traversing the graph.
-        if node.after.len() > CONTEXT / (2 * 24) {
+        if node.after.len() > MAX_EDGES {
             return Err(PacketError::Length);
         }
         for &p in &node.after {
@@ -486,7 +511,7 @@ pub(super) fn order(
     }
 
     // Verify TPC Cache::Resident strictly against the actual execution order.
-    let mut resident = None;
+    let mut resident: Option<&Launch> = None;
     for &step in &schedule {
         let tpc_id = match step {
             ScheduleStep::Single(i) if matches!(nodes[i].op, Operation::Tpc(_)) => Some(i),
@@ -495,10 +520,16 @@ pub(super) fn order(
         };
         if let Some(id) = tpc_id {
             if let Operation::Tpc(t) = &nodes[id].op {
-                if t.cache == Cache::Resident && resident != Some(t.code) {
+                if t.cache == Cache::Resident
+                    && resident.is_none_or(|last| {
+                        last.code != t.code
+                            || last.digest != t.digest
+                            || t.requires_fresh_list(last)
+                    })
+                {
                     return Err(PacketError::Job);
                 }
-                resident = Some(t.code);
+                resident = Some(t);
             }
         }
     }
@@ -572,10 +603,9 @@ pub(super) fn order(
                 }
                 Operation::Tpc(_) => {}
             }
-        }
-
-        if runs.len() > COMPACT_MAX_RUNS as usize {
-            return Err(PacketError::Length);
+            if runs.len() > COMPACT_MAX_RUNS as usize {
+                return Err(PacketError::Length);
+            }
         }
         validate_compact_runs(&runs, wd_offset).map_err(|_| PacketError::Job)?;
         let route_base = route_base.ok_or(PacketError::Address)?;

@@ -4,6 +4,7 @@ use crate::packets::dag::DagCompactPlan;
 use crate::runtime::control::Mme;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
+pub(in crate::runtime) mod profiles;
 mod reader;
 pub(in crate::runtime) mod reports;
 use reader::Reader;
@@ -32,6 +33,26 @@ fn check_pair(layout: MmeLayout, cores: Cores, cfg: G2cfMmeCtrlV1, boot: Cores) 
             || c.sync_sob_lbu_addr != cfg.sync_sob_lbu_addr
         {
             return Err(format!("MME control readback mismatch {c:#x?}").into());
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::runtime) fn check_activation(
+    before: [G2cfMmeCtrlV1; 2],
+    after: [G2cfMmeCtrlV1; 2],
+    reset: bool,
+) -> Result<()> {
+    for (a, b) in before.iter().zip(after) {
+        let expected = if reset { 0 } else { a.wd_seq };
+        if b.wd_seq != expected
+            || b.patched_count != a.patched_count
+            || b.skipped_count != a.skipped_count
+            || b.passthrough_count != a.passthrough_count
+        {
+            return Err(
+                format!("MME cursor or counters changed during activation {a:?} -> {b:?}").into(),
+            );
         }
     }
     Ok(())
@@ -140,7 +161,10 @@ pub(in crate::runtime) fn check_progress(
 pub(in crate::runtime) struct Pair {
     // Join before either mapping is released, including on early drop.
     reader: Option<Reader>,
+    parallel_window: bool,
+    parallel_setup: bool,
     reporter: Option<reports::Reporter>,
+    profiles: profiles::Profiles,
     arcs: [Arc<Mutex<Mme>>; 2],
     layout: MmeLayout,
     boot: Cores,
@@ -153,7 +177,10 @@ impl Pair {
         let boot = [arcs[0].snapshot()?, arcs[1].snapshot()?];
         let pair = Self {
             reader: None,
+            parallel_window: false,
+            parallel_setup: false,
             reporter: None,
+            profiles: Default::default(),
             arcs: arcs.map(|arc| Arc::new(Mutex::new(arc))),
             layout,
             boot,
@@ -179,21 +206,82 @@ impl Pair {
             .map_err(|_| "MME mapping lock poisoned".into())
     }
 
-    pub fn set_parallel_readback(&mut self, enabled: bool) -> Result<()> {
-        if !enabled {
+    fn sync_reader(
+        &mut self,
+        want_window: bool,
+        want_setup: bool,
+        cpus: Option<usize>,
+    ) -> Result<()> {
+        if want_window || want_setup {
+            if self.reader.is_none() {
+                let arc = self.arcs[1].clone();
+                self.reader = Some(match cpus {
+                    Some(n) => Reader::start_with_cpus(arc, n)?,
+                    None => Reader::start(arc)?,
+                });
+            }
+        } else {
             self.reader = None;
-        } else if self.reports_enabled() {
-            return Err("disable MME completion reports first".into());
-        } else if self.reader.is_none() {
-            self.reader = Some(Reader::start(self.arcs[1].clone())?);
         }
+        self.parallel_window = want_window;
+        self.parallel_setup = want_setup;
         Ok(())
+    }
+
+    pub fn set_parallel_readback(&mut self, enabled: bool) -> Result<()> {
+        if enabled && self.reports_enabled() {
+            return Err("disable MME completion reports first".into());
+        }
+        self.sync_reader(enabled, self.parallel_setup, None)
+    }
+
+    pub fn set_parallel_setup_readback(&mut self, enabled: bool) -> Result<()> {
+        self.sync_reader(self.parallel_window, enabled, None)
+    }
+
+    /// Join any sleeping MMIO reader and return both window and setup paths
+    /// to serial MMIO. Used during taint recovery before serial restore.
+    pub fn disable_parallel(&mut self) {
+        self.reader = None;
+        self.parallel_window = false;
+        self.parallel_setup = false;
+    }
+
+    fn read_bytes(&mut self, parallel: bool) -> Result<[[u8; G2CF_MME_CTRL_SIZE]; 2]> {
+        if parallel {
+            let reader = self.reader.as_mut().ok_or("missing MME parallel reader")?;
+            reader.both(|| {
+                Ok(self.arcs[0]
+                    .lock()
+                    .map_err(|_| "MME mapping lock poisoned")?
+                    .snapshot_bytes())
+            })
+        } else {
+            Ok([self.arc(0)?.snapshot_bytes(), self.arc(1)?.snapshot_bytes()])
+        }
+    }
+
+    fn decode_and_check(&self, bytes: [[u8; G2CF_MME_CTRL_SIZE]; 2]) -> Result<Cores> {
+        let cores = [
+            G2cfMmeCtrlV1::from_le_bytes(&bytes[0]).map_err(|e| e.to_string())?,
+            G2cfMmeCtrlV1::from_le_bytes(&bytes[1]).map_err(|e| e.to_string())?,
+        ];
+        check_pair(self.layout, cores, self.config, self.boot)?;
+        Ok(cores)
     }
 
     pub fn read(&self) -> Result<Cores> {
         let cores = [self.arc(0)?.snapshot()?, self.arc(1)?.snapshot()?];
         check_pair(self.layout, cores, self.config, self.boot)?;
         Ok(cores)
+    }
+
+    /// Read both complete 128-byte control blocks for idle setup or reset
+    /// verification. Uses the opt-in sleeping helper when `parallel_setup` is
+    /// active, and serial MMIO otherwise. Always joins before returning.
+    pub fn read_setup(&mut self) -> Result<Cores> {
+        let bytes = self.read_bytes(self.parallel_setup)?;
+        self.decode_and_check(bytes)
     }
 
     // Read both complete control blocks after the exact drain. Attribute only
@@ -210,25 +298,11 @@ impl Pair {
         }
         check_sobs(s)?;
         let start = PROFILE.then(Instant::now);
-        let bytes = if let Some(reader) = &mut self.reader {
-            reader.both(|| {
-                Ok(self.arcs[0]
-                    .lock()
-                    .map_err(|_| "MME mapping lock poisoned")?
-                    .snapshot_bytes())
-            })?
-        } else {
-            [self.arc(0)?.snapshot_bytes(), self.arc(1)?.snapshot_bytes()]
-        };
+        let bytes = self.read_bytes(self.parallel_window)?;
         if let Some(start) = start {
             *elapsed += start.elapsed();
         }
-        let cores = [
-            G2cfMmeCtrlV1::from_le_bytes(&bytes[0]).map_err(|e| e.to_string())?,
-            G2cfMmeCtrlV1::from_le_bytes(&bytes[1]).map_err(|e| e.to_string())?,
-        ];
-        check_pair(self.layout, cores, self.config, self.boot)?;
-        Ok(cores)
+        self.decode_and_check(bytes)
     }
 
     pub fn active_config(&self) -> G2cfMmeCtrlV1 {
@@ -246,13 +320,16 @@ impl Pair {
 
     // Called only on a drained stream. Restoration must still publish after
     // a refusal or a partial acknowledgement, even with a latched fault.
-    pub fn apply(&mut self, mut cfg: G2cfMmeCtrlV1) -> Result<Cores> {
+    fn apply_inner(&mut self, mut cfg: G2cfMmeCtrlV1, parallel_readback: bool) -> Result<Cores> {
         cfg.cfg_seq = self
             .config
             .cfg_seq
             .checked_add(1)
             .ok_or("MME generation exhausted")?;
         validate_ctrl_config(&cfg).map_err(fault)?;
+        if self.has_profiles() && cfg.mode != MODE_PASSTHROUGH {
+            return Err("evict installed profiles before legacy MME activation".into());
+        }
         self.config = cfg;
         for i in 0..2 {
             self.arc(i)?.publish(cfg);
@@ -266,13 +343,35 @@ impl Pair {
                 }
             }
         }
-        self.read()
+        if cfg.mode == MODE_PASSTHROUGH {
+            self.profiles.on_passthrough();
+        }
+        if parallel_readback {
+            self.read_setup()
+        } else {
+            self.read()
+        }
+    }
+
+    pub fn apply(&mut self, cfg: G2cfMmeCtrlV1) -> Result<Cores> {
+        self.apply_inner(cfg, false)
+    }
+
+    pub fn apply_setup(&mut self, cfg: G2cfMmeCtrlV1) -> Result<Cores> {
+        self.apply_inner(cfg, self.parallel_setup)
     }
 
     /// Restore both MME ARCs to `MODE_PASSTHROUGH` (`mode == 0`, `flags == 0`)
-    /// and verify original `ARC_REGION6_HBM2` windows and zero faults.
+    /// and verify original `ARC_REGION6_HBM2` windows and zero faults over
+    /// serial MMIO (used for explicit restore, taint recovery, and teardown).
     pub fn restore_passthrough(&mut self) -> Result<Cores> {
         self.apply(G2cfMmeCtrlV1::default())
+    }
+
+    /// Restore both MME ARCs to `MODE_PASSTHROUGH` during checked sequence
+    /// setup, using parallel setup MMIO readback when opted in.
+    pub fn restore_passthrough_setup(&mut self) -> Result<Cores> {
+        self.apply_setup(G2cfMmeCtrlV1::default())
     }
 
     pub fn configured<T>(
@@ -510,5 +609,186 @@ mod tests {
         let mut bad_patch = after_stock;
         bad_patch[0].patched_count = 1;
         assert!(check_dag_counters(before, bad_patch, None, 3).is_err());
+    }
+
+    pub(super) fn memfd_pair(caps: u32) -> (std::fs::File, Pair) {
+        use g2cf_proto::arc_engine::ENGINE_ARC_DCCM_SIZE;
+        use g2cf_proto::mme_indirect::G2CF_MME_CTRL_DCCM_OFF;
+        use std::ffi::c_int;
+        use std::fs::File;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::FileExt;
+
+        unsafe extern "C" {
+            fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> c_int;
+        }
+        // SAFETY: anonymous backing file for offline unit test only.
+        let fd = unsafe { memfd_create(c"g2cf-mme-pair-test".as_ptr(), 1) };
+        assert!(fd >= 0);
+        // SAFETY: sole owner of `fd`.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let stride = u64::from(ENGINE_ARC_DCCM_SIZE);
+        let base = 4096u64;
+        file.set_len(base + 2 * stride).unwrap();
+        let boot = cores(caps);
+        for (i, c) in boot.iter().enumerate() {
+            file.write_all_at(
+                &c.to_le_bytes(),
+                base + i as u64 * stride + u64::from(G2CF_MME_CTRL_DCCM_OFF),
+            )
+            .unwrap();
+        }
+        let arcs = [
+            Mme::from_test_fd(file.as_raw_fd(), base).unwrap(),
+            Mme::from_test_fd(file.as_raw_fd(), base + stride).unwrap(),
+        ];
+        let pair = Pair {
+            reader: None,
+            parallel_window: false,
+            parallel_setup: false,
+            reporter: None,
+            profiles: Default::default(),
+            arcs: arcs.map(|arc| Arc::new(Mutex::new(arc))),
+            layout: MmeLayout::Compact,
+            boot,
+            config: G2cfMmeCtrlV1::default(),
+        };
+        (file, pair)
+    }
+
+    #[test]
+    fn parallel_setup_coexists_with_reports_and_falls_back_on_single_cpu() {
+        use g2cf_proto::mme_indirect::report;
+        let (_file, mut pair) = memfd_pair(CAP_ALL | report::CAP_REPORTS);
+        let area = crate::arena::Arena::hbm(0x1001_6000_5000_1780, reports::GUARDED as u64)
+            .unwrap()
+            .backing();
+        pair.install_test_reporter(area);
+
+        // Single-CPU admission refuses both parallel modes without mutating state.
+        assert!(pair.sync_reader(false, true, Some(1)).is_err());
+        assert!(!pair.parallel_setup && !pair.parallel_window && pair.reader.is_none());
+        assert!(pair.sync_reader(true, false, Some(1)).is_err());
+        assert!(!pair.parallel_setup && !pair.parallel_window && pair.reader.is_none());
+        // Serial read_setup still works on single CPU.
+        let serial = pair.read_setup().unwrap();
+        assert_eq!(serial, pair.boot);
+
+        // Enable parallel setup with simulated 2 CPUs: reports remain admissible!
+        pair.sync_reader(false, true, Some(2)).unwrap();
+        assert!(pair.parallel_setup && !pair.parallel_window && pair.reader.is_some());
+        pair.can_enable_reports().unwrap();
+        pair.set_test_reports_enabled(true);
+        assert!(pair.reports_enabled());
+        // Parallel window readback is STILL mutually exclusive with G2R1 reports.
+        assert!(pair.set_parallel_readback(true).is_err());
+        assert!(pair.parallel_setup && !pair.parallel_window && pair.reader.is_some());
+
+        // Disabling G2R1 allows enabling parallel window readback alongside setup.
+        pair.set_test_reports_enabled(false);
+        pair.sync_reader(true, true, Some(2)).unwrap();
+        assert!(pair.parallel_window && pair.parallel_setup && pair.reader.is_some());
+        // Parallel window blocks G2R1 even when setup is also enabled.
+        assert!(pair.can_enable_reports().is_err());
+        // Disabling parallel window keeps the helper alive for setup and unblocks G2R1.
+        pair.set_parallel_readback(false).unwrap();
+        assert!(!pair.parallel_window && pair.parallel_setup && pair.reader.is_some());
+        pair.can_enable_reports().unwrap();
+
+        // Disabling parallel setup joins the helper immediately when window is off.
+        pair.set_parallel_setup_readback(false).unwrap();
+        assert!(!pair.parallel_window && !pair.parallel_setup && pair.reader.is_none());
+
+        // Enabling reports first, then parallel setup also succeeds cleanly.
+        pair.set_test_reports_enabled(true);
+        pair.sync_reader(false, true, Some(2)).unwrap();
+        assert!(pair.parallel_setup && pair.reports_enabled() && pair.reader.is_some());
+        // Single-CPU refusal when enabling window while setup is active does not drop setup.
+        pair.set_test_reports_enabled(false);
+        pair.disable_parallel();
+        assert!(!pair.parallel_setup && !pair.parallel_window && pair.reader.is_none());
+    }
+
+    #[test]
+    fn parallel_setup_readback_and_apply_validate_both_cores() {
+        use g2cf_proto::arc_engine::ENGINE_ARC_DCCM_SIZE;
+        use g2cf_proto::mme_indirect::G2CF_MME_CTRL_DCCM_OFF;
+        use std::os::unix::fs::FileExt;
+
+        let (file, mut pair) = memfd_pair(CAP_ALL);
+        let base = 4096u64;
+        let stride = u64::from(ENGINE_ARC_DCCM_SIZE);
+        let ack_off = u64::from(G2CF_MME_CTRL_DCCM_OFF) + 0x48;
+        let fault_off = u64::from(G2CF_MME_CTRL_DCCM_OFF) + 0x1c;
+        let wd_off = u64::from(G2CF_MME_CTRL_DCCM_OFF) + 0x50;
+
+        pair.sync_reader(false, true, Some(2)).unwrap();
+        // Update wd_seq on both cores and verify parallel read_setup sees exact values.
+        for i in 0..2u64 {
+            file.write_all_at(&1402u32.to_le_bytes(), base + i * stride + wd_off)
+                .unwrap();
+        }
+        let got = pair.read_setup().unwrap();
+        assert_eq!([got[0].wd_seq, got[1].wd_seq], [1402, 1402]);
+
+        // Tampering a diagnostic field on EITHER core fails closed in parallel read_setup.
+        for core in 0..2u64 {
+            file.write_all_at(&1u32.to_le_bytes(), base + core * stride + fault_off)
+                .unwrap();
+            assert!(pair.read_setup().is_err());
+            file.write_all_at(&0u32.to_le_bytes(), base + core * stride + fault_off)
+                .unwrap();
+        }
+        assert!(pair.read_setup().is_ok());
+
+        // Exercise apply_setup + restore_passthrough_setup with simulated firmware acks.
+        let responder_file = file.try_clone().unwrap();
+        let cfg_off = u64::from(G2CF_MME_CTRL_DCCM_OFF) + 0x20;
+        let handle = std::thread::spawn(move || {
+            for want in [1u32, 2u32] {
+                for i in 0..2u64 {
+                    let mut buf = [0u8; 4];
+                    loop {
+                        responder_file
+                            .read_exact_at(&mut buf, base + i * stride + cfg_off)
+                            .unwrap();
+                        if u32::from_le_bytes(buf) == want {
+                            responder_file
+                                .write_all_at(&want.to_le_bytes(), base + i * stride + ack_off)
+                                .unwrap();
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        });
+        let applied = pair
+            .apply_setup(G2cfMmeCtrlV1 {
+                mode: MODE_PASSTHROUGH,
+                flags: CTRL_FLAG_RESET_ON_DISPATCH_ECB,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!([applied[0].ack_seq, applied[1].ack_seq], [1, 1]);
+        assert_eq!([applied[0].wd_seq, applied[1].wd_seq], [1402, 1402]);
+        let restored = pair.restore_passthrough_setup().unwrap();
+        assert_eq!([restored[0].ack_seq, restored[1].ack_seq], [2, 2]);
+        assert_eq!([restored[0].flags, restored[1].flags], [0, 0]);
+        handle.join().unwrap();
+
+        // Verify same_active_config compares wd_seq_start while ignoring cfg_seq.
+        pair.config.wd_seq_start = 40;
+        let mut same = pair.config;
+        same.cfg_seq = pair.config.cfg_seq.wrapping_add(1);
+        assert!(pair.same_active_config(same));
+        let mut diff_zero = same;
+        diff_zero.wd_seq_start = 0;
+        assert!(!pair.same_active_config(diff_zero));
+        let mut diff_other = same;
+        diff_other.wd_seq_start = 41;
+        assert!(!pair.same_active_config(diff_other));
+
+        pair.disable_parallel();
     }
 }

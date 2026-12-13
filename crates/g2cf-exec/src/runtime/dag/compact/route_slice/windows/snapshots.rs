@@ -2,23 +2,6 @@
 //! Two independent, full-size Compact tables followed by a stock projection.
 use super::*;
 
-fn tail(s: &mut DagSession, d: &Data<'_>, dst: ResidentBuffer) -> Result<PreparedDag> {
-    s.prepare(|_| {
-        Ok(vec![Node {
-            op: Operation::Fp32(Fp32Gemm::new(
-                1,
-                64,
-                64,
-                BLayout::Kn,
-                Bf16Matrix::new(d.train_output(STAGES - 1, 1)?.address(), 128, 64),
-                Bf16Matrix::new(d.identity.address(), 8192, 64),
-                Fp32Matrix::new(dst.address() + GUARD as u64, 256, 64),
-            )?),
-            after: vec![],
-        }])
-    })
-}
-
 pub(super) fn compare(
     mut s: DagSession,
     mut first: Data<'_>,
@@ -47,6 +30,7 @@ pub(super) fn compare(
     let source_buf = s.alloc_hbm(256)?;
     let second = Data {
         additions: |_| 11,
+        route_end: first.route_end,
         writer: Writer {
             source: source_buf,
             routes: s.alloc_compact_routes(first.writer.routes.bytes())?,
@@ -64,8 +48,7 @@ pub(super) fn compare(
         bank,
         identity: first.identity,
     };
-    let mut initial = vec![POISON; second.writer.routes.bytes() as usize];
-    initial[ORIGIN..target(STAGES - 1) + 64].fill(0);
+    let initial = second.initial_routes();
     s.upload(second.writer.routes, &initial)?;
     let data = [first, second];
     let dst = s.alloc_sram((2 * GUARD + 256) as u64)?;
@@ -77,7 +60,7 @@ pub(super) fn compare(
         if windows.len() != 14 - i || p.compact_records() != Some(60) {
             return Err("unexpected window or record count".into());
         }
-        plans.push((p, tail(&mut s, d, dst)?));
+        plans.push((p, s.prepare(|_| Ok(vec![d.tail(STAGES, dst, vec![])?]))?));
     }
     let pi = s.compute_pi();
     let mut samples: [Samples; 2] = Default::default();

@@ -2,6 +2,8 @@
 //! One publication and one checked drain per arm. Either vary every
 //! independent input or cross the two output streams at each new fork.
 use super::*;
+mod fast_sync;
+pub use fast_sync::fast_sync_sweep;
 
 const FORKS: usize = 24;
 const WIDTH: usize = 8;

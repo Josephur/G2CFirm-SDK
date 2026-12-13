@@ -4,8 +4,10 @@ use super::*;
 use g2cf_mme_desc::PairedReduction;
 use g2cf_proto::crypto::sha256;
 
-const K: u32 = 4096;
-const N: u32 = 2048;
+pub(in crate::runtime::dag) const ORACLE_K: u32 = 4096;
+pub(in crate::runtime::dag) const ORACLE_N: u32 = 2048;
+const K: u32 = ORACLE_K;
+const N: u32 = ORACLE_N;
 // Independent stock results for seeds 2..=17, little-endian, in row order.
 // Column-tiled BF16, paired BF16, column-tiled FP32, paired FP32.
 const DIGESTS: [&str; 4] = [
@@ -14,6 +16,8 @@ const DIGESTS: [&str; 4] = [
     "d8b984472168bbf035387c3803092d60e65b409ec6955fa907e2018ec7aab3a5",
     "28983dd3e21f17ef6b4d8e43ee7a9004e3cbee84956a21824b4b0e31f066fa26",
 ];
+pub(in crate::runtime::dag) const ORACLE_PAIRED_BF16_DIGEST: &str = DIGESTS[1];
+pub(in crate::runtime::dag) const ORACLE_PAIRED_FP32_DIGEST: &str = DIGESTS[3];
 
 fn word(seed: u32, i: u32) -> [u8; 2] {
     let mut x = i.wrapping_add(1).wrapping_add(seed);
@@ -24,7 +28,7 @@ fn word(seed: u32, i: u32) -> [u8; 2] {
     (((x & 0x807f) | ((119 + ((x >> 16) & 7)) << 7)) as u16).to_le_bytes()
 }
 
-fn digest(bytes: &[u8], want: &str) -> Result<()> {
+pub(in crate::runtime::dag) fn oracle_digest(bytes: &[u8], want: &str) -> Result<()> {
     let got = sha256(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -35,11 +39,35 @@ fn digest(bytes: &[u8], want: &str) -> Result<()> {
     Ok(())
 }
 
+pub(in crate::runtime::dag) fn oracle_inputs() -> Result<(Vec<u8>, Vec<u8>)> {
+    let a_bytes: Vec<_> = (2..=17)
+        .flat_map(|seed| (0..K).flat_map(move |i| word(seed, i)))
+        .collect();
+    let b_bytes: Vec<_> = (0..K * N)
+        .flat_map(|i| word(10009, (i % N) * K + i / N))
+        .collect();
+    oracle_digest(
+        &a_bytes[16384..24576],
+        "cdb3a2ba2a3c2e74a46dbb29e4fef0324dae754ae13ef7118edc6f604c8ca2fb",
+    )?;
+    oracle_digest(
+        &b_bytes,
+        "8f05d6124efa17710ef2539b5afb025249fc0e3e1fcf84e0c80d1c8a6038cb0d",
+    )?;
+    Ok((a_bytes, b_bytes))
+}
+
 fn interior(buf: ResidentBuffer) -> Result<Span> {
     Ok(buf.subspan(GUARD as u64, buf.bytes() - 2 * GUARD as u64)?)
 }
 
-fn product(m: u32, a: Span, b: Span, c: Span, arm: usize) -> Result<Operation> {
+pub(in crate::runtime::dag) fn product(
+    m: u32,
+    a: Span,
+    b: Span,
+    c: Span,
+    arm: usize,
+) -> Result<Operation> {
     let av = Bf16Matrix::new(a.address(), a.bytes(), K);
     let bv = Bf16Matrix::new(b.address(), b.bytes(), N);
     if arm < 2 {
@@ -80,20 +108,7 @@ fn guarded(body: &[u8]) -> Vec<u8> {
 pub fn reduction_sweep(route: Option<&Path>) -> Result<()> {
     let raw = route.map(fs::read).transpose()?;
     let auth = raw.as_deref().map(load_route_kernel).transpose()?;
-    let a_bytes: Vec<_> = (2..=17)
-        .flat_map(|seed| (0..K).flat_map(move |i| word(seed, i)))
-        .collect();
-    let b_bytes: Vec<_> = (0..K * N)
-        .flat_map(|i| word(10009, (i % N) * K + i / N))
-        .collect();
-    digest(
-        &a_bytes[16384..24576],
-        "cdb3a2ba2a3c2e74a46dbb29e4fef0324dae754ae13ef7118edc6f604c8ca2fb",
-    )?;
-    digest(
-        &b_bytes,
-        "8f05d6124efa17710ef2539b5afb025249fc0e3e1fcf84e0c80d1c8a6038cb0d",
-    )?;
+    let (a_bytes, b_bytes) = oracle_inputs()?;
     let config = DagConfig::default();
     let mut s = if auth.is_some() {
         DagSession::open_compact_mme(config)?
@@ -140,7 +155,7 @@ pub fn reduction_sweep(route: Option<&Path>) -> Result<()> {
         check_guarded(&s.download(a)?, input, "A")?;
     }
     for (i, p) in plans.into_iter().enumerate() {
-        digest(&results[i], DIGESTS[i])?;
+        oracle_digest(&results[i], DIGESTS[i])?;
         s.verify_program(&p)?;
         s.release(p)?;
     }

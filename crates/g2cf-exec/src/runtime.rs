@@ -2,16 +2,18 @@
 //! Single-context SCAL owner for the Gaudi 2 compute scheduler. All handles
 //! and mappings belong to one Device. No packet is sent during discovery.
 
+mod clock;
 mod compute;
 pub use compute::bf16_silu::bf16_silu_test;
 pub use compute::fp32::{Fp32Binding, Fp32Request, Memory, fp32_batch, fp32_sweep};
 pub use compute::lookup::{PreparedTpc, TpcContext};
+pub use compute::mixed::graph as scheduler_graph;
 pub use compute::mixed::{
     MixedTrial, scheduler_mixed, scheduler_mixed_audit, scheduler_mixed_preflight,
     scheduler_mixed_steps, typed_tpc, typed_tpc_preflight,
 };
 pub use compute::mme::{MmeLayout, MmeOutput, MmeTrain, mme_check, mme_preflight, mme_train};
-pub use compute::native::{native_bench, native_check, native_tpc};
+pub use compute::native::{bf16 as native_bf16, native_bench, native_check, native_tpc};
 pub use compute::special::{special_check, special_test};
 pub use compute::vlm::{dag_vlm_test, dag_vlm_train_test, special_vlm_test};
 mod control;
@@ -30,6 +32,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CCB: u64 = 64 << 10;
 const STAGING: u64 = 8 << 20;
 const CONFIG: &[u8] = include_bytes!("../full-sram.json");
+const STOCK_SRAM_CONFIG: &[u8] = include_bytes!("../stock-sram.json");
 
 fn check(action: &str, status: i32) -> Result<()> {
     if status == scal::SCAL_SUCCESS {
@@ -59,6 +62,7 @@ fn lease() -> Result<()> {
 #[derive(Copy, Clone)]
 enum Images {
     Stock,
+    StockSram,
     Mme(MmeLayout),
     DagCompactMme,
     DagCompactReports,
@@ -67,6 +71,7 @@ enum Images {
     Scheduler,
     Mixed,
     MixedTyped,
+    SchedulerGraph,
 }
 
 fn check_image(dir: &Path, name: &str, digests: &[&str]) -> Result<()> {
@@ -116,9 +121,34 @@ fn check_images(expected: &[u8], pins: &[ImagePin]) -> Result<()> {
     Ok(())
 }
 
+fn expected_sram_bytes(images: Images) -> u64 {
+    if matches!(images, Images::Mme(_) | Images::StockSram) {
+        SRAM_BYTES - crate::arena::SCAL_BARRIER_BYTES
+    } else {
+        SRAM_BYTES
+    }
+}
+
+fn check_stock_override(
+    bin_set: bool,
+    debug_set: bool,
+    cfg_bytes: Option<&[u8]>,
+    expected: &[u8],
+    name: &str,
+) -> Result<()> {
+    if bin_set || debug_set {
+        return Err("direct benchmark requires stock engine image paths".into());
+    }
+    let bytes = cfg_bytes.ok_or_else(|| format!("set SCAL_CFG_OVERRIDE_PATH to {name}"))?;
+    if bytes != expected {
+        return Err("unrecognized SCAL override".into());
+    }
+    Ok(())
+}
+
 fn validate_environment(images: Images) -> Result<()> {
     let image: Option<(&[u8], &str, &[&str])> = match images {
-        Images::Mixed | Images::MixedTyped => {
+        Images::Mixed | Images::MixedTyped | Images::SchedulerGraph => {
             return check_images(
                 include_bytes!("../combined.json"),
                 &[
@@ -129,7 +159,7 @@ fn validate_environment(images: Images) -> Result<()> {
                     ),
                     (
                         "eng_g2cf_tpc.bin",
-                        if matches!(images, Images::MixedTyped) {
+                        if matches!(images, Images::MixedTyped | Images::SchedulerGraph) {
                             &["ba0a379df85dd0ecbbef98ace187d9a950b245c0be06409f4920f9b62b38439d"]
                         } else {
                             &["742c0e3c655d2ef52dd703a594cc747873430211694246fb733d64981e350a17"]
@@ -137,12 +167,20 @@ fn validate_environment(images: Images) -> Result<()> {
                     ),
                     (
                         "sched_g2cf_cmpt.bin",
-                        &["3da75a9a8572190d4d1f4a8130c67e408820f4905880d552485dfc17a180a280"],
+                        if matches!(images, Images::SchedulerGraph) {
+                            &[
+                                // V4 with scalar and burst HBM readback, respectively.
+                                "d5d58e45a4b8d7359f6657d7aef3df947480a55fdaf39de6e81d9c05c5444cca",
+                                "4c8932eb69787c427b2ba689765cb2f80ffd527a17acaf13adcbf73c9911b913",
+                            ]
+                        } else {
+                            &["3da75a9a8572190d4d1f4a8130c67e408820f4905880d552485dfc17a180a280"]
+                        },
                     ),
                 ],
             );
         }
-        Images::Stock => None,
+        Images::Stock | Images::StockSram => None,
         Images::Mme(layout) => Some((
             include_bytes!("../mme.json"),
             "eng_g2cf_mme.bin",
@@ -157,9 +195,21 @@ fn validate_environment(images: Images) -> Result<()> {
             include_bytes!("../mme-sram.json"),
             "eng_g2cf_mme.bin",
             &[
-                // G2R1 with serial and paired first ECB reads, respectively.
+                // G2CF_MME_PROFILES=1 build: G2R1 + paired ECB + direct-offset + deferred passthrough
+                // waits + G2P1 retained profiles, at -O2 with 128-byte table-line invalidation.
+                "94fb77845f2e5a23443d950b8314be0df42c25642f3727c142c85ce34973e506",
+                // Default plain build (no profiles): G2R1 + paired ECB +
+                // direct-offset + deferred passthrough waits, -O2, 128-byte table-line invalidation.
+                "ff0373702979000347be001e8e23f8721648cb4aeb4d15c769dac179d762419c",
+                // Legacy -Os / 64-byte table-line builds:
+                // G2R1 with serial, paired first ECB reads, paired + direct nonzero wd_seq_start,
+                // and paired + direct nonzero wd_seq_start + passthrough WAIT_VIRT_TPC_SOB elision.
                 "645661f15496ea5d652f0845f41354b6336c33255eb4c684fb3a76c38275585c",
                 "31d2ed263eed0dcb50c8677b93abf11983bd559a4ffc27a0ddf2a50fdda25a8f",
+                "eb97c311e8fab444fc061b9aa6c33b319b7c62da64b9dc8256a6fd94cd434506",
+                "6607b9e1911ac06528fed9d7e7a7f79ceb7ac72954a9e3ef1698615feaadcbf7",
+                // Legacy -Os / 64-byte direct-offset with the optional G2P1 retained profile selector.
+                "a4b305f4ca1ef57a73af2c7d13889b5bb3c4496629334d494ff2a6bf68c95d0e",
             ],
         )),
         Images::Tpc => Some((
@@ -181,17 +231,17 @@ fn validate_environment(images: Images) -> Result<()> {
     if let Some((expected, name, digest)) = image {
         return check_images(expected, &[(name, digest)]);
     }
-    if env::var_os("HABANA_SCAL_BIN_PATH").is_some()
-        || env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some()
-    {
-        return Err("direct benchmark requires stock engine image paths".into());
-    }
-    let cfg = env::var_os("SCAL_CFG_OVERRIDE_PATH")
-        .ok_or("set SCAL_CFG_OVERRIDE_PATH to full-sram.json")?;
-    if fs::read(cfg)? != CONFIG {
-        return Err("unrecognized SCAL override".into());
-    }
-    Ok(())
+    let (expected, name) = match images {
+        Images::StockSram => (STOCK_SRAM_CONFIG, "stock-sram.json"),
+        _ => (CONFIG, "full-sram.json"),
+    };
+    let bin_set = env::var_os("HABANA_SCAL_BIN_PATH").is_some();
+    let debug_set = env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some();
+    let cfg = match env::var_os("SCAL_CFG_OVERRIDE_PATH") {
+        Some(path) => Some(fs::read(path)?),
+        None => None,
+    };
+    check_stock_override(bin_set, debug_set, cfg.as_deref(), expected, name)
 }
 
 fn libraries() -> Result<Api> {
@@ -239,7 +289,16 @@ pub fn preflight() -> Result<()> {
     Ok(())
 }
 
-/// Check either pinned G2R1 image and the libraries without opening a card.
+/// Check the loader, ABI version pins and stock-SRAM SCAL patch (`stock-sram.json`,
+/// preserving `tpc_barrier_in_sram: true` and the top 2 KiB SCAL reservation) without
+/// opening a card.
+pub fn stock_sram_preflight() -> Result<()> {
+    validate_environment(Images::StockSram)?;
+    drop(libraries()?);
+    Ok(())
+}
+
+/// Check a pinned G2R1 image and the libraries without opening a card.
 pub fn dag_report_preflight() -> Result<()> {
     validate_environment(Images::DagCompactReports)?;
     drop(libraries()?);
@@ -484,6 +543,7 @@ struct Port {
     ring: Allocation,
     info: StreamInfo,
     state: CompletionGroupInfoV3,
+    spin_limit: std::time::Duration,
 }
 
 impl Port {
@@ -555,6 +615,7 @@ impl Port {
             ring,
             info,
             state,
+            spin_limit: std::time::Duration::ZERO,
         })
     }
 }
@@ -592,13 +653,9 @@ impl Session {
         // SAFETY: the call returns the available SRAM of this initialized instance.
         let bytes = u64::from(unsafe { (dev.api.scal_get_sram_size)(dev.scal) });
         let sram = Arena::sram(bytes)?.backing();
-        let expected = if matches!(images, Images::Mme(_)) {
-            SRAM_BYTES - crate::arena::SCAL_BARRIER_BYTES
-        } else {
-            SRAM_BYTES
-        };
+        let expected = expected_sram_bytes(images);
         if bytes != expected {
-            return Err(format!("SCAL reserves SRAM, only {bytes} usable").into());
+            return Err(format!("unexpected SCAL usable SRAM {bytes}, expected {expected}").into());
         }
         let mme = dev.cluster(c"mme", 2)?;
         let tpc = dev.cluster(c"compute_tpc", 24)?;
@@ -626,6 +683,19 @@ impl Session {
             tpc,
             dev,
         })
+    }
+
+    // Keep the entire private segmented Compact allocation (H6, tables
+    // and routes) in one HBM2 window. Device::allocate checks the actual VA.
+    fn dag_private_alignment(images: Images, bytes: u64, segmented: bool) -> Result<u64> {
+        if segmented && matches!(images, Images::DagCompactMme | Images::DagCompactReports) {
+            bytes
+                .checked_next_power_of_two()
+                .filter(|&align| align <= u64::from(g2cf_proto::mme_indirect::G2CF_HBM_WINDOW_SIZE))
+                .ok_or_else(|| "invalid private HBM2 allocation".into())
+        } else {
+            Ok(4096)
+        }
     }
 
     /// Acquire a SCAL session for [`dag::DagSession`] with an isolated
@@ -664,8 +734,9 @@ impl Session {
         // SAFETY: the call returns the available SRAM of this initialized instance.
         let bytes = u64::from(unsafe { (dev.api.scal_get_sram_size)(dev.scal) });
         let sram = Arena::sram(bytes)?.backing();
-        if bytes != SRAM_BYTES {
-            return Err(format!("SCAL reserves SRAM, only {bytes} usable").into());
+        let expected = expected_sram_bytes(images);
+        if bytes != expected {
+            return Err(format!("unexpected SCAL usable SRAM {bytes}, expected {expected}").into());
         }
         let mme = dev.cluster(c"mme", 2)?;
         let tpc = dev.cluster(c"compute_tpc", 24)?;
@@ -687,7 +758,9 @@ impl Session {
 
         // Reserve private session storage in its own dedicated SCAL buffer so it is
         // structurally separate from all caller data segments.
-        let private_alloc = dev.allocate(c"global_hbm", private_bytes, PAGE)?;
+        let private_align =
+            Self::dag_private_alignment(images, private_bytes, segment_plan.is_some())?;
+        let private_alloc = dev.allocate(c"global_hbm", private_bytes, private_align)?;
         let private_span =
             Arena::hbm(private_alloc.info.device_address, private_alloc.bytes)?.backing();
 
@@ -980,5 +1053,110 @@ mod tests {
             assert!(!holder_matches(s, "dev/x"));
         }
         assert!(!holder_matches("owner=", ""));
+    }
+
+    #[test]
+    fn stock_sram_config_preserves_barrier_placement_and_private_sync() {
+        let full = std::str::from_utf8(CONFIG).unwrap();
+        let stock = std::str::from_utf8(STOCK_SRAM_CONFIG).unwrap();
+        let full_ops: Vec<_> = full
+            .lines()
+            .map(|l| l.trim().trim_end_matches(','))
+            .filter(|l| l.starts_with('{'))
+            .collect();
+        let stock_ops: Vec<_> = stock
+            .lines()
+            .map(|l| l.trim().trim_end_matches(','))
+            .filter(|l| l.starts_with('{'))
+            .collect();
+        assert_eq!(full_ops.len(), stock_ops.len() + 1);
+        assert_eq!(&full_ops[..stock_ops.len()], stock_ops.as_slice());
+        assert_eq!(
+            full_ops[stock_ops.len()],
+            r#"{"op":"replace","path":"/gaudi2/memory/tpc_barrier_in_sram","value":false}"#
+        );
+        assert!(stock_ops.contains(
+            &r#"{"op":"test","path":"/gaudi2/memory/tpc_barrier_in_sram","value":true}"#
+        ));
+        assert!(stock_ops.contains(
+            &r#"{"op":"add","path":"/gaudi2/sync/sync_managers/2/sos_pools/-","value":{"base_index":512,"name":"g2cf_sos","size":8}}"#
+        ));
+        assert!(stock_ops.contains(
+            &r#"{"op":"add","path":"/gaudi2/sync/sync_managers/2/monitors_pools/-","value":{"base_index":640,"name":"g2cf_monitors","size":24}}"#
+        ));
+        // Last entry before ']' must not carry a trailing comma.
+        let non_empty: Vec<_> = stock
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(non_empty.first(), Some(&"["));
+        assert_eq!(non_empty.last(), Some(&"]"));
+        assert!(!non_empty[non_empty.len() - 2].ends_with(','));
+
+        assert_eq!(expected_sram_bytes(Images::Stock), SRAM_BYTES);
+        assert_eq!(
+            expected_sram_bytes(Images::StockSram),
+            SRAM_BYTES - crate::arena::SCAL_BARRIER_BYTES
+        );
+    }
+
+    #[test]
+    fn stock_override_admission_fails_closed() {
+        assert!(check_stock_override(false, false, Some(CONFIG), CONFIG, "full-sram.json").is_ok());
+        assert!(
+            check_stock_override(
+                false,
+                false,
+                Some(STOCK_SRAM_CONFIG),
+                STOCK_SRAM_CONFIG,
+                "stock-sram.json",
+            )
+            .is_ok()
+        );
+        // Crossed overrides, missing override, or custom firmware paths must fail closed.
+        assert!(
+            check_stock_override(
+                false,
+                false,
+                Some(CONFIG),
+                STOCK_SRAM_CONFIG,
+                "stock-sram.json",
+            )
+            .is_err()
+        );
+        assert!(
+            check_stock_override(
+                false,
+                false,
+                Some(STOCK_SRAM_CONFIG),
+                CONFIG,
+                "full-sram.json",
+            )
+            .is_err()
+        );
+        assert!(
+            check_stock_override(false, false, None, STOCK_SRAM_CONFIG, "stock-sram.json").is_err()
+        );
+        assert!(
+            check_stock_override(
+                true,
+                false,
+                Some(STOCK_SRAM_CONFIG),
+                STOCK_SRAM_CONFIG,
+                "stock-sram.json",
+            )
+            .is_err()
+        );
+        assert!(
+            check_stock_override(
+                false,
+                true,
+                Some(STOCK_SRAM_CONFIG),
+                STOCK_SRAM_CONFIG,
+                "stock-sram.json",
+            )
+            .is_err()
+        );
     }
 }

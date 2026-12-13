@@ -34,8 +34,8 @@ const TENSOR_BYTES: usize = ELEMENTS * 2;
 const GUARD_BYTES: usize = 128;
 const SLOT: usize = TENSOR_BYTES + GUARD_BYTES * 2;
 const RUNS: usize = 17;
-const EPS: f32 = 1.0e-5;
-const MAX_BF16_ULP: u16 = 2;
+pub(super) const EPS: f32 = 1.0e-5;
+pub(super) const MAX_BF16_ULP: u16 = 2;
 
 const VLM_SPACE: IndexSpace = IndexSpace {
     base: [0; 5],
@@ -103,7 +103,7 @@ fn bf16_is_finite(raw: u16) -> bool {
     (raw & 0x7f80) != 0x7f80
 }
 
-fn bf16_ulp_diff(a: u16, b: u16) -> u16 {
+pub(super) fn bf16_ulp_diff(a: u16, b: u16) -> u16 {
     // Compare finite BF16 magnitudes on an ordered integer scale.
     let order = |v: u16| -> i32 {
         if (v & 0x8000) != 0 {

@@ -5,10 +5,12 @@ use super::*;
 pub(super) struct Grouped<'a> {
     pub nodes: &'a [Node],
     pub consumers: Vec<usize>,
+    pub allow_branches: bool,
     pub fusion: Option<(Fusion, &'a [Span])>,
 }
 
 pub(super) struct Candidate<'a> {
+    pub branch: Option<Branch>,
     pub first: usize,
     pub last: usize,
     pub a: &'a Gemm,
@@ -18,35 +20,70 @@ pub(super) struct Candidate<'a> {
 
 impl<'a> Grouped<'a> {
     // Look only at consecutive single-node steps in the validated order.
-    // Internal producers must have no other outgoing edge (including
-    // control edges). All successors of the last MME retain real signals.
+    // Only the planner can extend a triple to a checked join or fork.
+    // Other policies still require private internal edges.
     pub(super) fn candidate(
         &self,
         schedule: &[validate::ScheduleStep],
         commands: Span,
     ) -> Option<Candidate<'a>> {
         use validate::ScheduleStep::Single;
-        let (_, buffers) = self.fusion?;
         let &[Single(first), Single(mid), Single(last), ..] = schedule else {
             return None;
         };
-        let [x, y, z] = [first, mid, last].map(|i| &self.nodes[i]);
-        let (Operation::Gemm(a), Operation::Tpc(tpc), Operation::Gemm(b)) = (&x.op, &y.op, &z.op)
-        else {
+        if let Ok(plain) = self.check_chain(first, mid, last, commands) {
+            return Some(plain);
+        }
+        if !self.allow_branches {
             return None;
-        };
-        if x.after.len() > MmeTpcMme::MAX_GATES
-            || y.after != [first]
-            || z.after != [mid]
-            || self.consumers[first] != 1
-            || self.consumers[mid] != 1
+        }
+        // Preserve an already chosen ordinary triple starting at last.
+        if matches!(&schedule[3..], [Single(next), Single(end), ..]
+            if self.check_chain(last, *next, *end, commands).is_ok())
         {
             return None;
         }
+        self.branch_candidate(first, mid, last, commands)
+    }
+
+    pub(super) fn check_chain(
+        &self,
+        first: usize,
+        mid: usize,
+        last: usize,
+        commands: Span,
+    ) -> std::result::Result<Candidate<'a>, ChainBlock> {
+        let (_, buffers) = self.fusion.ok_or(ChainBlock::Views)?;
+        let [x, y, z] = [first, mid, last].map(|i| &self.nodes[i]);
+        let Operation::Gemm(a) = &x.op else {
+            return Err(ChainBlock::Product(first));
+        };
+        let Operation::Tpc(tpc) = &y.op else {
+            return Err(ChainBlock::Views);
+        };
+        let Operation::Gemm(b) = &z.op else {
+            return Err(ChainBlock::Product(last));
+        };
+        if x.after.len() > MmeTpcMme::MAX_GATES {
+            return Err(ChainBlock::Gates(x.after.len()));
+        }
+        if y.after != [first] {
+            return Err(ChainBlock::Inputs(y.after.len()));
+        }
+        if z.after != [mid] {
+            return Err(ChainBlock::Join(last));
+        }
+        for node in [first, mid] {
+            let count = self.consumers[node];
+            if count != 1 {
+                return Err(ChainBlock::Consumers { node, count });
+            }
+        }
         // A partial matrix edge can be valid for a general DAG. Only
         // this stricter shape test falls back. Encoding errors propagate.
-        chain::validate_links(buffers, commands, a, tpc, b).ok()?;
-        Some(Candidate {
+        chain::validate_links(buffers, commands, a, tpc, b).map_err(|_| ChainBlock::Views)?;
+        Ok(Candidate {
+            branch: None,
             first,
             last,
             a,
@@ -149,7 +186,7 @@ impl Dag {
                 return Err(PacketError::Job);
             };
             chain::validate_links(buffers, self.storage, first, tpc, last)?;
-            self.stage_chain(first, tpc, last, &[vec![], vec![]])?;
+            self.stage_chain(first, tpc, last, &[vec![], vec![]], false)?;
         }
         Ok(())
     }
@@ -160,15 +197,20 @@ impl Dag {
         tpc: &Launch,
         last: &Gemm,
         gates: &[Vec<u32>; 2],
+        combined: bool,
     ) -> Result<()> {
         let commands = self
             .storage
             .subspan(self.image.len() as u64, MmeTpcMme::COMMAND_BYTES)
             .map_err(|_| PacketError::Length)?;
-        let chain = MmeTpcMme::encode(commands, first, tpc, last, gates)?;
+        let chain = MmeTpcMme::encode(commands, first, tpc, last, gates, combined)?;
         self.image.extend_from_slice(chain.image().1);
         self.dispatches
             .push(Dispatch::Fused(chain.jobs.map(|job| (job, 1, 1))));
+        self.issued_mme_wds = self
+            .issued_mme_wds
+            .checked_add(2)
+            .ok_or(PacketError::Length)?;
         Ok(())
     }
 }

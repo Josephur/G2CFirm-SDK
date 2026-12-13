@@ -80,7 +80,7 @@ fn memory(b: &mut Bundle, x: u128) -> Result<()> {
 
 // Either one full word or a single packed issue. Never allow the
 // configuration sequence or a profiler event in the loop body.
-fn issue(spu: Option<u128>, mem: Option<u128>, imm: u32) -> Result<Bundle> {
+pub(super) fn issue(spu: Option<u128>, mem: Option<u128>, imm: u32) -> Result<Bundle> {
     let mut b = Bundle::default();
     if let Some(x) = spu {
         arithmetic(&mut b, x)?;
@@ -100,7 +100,7 @@ fn issue(spu: Option<u128>, mem: Option<u128>, imm: u32) -> Result<Bundle> {
     Ok(b)
 }
 
-fn loop_offset(lo: u128, hi: u128, step: u8, start: u8) -> Result<usize> {
+pub(super) fn loop_offset(lo: u128, hi: u128, step: u8, start: u8) -> Result<usize> {
     if bits(lo, 8, 7) != start
         || bits(lo, 15, 7) != start + 1
         || bits(lo, 22, 6) != step

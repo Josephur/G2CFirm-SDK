@@ -254,7 +254,7 @@ impl<'a> KernelSpec<'a> {
             return Err(Error::Length);
         }
         if sha384(kernel.text()) != self.text_sha384
-            || super::native::known_stall(kernel.text(), &self.text_sha384)
+            || super::native::excluded(kernel.text(), &self.text_sha384)
         {
             return Err(Error::Job);
         }
@@ -274,7 +274,9 @@ pub enum Cache {
     /// Include instruction prefetch and the CP fence before first use.
     Prefetch,
     /// Only after a successful prefetch launch with identical, immutable
-    /// code at the same address on this device and no intervening eviction.
+    /// code at the same address on every active worker, with no intervening
+    /// eviction. Prefetch again when growing the box count or changing the
+    /// starting worker of a partial round. DAGs enforce both conditions.
     Resident,
 }
 
@@ -320,16 +322,42 @@ impl View {
 }
 
 impl Launch {
+    // IndexSpace::context validated these dimensions and bounded the
+    // product to TPCS. A short last box still uses a worker.
+    fn active_boxes(&self) -> u32 {
+        let wd = self.context();
+        (0..5).map(|i| wd[5 + i].div_ceil(wd[10 + i])).product()
+    }
+
+    // Only previously active workers can reuse a resident kernel. Preserve
+    // the stricter ban on all partial-round rotations, even when a smaller
+    // shifted assignment could fit inside the old one.
+    pub(crate) fn requires_fresh_list(&self, previous: &Self) -> bool {
+        let current = self.active_boxes();
+        let prior = previous.active_boxes();
+        // A different authenticated kernel necessarily emits its entire
+        // prefetch, CP fence and kernel base on every rank (program_after).
+        // Preserve that path at a fixed start. Never use a delta on growth.
+        let fresh_kernel = self.cache == Cache::Prefetch && self.digest != previous.digest;
+        (current > prior && !fresh_kernel)
+            || (self.context[15] & 0xff != previous.context[15] & 0xff
+                && (current < TPCS || prior < TPCS))
+    }
+
     // Only within a single ordered train. All ranks received the complete
     // first descriptor. No other list can change their CFG_QM registers.
     pub(crate) fn program_after(&self, previous: &Self) -> Result<Vec<u32>, Error> {
+        if self.requires_fresh_list(previous) {
+            return Err(Error::Job);
+        }
         if self.code != previous.code || self.digest != previous.digest {
             if self.cache != Cache::Prefetch {
                 return Err(Error::Job);
             }
             return Ok(self.program.clone());
         }
-        if self.small_vlm != previous.small_vlm
+        if self.context[5..15] != previous.context[5..15]
+            || self.small_vlm != previous.small_vlm
             || self.scalars.len() != previous.scalars.len()
             || self.views.len() != previous.views.len()
             || self.views.iter().zip(&previous.views).any(|(a, b)| {

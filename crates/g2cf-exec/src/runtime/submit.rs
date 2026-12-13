@@ -7,6 +7,82 @@ use crate::packets::{Ccb, Completion, Direction, Job, Transfer};
 use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
+/// Upper bound for opt-in user-space completion-group spin-polling before
+/// falling back to the blocking SCAL completion wait.
+pub const MAX_COMPLETION_SPIN: Duration = Duration::from_secs(1);
+
+fn validate_spin_limit(limit: Duration) -> Result<Duration> {
+    if limit > MAX_COMPLETION_SPIN {
+        return Err(format!(
+            "completion spin limit {limit:?} exceeds maximum {MAX_COMPLETION_SPIN:?}"
+        )
+        .into());
+    }
+    Ok(limit)
+}
+
+// Tier B provenance:
+// - Intel_Gaudi3_Software (6de1f66a) `scal/src/common/scal.cpp:933-953` and
+//   `scal/src/common/scal_rt.cpp:106-127`
+// - HabanaAI/HCL (11f9114b)
+//   `hcl/src/infra/scal/gen2_arch_common/scal_wrapper.cpp:155-167`
+// Tier C confirmation:
+// - Decompiled `libscal-1.24.1` `completionGroupWait`
+//   (`002adee0_completionGroupWait.c:116-126`).
+//
+// `scal_completion_group_wait(cg, target, 0)` calls
+// `Scal::completionGroupWait(pComp_grp, target, 0, alwaysWaitForInterrupt=false)`,
+// which dereferences the host-mapped counter `*(completionGroup->pCounter)` in
+// user space and returns `SCAL_SUCCESS` (0) when `>= target` or
+// `SCAL_TIMED_OUT` (-2) when `timeout == 0`, with zero ioctl or syscall.
+fn wait_for_target(
+    spin_limit: Duration,
+    target: u64,
+    mut poll_zero: impl FnMut() -> i32,
+    mut wait_blocking: impl FnMut() -> i32,
+    mut get_info: impl FnMut(&mut CompletionGroupInfoV3) -> i32,
+    mut on_late: impl FnMut(i32, i32, &CompletionGroupInfoV3),
+    mut sleep_late: impl FnMut(),
+) -> (CompletionGroupInfoV3, Option<i32>) {
+    let mut current = CompletionGroupInfoV3::default();
+    if !spin_limit.is_zero() {
+        let spin_start = Instant::now();
+        loop {
+            let wait = poll_zero();
+            if wait == scal::SCAL_SUCCESS {
+                let read = get_info(&mut current);
+                if read == scal::SCAL_SUCCESS && current.current_value >= target {
+                    return (current, None);
+                }
+                // Unexpected info error or counter regression after zero-timeout
+                // success: fall back to the exact blocking wait and diagnostics.
+                break;
+            }
+            if wait != scal::SCAL_TIMED_OUT || spin_start.elapsed() >= spin_limit {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+    }
+    let mut late = None;
+    loop {
+        let wait = wait_blocking();
+        let read = get_info(&mut current);
+        if read == scal::SCAL_SUCCESS && current.current_value >= target {
+            if wait != scal::SCAL_SUCCESS {
+                late = Some(wait);
+            }
+            break;
+        }
+        if late.is_none() {
+            late = Some(wait);
+            on_late(wait, read, &current);
+        }
+        sleep_late();
+    }
+    (current, late)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Timing {
     pub submitted: Instant,
@@ -84,34 +160,26 @@ impl Port {
         self.info.current_pi = next;
         // Never destroy DMA mappings on a timeout. Keep the lease and all
         // backing allocations until the same CG actually reaches the target.
-        let mut late = None;
-        let mut current = CompletionGroupInfoV3::default();
-        loop {
-            // SAFETY: the CG remains live and the output is full sized. The
-            // timeout is in microseconds and lets the operator inspect stalls.
-            let (wait, read) = unsafe {
-                let wait = (api.scal_completion_group_wait)(self.cg, target, 2_000_000);
-                (
-                    wait,
-                    (api.scal_completion_group_get_infoV3)(self.cg, &mut current),
-                )
-            };
-            if read == 0 && current.current_value >= target {
-                if wait != 0 {
-                    late = Some(wait);
-                }
-                break;
-            }
-            if late.is_none() {
-                late = Some(wait);
+        let (current, late) = wait_for_target(
+            self.spin_limit,
+            target,
+            // SAFETY: the CG remains live. Timeout 0 performs a pure
+            // user-space check of the host-mapped completion counter.
+            || unsafe { (api.scal_completion_group_wait)(self.cg, target, 0) },
+            // SAFETY: the CG remains live. The timeout is in microseconds and
+            // lets the operator inspect stalls.
+            || unsafe { (api.scal_completion_group_wait)(self.cg, target, 2_000_000) },
+            // SAFETY: the CG remains live and the output is full sized.
+            |info| unsafe { (api.scal_completion_group_get_infoV3)(self.cg, info) },
+            |wait, read, info| {
                 eprintln!(
                     "SCAL drain pending stream={} PI={next} wait={wait} info={read} counter={} target={target} tdr={}. Retaining mappings and lease.",
-                    self.info.index, current.current_value, current.tdr_value
+                    self.info.index, info.current_value, info.tdr_value
                 );
                 let _ = std::process::Command::new("hl-smi").status();
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+            },
+            || std::thread::sleep(Duration::from_millis(100)),
+        );
         let completed = Instant::now();
         let drained = completed.duration_since(start);
         fence(Ordering::SeqCst);
@@ -139,6 +207,18 @@ impl Port {
 }
 
 impl Session {
+    pub(super) fn set_completion_spin_limit(&mut self, limit: Duration) -> Result<()> {
+        let limit = validate_spin_limit(limit)?;
+        self.compute.spin_limit = limit;
+        self.tx.spin_limit = limit;
+        self.rx.spin_limit = limit;
+        Ok(())
+    }
+
+    pub(super) fn completion_spin_limit(&self) -> Duration {
+        self.compute.spin_limit
+    }
+
     pub(super) fn shared_span(&self) -> Result<Span> {
         Ok(Arena::hbm(self.shared.info.device_address, self.shared.bytes)?.backing())
     }
@@ -190,34 +270,48 @@ impl Session {
         let mut result = vec![0; len];
         for (i, part) in result.chunks_mut(STAGING as usize).enumerate() {
             let source = src.subspan(i as u64 * STAGING, part.len() as u64)?;
-            // Poison host memory so a missing D2H cannot pass after H2D.
-            // SAFETY: part never exceeds the allocated mapped staging size.
-            unsafe {
-                ptr::write_bytes(
-                    self.staging.info.host_address.cast::<u8>(),
-                    0xd3,
-                    part.len(),
-                );
-            }
-            self.rx.copy(
-                &self.dev,
-                Direction::DeviceToHost,
-                Transfer {
-                    src: source.address(),
-                    dst: self.staging.info.device_address,
-                    bytes: part.len() as u32,
-                },
-            )?;
-            // SAFETY: DMA completion and the CPU fence precede this read.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    self.staging.info.host_address.cast(),
-                    part.as_mut_ptr(),
-                    part.len(),
-                );
-            }
+            part.copy_from_slice(self.rx_chunk(source)?);
         }
         Ok(result)
+    }
+
+    // Let a synchronous consumer inspect a single transfer in place. The
+    // borrow ends before another DMA can use staging. Larger images retain
+    // the normal chunked download and a contiguous CPU copy.
+    pub(super) fn consume_download<T>(
+        &mut self,
+        src: Span,
+        consume: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        if src.bytes() > STAGING {
+            return consume(&self.download(src)?);
+        }
+        self.owned(src)?;
+        consume(self.rx_chunk(src)?)
+    }
+
+    // Only called after checking ownership of the whole source allocation.
+    fn rx_chunk(&mut self, source: Span) -> Result<&[u8]> {
+        if source.bytes() > STAGING || source.bytes() > self.staging.bytes {
+            return Err("download exceeds pinned staging allocation".into());
+        }
+        let len = source.bytes() as usize;
+        let host = self.staging.info.host_address.cast::<u8>();
+        // SAFETY: the previous transfer has drained. Poison the checked
+        // mapped range so a missing D2H cannot pass after H2D.
+        unsafe { ptr::write_bytes(host, 0xd3, len) };
+        self.rx.copy(
+            &self.dev,
+            Direction::DeviceToHost,
+            Transfer {
+                src: source.address(),
+                dst: self.staging.info.device_address,
+                bytes: len as u32,
+            },
+        )?;
+        // SAFETY: exact DMA completion and the CPU fence precede the borrow.
+        // The initialized pinned range belongs exclusively to this session.
+        Ok(unsafe { std::slice::from_raw_parts(host, len) })
     }
 
     pub(super) fn execute(&mut self, jobs: &[Job]) -> Result<Timing> {
@@ -317,5 +411,191 @@ mod tests {
         ] {
             assert!(ring_parts(pi, n, align).is_err());
         }
+    }
+
+    #[test]
+    fn completion_spin_limit_validation_bounds() {
+        assert_eq!(validate_spin_limit(Duration::ZERO).unwrap(), Duration::ZERO);
+        assert_eq!(
+            validate_spin_limit(MAX_COMPLETION_SPIN).unwrap(),
+            MAX_COMPLETION_SPIN
+        );
+        assert!(validate_spin_limit(MAX_COMPLETION_SPIN + Duration::from_nanos(1)).is_err());
+    }
+
+    #[test]
+    fn wait_for_target_zero_spin_skips_poll_and_uses_blocking_wait() {
+        let mut polls = 0usize;
+        let mut blocks = 0usize;
+        let mut lates = 0usize;
+        let (info, late) = wait_for_target(
+            Duration::ZERO,
+            42,
+            || {
+                polls += 1;
+                scal::SCAL_SUCCESS
+            },
+            || {
+                blocks += 1;
+                scal::SCAL_SUCCESS
+            },
+            |out| {
+                out.current_value = 42;
+                scal::SCAL_SUCCESS
+            },
+            |_, _, _| lates += 1,
+            || panic!("unexpected late sleep"),
+        );
+        assert_eq!(polls, 0);
+        assert_eq!(blocks, 1);
+        assert_eq!(lates, 0);
+        assert_eq!(info.current_value, 42);
+        assert_eq!(late, None);
+    }
+
+    #[test]
+    fn wait_for_target_spin_hit_avoids_blocking_wait_and_preserves_overshoot() {
+        let mut polls = 0usize;
+        let mut blocks = 0usize;
+        let (info, late) = wait_for_target(
+            Duration::from_millis(20),
+            10,
+            || {
+                polls += 1;
+                if polls >= 3 {
+                    scal::SCAL_SUCCESS
+                } else {
+                    scal::SCAL_TIMED_OUT
+                }
+            },
+            || {
+                blocks += 1;
+                scal::SCAL_SUCCESS
+            },
+            |out| {
+                out.current_value = 10;
+                scal::SCAL_SUCCESS
+            },
+            |_, _, _| panic!("unexpected late callback"),
+            || panic!("unexpected late sleep"),
+        );
+        assert_eq!(polls, 3);
+        assert_eq!(blocks, 0);
+        assert_eq!(info.current_value, 10);
+        assert_eq!(late, None);
+
+        // Overshoot still surfaces through info.current_value != target in Port::submit.
+        let (over, late) = wait_for_target(
+            Duration::from_millis(20),
+            10,
+            || scal::SCAL_SUCCESS,
+            || panic!("unexpected blocking wait"),
+            |out| {
+                out.current_value = 11;
+                scal::SCAL_SUCCESS
+            },
+            |_, _, _| panic!("unexpected late callback"),
+            || panic!("unexpected late sleep"),
+        );
+        assert_eq!(over.current_value, 11);
+        assert_eq!(late, None);
+    }
+
+    #[test]
+    fn wait_for_target_spin_budget_expiry_and_errors_fall_back_to_blocking_diagnostics() {
+        // 1. Spin budget expiry falls back cleanly to blocking wait.
+        let mut polls = 0usize;
+        let blocks = std::cell::Cell::new(0usize);
+        let mut lates = 0usize;
+        let mut sleeps = 0usize;
+        let (info, late) = wait_for_target(
+            Duration::from_micros(50),
+            7,
+            || {
+                polls += 1;
+                scal::SCAL_TIMED_OUT
+            },
+            || {
+                let n = blocks.get() + 1;
+                blocks.set(n);
+                if n == 1 {
+                    scal::SCAL_TIMED_OUT
+                } else {
+                    scal::SCAL_SUCCESS
+                }
+            },
+            |out| {
+                out.current_value = if blocks.get() >= 2 { 7 } else { 6 };
+                scal::SCAL_SUCCESS
+            },
+            |wait, read, info| {
+                lates += 1;
+                assert_eq!(wait, scal::SCAL_TIMED_OUT);
+                assert_eq!(read, scal::SCAL_SUCCESS);
+                assert_eq!(info.current_value, 6);
+            },
+            || sleeps += 1,
+        );
+        assert!(polls >= 1);
+        assert_eq!(blocks.get(), 2);
+        assert_eq!(lates, 1);
+        assert_eq!(sleeps, 1);
+        assert_eq!(info.current_value, 7);
+        assert_eq!(late, Some(scal::SCAL_TIMED_OUT));
+
+        // 2. Non-timeout SCAL error during spin immediately falls back to blocking wait.
+        let mut polls = 0usize;
+        let mut blocks = 0usize;
+        let (info, late) = wait_for_target(
+            Duration::from_millis(50),
+            9,
+            || {
+                polls += 1;
+                -5
+            },
+            || {
+                blocks += 1;
+                scal::SCAL_SUCCESS
+            },
+            |out| {
+                out.current_value = 9;
+                scal::SCAL_SUCCESS
+            },
+            |_, _, _| panic!("unexpected late callback"),
+            || panic!("unexpected late sleep"),
+        );
+        assert_eq!(polls, 1);
+        assert_eq!(blocks, 1);
+        assert_eq!(info.current_value, 9);
+        assert_eq!(late, None);
+
+        // 3. Spin reports SCAL_SUCCESS but get_info disagrees (< target or error):
+        // falls through to blocking wait without accepting incomplete state.
+        let mut blocks = 0usize;
+        let mut info_calls = 0usize;
+        let (info, late) = wait_for_target(
+            Duration::from_millis(50),
+            12,
+            || scal::SCAL_SUCCESS,
+            || {
+                blocks += 1;
+                scal::SCAL_SUCCESS
+            },
+            |out| {
+                info_calls += 1;
+                if info_calls == 1 {
+                    out.current_value = 11;
+                } else {
+                    out.current_value = 12;
+                }
+                scal::SCAL_SUCCESS
+            },
+            |_, _, _| panic!("unexpected late callback"),
+            || panic!("unexpected late sleep"),
+        );
+        assert_eq!(info_calls, 2);
+        assert_eq!(blocks, 1);
+        assert_eq!(info.current_value, 12);
+        assert_eq!(late, None);
     }
 }

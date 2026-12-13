@@ -16,7 +16,11 @@ pub(super) struct Reader {
 
 impl Reader {
     pub(super) fn start(arc: Arc<Mutex<Mme>>) -> Result<Self> {
-        if thread::available_parallelism()?.get() < 2 {
+        Self::start_with_cpus(arc, thread::available_parallelism()?.get())
+    }
+
+    pub(super) fn start_with_cpus(arc: Arc<Mutex<Mme>>, cpus: usize) -> Result<Self> {
+        if cpus < 2 {
             return Err("parallel MME readback requires two available CPUs".into());
         }
         Self::spawn(move || Some(arc.lock().ok()?.snapshot_bytes()))

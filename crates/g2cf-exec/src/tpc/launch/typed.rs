@@ -56,6 +56,17 @@ impl TypedPlan<'_> {
         kernel: &Authenticated<'_>,
         generation: u32,
     ) -> Result<[u32; TYPED_WORDS], Error> {
+        self.encode_with(kernel, generation, |_| {})
+    }
+
+    // A graph must check the same per-dispatch views that were authenticated
+    // for the worker, including the final scalar row and byte advances.
+    pub(crate) fn encode_with(
+        self,
+        kernel: &Authenticated<'_>,
+        generation: u32,
+        mut visit: impl FnMut(Launch),
+    ) -> Result<[u32; TYPED_WORDS], Error> {
         if kernel.slice.is_some() || kernel.needs_h6() || kernel.small_vlm() {
             return Err(Error::Job);
         }
@@ -134,7 +145,7 @@ impl TypedPlan<'_> {
                     &words[(index * width) as usize..((index + 1) * width) as usize]
                 }
             };
-            kernel.launch(&owned, self.code, &views, args, space, Cache::Prefetch)?;
+            visit(kernel.launch(&owned, self.code, &views, args, space, Cache::Prefetch)?);
         }
         Ok(page)
     }

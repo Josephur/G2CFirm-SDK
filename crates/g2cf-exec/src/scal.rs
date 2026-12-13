@@ -360,12 +360,51 @@ bindings! {
     }
 }
 
+/// Tier B hl-thunk-open include/uapi/hlthunk.h, hlthunk_time_sync_info.
+#[cfg(any(test, target_arch = "x86_64"))]
+#[derive(Debug, Default)]
+#[repr(C)]
+pub(crate) struct TimeSync {
+    pub device_time: u64,
+    pub host_time: u64,
+    pub tsc_time: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Api {
+    const TIME_SYNC: &CStr = c"hlthunk_get_time_sync_info";
+
+    pub(crate) fn check_time_sync_symbol(&self) -> Result<(), String> {
+        self._libraries.thunk.symbol(Self::TIME_SYNC).map(drop)
+    }
+
+    // Resolve only on the opt-in path. Existing sessions have no new symbol
+    // requirement. Read the device counter through the open owner's fd.
+    pub(crate) fn time_sync(&self, fd: c_int) -> Result<TimeSync, String> {
+        let address = self._libraries.thunk.symbol(Self::TIME_SYNC)?;
+        let mut sample = TimeSync::default();
+        // SAFETY: the pinned thunk is live throughout the call. The C entry
+        // takes one fd and an output pointer to three aligned uint64_t fields.
+        let rc = unsafe {
+            let sample_clock = std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(c_int, *mut TimeSync) -> c_int,
+            >(address.as_ptr());
+            sample_clock(fd, &mut sample)
+        };
+        if rc != 0 {
+            return Err(format!("hlthunk_get_time_sync_info returned {rc}"));
+        }
+        Ok(sample)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::mem::{align_of, offset_of, size_of, size_of_val};
 
-    // Sizes, alignments and every field offset measured with sizeof,
+    // SCAL sizes, alignments and every field offset measured with sizeof,
     // alignof and offsetof on the HCL 11f9114 C++ header on x86_64.
     macro_rules! layout {
         ($ty:ty, $size:literal, $($field:ident = $offset:literal),+ $(,)?) => {
@@ -375,6 +414,12 @@ mod tests {
                 offset_of!($ty, $field), $offset, concat!(stringify!($ty), ".", stringify!($field))
             );)+
         };
+    }
+
+    #[test]
+    fn thunk_time_sync_abi() {
+        // hl-thunk-open 2a06732 include/uapi/hlthunk.h, three uint64_t fields.
+        layout!(TimeSync, 24, device_time = 0, host_time = 8, tsc_time = 16);
     }
 
     #[test]

@@ -50,6 +50,74 @@ pub(super) fn validate_links(
     launch: &Launch,
     last: &Gemm,
 ) -> Result<()> {
+    check_link(owned, commands, first, launch, last, None)
+}
+
+// Expand a checked link only when the complete input is the dense,
+// contiguous union of two single-tile BF16 results. The normal DAG checks
+// have already established both predecessors and single assignment.
+pub(super) fn validate_join(
+    owned: &[Span],
+    commands: Span,
+    first: &Gemm,
+    other: &Gemm,
+    launch: &Launch,
+    last: &Gemm,
+) -> Result<()> {
+    let output = |g: &Gemm| -> Result<Span> {
+        let [_, _, x] = matrices(g, owned)?;
+        let [m, _, n] = g.dimensions();
+        if x.bytes() != u64::from(m) * u64::from(n) * 2 {
+            return Err(PacketError::Job);
+        }
+        Ok(x)
+    };
+    let mut parts = [output(first)?, output(other)?];
+    parts.sort_by_key(|s| s.address());
+    let [a, b] = parts;
+    if a.address().checked_add(a.bytes()) != Some(b.address()) {
+        return Err(PacketError::Address);
+    }
+    let bytes = a
+        .bytes()
+        .checked_add(b.bytes())
+        .ok_or(PacketError::Length)?;
+    let elements = u32::try_from(bytes / 2).map_err(|_| PacketError::Length)?;
+    let joined = launch
+        .views
+        .iter()
+        .find(|v| {
+            !v.operand.writes()
+                && v.span.address() == a.address()
+                && v.span.bytes() == bytes
+                && v.matches_matrix(Element::Bf16, 1, elements, elements)
+        })
+        .ok_or(PacketError::Address)?
+        .span;
+    for input in [first, other] {
+        check_link(owned, commands, input, launch, last, Some(joined))?;
+    }
+    Ok(())
+}
+
+// Control-only successors still need a signal. Any product that reads a
+// TPC output must independently pass the complete-link check.
+pub(super) fn reads_output(owned: &[Span], launch: &Launch, last: &Gemm) -> Result<bool> {
+    let [a, b, _] = matrices(last, owned)?;
+    Ok(launch
+        .views
+        .iter()
+        .any(|v| v.operand.writes() && (v.span.overlaps(a) || v.span.overlaps(b))))
+}
+
+fn check_link(
+    owned: &[Span],
+    commands: Span,
+    first: &Gemm,
+    launch: &Launch,
+    last: &Gemm,
+    joined: Option<Span>,
+) -> Result<()> {
     let [a, b, x] = matrices(first, owned)?;
     let [y, weight, result] = matrices(last, owned)?;
     let reserved = |s: Span| s.overlaps(commands) || s.overlaps(launch.code);
@@ -90,6 +158,13 @@ pub(super) fn validate_links(
                 }
             }
         } else if s.overlaps(x) {
+            if let Some(whole) = joined {
+                if s != whole {
+                    return Err(PacketError::Address);
+                }
+                reads_first = true;
+                continue;
+            }
             if s != x {
                 return Err(PacketError::Address);
             }
@@ -103,6 +178,15 @@ pub(super) fn validate_links(
         return Err(PacketError::Job);
     }
     Ok(())
+}
+
+// Tier B gaudi2_arc_eng_packets.h, tpc_wd_ctxt_t. A fresh SO set
+// starts at zero. Wait for both producer MME SOBs in pair 0.
+pub(super) fn producer_wait(launch: &Launch) -> [u32; 22] {
+    let mut context = *launch.context();
+    context[15] |= 2 << 16;
+    context[17] = 1 << 16;
+    context
 }
 
 pub(super) fn write_words(dst: &mut [u8], words: &[u32]) -> Result<()> {
@@ -139,7 +223,7 @@ impl MmeTpcMme {
             return Err(PacketError::Address);
         }
         validate_links(owned, commands, first, launch, last)?;
-        Self::encode(commands, first, launch, last, &[vec![], vec![]])
+        Self::encode(commands, first, launch, last, &[vec![], vec![]], false)
     }
 
     // Only for triples with validated complete links. An incoming gate
@@ -151,6 +235,7 @@ impl MmeTpcMme {
         launch: &Launch,
         last: &Gemm,
         gates: &[Vec<u32>; 2],
+        combined: bool,
     ) -> Result<Self> {
         let base = commands.address();
         if !base.is_multiple_of(PAGE as u64)
@@ -182,9 +267,7 @@ impl MmeTpcMme {
         // and tpc_wd_ctxt_t. Values are deltas within this fresh SO set.
         let producer = mme_context(CMD_COMMIT);
         let mut consumer = producer;
-        let mut tpc = *launch.context();
-        tpc[15] |= 2 << 16; // wait on both MME SOBs in pair 0
-        tpc[17] = 1 << 16; // MME threshold 1
+        let tpc = producer_wait(launch);
         consumer[1] |= 1 << 24; // wait on the TPC group
         consumer[2] = 1 << 5; // TPC SOB offset 0, threshold 32
         let tpc_bytes = std::mem::size_of_val(launch.program()) as u32;
@@ -192,7 +275,10 @@ impl MmeTpcMme {
         let (mme_page, tpc_page) = image.split_at_mut(PAGE);
         write_words(&mut mme_page[..CONTEXT], &program)?;
         write_words(&mut mme_page[CONTEXT..ECB], &[producer, consumer].concat())?;
-        write_words(&mut mme_page[ECB..], &engine::mme_pair_ecb(prefix))?;
+        write_words(
+            &mut mme_page[ECB..],
+            &engine::mme_pair_ecb(prefix, combined),
+        )?;
         write_words(&mut tpc_page[..CONTEXT], launch.program())?;
         write_words(&mut tpc_page[CONTEXT..ECB], &tpc)?;
         write_words(&mut tpc_page[ECB..], &tpc_ecb(tpc_bytes)?)?;

@@ -54,6 +54,24 @@ impl Partition {
         self.depth == 0 || credits < self.depth
     }
 
+    // Each unpaired TPC list costs one barrier, plus its own MME relay
+    // if the actual gates release workers. A matrix costs one per tile,
+    // or one for the two parts of a paired reduction. Reserve a single
+    // trailing signal only if a member of this group needs one.
+    pub(super) fn fits_work(&self, dag: &Dag, op: &Operation, gated: bool, signal: bool) -> bool {
+        let work = match op {
+            Operation::Tpc(_) => 1 + u32::from(gated),
+            _ => validate::stock_counts(op).1,
+        };
+        self.depth == 0
+            || dag
+                .increments()
+                .checked_sub(self.progress.end)
+                .and_then(|used| used.checked_add(work))
+                .and_then(|used| used.checked_add(u32::from(signal)))
+                .is_some_and(|total| self.fits_group(total))
+    }
+
     pub(super) fn stock(&mut self, op: &Operation) {
         // The validated Compact table already bounds all WDs together.
         if self.depth != 0 {

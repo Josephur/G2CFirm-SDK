@@ -252,7 +252,7 @@ fn independently_supplied_hash_cannot_readmit_a_stalled_image() {
     for size in [padded.len() + 32, KERNEL_BYTES as usize] {
         padded.resize(size, 0);
         custom.text_sha384 = sha384(&padded);
-        assert!(known_stall(&padded, &custom.text_sha384));
+        assert!(excluded(&padded, &custom.text_sha384));
         assert!(
             custom
                 .authenticate(Kernel::binary(&padded).unwrap())

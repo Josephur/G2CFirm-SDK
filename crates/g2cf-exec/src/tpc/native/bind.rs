@@ -45,19 +45,7 @@ impl Plan {
             Pointwise::U32XorAdd => "xor-add",
         };
         let name = format!("{operation}-{}.bin", self.unroll);
-        let mut entries = PINS.lines().filter_map(|line| {
-            let (hex, key) = line.split_once("  ")?;
-            (key == name).then_some(hex)
-        });
-        let hex = entries.next().ok_or(Error::Job)?;
-        if entries.next().is_some() || hex.len() != 96 || !hex.is_ascii() {
-            return Err(Error::Job);
-        }
-        let mut hash = [0; 48];
-        for (i, byte) in hash.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| Error::Job)?;
-        }
-        Ok(hash)
+        pin(PINS, &name)
     }
 
     /// Check the instruction stream against both the plan and its reviewed
@@ -118,4 +106,20 @@ fn arguments<const LANES: u32, const WIDTH: u32>(
         return Err(Error::Job);
     }
     Ok(())
+}
+
+pub(crate) fn pin(pins: &str, name: &str) -> Result<[u8; 48]> {
+    let mut entries = pins.lines().filter_map(|line| {
+        let (hex, key) = line.split_once("  ")?;
+        (key == name).then_some(hex)
+    });
+    let hex = entries.next().ok_or(Error::Job)?;
+    if entries.next().is_some() || hex.len() != 96 || !hex.is_ascii() {
+        return Err(Error::Job);
+    }
+    let mut hash = [0; 48];
+    for (i, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| Error::Job)?;
+    }
+    Ok(hash)
 }

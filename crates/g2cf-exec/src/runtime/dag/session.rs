@@ -13,22 +13,30 @@ use crate::{
     arena::{Arena, CACHE_LINE, Span},
     packets::{
         self, Group, SyncPool,
-        dag::{CompactTrain, Dag, Fusion, KernelBinding, Node, Operation, Signaling, WindowPolicy},
+        dag::{
+            CompactTrain, Dag, DagCompactPlan, DispatchInfo, Fusion, KernelBinding,
+            MmeContextDmaStats, Node, Operation, ScheduleReport, Signaling, WindowPolicy,
+        },
         h6::{READBACK_BYTES, VerifiedH6},
     },
-    runtime::compute::mme::pair::{self, Pair},
+    runtime::compute::mme::pair::{self, Pair, check_activation},
     tpc::{Authenticated, Cache, Coefficients, H6_BYTES, IndexSpace, KERNEL_BYTES, Launch, Tensor},
 };
 use g2cf_mme_desc::Input;
 use g2cf_proto::mme_indirect::{
-    CTRL_FLAG_RESET_ON_DISPATCH_ECB, G2CF_HBM_WINDOW_MASK, G2CF_HBM_WINDOW_SIZE, G2cfMmeCtrlV1,
-    MODE_PASSTHROUGH,
+    COMPACT_MAX_RUNS, COMPACT_RUN_BYTES, CTRL_FLAG_RESET_ON_DISPATCH_ECB, G2CF_HBM_WINDOW_MASK,
+    G2CF_HBM_WINDOW_SIZE, G2CF_MME_CTRL_SIZE, G2cfMmeCtrlV1, MODE_PASSTHROUGH,
 };
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod profiles;
 mod sequence;
-pub use sequence::{DeviceMarkers, ProfiledRun, QueueProfile, SequenceProfile, WorkerInterval};
+pub use sequence::{
+    DeviceMarkers, PreparedQueueTrace, ProfiledRun, QueueCapture, QueueProfile, SequenceProfile,
+    WorkerInterval,
+};
 
 const PAGE: u64 = 4096;
 const SETUP_PAGES: u64 = 2;
@@ -45,39 +53,172 @@ fn report_area(shared: Span) -> Result<Span> {
 
 const RESET_ECB_OFFSET: usize = 2304;
 
-// For a multi-dispatch table the firmware selects (wd_seq - start) % wds.
-// Within one checked sequence we can change its origin at the ordinary
-// config handshake. A full traversal leaves the same origin on replay.
-// None requests the drained zero-WD reset, including before any u32 wrap.
-fn cursor_start(seq: u32, wds: u32, continuing: bool) -> Option<u32> {
-    seq.checked_add(wds)?;
-    let start = seq % wds;
-    (continuing || start == 0).then_some(start)
+/// Setup policy for Compact MME execution on a [`DagSession`].
+///
+/// [`CompactSetupPolicy::default`] is the recommended policy and is what a
+/// Compact session starts with: `share_identical_tables`,
+/// `carry_verified_idle_state` and `fast_profile_select` are on. Each won
+/// every measured pair on HL-225 and every drained window still verifies
+/// both complete MME ARC records and all private SOBs. The two remaining
+/// fields stay off because they have a cost: `allow_nonzero_initial_cursor`
+/// was slower on an unchanged table on one image, and
+/// `parallel_setup_readback` needs a second host CPU for its helper thread.
+///
+/// [`CompactSetupPolicy::NONE`] turns every option off: entry cursor reset,
+/// serial setup MMIO readback, full post-select readback, one table per
+/// program, and a fresh preflight on every call. A tainted session falls
+/// back to it. Each field is independent so callers can turn options off or
+/// measure them separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactSetupPolicy {
+    /// Allow a multi-dispatch Compact graph at `run` or sequence entry to align
+    /// its table to the freshly read idle `wd_seq` via a validated nonzero
+    /// `wd_seq_start`, matching the origin rule already used for subsequent
+    /// programs inside [`DagSession::run_sequence`]. Single-dispatch plans and
+    /// impending `u32` cursor wraps still reset to zero. Every call still
+    /// performs fresh SOB preflight, independent fresh idle ARC readback, and
+    /// exact activation checks unless another field changes
+    /// that boundary.
+    pub allow_nonzero_initial_cursor: bool,
+    /// Use a sleeping helper thread to acquire both complete 128-byte MME ARC
+    /// control blocks concurrently during idle setup, activation, reset, and
+    /// stock mode-0 transitions, while keeping G2R1 completion reports (or the
+    /// configured window readback mode) after every drained window. Explicit
+    /// [`DagSession::mme_counters`] snapshots, G2R1 probes/audits, taint
+    /// recovery, and teardown remain serial. Enabling requires at least two
+    /// available host CPUs. Failure leaves the prior policy unchanged.
+    pub parallel_setup_readback: bool,
+    /// Skip the post-acknowledgement 2×128-byte MMIO control-block readback
+    /// after warm G2P1 `SELECT` and `DESELECT` profile transitions once both
+    /// MME ARCs acknowledge the command cleanly, deriving the activation
+    /// baseline from the prior verified snapshot plus the requested
+    /// configuration. Never applies to `INSTALL`, `EVICT`, `EVICT_ALL`, or the
+    /// `DESELECT` performed inside [`DagSession::evict_compact_profiles`].
+    ///
+    /// Verified at select time under this policy:
+    /// - The prior idle snapshot `cur` matches the active configuration and
+    ///   boot state (`check_pair`), with identical `wd_seq` on both ARCs.
+    /// - Firmware verifies idle queues/DMA/LBU, `STATE_RUN`, zero faults and
+    ///   status, `cfg_seq == ack_seq`, `arc_num`/`engine_index`, exact
+    ///   `expected_wd_seq == wd_seq`, monotonic G2P1 sequence, valid slot and
+    ///   wrap headroom, and HBM2 window register readback before mirroring the
+    ///   new configuration into G2M1 and publishing `ack == cmd`.
+    /// - The host verifies `ack == cmd`, `status == 0`, and the exact expected
+    ///   `state_info` word (`installed_mask`, active slot, `used_runs`) on
+    ///   both ARCs, then validates the derived snapshot against `check_pair`
+    ///   and `check_activation`.
+    ///
+    /// Not read back over MMIO at select time under this policy:
+    /// - The full 128-byte G2M1 control blocks on ARC 31 and ARC 32
+    ///   (`heartbeat`, mirrored configuration words, `wd_seq`, counters,
+    ///   `win_msb`/`win_lsb`/`win_ofs`, and trap diagnostics).
+    ///
+    /// Every subsequent drained window still verifies both complete 128-byte
+    /// G2M1 records (via G2R1 report or MMIO) against the active configuration,
+    /// boot window/caps, and derived counter/cursor baseline; any mismatch
+    /// fails closed and taints the session.
+    pub fast_profile_select: bool,
+    /// Reuse an existing immutable Compact MME run-table slot when a newly
+    /// prepared Compact DAG produces byte-identical run-table records and an
+    /// identical `G2cfMmeCtrlV1` configuration (every field outside the table
+    /// HBM address, plus WD totals, reset behavior, and passthrough-zero route
+    /// spans).
+    ///
+    /// At prepare time, the host still readback-verifies every byte of the
+    /// live HBM table and every passthrough-zero span without rewriting the
+    /// shared table. The table stays pinned and immutable until the last
+    /// referencing [`PreparedDag`] is released or [`DagSession::reset_programs`]
+    /// is called; once reclaimed, its table ID is never reused. Switching
+    /// between programs sharing a table satisfies the exact `(generation,
+    /// table_id)` and `same_active_config` check and skips the G2M1 config
+    /// handshake on any Compact MME image without needing G2P1 profiles.
+    pub share_identical_tables: bool,
+    /// Retain the verified drained idle state (zeroed private SM2 SOBs and
+    /// both verified 128-byte MME ARC snapshots) across consecutive checked
+    /// calls (`run`, `run_sequence`, and profiled/traced sequence methods) on
+    /// this exclusive [`DagSession`], eliding the entry SOB preflight and
+    /// initial MME ARC `read_setup()` on the next call.
+    ///
+    /// Cleared immediately on taint and on every call that can change ARC,
+    /// SOB, policy, profile, report, command-pool, kernel, H6, or reset state
+    /// (`set_compact_setup_policy`, `set_mme_completion_reports`,
+    /// `set_parallel_mme_readback`, `install_h6`, `restore_mme_passthrough`,
+    /// `install_compact_profiles`, `evict_compact_profiles`, `stage_kernel`,
+    /// `prepare*`, `verify_program`, `release`, `reset_programs`,
+    /// `prepare_queue_trace`, `release_queue_trace`, `ordered_control`, and
+    /// `set_completion_spin_limit`). Preserved across successful data-only `upload`/`download` transfers
+    /// (which use PDMA only and taint on error).
+    ///
+    /// Independent of `allow_nonzero_initial_cursor`: an entry call with
+    /// `allow_nonzero_initial_cursor == false` still requires a zero cursor
+    /// origin (resetting when misaligned), and impending `u32` cursor wraps
+    /// always force a drained reset. Every drained window still verifies all
+    /// eight private SOBs and both complete 128-byte MME ARC records against
+    /// the carried baseline and taints the session on any mismatch.
+    pub carry_verified_idle_state: bool,
 }
 
-fn check_activation(
-    before: [G2cfMmeCtrlV1; 2],
-    after: [G2cfMmeCtrlV1; 2],
-    reset: bool,
-) -> Result<()> {
-    for (a, b) in before.iter().zip(after) {
-        let expected = if reset { 0 } else { a.wd_seq };
-        if b.wd_seq != expected
-            || b.patched_count != a.patched_count
-            || b.skipped_count != a.skipped_count
-            || b.passthrough_count != a.passthrough_count
-        {
-            return Err(
-                format!("MME cursor or counters changed during activation {a:?} -> {b:?}").into(),
-            );
+impl CompactSetupPolicy {
+    /// Every option off. Use it to opt out of the defaults or as the
+    /// baseline arm of a measurement.
+    pub const NONE: Self = Self {
+        allow_nonzero_initial_cursor: false,
+        parallel_setup_readback: false,
+        fast_profile_select: false,
+        share_identical_tables: false,
+        carry_verified_idle_state: false,
+    };
+}
+
+impl Default for CompactSetupPolicy {
+    /// The recommended policy: every option that was faster in all recorded
+    /// measurements and needs no extra host resource.
+    fn default() -> Self {
+        Self {
+            fast_profile_select: true,
+            share_identical_tables: true,
+            carry_verified_idle_state: true,
+            ..Self::NONE
         }
     }
-    Ok(())
+}
+
+// For a multi-dispatch table the firmware selects (wd_seq - start) % wds.
+// Within one checked sequence — or at entry when opted in — we can align its
+// origin at the ordinary config handshake. A full traversal leaves the same
+// origin on replay. None requests the drained zero-WD reset, including before
+// any u32 wrap or zero-width defense-in-depth guard.
+fn cursor_start(seq: u32, wds: u32, allow_nonzero: bool) -> Option<u32> {
+    if wds == 0 {
+        return None;
+    }
+    seq.checked_add(wds)?;
+    let start = seq % wds;
+    (allow_nonzero || start == 0).then_some(start)
+}
+
+fn compact_cursor_origin(
+    cur_wd_seq: u32,
+    total_mme_wds: u32,
+    resets_wd_seq: bool,
+    prior: bool,
+    policy: CompactSetupPolicy,
+) -> Option<u32> {
+    if resets_wd_seq {
+        // Single-dispatch plans reset at every ECB, including the final signal.
+        Some(0)
+    } else {
+        cursor_start(
+            cur_wd_seq,
+            total_mme_wds,
+            prior || policy.allow_nonzero_initial_cursor,
+        )
+    }
 }
 
 // Host-side capacity only. The ARCs see one immutable run table at a time.
-const COMPACT_TABLE_SLOTS: usize = 128;
-const COMPACT_TABLE_BYTES: u64 = COMPACT_TABLE_SLOTS as u64 * PAGE;
+const COMPACT_TABLE_PAGES: usize = 128;
+const COMPACT_TABLE_BYTES: u64 = COMPACT_TABLE_PAGES as u64 * PAGE;
 const COMPACT_ROUTE_BYTES: u64 = 1 << 20;
 const COMPACT_WINDOW_NEED: u64 = COMPACT_TABLE_BYTES + COMPACT_ROUTE_BYTES;
 /// Two full window needs guarantee a contiguous 256 MiB-boundary-free
@@ -301,8 +442,12 @@ pub struct RunReport {
     pub mme_passthrough: u32,
 }
 
-// Local to one uninterrupted call. Construct only after exact drain, all
-// eight SOBs checked and confirmed zero, and (if present) both ARCs verified.
+// Constructed only after exact drain, all eight private SOBs checked and
+// confirmed zero, and (if present) both 128-byte MME ARC records verified.
+// Carried within an uninterrupted `run_sequence` and, when
+// `CompactSetupPolicy::carry_verified_idle_state` is opted in, across
+// consecutive checked calls on the same exclusive owner until invalidated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Drained {
     mme: Option<[G2cfMmeCtrlV1; 2]>,
 }
@@ -373,10 +518,10 @@ pub struct PreparedDag {
     owner_id: u64,
     generation: u64,
     slot_id: u64,
+    compact_table_id: Option<u64>,
     first_page: usize,
     pages: usize,
     h6_table: Option<Span>,
-    compact_table_slot: Option<usize>,
     graph: Dag,
 }
 
@@ -394,6 +539,24 @@ impl PreparedDag {
     /// Independent MME and TPC list pairs that share a scheduler barrier.
     pub fn independent_pairs(&self) -> usize {
         self.graph.independent_pairs()
+    }
+
+    /// Selected groups and rejected chain matches for [DagSession::prepare_planned].
+    pub fn schedule_report(&self) -> Option<&ScheduleReport> {
+        self.graph.schedule_report()
+    }
+
+    /// Map each schedule dispatch to work, a static signal or a relay.
+    /// Index this slice with the program-local worker interval's dispatch.
+    /// Available even when the caller selected a fixed-order schedule.
+    pub fn dispatch_map(&self) -> Option<&[DispatchInfo]> {
+        self.graph.dispatch_map()
+    }
+
+    /// Original input nodes of one work dispatch, in its issue order.
+    /// Static lists and out-of-range indices return None.
+    pub fn dispatch_nodes(&self, dispatch: usize) -> Option<&[usize]> {
+        self.graph.dispatch_nodes(dispatch)
     }
 
     pub fn increments(&self) -> u32 {
@@ -426,6 +589,10 @@ impl PreparedDag {
         self.graph.image().0
     }
 
+    pub(super) fn image_bytes(&self) -> &[u8] {
+        self.graph.image().1
+    }
+
     pub fn command_pages(&self) -> usize {
         self.pages
     }
@@ -434,12 +601,36 @@ impl PreparedDag {
         self.graph.needs_h6()
     }
 
-    pub(super) fn compact_records(&self) -> Option<u32> {
+    /// Sum of referenced static MME program bytes for each processor in this
+    /// unmarked graph. Counts repeated references and in-list gates. Excludes
+    /// static-only signals and relays. This is not a bus traffic measurement.
+    pub fn mme_static_program_bytes(&self) -> Result<[u64; 2]> {
+        Ok(self.graph.mme_static_program_bytes()?)
+    }
+
+    /// Independent accounting of MME dynamic ECB context loads and WDs decoded
+    /// directly from this unmarked graph's command image.
+    pub fn mme_context_dma_stats(&self) -> Result<MmeContextDmaStats> {
+        Ok(self.graph.mme_context_dma_stats()?)
+    }
+
+    /// Number of Compact Mode 3 run records in this prepared DAG's table, or
+    /// `None` for stock DAGs.
+    pub fn compact_records(&self) -> Option<u32> {
         self.graph.compact_plan().map(|plan| plan.cfg.table_entries)
     }
 
     pub fn uses_compact_mme(&self) -> bool {
         self.graph.uses_compact_mme()
+    }
+
+    /// True if both prepared DAGs share the same immutable Compact MME run
+    /// table on the same session and command-pool generation.
+    pub fn shares_compact_table(&self, other: &PreparedDag) -> bool {
+        self.owner_id == other.owner_id
+            && self.generation == other.generation
+            && self.compact_table_id.is_some()
+            && self.compact_table_id == other.compact_table_id
     }
 }
 
@@ -673,11 +864,62 @@ impl HbmPool {
     }
 }
 
+fn normalized_compact_cfg(mut cfg: G2cfMmeCtrlV1) -> [u8; G2CF_MME_CTRL_SIZE] {
+    cfg.table_hbm_addr_lo = 0;
+    cfg.table_hbm_addr_hi = 0;
+    cfg.to_le_bytes()
+}
+
+struct CompactTableSlot {
+    table_id: u64,
+    pages: Range<usize>,
+    span: Span,
+    table_bytes: Vec<u8>,
+    normalized_cfg: [u8; G2CF_MME_CTRL_SIZE],
+    total_mme_wds: u32,
+    compact_wds: u32,
+    passthrough_wds: u32,
+    resets_wd_seq: bool,
+    passthrough_zero_spans: Vec<Span>,
+    refcount: usize,
+}
+
+impl CompactTableSlot {
+    fn new(table_id: u64, pages: Range<usize>, plan: &DagCompactPlan) -> Self {
+        Self {
+            table_id,
+            pages,
+            span: plan.table_span,
+            table_bytes: plan.table_bytes.clone(),
+            normalized_cfg: normalized_compact_cfg(plan.cfg),
+            total_mme_wds: plan.total_mme_wds,
+            compact_wds: plan.compact_wds,
+            passthrough_wds: plan.passthrough_wds,
+            resets_wd_seq: plan.resets_wd_seq,
+            passthrough_zero_spans: plan.passthrough_zero_spans.clone(),
+            refcount: 1,
+        }
+    }
+
+    fn matches(&self, plan: &DagCompactPlan) -> bool {
+        self.refcount > 0
+            && self.span.bytes() == plan.table_span.bytes()
+            && self.table_bytes == plan.table_bytes
+            && self.normalized_cfg == normalized_compact_cfg(plan.cfg)
+            && self.total_mme_wds == plan.total_mme_wds
+            && self.compact_wds == plan.compact_wds
+            && self.passthrough_wds == plan.passthrough_wds
+            && self.resets_wd_seq == plan.resets_wd_seq
+            && self.passthrough_zero_spans == plan.passthrough_zero_spans
+    }
+}
+
 /// Private Compact MME Mode 3 run-table pool and aligned caller route arena
 /// guaranteed to occupy the same 256 MiB `ARC_REGION6_HBM2` window.
 struct CompactState {
     table_pool: Span,
-    table_owner: [u64; COMPACT_TABLE_SLOTS],
+    table_owner: [u64; COMPACT_TABLE_PAGES],
+    table_slots: Vec<CompactTableSlot>,
     route_backing: Span,
     route_arena: Arena,
     reset_nop_page: Span,
@@ -710,45 +952,76 @@ impl CompactState {
         let route_arena = Arena::hbm(route_backing.address(), route_backing.bytes())?;
         Ok(Self {
             table_pool,
-            table_owner: [0; COMPACT_TABLE_SLOTS],
+            table_owner: [0; COMPACT_TABLE_PAGES],
+            table_slots: Vec::new(),
             route_backing,
             route_arena,
             reset_nop_page,
         })
     }
 
-    fn find_table_slot(&self) -> Option<(usize, Span)> {
-        let idx = self.table_owner.iter().position(|&o| o == 0)?;
-        let span = self.table_pool.subspan(idx as u64 * PAGE, PAGE).ok()?;
-        Some((idx, span))
-    }
-
-    fn commit_table_slot(&mut self, idx: usize, slot_id: u64) -> Result<()> {
-        if slot_id == 0 || idx >= COMPACT_TABLE_SLOTS || self.table_owner[idx] != 0 {
-            return Err("Compact MME table slot unavailable".into());
+    fn table_pages(bytes: u64) -> Result<usize> {
+        if bytes == 0
+            || bytes > u64::from(COMPACT_MAX_RUNS) * COMPACT_RUN_BYTES as u64
+            || !bytes.is_multiple_of(COMPACT_RUN_BYTES as u64)
+        {
+            return Err("invalid Compact MME table size".into());
         }
-        self.table_owner[idx] = slot_id;
-        Ok(())
+        Ok(bytes.div_ceil(PAGE) as usize)
     }
 
-    fn release_table_slot(&mut self, idx: usize, slot_id: u64) -> Result<()> {
-        if slot_id == 0 || idx >= COMPACT_TABLE_SLOTS || self.table_owner[idx] != slot_id {
-            return Err("Compact MME table slot is not live".into());
+    // First-fit after schedule validation. Check and transfer only the actual
+    // records, but keep every touched page exclusive through release or reset.
+    fn find_table_slot(&self, bytes: u64) -> Result<Span> {
+        let pages = Self::table_pages(bytes)?;
+        let first = self
+            .table_owner
+            .windows(pages)
+            .position(|owners| owners.iter().all(|&id| id == 0))
+            .ok_or("insufficient contiguous Compact MME table pages")?;
+        Ok(self.table_pool.subspan(first as u64 * PAGE, bytes)?)
+    }
+
+    fn find_matching_table_slot(&self, plan: &DagCompactPlan) -> Option<(u64, Span)> {
+        self.table_slots.iter().find_map(|slot| {
+            (slot.matches(plan)
+                && self
+                    .table_slot(slot.span, slot.table_id)
+                    .is_ok_and(|pages| pages == slot.pages))
+            .then_some((slot.table_id, slot.span))
+        })
+    }
+
+    fn live_table_slot(&self, table_id: u64) -> Option<&CompactTableSlot> {
+        self.table_slots
+            .iter()
+            .find(|slot| slot.table_id == table_id && slot.refcount > 0)
+    }
+
+    fn table_slot(&self, table: Span, owner: u64) -> Result<Range<usize>> {
+        if !self.table_pool.contains(table) || !table.address().is_multiple_of(PAGE) {
+            return Err("invalid Compact MME table address".into());
         }
-        self.table_owner[idx] = 0;
-        Ok(())
-    }
-
-    fn is_table_live(&self, idx: usize, slot_id: u64) -> bool {
-        slot_id != 0 && idx < COMPACT_TABLE_SLOTS && self.table_owner[idx] == slot_id
+        let first = ((table.address() - self.table_pool.address()) / PAGE) as usize;
+        let pages = Self::table_pages(table.bytes())?;
+        let slot = first..first + pages;
+        if !self
+            .table_owner
+            .get(slot.clone())
+            .is_some_and(|ids| ids.iter().all(|&id| id == owner))
+        {
+            return Err("Compact MME table ownership mismatch".into());
+        }
+        Ok(slot)
     }
 
     fn reset_table_slots(&mut self) {
         self.table_owner.fill(0);
+        self.table_slots.clear();
     }
 
     #[cfg(test)]
-    fn free_table_slots(&self) -> usize {
+    fn free_table_pages(&self) -> usize {
         self.table_owner.iter().filter(|&&o| o == 0).count()
     }
 }
@@ -771,6 +1044,7 @@ struct ResidentState {
     generation: u64,
     next_slot_id: u64,
     tainted: bool,
+    carried_idle: Option<Drained>,
     monitor_config: Vec<(usize, u32)>,
 }
 
@@ -908,6 +1182,7 @@ impl ResidentState {
             generation: 1,
             next_slot_id: 1,
             tainted: false,
+            carried_idle: None,
             monitor_config: mon0.configuration().to_vec(),
         })
     }
@@ -922,6 +1197,24 @@ impl ResidentState {
     fn taint(&mut self) {
         self.tainted = true;
         self.h6_verified = None;
+        self.carried_idle = None;
+    }
+
+    pub(super) fn clear_carried_idle(&mut self) {
+        self.carried_idle = None;
+    }
+
+    pub(super) fn take_carried_idle(&mut self, enabled: bool) -> Option<Drained> {
+        let carried = self.carried_idle.take();
+        if enabled && !self.tainted {
+            carried
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn store_carried_idle(&mut self, enabled: bool, drained: Drained) {
+        self.carried_idle = (enabled && !self.tainted).then_some(drained);
     }
 
     fn has_h6(&self) -> bool {
@@ -953,6 +1246,7 @@ impl ResidentState {
             return Err("H6 verification proof does not match reserved extent".into());
         }
         self.h6_verified = Some(proof);
+        self.carried_idle = None;
         Ok(())
     }
 
@@ -1036,6 +1330,7 @@ impl ResidentState {
             needs_h6: kernel.needs_h6(),
         };
         self.staged_kernels.push(staged);
+        self.carried_idle = None;
         Ok(staged)
     }
 
@@ -1111,13 +1406,42 @@ impl ResidentState {
         )?)
     }
 
+    #[cfg(test)]
     fn plan_dag(
         &self,
         nodes: &[Node],
         pool: &SyncPool,
         signaling: Signaling,
-    ) -> Result<(usize, usize, Option<usize>, Dag)> {
+    ) -> Result<(usize, usize, Dag)> {
+        let (first, pages, graph, shared) =
+            self.plan_dag_with_sharing(nodes, pool, signaling, false)?;
+        if shared.is_some() {
+            return Err("unexpected shared Compact MME table".into());
+        }
+        Ok((first, pages, graph))
+    }
+
+    fn plan_dag_with_sharing(
+        &self,
+        nodes: &[Node],
+        pool: &SyncPool,
+        signaling: Signaling,
+        share_identical_tables: bool,
+    ) -> Result<(usize, usize, Dag, Option<u64>)> {
         self.check_healthy()?;
+        if matches!(
+            signaling,
+            Signaling::Fused {
+                policy: Fusion::ReusedContexts,
+                ..
+            }
+        ) && self.compact.is_none()
+        {
+            return Err(
+                "reused MME contexts require clean-room MME firmware (DagSession::open_compact_mme or open_compact_mme_reports)"
+                    .into(),
+            );
+        }
         let max_pages = if matches!(signaling, Signaling::Chains) {
             Dag::chain_pages(nodes)?
         } else {
@@ -1159,27 +1483,27 @@ impl ResidentState {
             .filter(|v| v.matches(self.h6_reserved))
             .map(|v| (v, self.h6_reserved));
 
-        let (compact_slot_idx, compact_table) = if needs_compact {
-            let c = self
-                .compact
-                .as_ref()
-                .ok_or("Compact MME DAG requires DagSession::open_compact_mme")?;
-            let (idx, span) = c
-                .find_table_slot()
-                .ok_or("insufficient free Compact MME run-table slots")?;
-            (Some(idx), Some(span))
+        // Validate the entire private table pool against all user buffers
+        // and routes. The exact number of records depends on scheduled stock
+        // intervals. No command or table upload occurs before placement.
+        let compact = if needs_compact {
+            Some(
+                self.compact
+                    .as_ref()
+                    .ok_or("Compact MME DAG requires DagSession::open_compact_mme")?,
+            )
         } else {
-            (None, None)
+            None
         };
 
-        let graph = Dag::new_with_capabilities(
+        let mut graph = Dag::new_with_capabilities(
             nodes,
             &self.data_buffers,
             slot_span,
             &used_kernels,
             pool,
             h6,
-            match (compact_table, signaling) {
+            match (compact.map(|c| c.table_pool), signaling) {
                 (Some(_), Signaling::Chains) => return Err("expected stock chains".into()),
                 (Some(table), Signaling::Fused { depth, policy, .. }) => Signaling::Fused {
                     table: Some(table),
@@ -1194,6 +1518,19 @@ impl ResidentState {
                 (None, _) => signaling,
             },
         )?;
+        let mut shared_table_id = None;
+        if let Some(c) = compact {
+            let plan = graph.compact_plan().ok_or("missing Compact MME plan")?;
+            let table = if share_identical_tables
+                && let Some((table_id, span)) = c.find_matching_table_slot(plan)
+            {
+                shared_table_id = Some(table_id);
+                span
+            } else {
+                c.find_table_slot(plan.table_span.bytes())?
+            };
+            graph.place_compact_table(c.table_pool, table)?;
+        }
         let actual_bytes = graph.image().0.bytes();
         if actual_bytes == 0
             || !actual_bytes.is_multiple_of(PAGE)
@@ -1205,42 +1542,132 @@ impl ResidentState {
         if graph.configuration() != self.monitor_config {
             return Err("DAG monitor configuration mismatch".into());
         }
-        Ok((first_page, actual_pages, compact_slot_idx, graph))
+        Ok((first_page, actual_pages, graph, shared_table_id))
     }
 
+    fn table_slot(&self, graph: &Dag, owner: u64) -> Result<Option<Range<usize>>> {
+        let Some(plan) = graph.compact_plan() else {
+            return Ok(None);
+        };
+        let c = self
+            .compact
+            .as_ref()
+            .ok_or("Compact MME plan on stock session")?;
+        if plan.cfg.table_hbm_addr() != plan.table_span.address()
+            || u64::from(plan.cfg.table_entries) * COMPACT_RUN_BYTES as u64
+                != plan.table_span.bytes()
+            || plan.table_bytes.len() as u64 != plan.table_span.bytes()
+        {
+            return Err("Compact MME table binding mismatch".into());
+        }
+        Ok(Some(c.table_slot(plan.table_span, owner)?))
+    }
+
+    #[cfg(test)]
     fn commit_prepared(
         &mut self,
         first_page: usize,
         pages: usize,
-        compact_table_slot: Option<usize>,
         graph: Dag,
+    ) -> Result<PreparedDag> {
+        self.commit_prepared_with_table(first_page, pages, graph, None)
+    }
+
+    fn commit_prepared_with_table(
+        &mut self,
+        first_page: usize,
+        pages: usize,
+        graph: Dag,
+        shared_table_id: Option<u64>,
     ) -> Result<PreparedDag> {
         self.check_healthy()?;
         let slot_id = self.next_slot_id;
-        self.next_slot_id = self.next_slot_id.checked_add(1).ok_or("slot id overflow")?;
-        if let Some(idx) = compact_table_slot {
-            let c = self
-                .compact
-                .as_mut()
-                .ok_or("missing Compact MME state for table slot")?;
-            c.commit_table_slot(idx, slot_id)?;
+        let next = slot_id.checked_add(1).ok_or("slot id overflow")?;
+        enum TableCommit {
+            None,
+            Fresh(Range<usize>),
+            Shared(u64),
         }
+        let table_commit = match (graph.compact_plan(), shared_table_id) {
+            (None, None) => TableCommit::None,
+            (None, Some(_)) => return Err("unexpected shared Compact MME table id".into()),
+            (Some(_), None) => {
+                let range = self
+                    .table_slot(&graph, 0)?
+                    .ok_or("missing Compact MME table slot")?;
+                TableCommit::Fresh(range)
+            }
+            (Some(plan), Some(existing_id)) => {
+                if existing_id == 0 {
+                    return Err("invalid shared Compact MME table id".into());
+                }
+                let range = self
+                    .table_slot(&graph, existing_id)?
+                    .ok_or("missing shared Compact MME table slot")?;
+                let c = self
+                    .compact
+                    .as_ref()
+                    .ok_or("Compact MME plan on stock session")?;
+                let slot = c
+                    .live_table_slot(existing_id)
+                    .ok_or("stale shared Compact MME table slot")?;
+                if slot.pages != range
+                    || slot.span != plan.table_span
+                    || !slot.matches(plan)
+                    || slot.refcount.checked_add(1).is_none()
+                {
+                    return Err("shared Compact MME table mismatch".into());
+                }
+                TableCommit::Shared(existing_id)
+            }
+        };
         self.shared
             .commit_command_slot(first_page, pages, slot_id)?;
+        let compact_table_id = match table_commit {
+            TableCommit::None => None,
+            TableCommit::Fresh(range) => {
+                let plan = graph
+                    .compact_plan()
+                    .ok_or("missing Compact MME plan during commit")?;
+                let c = self
+                    .compact
+                    .as_mut()
+                    .ok_or("Compact MME plan on stock session")?;
+                c.table_owner[range.clone()].fill(slot_id);
+                c.table_slots
+                    .push(CompactTableSlot::new(slot_id, range, plan));
+                Some(slot_id)
+            }
+            TableCommit::Shared(existing_id) => {
+                let c = self
+                    .compact
+                    .as_mut()
+                    .ok_or("Compact MME plan on stock session")?;
+                let slot = c
+                    .table_slots
+                    .iter_mut()
+                    .find(|s| s.table_id == existing_id && s.refcount > 0)
+                    .ok_or("missing shared Compact MME table slot during commit")?;
+                slot.refcount += 1;
+                Some(existing_id)
+            }
+        };
+        self.next_slot_id = next;
+        self.carried_idle = None;
         let h6_table = graph.needs_h6().then_some(self.h6_reserved);
         Ok(PreparedDag {
             owner_id: self.owner_id,
             generation: self.generation,
             slot_id,
+            compact_table_id,
             first_page,
             pages,
             h6_table,
-            compact_table_slot,
             graph,
         })
     }
 
-    fn validate_prepared(&self, program: &PreparedDag) -> Result<()> {
+    fn validate_prepared(&self, program: &PreparedDag) -> Result<Option<Range<usize>>> {
         self.check_healthy()?;
         if program.owner_id != self.owner_id {
             return Err("foreign PreparedDag handle".into());
@@ -1260,49 +1687,68 @@ impl ResidentState {
                 return Err("stale H6 table binding on PreparedDag".into());
             }
         }
-        if program.graph.uses_compact_mme() {
-            let c = self
-                .compact
-                .as_ref()
-                .ok_or("Compact MME PreparedDag on stock session")?;
-            let idx = program
-                .compact_table_slot
-                .ok_or("missing Compact MME table slot on PreparedDag")?;
-            if !c.is_table_live(idx, program.slot_id) {
-                return Err("released or invalid Compact MME table slot".into());
+        match (program.graph.compact_plan(), program.compact_table_id) {
+            (None, None) => Ok(None),
+            (None, Some(_)) | (Some(_), None) => Err("Compact MME table binding mismatch".into()),
+            (Some(plan), Some(table_id)) => {
+                if table_id == 0 {
+                    return Err("invalid Compact MME table id".into());
+                }
+                let range = self
+                    .table_slot(&program.graph, table_id)?
+                    .ok_or("missing Compact MME table slot")?;
+                let c = self
+                    .compact
+                    .as_ref()
+                    .ok_or("Compact MME plan on stock session")?;
+                let slot = c
+                    .live_table_slot(table_id)
+                    .ok_or("released or invalid Compact MME table slot")?;
+                if slot.pages != range || slot.span != plan.table_span || !slot.matches(plan) {
+                    return Err("Compact MME table metadata mismatch".into());
+                }
+                Ok(Some(range))
             }
         }
-        Ok(())
     }
 
     fn validate_sequence(&self, programs: &[&PreparedDag]) -> Result<()> {
         if programs.is_empty() {
             return Err("empty resident DAG sequence".into());
         }
-        programs.iter().try_for_each(|p| self.validate_prepared(p))
+        for program in programs {
+            self.validate_prepared(program)?;
+        }
+        Ok(())
     }
 
-    fn release_prepared(&mut self, program: PreparedDag) -> Result<()> {
-        self.check_healthy()?;
-        if program.owner_id != self.owner_id {
-            return Err("foreign PreparedDag handle".into());
-        }
-        if program.generation != self.generation {
-            return Err("stale PreparedDag from prior command-pool generation".into());
-        }
-        if let Some(idx) = program.compact_table_slot {
-            let c = self
-                .compact
-                .as_mut()
-                .ok_or("missing Compact MME state on release")?;
-            c.release_table_slot(idx, program.slot_id)?;
-        }
+    fn release_prepared(&mut self, program: PreparedDag) -> Result<Option<u64>> {
+        let table = self.validate_prepared(&program)?;
+        self.carried_idle = None;
         self.shared
-            .release_command_slot(program.first_page, program.pages, program.slot_id)
+            .release_command_slot(program.first_page, program.pages, program.slot_id)?;
+        let mut freed_table = None;
+        if let (Some(c), Some(slot), Some(table_id)) =
+            (&mut self.compact, table, program.compact_table_id)
+        {
+            let pos = c
+                .table_slots
+                .iter()
+                .position(|s| s.table_id == table_id && s.refcount > 0)
+                .ok_or("missing Compact MME table slot during release")?;
+            c.table_slots[pos].refcount -= 1;
+            if c.table_slots[pos].refcount == 0 {
+                c.table_owner[slot].fill(0);
+                c.table_slots.swap_remove(pos);
+                freed_table = Some(table_id);
+            }
+        }
+        Ok(freed_table)
     }
 
     fn reset_programs(&mut self) -> Result<()> {
         self.check_healthy()?;
+        self.carried_idle = None;
         self.generation = self
             .generation
             .checked_add(1)
@@ -1324,6 +1770,17 @@ pub struct DagBinder<'a> {
 }
 
 impl DagBinder<'_> {
+    /// Add checked producer edges within this ordered list of operations.
+    /// Supply control edges explicitly, including effects outside declared
+    /// tensor views. See [Dag::with_data_dependencies] for the contract.
+    pub fn with_data_dependencies(&self, nodes: Vec<Node>) -> Result<Vec<Node>> {
+        self.state.check_healthy()?;
+        Ok(Dag::with_data_dependencies(
+            nodes,
+            &self.state.data_buffers,
+        )?)
+    }
+
     /// True if the owning session currently holds a live verified H6
     /// installation.
     pub fn has_h6(&self) -> bool {
@@ -1402,11 +1859,15 @@ pub struct DagSession {
     // Declared BEFORE `session` so MME DCCM mappings are restored to mode 0
     // and unmapped before SCAL teardown even on early drop.
     mme: Option<Pair>,
-    // Tracks `(generation, slot_id)` of the exact live `PreparedDag` whose
-    // Compact run table is currently snapshotted in MME ARC DCCM. Reusing a
-    // freed table slot always mints a fresh `slot_id`, forcing a `cfg_seq`
-    // re-snapshot even when `G2cfMmeCtrlV1` addresses and counts match.
-    active_compact_program: Option<(u64, u64)>,
+    // Tracks `(generation, table_id)` of the exact live immutable Compact run
+    // table currently snapshotted in MME ARC DCCM. Reclaiming a freed table
+    // slot always mints a fresh `table_id`, forcing a `cfg_seq` re-snapshot
+    // even when `G2cfMmeCtrlV1` addresses and counts match. Two live programs
+    // that explicitly opted into sharing an identical table hold the same
+    // `(generation, table_id)` and skip the handshake when their configuration
+    // also matches.
+    active_compact_table: Option<(u64, u64)>,
+    compact_setup: CompactSetupPolicy,
     session: Session,
     sync: Resources,
     state: ResidentState,
@@ -1414,6 +1875,12 @@ pub struct DagSession {
 
 impl Drop for DagSession {
     fn drop(&mut self) {
+        if self.mme.as_ref().is_some_and(Pair::has_profiles)
+            && self.state.check_healthy().is_ok()
+            && let Err(e) = self.evict_compact_profiles()
+        {
+            eprintln!("MME profile eviction on DagSession drop failed: {e}");
+        }
         if let Some(mut pair) = self.mme.take() {
             let active = pair.active_config();
             if active.mode != MODE_PASSTHROUGH || active.flags != 0 {
@@ -1437,6 +1904,19 @@ impl DagSession {
         Self::open_inner(config, None, Images::Stock)
     }
 
+    /// Acquire an exclusive stock-SCAL 1.24.2 context using `stock-sram.json`,
+    /// keeping stock `tpc_barrier_in_sram: true` so SCAL places its TPC NOP
+    /// barrier kernel in the reserved top 2 KiB of SRAM
+    /// (`[SRAM_BASE_ADDR + 0x2FFF800, SRAM_BASE_ADDR + 0x3000000)`).
+    ///
+    /// Caller SRAM allocations are bounded strictly to the lower
+    /// `SRAM_BYTES - SCAL_BARRIER_BYTES` (50,329,600) bytes returned by
+    /// `scal_get_sram_size`, guaranteeing zero aliasing with SCAL bytes while
+    /// preserving all control, readback, and H6 semantics of [`Self::open`].
+    pub fn open_stock_sram(config: DagConfig) -> Result<Self> {
+        Self::open_inner(config, None, Images::StockSram)
+    }
+
     /// Acquire an exclusive stock-SCAL 1.24.2 context with `config.hbm_bytes`
     /// partitioned across checked 4 KiB-aligned SCAL segments, each at most
     /// `max_segment_bytes`.
@@ -1444,9 +1924,23 @@ impl DagSession {
     /// Private H6 storage and shared command/code pages remain strictly
     /// isolated from all caller segments.
     pub fn open_segmented(config: DagConfig, max_segment_bytes: u64) -> Result<Self> {
+        Self::open_segmented_inner(config, max_segment_bytes, Images::Stock)
+    }
+
+    /// Like [`Self::open_stock_sram`] with caller HBM partitioned as for
+    /// [`Self::open_segmented`].
+    pub fn open_stock_sram_segmented(config: DagConfig, max_segment_bytes: u64) -> Result<Self> {
+        Self::open_segmented_inner(config, max_segment_bytes, Images::StockSram)
+    }
+
+    fn open_segmented_inner(
+        config: DagConfig,
+        max_segment_bytes: u64,
+        images: Images,
+    ) -> Result<Self> {
         config.validate()?;
         let plan = plan_hbm_segments(config.hbm_bytes, max_segment_bytes)?;
-        Self::open_inner(config, Some(&plan), Images::Stock)
+        Self::open_inner(config, Some(&plan), images)
     }
 
     /// Acquire an exclusive SCAL 1.24.2 context using the combined full-SRAM +
@@ -1458,6 +1952,13 @@ impl DagSession {
         Self::open_inner(config, None, Images::DagCompactMme)
     }
 
+    /// Like [Self::open_compact_mme] with caller HBM split as for
+    /// [Self::open_segmented]. The private H6, table and route storage
+    /// share one HBM2 window outside all caller segments.
+    pub fn open_compact_mme_segmented(config: DagConfig, max_segment_bytes: u64) -> Result<Self> {
+        Self::open_segmented_inner(config, max_segment_bytes, Images::DagCompactMme)
+    }
+
     /// Open either pinned G2R1 Compact MME image. The staged firmware selects
     /// serial or paired initial ECB reads. Both images use the same commands,
     /// boot port checks and private HBM1 window. Host readback stays serial
@@ -1465,6 +1966,15 @@ impl DagSession {
     /// keep their original digest policy.
     pub fn open_compact_mme_reports(config: DagConfig) -> Result<Self> {
         Self::open_inner(config, None, Images::DagCompactReports)
+    }
+
+    /// Like [Self::open_compact_mme_reports] with the same segmented data
+    /// pool and private window isolation as [Self::open_compact_mme_segmented].
+    pub fn open_compact_mme_reports_segmented(
+        config: DagConfig,
+        max_segment_bytes: u64,
+    ) -> Result<Self> {
+        Self::open_segmented_inner(config, max_segment_bytes, Images::DagCompactReports)
     }
 
     /// Opt into a single guarded HBM transfer of both complete G2M1 records
@@ -1479,6 +1989,7 @@ impl DagSession {
 
     pub(super) fn configure_reports(&mut self, enabled: bool, audit: bool) -> Result<()> {
         self.state.check_healthy()?;
+        self.state.clear_carried_idle();
         let pair = self
             .mme
             .as_mut()
@@ -1494,15 +2005,67 @@ impl DagSession {
 
     /// Opt into one sleeping helper thread for drained MME window checks.
     /// Each request reads all 32 words on each ARC before checking either
-    /// result. Setup, resets, explicit snapshots and teardown stay serial.
-    /// Enabling requires a Compact owner and two available CPUs. A failed
-    /// enable leaves serial readback in place. Disable to join the helper.
+    /// result. Explicit snapshots and teardown always use serial reads.
+    /// [`Self::set_compact_setup_policy`] controls setup and reset reads
+    /// separately. Enabling the helper requires a Compact owner and two
+    /// available CPUs. Disabling both options joins the helper.
     pub fn set_parallel_mme_readback(&mut self, enabled: bool) -> Result<()> {
         self.state.check_healthy()?;
+        self.state.clear_carried_idle();
         self.mme
             .as_mut()
             .ok_or("parallel readback requires a Compact MME session")?
             .set_parallel_readback(enabled)
+    }
+
+    /// Active Compact MME setup policy for this session.
+    pub fn compact_setup_policy(&self) -> CompactSetupPolicy {
+        self.compact_setup
+    }
+
+    /// Active bounded user-space spin-poll duration used before the blocking
+    /// SCAL completion-group wait (`Duration::ZERO` by default).
+    pub fn completion_spin_limit(&self) -> Duration {
+        self.session.completion_spin_limit()
+    }
+
+    /// Configure an opt-in bounded user-space spin-poll duration before the
+    /// blocking SCAL completion-group wait on compute and DMA ports.
+    ///
+    /// Defaults to `Duration::ZERO` (blocking wait only, zero spin). When
+    /// nonzero (up to [`MAX_COMPLETION_SPIN`]), each submission polls
+    /// `scal_completion_group_wait(cg, target, 0)` (a pure user-space read of
+    /// the host-mapped completion counter) until completion or budget expiry,
+    /// then falls back to the exact blocking wait, counter checks, and timeout
+    /// diagnostics. Rejecting an out-of-range duration leaves the prior limit
+    /// unchanged without tainting the session.
+    pub fn set_completion_spin_limit(&mut self, limit: Duration) -> Result<()> {
+        self.state.check_healthy()?;
+        self.state.clear_carried_idle();
+        self.session.set_completion_spin_limit(limit)
+    }
+
+    /// Configure Compact MME setup optimizations while idle.
+    ///
+    /// Applies to every checked execution path on this owner (`run`,
+    /// `run_sequence`, profiled, rank-zero traced, and one-shot/resident/
+    /// attributed queue traces). All options are independent. A Compact
+    /// session starts on [`CompactSetupPolicy::default`]; pass
+    /// [`CompactSetupPolicy::NONE`] to turn every option off. A rejected
+    /// configuration (such as requesting parallel setup
+    /// readback on a single-CPU host) leaves the prior policy unchanged without
+    /// tainting the session.
+    pub fn set_compact_setup_policy(&mut self, policy: CompactSetupPolicy) -> Result<()> {
+        self.state.check_healthy()?;
+        self.state.clear_carried_idle();
+        let pair = self
+            .mme
+            .as_mut()
+            .ok_or("Compact setup policy requires a Compact MME session")?;
+        pair.set_parallel_setup_readback(policy.parallel_setup_readback)?;
+        pair.set_fast_profile_select(policy.fast_profile_select);
+        self.compact_setup = policy;
+        Ok(())
     }
 
     fn open_inner(config: DagConfig, segment_plan: Option<&[u64]>, images: Images) -> Result<Self> {
@@ -1524,11 +2087,20 @@ impl DagSession {
             segment_plan,
         )?;
         let shared = session.shared_span()?;
+        // A Compact session starts on the recommended policy. Other sessions
+        // have no setup policy and keep every option off.
+        let compact_setup = if compact {
+            CompactSetupPolicy::default()
+        } else {
+            CompactSetupPolicy::NONE
+        };
         let mme = if compact {
             let mut pair = Pair::open(&session.dev, MmeLayout::Compact)?;
             if matches!(images, Images::DagCompactReports) {
                 pair.probe_reports(report_area(shared)?)?;
             }
+            pair.set_parallel_setup_readback(compact_setup.parallel_setup_readback)?;
+            pair.set_fast_profile_select(compact_setup.fast_profile_select);
             Some(pair)
         } else {
             None
@@ -1567,7 +2139,8 @@ impl DagSession {
         sync.configure(&session.dev.api, &state.monitor_config)?;
         Ok(Self {
             mme,
-            active_compact_program: None,
+            active_compact_table: None,
+            compact_setup,
             session,
             sync,
             state,
@@ -1582,6 +2155,7 @@ impl DagSession {
     /// and resets the private sync counters back to zero.
     pub fn install_h6(&mut self, data: &Coefficients<'_>) -> Result<()> {
         self.state.check_healthy()?;
+        self.state.clear_carried_idle();
         if self.state.h6_verified.is_some() {
             return Err("H6 already installed".into());
         }
@@ -1662,7 +2236,14 @@ impl DagSession {
         self.state.hbm.segment_spans()
     }
 
-    /// Remaining unallocated bytes in the 48 MiB SRAM arena.
+    /// Total caller-accessible SRAM capacity reported by SCAL for this session
+    /// (`SRAM_BYTES` under `full-sram.json`, or `SRAM_BYTES - SCAL_BARRIER_BYTES`
+    /// under `stock-sram.json`).
+    pub fn sram_capacity(&self) -> u64 {
+        self.state.sram_backing.bytes()
+    }
+
+    /// Remaining unallocated bytes in the session's SRAM arena.
     pub fn sram_remaining(&self) -> u64 {
         self.state.sram.remaining()
     }
@@ -1682,7 +2263,8 @@ impl DagSession {
     /// and original `ARC_REGION6_HBM2` windows while idle.
     pub fn restore_mme_passthrough(&mut self) -> Result<()> {
         self.state.check_healthy()?;
-        self.active_compact_program = None;
+        self.state.clear_carried_idle();
+        self.active_compact_table = None;
         if let Some(pair) = &mut self.mme {
             if let Err(e) = pair.restore_passthrough() {
                 self.state.taint();
@@ -1706,6 +2288,7 @@ impl DagSession {
     /// private 64 KiB-aligned code window in shared HBM.
     pub fn stage_kernel(&mut self, kernel: &Authenticated<'_>) -> Result<StagedKernel> {
         self.state.check_healthy()?;
+        self.state.clear_carried_idle();
         let (window, new_limit) = self.state.shared.peek_code()?;
         let image = kernel.image();
         let transfer = (|| -> Result<()> {
@@ -1819,6 +2402,186 @@ impl DagSession {
         self.prepare_optimized(Fusion::Independent, bind)
     }
 
+    /// Like [Self::prepare_independent], but allow the planner to move
+    /// ordinary stock matrix work within each interval between Compact
+    /// publications. Preserves every dependency and the TPC cache order.
+    /// The returned [PreparedDag::schedule_report] explains the grouping.
+    pub fn prepare_planned(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::Planned, bind)
+    }
+
+    /// Like [`Self::prepare_independent`], using the stock physical list
+    /// fences to avoid redundant same-group round trips. Cross-group
+    /// consumers retain explicit handoffs. Compact publications keep
+    /// their virtual waits, static tails and checked drains.
+    pub fn prepare_fast_sync(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::FastSync, bind)
+    }
+
+    /// Apply [Self::prepare_fast_sync] to the final schedule chosen by
+    /// [Self::prepare_planned]. Fork and join proofs retain explicit
+    /// signals and both MME command processors' waits.
+    pub fn prepare_planned_fast_sync(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::PlannedFastSync, bind)
+    }
+
+    /// Like [Self::prepare_planned_fast_sync], also pairing independent
+    /// TPC work with a two-part reduction, a multi-tile product, or a
+    /// list of consecutive products that share their input gates.
+    /// Even without a TPC partner, up to 31 adjacent single-tile BF16
+    /// or FP32 products with identical predecessor lists can share one
+    /// dispatch. In a Compact program a separate TPC list may accompany a routed train.
+    /// One independent product can precede the first publisher-fenced WD
+    /// without moving the cursor or its wait. See
+    /// [PreparedDag::schedule_report] for the actual choices.
+    pub fn prepare_wide_pairs(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::WidePairs, bind)
+    }
+
+    /// Extend [Self::prepare_wide_pairs] with consumer-based signaling
+    /// after routed lists. Keeps the virtual publication wait, all actual
+    /// reader handoffs, terminal signals and per-window validation. The
+    /// same wide schedule is used for stock work and reset-on-ECB plans.
+    pub fn prepare_routed_sync(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::RoutedSync, bind)
+    }
+
+    /// Extend [Self::prepare_routed_sync] with standalone ordinary BF16 and
+    /// FP32 matrix lists of up to 64 activations across multiple ECB chunks,
+    /// including single multi-tile products (2..=64 tiles) and permuted
+    /// identical predecessor sets. Keeps every routed train, independent TPC
+    /// pair, chain, reduction, lead reservation, consumer proof, cursor and
+    /// window bound unchanged.
+    pub fn prepare_long_runs(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::LongRuns, bind)
+    }
+
+    /// Keep validated order and lower ordinary single-tile products and TPC
+    /// launches to paired lists of up to 20 WDs per engine. Each pair has
+    /// one fresh virtual SO set. Routed publications, reductions and larger
+    /// products keep their own checked boundaries. Requires the same verified
+    /// stock pools as [Self::prepare_fast_sync].
+    pub fn prepare_pipelined(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::Pipelined, bind)
+    }
+
+    /// As [Self::prepare_pipelined], with smaller static MME programs on
+    /// ordinary lists. Each engine reloads every register at list entry.
+    /// Routed WDs, publication boundaries, contexts and waits are unchanged.
+    pub fn prepare_pipelined_short(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::PipelinedShort, bind)
+    }
+
+    /// Extend [Self::prepare_pipelined_short] to pack `Operation::Reduction`
+    /// nodes into ordinary mixed MME/TPC pipeline batches (up to 20 physical
+    /// WDs per engine). Each reduction emits two ordered 736-byte descriptor
+    /// reloads per CP with zero virtual signal on the partial WD and one
+    /// virtual signal increment on the final WD. Compact and multi-tile
+    /// boundaries stay unchanged.
+    pub fn prepare_reduction_pipeline(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::ReductionPipeline, bind)
+    }
+
+    /// Extend [Self::prepare_pipelined_short] up to 64 ordinary WDs per engine
+    /// across multiple 256-byte dynamic and static ECB chunks, reusing the
+    /// same 8-slot context ring, checked virtual waits, and per-CP shorter
+    /// MME register programs with full reloads at every list entry. Multi-tile
+    /// products, reductions, and Compact publication boundaries stay unchanged.
+    pub fn prepare_long_pipeline(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::LongPipeline, bind)
+    }
+
+    /// Like [Self::prepare_long_pipeline], allowing a full Compact train
+    /// and its optional TPC publisher to end the preceding batch. The
+    /// firmware must still observe the publisher before reading route data.
+    /// No later operation can consume an empty slot as a virtual completion.
+    pub fn prepare_routed_pipeline(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::RoutedPipeline, bind)
+    }
+
+    /// Pack ordinary work, complete reduction pairs and interleaved
+    /// Compact trains behind checked virtual waits. Up to 64 physical
+    /// descriptors per engine share a dispatch. Every route publisher
+    /// stays with its consuming train. An MME consumer observes the last
+    /// signal of a train, including zero-row descriptors.
+    pub fn prepare_mixed_pipeline(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::MixedPipeline, bind)
+    }
+
+    /// Opt-in variant of [Self::prepare_mixed_pipeline] that pins the canonical
+    /// wait-free `mme_context(CMD_COMMIT)` in context slot 0 on its first use
+    /// in each mixed MME list and reuses it (`dma_completion = 0`) on
+    /// subsequent identical WDs, cycling custom WDs through slots `1..=7` with
+    /// ordered FIFO channel-2 DMA retirement.
+    ///
+    /// Strictly gated to clean-room MME ARC sessions
+    /// ([Self::open_compact_mme] / [Self::open_compact_mme_reports]), which
+    /// verify pinned clean-room `eng_g2cf_mme.bin` images proving ordered
+    /// channel-2 DMA retirement and `dma_completion = 0` context reuse.
+    /// Fails closed on stock MME sessions.
+    pub fn prepare_reused_contexts(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.state.check_healthy()?;
+        if !self.has_compact_mme() || self.mme.is_none() {
+            return Err(
+                "reused MME contexts require clean-room MME firmware (DagSession::open_compact_mme or open_compact_mme_reports)"
+                    .into(),
+            );
+        }
+        self.prepare_optimized(Fusion::ReusedContexts, bind)
+    }
+
+    /// Extend [Self::prepare_long_runs] with opt-in checked shorter static
+    /// QMAN programs (`WREG_32` / aligned `WREG_BULK` / `NOP`) on WDs `1..` of
+    /// eligible ordinary stock multi-WD MME lists (`2..=64` WDs). Keeps exact
+    /// list boundaries, full 736-byte WD 0 descriptors per engine (no
+    /// cross-list carry), WD contexts, waits, switches, gates, completion
+    /// checks, barrier counts, and Compact routed train encodings.
+    pub fn prepare_short_programs(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::ShortPrograms, bind)
+    }
+
     fn prepare_optimized(
         &mut self,
         policy: Fusion,
@@ -1866,6 +2629,7 @@ impl DagSession {
         chains: &[packets::MmeTpcMme],
     ) -> Result<(Duration, Duration)> {
         self.state.validate_prepared(program)?;
+        self.state.clear_carried_idle();
         let (span, image) = program.graph.image();
         let stride = packets::MmeTpcMme::COMMAND_BYTES;
         if self.has_compact_mme()
@@ -1942,12 +2706,17 @@ impl DagSession {
         bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
     ) -> Result<PreparedDag> {
         self.state.check_healthy()?;
+        self.state.clear_carried_idle();
         let nodes = {
             let binder = DagBinder { state: &self.state };
             bind(&binder)?
         };
-        let (first_page, pages, compact_slot, graph) =
-            self.state.plan_dag(&nodes, &self.sync.pool, signaling)?;
+        let (first_page, pages, graph, shared_table_id) = self.state.plan_dag_with_sharing(
+            &nodes,
+            &self.sync.pool,
+            signaling,
+            self.compact_setup.share_identical_tables,
+        )?;
         // Verify CCB encoding and CG depth fit before any command-page DMA.
         self.session.preflight_graph(&graph)?;
         let (span, image) = graph.image();
@@ -1957,7 +2726,9 @@ impl DagSession {
                 return Err("DAG command page readback mismatch".into());
             }
             if let Some(plan) = graph.compact_plan() {
-                self.session.upload(plan.table_span, &plan.table_bytes)?;
+                if shared_table_id.is_none() {
+                    self.session.upload(plan.table_span, &plan.table_bytes)?;
+                }
                 if self.session.download(plan.table_span)? != plan.table_bytes {
                     return Err("Compact MME run-table readback mismatch".into());
                 }
@@ -1976,13 +2747,14 @@ impl DagSession {
             return Err(e);
         }
         self.state
-            .commit_prepared(first_page, pages, compact_slot, graph)
+            .commit_prepared_with_table(first_page, pages, graph, shared_table_id)
     }
 
     /// Re-read a prepared DAG's command pages (and Compact MME run table when
     /// applicable) from device memory and verify they remain byte-for-byte identical.
     pub fn verify_program(&mut self, program: &PreparedDag) -> Result<()> {
         self.state.validate_prepared(program)?;
+        self.state.clear_carried_idle();
         let (span, image) = program.graph.image();
         let data = match self.session.download(span) {
             Ok(d) => d,
@@ -2040,7 +2812,7 @@ impl DagSession {
             .mme
             .as_mut()
             .ok_or("missing MME ARC pair")?
-            .apply(reset_cfg)?;
+            .apply_setup(reset_cfg)?;
         let mut ccb = self.session.compute.builder()?;
         ccb.compute(
             self.session.compute.info.index,
@@ -2048,7 +2820,11 @@ impl DagSession {
             &[job],
         )?;
         let timing = self.session.compute.submit(&self.session.dev, ccb, 1)?;
-        let after = self.mme.as_ref().ok_or("missing MME ARC pair")?.read()?;
+        let after = self
+            .mme
+            .as_mut()
+            .ok_or("missing MME ARC pair")?
+            .read_setup()?;
         check_activation(before, after, true)?;
         Ok(timing.drained)
     }
@@ -2057,44 +2833,54 @@ impl DagSession {
         &mut self,
         program: &PreparedDag,
         prior: Option<[G2cfMmeCtrlV1; 2]>,
+        in_sequence: bool,
         profile: &mut RunProfile,
     ) -> Result<Option<[G2cfMmeCtrlV1; 2]>> {
         let Some(pair) = &mut self.mme else {
             return Ok(None);
         };
+        if pair.has_profiles() {
+            return self
+                .prepare_profile::<PROFILE>(program, prior, profile)
+                .map(Some);
+        }
         let Some(plan) = program.graph.compact_plan() else {
-            self.active_compact_program = None;
+            self.active_compact_table = None;
             let active = pair.active_config();
             return if active.mode != MODE_PASSTHROUGH || active.flags != 0 {
                 let start = PROFILE.then(Instant::now);
-                let snapshot = pair.restore_passthrough()?;
+                let snapshot = pair.restore_passthrough_setup()?;
                 if let Some(t) = start {
                     profile.mme_apply = t.elapsed();
                 }
                 Ok(Some(snapshot))
             } else {
-                prior.map_or_else(|| pair.read(), Ok).map(Some)
+                prior.map_or_else(|| pair.read_setup(), Ok).map(Some)
             };
         };
-        let key = (program.generation, program.slot_id);
-        let cur = prior.map_or_else(|| pair.read(), Ok)?;
+        let table_id = program
+            .compact_table_id
+            .ok_or("missing Compact MME table binding")?;
+        let key = (program.generation, table_id);
+        let cur = prior.map_or_else(|| pair.read_setup(), Ok)?;
         if cur[0].wd_seq != cur[1].wd_seq {
             return Err("MME ARC 31/32 wd_seq diverged before submission".into());
         }
         let mut cfg = plan.cfg;
-        let origin = if plan.resets_wd_seq {
-            // Single-dispatch plans reset at every ECB, including the final signal.
-            Some(0)
-        } else {
-            cursor_start(cur[0].wd_seq, plan.total_mme_wds, prior.is_some())
-        };
+        let origin = compact_cursor_origin(
+            cur[0].wd_seq,
+            plan.total_mme_wds,
+            plan.resets_wd_seq,
+            in_sequence,
+            self.compact_setup,
+        );
         if let Some(start) = origin {
             cfg.wd_seq_start = start;
-            if self.active_compact_program == Some(key) && pair.same_active_config(cfg) {
+            if self.active_compact_table == Some(key) && pair.same_active_config(cfg) {
                 return Ok(Some(cur));
             }
         } else {
-            self.active_compact_program = None;
+            self.active_compact_table = None;
             let start = PROFILE.then(Instant::now);
             let drained = self.reset_mme_wd_seq()?;
             if let Some(t) = start {
@@ -2107,26 +2893,44 @@ impl DagSession {
             .mme
             .as_mut()
             .ok_or("missing MME ARC pair")?
-            .apply(cfg)?;
+            .apply_setup(cfg)?;
         check_activation(cur, applied, origin.is_none())?;
         if let Some(t) = start {
             profile.mme_apply = t.elapsed();
         }
-        self.active_compact_program = Some(key);
+        self.active_compact_table = Some(key);
         Ok(Some(applied))
     }
 
     fn taint_and_restore(&mut self) {
         self.state.taint();
-        self.active_compact_program = None;
+        self.active_compact_table = None;
+        self.compact_setup = CompactSetupPolicy::NONE;
+        let _ = self.session.set_completion_spin_limit(Duration::ZERO);
         if let Some(pair) = &mut self.mme {
+            pair.disable_parallel();
+            pair.set_fast_profile_select(false);
             let _ = pair.restore_passthrough();
         }
     }
 
     fn validate_for_execution(&self, programs: &[&PreparedDag]) -> Result<()> {
         self.state.validate_sequence(programs)?;
+        self.validate_execution_capacity(programs)
+    }
+
+    fn validate_execution_capacity(&self, programs: &[&PreparedDag]) -> Result<()> {
         if let Some(pair) = &self.mme {
+            if pair.has_profiles() {
+                pair.check_profile_capacity(programs.len())?;
+                for p in programs {
+                    if p.graph.compact_plan().is_some()
+                        && !pair.registered((p.generation, p.slot_id))
+                    {
+                        return Err("Compact graph is outside the retained MME profile set".into());
+                    }
+                }
+            }
             pair.check_report_capacity(programs.iter().map(|p| p.graph.windows.len().max(1)))?;
         }
         Ok(())
@@ -2140,14 +2944,26 @@ impl DagSession {
     /// counted in compute_increments. Timings cover the graph itself.
     pub fn run(&mut self, program: &PreparedDag) -> Result<RunReport> {
         self.validate_for_execution(&[program])?;
-        self.run_validated::<false>(program, &program.graph, None)
-            .map(|(r, _, _)| r)
+        let prior = self
+            .state
+            .take_carried_idle(self.compact_setup.carry_verified_idle_state);
+        let (report, drained, _) = self.run_validated::<false>(
+            program,
+            &program.graph,
+            prior,
+            false,
+            Session::encode_graph,
+        )?;
+        self.state
+            .store_carried_idle(self.compact_setup.carry_verified_idle_state, drained);
+        Ok(report)
     }
 
     /// Execute a nonempty ordered slice, including repeats, with a separate
     /// synchronous drain per window and report per graph. Validate every handle before
-    /// publishing anything. Only within this call, the previous verified
-    /// zero readback and ARC snapshots serve as the next idle preflight.
+    /// publishing anything. Only within this call (or across calls when
+    /// [`CompactSetupPolicy::carry_verified_idle_state`] is opted in), the previous
+    /// verified zero readback and ARC snapshots serve as the next idle preflight.
     /// A subsequent multi-dispatch Compact table can align its first slot
     /// during activation. The first graph and an impending cursor wrap may
     /// still require a reset credit, included in the affected report.
@@ -2157,12 +2973,23 @@ impl DagSession {
     pub fn run_sequence(&mut self, programs: &[&PreparedDag]) -> Result<Vec<RunReport>> {
         self.validate_for_execution(programs)?;
         let mut reports = Vec::with_capacity(programs.len());
-        let mut prior = None;
-        for program in programs {
-            let (report, drained, _) =
-                self.run_validated::<false>(program, &program.graph, prior)?;
+        let mut prior = self
+            .state
+            .take_carried_idle(self.compact_setup.carry_verified_idle_state);
+        for (i, program) in programs.iter().enumerate() {
+            let (report, drained, _) = self.run_validated::<false>(
+                program,
+                &program.graph,
+                prior,
+                i > 0,
+                Session::encode_graph,
+            )?;
             reports.push(report);
             prior = Some(drained);
+        }
+        if let Some(drained) = prior {
+            self.state
+                .store_carried_idle(self.compact_setup.carry_verified_idle_state, drained);
         }
         Ok(reports)
     }
@@ -2171,7 +2998,18 @@ impl DagSession {
         let start = Instant::now();
         self.validate_for_execution(&[program])?;
         let validation = start.elapsed();
-        let (report, _, mut profile) = self.run_validated::<true>(program, &program.graph, None)?;
+        let prior = self
+            .state
+            .take_carried_idle(self.compact_setup.carry_verified_idle_state);
+        let (report, drained, mut profile) = self.run_validated::<true>(
+            program,
+            &program.graph,
+            prior,
+            false,
+            Session::encode_graph,
+        )?;
+        self.state
+            .store_carried_idle(self.compact_setup.carry_verified_idle_state, drained);
         profile.validation = validation;
         Ok((report, profile))
     }
@@ -2181,8 +3019,10 @@ impl DagSession {
         program: &PreparedDag,
         commands: &Dag,
         prior: Option<Drained>,
+        in_sequence: bool,
+        encode: impl FnOnce(&Session, &Dag) -> Result<(Ccb, Vec<Ccb>)>,
     ) -> Result<(RunReport, Drained, RunProfile)> {
-        self.publish_and_check::<PROFILE>(program, commands, prior)
+        self.publish_and_check::<PROFILE>(program, commands, prior, in_sequence, encode)
             .inspect_err(|_| self.taint_and_restore())
     }
 
@@ -2231,6 +3071,8 @@ impl DagSession {
         program: &PreparedDag,
         commands: &Dag,
         prior: Option<Drained>,
+        in_sequence: bool,
+        encode: impl FnOnce(&Session, &Dag) -> Result<(Ccb, Vec<Ccb>)>,
     ) -> Result<(RunReport, Drained, RunProfile)> {
         let mut last = PROFILE.then(Instant::now);
         let mut elapsed = || {
@@ -2245,18 +3087,15 @@ impl DagSession {
         }
         profile.preflight = elapsed();
         let before_compute = self.session.counts()[0];
-        let mme_before =
-            self.prepare_mme::<PROFILE>(program, prior.and_then(|d| d.mme), &mut profile)?;
+        let mme_before = self.prepare_mme::<PROFILE>(
+            program,
+            prior.and_then(|d| d.mme),
+            in_sequence,
+            &mut profile,
+        )?;
         profile.mme_setup = elapsed();
-        // Pre-encode the whole sequence before the first publication. Keep
-        // the common single-CCB path allocation-free outside its builder.
-        let (ccb, prefix) = if commands.windows.is_empty() {
-            (self.session.dag_ccb(commands)?, Vec::new())
-        } else {
-            let mut ccbs = self.session.dag_windows(commands)?;
-            let last = ccbs.pop().ok_or("missing final DAG window")?;
-            (last, ccbs)
-        };
+        // A cursor reset can change PI. Select the encoding only now.
+        let (ccb, prefix) = encode(&self.session, commands)?;
         profile.encoding = elapsed();
         let mut start = 0;
         let mut doorbell = Duration::ZERO;
@@ -2326,18 +3165,30 @@ impl DagSession {
     /// Compact MME run-table slot, if any) for checked reuse by future
     /// [`Self::prepare`] calls.
     pub fn release(&mut self, program: PreparedDag) -> Result<()> {
-        if self.active_compact_program == Some((program.generation, program.slot_id)) {
-            self.active_compact_program = None;
+        self.state.clear_carried_idle();
+        let generation = program.generation;
+        let prog_key = (generation, program.slot_id);
+        if self.mme.as_ref().is_some_and(|p| p.registered(prog_key)) {
+            self.state.validate_prepared(&program)?;
+            self.evict_compact_profiles()?;
         }
-        self.state.release_prepared(program)
+        if let Some(freed_table_id) = self.state.release_prepared(program)?
+            && self.active_compact_table == Some((generation, freed_table_id))
+        {
+            self.active_compact_table = None;
+        }
+        Ok(())
     }
 
     /// Advance the command-pool generation while idle and reclaim all command
     /// pages and Compact MME run-table slots. Any previously prepared
     /// [`PreparedDag`] handles from earlier generations fail closed on use.
     pub fn reset_programs(&mut self) -> Result<()> {
-        self.active_compact_program = None;
-        self.state.reset_programs()
+        self.state.clear_carried_idle();
+        self.evict_compact_profiles()?;
+        self.state.reset_programs()?;
+        self.active_compact_table = None;
+        Ok(())
     }
 
     /// Cumulative `[compute, tx, rx]` completion group counters for this owner.
@@ -2353,7 +3204,13 @@ impl DagSession {
     /// Restore MME ARCs to `mode == 0` (when opened with Compact MME), unmap
     /// DCCM mappings, and close the exclusive SCAL context.
     pub fn close(mut self) -> Result<()> {
-        let mut restore_err = None;
+        let mut restore_err = if self.mme.as_ref().is_some_and(Pair::has_profiles)
+            && self.state.check_healthy().is_ok()
+        {
+            self.evict_compact_profiles().err()
+        } else {
+            None
+        };
         if let Some(mut pair) = self.mme.take() {
             if let Err(e) = pair.restore_passthrough() {
                 restore_err = Some(e);
@@ -2369,7 +3226,8 @@ impl DagSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    mod capacity;
     use super::*;
     use crate::{
         kernel::Kernel,
@@ -2408,7 +3266,126 @@ mod tests {
         SyncPool::new(SM_BASE, 512, 8, 640, 24).unwrap()
     }
 
-    fn make_state(hbm_bytes: u64, shared_bytes: u64) -> ResidentState {
+    pub(super) fn make_state(hbm_bytes: u64, shared_bytes: u64) -> ResidentState {
+        make_state_sram(hbm_bytes, shared_bytes, SRAM_BYTES)
+    }
+
+    pub(in crate::runtime::dag) struct OfflineState(ResidentState);
+
+    impl OfflineState {
+        pub(in crate::runtime::dag) fn new(
+            hbm_bytes: u64,
+            shared_bytes: u64,
+            sram_bytes: u64,
+        ) -> Self {
+            Self(make_state_sram(hbm_bytes, shared_bytes, sram_bytes))
+        }
+
+        pub(in crate::runtime::dag) fn stage(&mut self, k: &Authenticated<'_>) -> StagedKernel {
+            stage_offline(&mut self.0, k)
+        }
+
+        pub(in crate::runtime::dag) fn alloc_sram(&mut self, bytes: u64) -> Result<ResidentBuffer> {
+            self.0.alloc_data(Memory::Sram, bytes, CACHE_LINE)
+        }
+
+        pub(in crate::runtime::dag) fn binder(&self) -> DagBinder<'_> {
+            DagBinder { state: &self.0 }
+        }
+
+        pub(in crate::runtime::dag) fn prepare_fused(
+            &mut self,
+            nodes: &[Node],
+            trains: bool,
+        ) -> Result<PreparedDag> {
+            let policy = if trains {
+                Fusion::Trains
+            } else {
+                Fusion::Chains
+            };
+            let (first, pages, graph) = self.0.plan_dag(
+                nodes,
+                &sync_pool(),
+                Signaling::Fused {
+                    table: None,
+                    depth: 128,
+                    policy,
+                },
+            )?;
+            self.0.commit_prepared(first, pages, graph)
+        }
+
+        pub(in crate::runtime::dag) fn release(&mut self, prog: PreparedDag) -> Result<()> {
+            self.0.release_prepared(prog).map(|_| ())
+        }
+
+        pub(in crate::runtime::dag) fn free_command_pages(&self) -> usize {
+            self.0.shared.free_command_pages()
+        }
+
+        pub(in crate::runtime::dag) fn trace_images(
+            &self,
+            prog: &PreparedDag,
+        ) -> Result<(Vec<u8>, Vec<u8>)> {
+            let mark_scratch = self.0.trace_scratch(prog.graph.marker_pages())?;
+            let marked = prog.graph.marked(mark_scratch)?;
+            let queue_scratch = self.0.trace_scratch(prog.queue_trace_pages())?;
+            let (queued, _) = prog.graph.worker_markers(queue_scratch)?;
+            Ok((marked.image().1.to_vec(), queued.image().1.to_vec()))
+        }
+    }
+
+    pub(in crate::runtime::dag) struct OfflineCompactState(ResidentState);
+
+    impl OfflineCompactState {
+        pub(in crate::runtime::dag) fn new(hbm_bytes: u64, shared_bytes: u64) -> Self {
+            Self(make_compact_state(HBM_BASE, hbm_bytes, shared_bytes))
+        }
+
+        pub(in crate::runtime::dag) fn stage(&mut self, k: &Authenticated<'_>) -> StagedKernel {
+            stage_offline(&mut self.0, k)
+        }
+
+        pub(in crate::runtime::dag) fn alloc_hbm(&mut self, bytes: u64) -> Result<ResidentBuffer> {
+            self.0.alloc_data(Memory::Hbm, bytes, CACHE_LINE)
+        }
+
+        pub(in crate::runtime::dag) fn alloc_sram(&mut self, bytes: u64) -> Result<ResidentBuffer> {
+            self.0.alloc_data(Memory::Sram, bytes, CACHE_LINE)
+        }
+
+        pub(in crate::runtime::dag) fn alloc_compact_routes(
+            &mut self,
+            bytes: u64,
+        ) -> Result<ResidentBuffer> {
+            self.0.alloc_compact_routes(bytes)
+        }
+
+        pub(in crate::runtime::dag) fn binder(&self) -> DagBinder<'_> {
+            DagBinder { state: &self.0 }
+        }
+
+        pub(in crate::runtime::dag) fn prepare_mixed(
+            &mut self,
+            nodes: &[Node],
+            share_identical_tables: bool,
+        ) -> Result<PreparedDag> {
+            let (first, pages, graph, shared) = self.0.plan_dag_with_sharing(
+                nodes,
+                &sync_pool(),
+                Signaling::Fused {
+                    table: None,
+                    depth: 128,
+                    policy: Fusion::MixedPipeline,
+                },
+                share_identical_tables,
+            )?;
+            self.0
+                .commit_prepared_with_table(first, pages, graph, shared)
+        }
+    }
+
+    fn make_state_sram(hbm_bytes: u64, shared_bytes: u64, sram_bytes: u64) -> ResidentState {
         let cfg = DagConfig {
             hbm_bytes,
             shared_bytes,
@@ -2419,7 +3396,7 @@ mod tests {
         let shared = Arena::hbm(SHARED_BASE, cfg.total_shared_bytes().unwrap())
             .unwrap()
             .backing();
-        ResidentState::new(global, SRAM_BYTES, shared, &sync_pool(), false).unwrap()
+        ResidentState::new(global, sram_bytes, shared, &sync_pool(), false).unwrap()
     }
 
     fn make_compact_state(base: u64, hbm_bytes: u64, shared_bytes: u64) -> ResidentState {
@@ -2492,10 +3469,12 @@ mod tests {
         state.commit_staged_kernel(window, limit, k).unwrap()
     }
 
-    fn prepare_offline(state: &mut ResidentState, nodes: &[Node]) -> Result<PreparedDag> {
-        let (first, pages, compact_slot, graph) =
-            state.plan_dag(nodes, &sync_pool(), Signaling::PerNode)?;
-        state.commit_prepared(first, pages, compact_slot, graph)
+    pub(super) fn prepare_offline(
+        state: &mut ResidentState,
+        nodes: &[Node],
+    ) -> Result<PreparedDag> {
+        let (first, pages, graph) = state.plan_dag(nodes, &sync_pool(), Signaling::PerNode)?;
+        state.commit_prepared(first, pages, graph)
     }
 
     #[test]
@@ -2872,12 +3851,12 @@ mod tests {
                 },
             )
         };
-        let (start, size, _, auto) = automatic(&state).unwrap();
+        let (start, size, auto) = automatic(&state).unwrap();
         assert_eq!((start, size, auto.fused_chains()), (0, 2, 1));
-        let (first, pages, table, graph) = plan(&state).unwrap();
+        let (first, pages, graph) = plan(&state).unwrap();
         assert_eq!(auto.image(), graph.image());
-        assert_eq!((first, pages, table), (0, 2, None));
-        let p = state.commit_prepared(first, pages, table, graph).unwrap();
+        assert_eq!((first, pages, graph.uses_compact_mme()), (0, 2, false));
+        let p = state.commit_prepared(first, pages, graph).unwrap();
         assert!(plan(&state).is_err());
         assert!(automatic(&state).is_err());
         state.validate_prepared(&p).unwrap();
@@ -3481,7 +4460,9 @@ mod tests {
         assert_eq!(cursor_start(258, 129, false), Some(0));
         assert_eq!(cursor_start(1, 129, false), None);
         assert_eq!(cursor_start(1, 129, true), Some(1));
-        for width in [1, 2, 16, 17, 18, 64, 129, 4096] {
+        assert_eq!(cursor_start(0, 0, true), None);
+        assert_eq!(cursor_start(1, 0, false), None);
+        for width in [1, 2, 16, 17, 18, 64, 129, 681, 720, 4096] {
             for seq in [0, 1, width - 1, width, width + 1, u32::MAX - width] {
                 let start = cursor_start(seq, width, true).unwrap();
                 assert!(start < width && start <= seq);
@@ -3498,6 +4479,116 @@ mod tests {
                 assert_eq!(cursor_start(u32::MAX - width + 1, width, prior), None);
             }
         }
+    }
+
+    #[test]
+    fn compact_setup_policy_preserves_single_dispatch_wrap_and_alternating_widths() {
+        let default = CompactSetupPolicy::NONE;
+        assert!(!default.allow_nonzero_initial_cursor);
+        assert!(!default.parallel_setup_readback);
+        assert!(!default.fast_profile_select);
+        assert!(!default.share_identical_tables);
+        assert!(!default.carry_verified_idle_state);
+        // The recommended policy turns on the options with no recorded cost
+        // and leaves the two with a trade-off off.
+        assert_eq!(
+            CompactSetupPolicy::default(),
+            CompactSetupPolicy {
+                fast_profile_select: true,
+                share_identical_tables: true,
+                carry_verified_idle_state: true,
+                ..CompactSetupPolicy::NONE
+            }
+        );
+        let opt_in = CompactSetupPolicy {
+            allow_nonzero_initial_cursor: true,
+            ..CompactSetupPolicy::NONE
+        };
+        let parallel_only = CompactSetupPolicy {
+            parallel_setup_readback: true,
+            ..CompactSetupPolicy::NONE
+        };
+
+        // Single-dispatch plans always force origin 0 regardless of policy or cursor.
+        for policy in [default, opt_in, parallel_only] {
+            for prior in [false, true] {
+                for seq in [0, 1, 17, 720, u32::MAX] {
+                    assert_eq!(compact_cursor_origin(seq, 64, true, prior, policy), Some(0));
+                }
+            }
+        }
+
+        // Default and parallel-only policies still require a reset at misaligned entry,
+        // while continuing programs inside a sequence may still align.
+        for policy in [default, parallel_only] {
+            assert_eq!(compact_cursor_origin(1, 720, false, false, policy), None);
+            assert_eq!(
+                compact_cursor_origin(720, 720, false, false, policy),
+                Some(0)
+            );
+            assert_eq!(compact_cursor_origin(1, 720, false, true, policy), Some(1));
+        }
+
+        // Opt-in nonzero initial cursor aligns entry without reset, except before u32 wrap.
+        assert_eq!(compact_cursor_origin(1, 720, false, false, opt_in), Some(1));
+        assert_eq!(
+            compact_cursor_origin(1402, 720, false, false, opt_in),
+            Some(682)
+        );
+        assert_eq!(
+            compact_cursor_origin(1402, 681, false, false, opt_in),
+            Some(40)
+        );
+        assert_eq!(
+            compact_cursor_origin(u32::MAX - 719, 720, false, false, opt_in),
+            None
+        );
+        assert_eq!(
+            compact_cursor_origin(u32::MAX - 720, 720, false, false, opt_in),
+            Some((u32::MAX - 720) % 720)
+        );
+        // Zero-width defense-in-depth fails closed even under opt-in policy.
+        assert_eq!(compact_cursor_origin(0, 0, false, false, opt_in), None);
+        assert_eq!(compact_cursor_origin(5, 0, false, true, opt_in), None);
+
+        // Simulate firmware poll_indirect_cfg + claim_index across alternating
+        // unequal-width multi-window tables (720 and 681) + 1-WD stock tail and
+        // same-program repeated runs without reset.
+        let mut wd_seq = 1u32; // misaligned after an initial stock tail
+        for step in 0..32u32 {
+            let widths = if step % 2 == 0 {
+                [720, 681]
+            } else {
+                [681, 720]
+            };
+            for (i, wds) in widths.into_iter().enumerate() {
+                let start = compact_cursor_origin(wd_seq, wds, false, i > 0, opt_in).unwrap();
+                let mut ind_cursor = if wd_seq > start {
+                    (wd_seq - start) % wds
+                } else {
+                    0
+                };
+                assert_eq!(ind_cursor, 0);
+                for slot in 0..wds {
+                    let cur = wd_seq;
+                    assert!(cur >= start);
+                    let idx = if cur == start { 0 } else { ind_cursor };
+                    assert_eq!(idx, slot);
+                    ind_cursor = if idx + 1 == wds { 0 } else { idx + 1 };
+                    wd_seq = wd_seq.checked_add(1).unwrap();
+                }
+                assert_eq!(ind_cursor, 0);
+            }
+            // Stock tail advances wd_seq by 1 in passthrough mode.
+            wd_seq = wd_seq.checked_add(1).unwrap();
+        }
+        // Same-program repeated control: second run keeps identical wd_seq_start
+        // so same_active_config skips apply while firmware ind_cursor stays at 0.
+        let start0 = compact_cursor_origin(wd_seq, 720, false, false, opt_in).unwrap();
+        assert_ne!(start0, 0);
+        wd_seq = wd_seq.checked_add(720).unwrap();
+        let start1 = compact_cursor_origin(wd_seq, 720, false, false, opt_in).unwrap();
+        assert_eq!(start1, start0);
     }
 
     #[test]
@@ -3530,9 +4621,7 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.total_hbm_bytes_compact().is_err());
-        let private = Arena::hbm(HBM_BASE, H6_BYTES + COMPACT_RESERVE_BYTES)
-            .unwrap()
-            .backing();
+        let bytes = H6_BYTES + COMPACT_RESERVE_BYTES;
         let shared = Arena::hbm(SHARED_BASE, cfg.total_shared_bytes_compact().unwrap())
             .unwrap()
             .backing();
@@ -3541,16 +4630,64 @@ mod tests {
                 .unwrap()
                 .backing()
         });
-        let make = |ss: &[Span]| {
-            ResidentState::from_pools(private, ss, SRAM_BYTES, shared, &sync_pool(), true)
-        };
-        let mut state = make(&segments).unwrap();
-        assert_eq!(state.hbm.capacity(), 72 << 30);
-        let route = state.alloc_compact_routes(256).unwrap();
-        assert!(private.contains(route.span()));
-        assert!(!state.hbm.contains(route.span()));
-        assert!(state.check_data_transfer(route, 0, 256).is_ok());
-        assert!(make(&[private.subspan(H6_BYTES, COMPACT_RESERVE_BYTES).unwrap()]).is_err());
+        assert_eq!(
+            plan_hbm_segments(72 << 30, 24 << 30).unwrap(),
+            [24 << 30; 3]
+        );
+        assert_eq!(
+            Session::dag_private_alignment(Images::Stock, H6_BYTES, true).unwrap(),
+            PAGE
+        );
+        for images in [Images::DagCompactMme, Images::DagCompactReports] {
+            assert_eq!(
+                Session::dag_private_alignment(images, bytes, false).unwrap(),
+                PAGE
+            );
+            assert!(Session::dag_private_alignment(images, u64::MAX, true).is_err());
+            let align = Session::dag_private_alignment(images, bytes, true).unwrap();
+            assert!(align.is_power_of_two() && align >= bytes);
+            // Highest admissible base before a 256 MiB boundary.
+            let end = HBM_BASE + (80 << 30);
+            let private = Arena::hbm(end - align, bytes).unwrap().backing();
+            let make = |ss: &[Span]| {
+                ResidentState::from_pools(private, ss, SRAM_BYTES, shared, &sync_pool(), true)
+            };
+            let mut state = make(&segments).unwrap();
+            assert_eq!(state.hbm.capacity(), 72 << 30);
+            let route = state.alloc_compact_routes(COMPACT_ROUTE_BYTES).unwrap();
+            let c = state.compact.as_ref().unwrap();
+            let reserved = [state.h6_reserved, c.table_pool, route.span()];
+            assert!(Span::disjoint(&reserved));
+            for region in reserved {
+                assert!(private.contains(region));
+                assert_eq!(region.address() >> 28, (end - 1) >> 28);
+                assert!(segments.iter().all(|s| !s.overlaps(region)));
+                assert!(make(&[segments[0], region]).is_err());
+            }
+            assert!(Span::disjoint(&[
+                state.h6_readback,
+                report_area(shared).unwrap(),
+                c.reset_nop_page,
+                state.shared.backing
+            ]));
+            assert!(
+                state
+                    .check_data_transfer(route, COMPACT_ROUTE_BYTES - 4, 4)
+                    .is_ok()
+            );
+            assert!(
+                state
+                    .check_data_transfer(route, COMPACT_ROUTE_BYTES - 4, 8)
+                    .is_err()
+            );
+            for segment in segments {
+                let buf = state
+                    .alloc_data(Memory::Hbm, segment.bytes(), PAGE)
+                    .unwrap();
+                assert_eq!(buf.span(), segment);
+            }
+            assert_eq!(state.hbm.remaining(), 0);
+        }
     }
 
     #[test]
@@ -3579,10 +4716,10 @@ mod tests {
             after: vec![],
         }];
         // A grouped request must preserve Compact's terminal static ECB.
-        let (_, _, _, grouped) = state
+        let (_, _, grouped) = state
             .plan_dag(&nodes, &sync_pool(), Signaling::Grouped)
             .unwrap();
-        let (_, _, _, control) = state
+        let (_, _, control) = state
             .plan_dag(&nodes, &sync_pool(), Signaling::PerNode)
             .unwrap();
         assert_eq!(grouped.image(), control.image());
@@ -3592,7 +4729,7 @@ mod tests {
         for i in 0..128 {
             let p = prepare_offline(&mut state, &nodes).unwrap();
             let table = p.graph.compact_plan().unwrap().table_span;
-            assert_eq!(p.compact_table_slot, Some(i));
+            assert_eq!(state.validate_prepared(&p).unwrap(), Some(i..i + 1));
             assert_eq!(table.address() + (128 - i as u64) * PAGE, routes.address());
             assert!(!table.overlaps(routes.span()));
             programs.push(p);
@@ -3607,37 +4744,30 @@ mod tests {
         assert_eq!(state.shared.free_command_pages(), free);
         let last = programs.pop().unwrap();
         let old_id = last.slot_id;
-        let compact = state.compact.as_mut().unwrap();
-        assert!(compact.commit_table_slot(127, old_id + 1).is_err());
-        assert!(compact.release_table_slot(127, old_id + 1).is_err());
+        let last_table = last.graph.compact_plan().unwrap().table_span;
+        let compact = state.compact.as_ref().unwrap();
+        assert!(compact.table_slot(last_table, 0).is_err());
+        assert!(compact.table_slot(last_table, old_id + 1).is_err());
         state.release_prepared(last).unwrap();
         let replacement = prepare_offline(&mut state, &nodes).unwrap();
-        assert_eq!(replacement.compact_table_slot, Some(127));
+        assert_eq!(
+            state.validate_prepared(&replacement).unwrap(),
+            Some(127..128)
+        );
         assert_ne!(replacement.slot_id, old_id);
-        let compact = state.compact.as_mut().unwrap();
-        assert!(compact.release_table_slot(127, old_id).is_err());
-        state.validate_prepared(&replacement).unwrap();
+        let compact = state.compact.as_ref().unwrap();
+        assert!(compact.table_slot(last_table, old_id).is_err());
         let sequence = [&programs[0], &replacement];
         state.validate_sequence(&sequence).unwrap();
-        state
-            .compact
-            .as_mut()
-            .unwrap()
-            .release_table_slot(127, replacement.slot_id)
-            .unwrap();
+        state.compact.as_mut().unwrap().table_owner[127] = 0;
         assert!(state.validate_sequence(&sequence).is_err());
-        state
-            .compact
-            .as_mut()
-            .unwrap()
-            .commit_table_slot(127, replacement.slot_id)
-            .unwrap();
+        state.compact.as_mut().unwrap().table_owner[127] = replacement.slot_id;
         for p in &programs {
             state.validate_prepared(p).unwrap();
         }
         state.reset_programs().unwrap();
         assert!(state.validate_prepared(&replacement).is_err());
-        assert_eq!(state.compact.as_ref().unwrap().free_table_slots(), 128);
+        assert_eq!(state.compact.as_ref().unwrap().free_table_pages(), 128);
     }
 
     #[test]
@@ -3664,7 +4794,7 @@ mod tests {
             c.table_pool.address() >> 28,
             (c.route_backing.address() + c.route_backing.bytes() - 1) >> 28
         );
-        assert_eq!(c.free_table_slots(), COMPACT_TABLE_SLOTS);
+        assert_eq!(c.free_table_pages(), COMPACT_TABLE_PAGES);
 
         // Allocate 256-matrix BF16 banks for BOTH 2048x1024 and 512x2048 in HBM,
         // plus resident routes in the Compact window and A/C buffers.
@@ -3778,8 +4908,8 @@ mod tests {
         assert!(prog_up.uses_compact_mme());
         assert!(prog_down.uses_compact_mme());
         assert_eq!(
-            state.compact.as_ref().unwrap().free_table_slots(),
-            COMPACT_TABLE_SLOTS - 2
+            state.compact.as_ref().unwrap().free_table_pages(),
+            COMPACT_TABLE_PAGES - 2
         );
         state.validate_prepared(&prog_up).unwrap();
         state.validate_prepared(&prog_down).unwrap();
@@ -3789,8 +4919,8 @@ mod tests {
         let old_tbl = prog_up.graph.compact_plan().unwrap().table_span;
         state.release_prepared(prog_up).unwrap();
         assert_eq!(
-            state.compact.as_ref().unwrap().free_table_slots(),
-            COMPACT_TABLE_SLOTS - 1
+            state.compact.as_ref().unwrap().free_table_pages(),
+            COMPACT_TABLE_PAGES - 1
         );
         state.validate_prepared(&prog_down).unwrap();
 
@@ -3826,9 +4956,328 @@ mod tests {
         // Reset reclaims remaining slots and invalidates stale handles.
         state.reset_programs().unwrap();
         assert_eq!(
-            state.compact.as_ref().unwrap().free_table_slots(),
-            COMPACT_TABLE_SLOTS
+            state.compact.as_ref().unwrap().free_table_pages(),
+            COMPACT_TABLE_PAGES
         );
         assert!(state.validate_prepared(&prog_down).is_err());
+    }
+
+    #[test]
+    fn stock_sram_reservation_isolates_top_2kib_and_preserves_low_vas() {
+        use crate::arena::SCAL_BARRIER_BYTES;
+        use g2cf_proto::mem_map::SRAM_BASE_ADDR;
+        let usable = SRAM_BYTES - SCAL_BARRIER_BYTES;
+        let reserved_top = Arena::sram(SRAM_BYTES)
+            .unwrap()
+            .backing()
+            .subspan(usable, SCAL_BARRIER_BYTES)
+            .unwrap();
+
+        let mut full = make_state_sram(4 << 20, MIN_SHARED_BYTES, SRAM_BYTES);
+        let mut stock = make_state_sram(4 << 20, MIN_SHARED_BYTES, usable);
+        assert_eq!(full.sram_backing.bytes(), SRAM_BYTES);
+        assert_eq!(stock.sram_backing.bytes(), usable);
+        assert!(!stock.sram_backing.overlaps(reserved_top));
+
+        // Caller allocations within `usable` receive identical SRAM device VAs.
+        let a_full = full.alloc_data(Memory::Sram, 819_200, CACHE_LINE).unwrap();
+        let a_stock = stock.alloc_data(Memory::Sram, 819_200, CACHE_LINE).unwrap();
+        assert_eq!(a_full.address(), SRAM_BASE_ADDR);
+        assert_eq!(a_stock.address(), a_full.address());
+        assert_eq!(a_stock.bytes(), a_full.bytes());
+        assert!(!a_stock.span().overlaps(reserved_top));
+
+        // Exhausting the exact usable stock span succeeds; crossing into the
+        // reserved top 2 KiB fails closed.
+        let rem = stock.sram.remaining();
+        let tail = stock.alloc_data(Memory::Sram, rem, CACHE_LINE).unwrap();
+        assert_eq!(tail.address() + tail.bytes(), SRAM_BASE_ADDR + usable);
+        assert!(!tail.span().overlaps(reserved_top));
+        assert_eq!(stock.sram.remaining(), 0);
+        assert!(
+            stock
+                .alloc_data(Memory::Sram, CACHE_LINE, CACHE_LINE)
+                .is_err()
+        );
+        assert!(stock.check_data_transfer(tail, 0, rem).is_ok());
+        assert!(stock.check_data_transfer(tail, 0, rem + 1).is_err());
+
+        // Arbitrary unverified SRAM sizes are rejected by Arena::sram.
+        let cfg = DagConfig {
+            hbm_bytes: 4 << 20,
+            shared_bytes: MIN_SHARED_BYTES,
+        };
+        let global = Arena::hbm(HBM_BASE, cfg.total_hbm_bytes().unwrap())
+            .unwrap()
+            .backing();
+        let shared = Arena::hbm(SHARED_BASE, cfg.total_shared_bytes().unwrap())
+            .unwrap()
+            .backing();
+        for bad in [usable - 2048, usable + 128, SRAM_BYTES + 2048] {
+            assert!(ResidentState::new(global, bad, shared, &sync_pool(), false).is_err());
+        }
+    }
+
+    #[test]
+    fn reused_contexts_gated_to_clean_room_compact_mme_profile() {
+        use g2cf_mme_desc::{Bf16Matrix, Gemm};
+
+        let pool = sync_pool();
+        let make_nodes = |state: &mut ResidentState| -> Vec<Node> {
+            let a = state.alloc_data(Memory::Hbm, 8192, CACHE_LINE).unwrap();
+            let b = state.alloc_data(Memory::Hbm, 8192, CACHE_LINE).unwrap();
+            let mut nodes = Vec::new();
+            for _ in 0..8 {
+                let c = state.alloc_data(Memory::Hbm, 8192, CACHE_LINE).unwrap();
+                nodes.push(Node {
+                    op: Operation::Gemm(
+                        Gemm::bf16(
+                            64,
+                            64,
+                            64,
+                            Bf16Matrix::new(a.address(), 8192, 64),
+                            Bf16Matrix::new(b.address(), 8192, 64),
+                            Bf16Matrix::new(c.address(), 8192, 64),
+                        )
+                        .unwrap(),
+                    ),
+                    after: vec![],
+                });
+            }
+            nodes
+        };
+
+        // 1. Stock session fails closed on Fusion::ReusedContexts, while MixedPipeline succeeds.
+        let mut stock = make_state(16 << 20, 1 << 20);
+        assert!(!stock.has_compact_mme());
+        let stock_nodes = make_nodes(&mut stock);
+        assert!(
+            stock
+                .plan_dag(
+                    &stock_nodes,
+                    &pool,
+                    Signaling::Fused {
+                        table: None,
+                        depth: 128,
+                        policy: Fusion::ReusedContexts,
+                    },
+                )
+                .is_err()
+        );
+        let (_, _, stock_mixed) = stock
+            .plan_dag(
+                &stock_nodes,
+                &pool,
+                Signaling::Fused {
+                    table: None,
+                    depth: 128,
+                    policy: Fusion::MixedPipeline,
+                },
+            )
+            .unwrap();
+        assert_eq!(stock_mixed.mme_context_dma_stats().unwrap().sched_dmas, 8);
+
+        // 2. Clean-room Compact MME session admits Fusion::ReusedContexts, preserves
+        //    schedule/static bytes, and reduces MME context DMAs from 8 to 1.
+        let mut compact = make_compact_state(HBM_BASE, 64 << 20, 2 << 20);
+        assert!(compact.has_compact_mme());
+        let compact_nodes = make_nodes(&mut compact);
+        let (_, _, cmp_mixed) = compact
+            .plan_dag(
+                &compact_nodes,
+                &pool,
+                Signaling::Fused {
+                    table: None,
+                    depth: 128,
+                    policy: Fusion::MixedPipeline,
+                },
+            )
+            .unwrap();
+        let (_, _, cmp_reused) = compact
+            .plan_dag(
+                &compact_nodes,
+                &pool,
+                Signaling::Fused {
+                    table: None,
+                    depth: 128,
+                    policy: Fusion::ReusedContexts,
+                },
+            )
+            .unwrap();
+        assert_eq!(cmp_reused.increments(), cmp_mixed.increments());
+        assert_eq!(cmp_reused.counters(), cmp_mixed.counters());
+        assert_eq!(
+            cmp_reused.mme_static_program_bytes().unwrap(),
+            cmp_mixed.mme_static_program_bytes().unwrap()
+        );
+        let m_stats = cmp_mixed.mme_context_dma_stats().unwrap();
+        let r_stats = cmp_reused.mme_context_dma_stats().unwrap();
+        assert_eq!(m_stats.wds, 8);
+        assert_eq!(m_stats.sched_dmas, 8);
+        assert_eq!(r_stats.wds, 8);
+        assert_eq!(r_stats.sched_dmas, 1);
+        assert_eq!(r_stats.reused_wds, 7);
+        assert_eq!(r_stats.dma_bytes, 36);
+    }
+
+    #[test]
+    fn carried_idle_state_invalidates_on_every_mutation_and_taint() {
+        let mut state = make_compact_state(HBM_BASE, 16 << 20, 4 << 20);
+        assert!(state.carried_idle.is_none());
+
+        let snapshot = Drained {
+            mme: Some([
+                G2cfMmeCtrlV1 {
+                    arc_num: 31,
+                    engine_index: 0,
+                    wd_seq: 64,
+                    patched_count: 10,
+                    ..Default::default()
+                },
+                G2cfMmeCtrlV1 {
+                    arc_num: 32,
+                    engine_index: 1,
+                    wd_seq: 64,
+                    patched_count: 10,
+                    ..Default::default()
+                },
+            ]),
+        };
+
+        // Default off: store_carried_idle(false, _) retains nothing.
+        state.store_carried_idle(false, snapshot);
+        assert!(state.carried_idle.is_none());
+        assert_eq!(state.take_carried_idle(false), None);
+        assert_eq!(state.take_carried_idle(true), None);
+
+        // Opt-in on: store + one-shot take (subsequent take is None).
+        state.store_carried_idle(true, snapshot);
+        assert_eq!(state.take_carried_idle(true), Some(snapshot));
+        assert_eq!(state.take_carried_idle(true), None);
+
+        // Disabling policy drops any previously stored snapshot.
+        state.store_carried_idle(true, snapshot);
+        assert_eq!(state.take_carried_idle(false), None);
+        assert!(state.carried_idle.is_none());
+
+        // Data transfers (upload/download validation) preserve carried idle state.
+        let buf = state.alloc_data(Memory::Hbm, 4096, PAGE).unwrap();
+        state.store_carried_idle(true, snapshot);
+        state.check_data_transfer(buf, 0, 4096).unwrap();
+        assert_eq!(state.carried_idle, Some(snapshot));
+
+        // Explicit clear (called on policy, report, parallel, passthrough, profile,
+        // verify, ordered_control, queue-trace mutations).
+        state.clear_carried_idle();
+        assert!(state.carried_idle.is_none());
+
+        // set_verified_h6 clears carried_idle.
+        state.store_carried_idle(true, snapshot);
+        let proof = fake_verified_h6(state.h6_reserved);
+        state.set_verified_h6(proof).unwrap();
+        assert!(state.carried_idle.is_none());
+
+        // commit_staged_kernel clears carried_idle.
+        state.store_carried_idle(true, snapshot);
+        let kernel = table_free_kernel();
+        let _staged = stage_offline(&mut state, &kernel);
+        assert!(state.carried_idle.is_none());
+
+        // commit_prepared_with_table clears carried_idle.
+        let a = state.alloc_data(Memory::Hbm, 64 * 128, PAGE).unwrap();
+        let b = state.alloc_data(Memory::Hbm, 64 * 128, PAGE).unwrap();
+        let c = state.alloc_data(Memory::Hbm, 64 * 128, PAGE).unwrap();
+        let nodes = vec![Node {
+            op: Operation::Gemm(
+                Gemm::contiguous(
+                    64,
+                    64,
+                    64,
+                    Input::Bf16,
+                    a.address(),
+                    b.address(),
+                    c.address(),
+                )
+                .unwrap(),
+            ),
+            after: vec![],
+        }];
+        state.store_carried_idle(true, snapshot);
+        let prog = prepare_offline(&mut state, &nodes).unwrap();
+        assert!(state.carried_idle.is_none());
+
+        // release_prepared clears carried_idle.
+        state.store_carried_idle(true, snapshot);
+        state.release_prepared(prog).unwrap();
+        assert!(state.carried_idle.is_none());
+
+        // reset_programs clears carried_idle.
+        state.store_carried_idle(true, snapshot);
+        state.reset_programs().unwrap();
+        assert!(state.carried_idle.is_none());
+
+        // taint clears carried_idle and blocks further stores/takes.
+        state.store_carried_idle(true, snapshot);
+        state.taint();
+        assert!(state.carried_idle.is_none());
+        state.store_carried_idle(true, snapshot);
+        assert!(state.carried_idle.is_none());
+        assert_eq!(state.take_carried_idle(true), None);
+    }
+
+    #[test]
+    fn carried_idle_preserves_nonzero_cursor_gating_and_wrap_guards() {
+        let carry_only = CompactSetupPolicy {
+            carry_verified_idle_state: true,
+            ..CompactSetupPolicy::NONE
+        };
+        let carry_and_nonzero = CompactSetupPolicy {
+            carry_verified_idle_state: true,
+            allow_nonzero_initial_cursor: true,
+            ..CompactSetupPolicy::NONE
+        };
+
+        // Entry call (in_sequence = false) with carry_only still requires aligned cursor.
+        assert_eq!(
+            compact_cursor_origin(0, 720, false, false, carry_only),
+            Some(0)
+        );
+        assert_eq!(
+            compact_cursor_origin(720, 720, false, false, carry_only),
+            Some(0)
+        );
+        assert_eq!(
+            compact_cursor_origin(13, 720, false, false, carry_only),
+            None
+        );
+
+        // Continuing inside a sequence (in_sequence = true) or opting into
+        // allow_nonzero_initial_cursor allows nonzero origin.
+        assert_eq!(
+            compact_cursor_origin(13, 720, false, true, carry_only),
+            Some(13)
+        );
+        assert_eq!(
+            compact_cursor_origin(13, 720, false, false, carry_and_nonzero),
+            Some(13)
+        );
+
+        // Wrap guard always triggers reset regardless of carry or in_sequence.
+        for policy in [carry_only, carry_and_nonzero] {
+            for in_sequence in [false, true] {
+                assert_eq!(
+                    compact_cursor_origin(u32::MAX - 719, 720, false, in_sequence, policy),
+                    None
+                );
+                assert_eq!(
+                    compact_cursor_origin(u32::MAX - 720, 720, false, in_sequence, policy),
+                    if in_sequence || policy.allow_nonzero_initial_cursor {
+                        Some((u32::MAX - 720) % 720)
+                    } else {
+                        None
+                    }
+                );
+            }
+        }
     }
 }

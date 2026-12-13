@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Dependent SRAM arithmetic alternating with a fork and join.
 use super::*;
-use crate::tpc::BF16_ADD;
+use crate::{
+    runtime::dag::fusion::{
+        Matchup,
+        branches::{BranchStage, shifted_bank},
+    },
+    tpc::BF16_ADD,
+};
+mod fast_sync;
 
 const STAGES: usize = 11;
 const SIZE: usize = 8 * 512;
@@ -9,11 +16,15 @@ const SMALL: usize = SIZE * 2;
 const BIG: usize = SMALL * 4;
 const PITCH: usize = BIG + 2 * GUARD;
 const FIELDS: usize = 9;
+const MAX_READERS: usize = 8;
 const ORIGIN: usize = GUARD + 28 * 4;
 
 struct Fixture<'a> {
     fusion: bool,
     independent: bool,
+    planned: bool,
+    shifted: Option<ResidentBuffer>,
+    readers: usize,
     writer: Writer<'a>,
     add: (StagedKernel, &'a Authenticated<'a>),
     input: ResidentBuffer,
@@ -23,10 +34,29 @@ struct Fixture<'a> {
 }
 
 fn offset(i: usize, field: usize) -> usize {
-    (i * FIELDS + field) * PITCH + GUARD
+    let slot = if field < FIELDS {
+        i * FIELDS + field
+    } else {
+        // Keep the standard layout and append guarded branch outputs.
+        STAGES * FIELDS + (MAX_READERS - 1) * i + (field - FIELDS)
+    };
+    slot * PITCH + GUARD
 }
 
 impl Fixture<'_> {
+    fn stride(&self) -> usize {
+        // Stock prefix, sixteen routed products and one readout.
+        if self.shifted.is_some() {
+            20 + self.readers
+        } else {
+            19
+        }
+    }
+
+    fn publication(&self, i: usize) -> usize {
+        ORIGIN + (self.stride() * (i + 1) - 17) * 4
+    }
+
     fn bind(&self, b: &DagBinder<'_>, n: usize) -> Result<Vec<Node>> {
         let mut nodes = Vec::new();
         let mut current = self.input.span();
@@ -73,56 +103,96 @@ impl Fixture<'_> {
                 // stage ends in a product, four nodes after its publisher.
                 after.push(base - 5);
             }
-            nodes.push(Node {
-                op: product(current, field(0)?)?,
-                after,
-            });
-            if short {
-                nodes.push(Node {
-                    op: add(0, 3, 6)?,
-                    after: vec![base],
-                });
-            } else {
-                let from = if fork { 1 } else { 2 };
-                nodes.extend([
-                    Node {
-                        op: add(0, 1, 1)?,
-                        after: vec![base],
-                    },
-                    Node {
-                        op: add(1, 2, 2)?,
-                        after: vec![base + 1],
-                    },
-                    Node {
-                        op: add(from, 3, 3)?,
-                        after: vec![base + from],
-                    },
-                ]);
-            }
-            nodes.push(Node {
-                op: product(field(3)?, field(4)?)?,
-                after: if fork {
-                    vec![base + 2, base + 3]
-                } else {
-                    vec![nodes.len() - 1]
-                },
-            });
             let independent = self.independent && fork;
-            if independent {
-                // The two siblings read the first add. Run the third
-                // add before its product, then the second add alongside
-                // that product. Join both branches at the publisher.
-                nodes[base + 2..base + 5].rotate_left(1);
-                nodes[base + 3].after = vec![base + 2];
+            if let Some(other) = self.shifted {
+                let wide = |f| self.scratch.subspan(offset(i, f) as u64, 2 * SMALL as u64);
+                BranchStage {
+                    input: current,
+                    constant: self.input.span(),
+                    outputs: [
+                        field(0)?,
+                        field(1)?,
+                        wide(2)?,
+                        wide(3)?,
+                        wide(4)?,
+                        wide(FIELDS)?,
+                        field(FIELDS + 1)?,
+                    ],
+                    banks: [self.identity, other],
+                    add: self.add,
+                }
+                .append(b, &mut nodes, after, true)?;
+                // Leave the control-only sibling first in caller order.
+                // Every complete reader and this sibling wait on the join.
+                nodes[base + 5..base + 8].rotate_right(1);
+                if self.readers == 2 {
+                    nodes.pop();
+                }
+                for j in 3..self.readers {
+                    let bank = if j % 2 == 0 { other } else { self.identity };
+                    nodes.push(Node {
+                        op: Operation::Gemm(Gemm::contiguous(
+                            16,
+                            512,
+                            512,
+                            Input::Bf16,
+                            wide(3)?.address(),
+                            bank.address(),
+                            wide(FIELDS + j - 1)?.address(),
+                        )?),
+                        after: vec![base + 4],
+                    });
+                }
+            } else {
+                nodes.push(Node {
+                    op: product(current, field(0)?)?,
+                    after,
+                });
+                if short {
+                    nodes.push(Node {
+                        op: add(0, 3, 6)?,
+                        after: vec![base],
+                    });
+                } else {
+                    let from = if fork { 1 } else { 2 };
+                    nodes.extend([
+                        Node {
+                            op: add(0, 1, 1)?,
+                            after: vec![base],
+                        },
+                        Node {
+                            op: add(1, 2, 2)?,
+                            after: vec![base + 1],
+                        },
+                        Node {
+                            op: add(from, 3, 3)?,
+                            after: vec![base + from],
+                        },
+                    ]);
+                }
+                nodes.push(Node {
+                    op: product(field(3)?, field(4)?)?,
+                    after: if fork {
+                        vec![base + 2, base + 3]
+                    } else {
+                        vec![nodes.len() - 1]
+                    },
+                });
+                if independent {
+                    // The two siblings read the first add. Run the third
+                    // add before its product, then the second add alongside
+                    // that product. Join both branches at the publisher.
+                    nodes[base + 2..base + 5].rotate_left(1);
+                    nodes[base + 3].after = vec![base + 2];
+                }
             }
-            let routes = self
-                .writer
-                .routes
-                .subspan((ORIGIN + (19 * i + 2) * 4) as u64, 64)?;
+            let routes = self.writer.routes.subspan(self.publication(i) as u64, 64)?;
             let writer = nodes.len();
             nodes.push(Node {
                 op: self.writer.publish(b, routes, i as u32)?,
-                after: if independent {
+                after: if self.shifted.is_some() {
+                    (writer - self.readers..writer).collect()
+                } else if independent {
                     vec![writer - 2, writer - 1]
                 } else {
                     vec![writer - 1]
@@ -162,7 +232,27 @@ impl Fixture<'_> {
                 op: product(field(7)?, field(8)?)?,
                 after: vec![nodes.len() - 1],
             });
-            current = field(8)?;
+            if self.planned && base != 0 {
+                // The previous stock readout and the new input projection
+                // both consume the last routed output. Join both branches
+                // at this publisher. Interleave the readout with the chain
+                // or the add list, preserving all indices in the bindings.
+                let readout = base - 1;
+                let position = base + usize::from(fork);
+                nodes[base].after[0] = base - 2;
+                nodes[readout..=position].rotate_left(1);
+                for node in &mut nodes[readout..] {
+                    for dep in &mut node.after {
+                        if *dep == readout {
+                            *dep = position;
+                        } else if (base..=position).contains(dep) {
+                            *dep -= 1;
+                        }
+                    }
+                }
+                nodes[writer].after.push(position);
+            }
+            current = field(if self.planned { 7 } else { 8 })?;
         }
         Ok(nodes)
     }
@@ -176,11 +266,11 @@ impl Fixture<'_> {
     ) -> Result<()> {
         let mut expected = vec![POISON; self.scratch.bytes() as usize];
         let mut routes = vec![POISON; BYTES];
-        routes[ORIGIN..ORIGIN + 19 * STAGES * 4].fill(0);
+        routes[ORIGIN..ORIGIN + self.stride() * STAGES * 4].fill(0);
         let mut x = values.to_vec();
         for i in 0..n {
             let words = transform_routes(&src[..16], i as u32, 15);
-            let pos = ORIGIN + (19 * i + 2) * 4;
+            let pos = self.publication(i);
             routes[pos..pos + 64].copy_from_slice(&encode_slots(&words));
             let mut save = |f: usize, values: &[i32]| {
                 for (v, dst) in values
@@ -191,16 +281,44 @@ impl Fixture<'_> {
                 }
             };
             save(0, &x);
-            for (f, bias) in [(1, 1), (2, 3), (3, if i % 2 == 1 { 4 } else { 6 })] {
-                let y: Vec<_> = x.iter().map(|v| v + bias).collect();
-                if !self.fusion || i % 2 == 1 || f == 3 {
-                    save(f, &y);
+            if self.shifted.is_some() {
+                let shift = |v: &[i32]| -> Vec<_> {
+                    v.chunks_exact(512)
+                        .flat_map(|row| row[3..].iter().chain(&row[..3]))
+                        .copied()
+                        .collect()
+                };
+                let plus = x.iter().map(|v| v + 1).collect::<Vec<_>>();
+                save(1, &plus);
+                let mut both = plus.clone();
+                both.extend(shift(&plus));
+                save(2, &both);
+                for v in &mut both {
+                    *v += 2;
                 }
-                if f == 3 {
-                    x = y;
+                save(3, &both);
+                save(4, &both);
+                let rotated = shift(&both);
+                if self.readers >= 3 {
+                    save(FIELDS, &rotated);
                 }
+                for j in 3..self.readers {
+                    save(FIELDS + j - 1, if j % 2 == 0 { &rotated } else { &both });
+                }
+                save(FIELDS + 1, &shift(values));
+                x.copy_from_slice(&both[..SIZE]);
+            } else {
+                for (f, bias) in [(1, 1), (2, 3), (3, if i % 2 == 1 { 4 } else { 6 })] {
+                    let y: Vec<_> = x.iter().map(|v| v + bias).collect();
+                    if !self.fusion || i % 2 == 1 || f == 3 {
+                        save(f, &y);
+                    }
+                    if f == 3 {
+                        x = y;
+                    }
+                }
+                save(4, &x);
             }
-            save(4, &x);
             for j in 0..2 {
                 let mut output = Vec::with_capacity(4 * SIZE);
                 for (row, word) in words[j * 8..j * 8 + 8].iter().enumerate() {
@@ -226,10 +344,13 @@ impl Fixture<'_> {
         }
         let got = s.download(self.scratch)?;
         if let Some(pos) = got.iter().zip(&expected).position(|(a, b)| a != b) {
+            let slot = pos / PITCH;
+            let (stage, field) = match slot.checked_sub(STAGES * FIELDS) {
+                Some(side) => (side / (MAX_READERS - 1), FIELDS + side % (MAX_READERS - 1)),
+                None => (slot / FIELDS, slot % FIELDS),
+            };
             return Err(format!(
-                "relay stage {} field {} byte {} got {} expected {}",
-                pos / PITCH / FIELDS,
-                pos / PITCH % FIELDS,
+                "relay stage {stage} field {field} byte {} got {} expected {}",
                 pos % PITCH,
                 got[pos],
                 expected[pos]
@@ -263,25 +384,62 @@ pub fn compact_independent_sweep(path: &Path, add: &Path, reverse: bool) -> Resu
     sweep(path, add, Trial::Independent, reverse)
 }
 
+/// Compare adjacent vs non-adjacent matches on a mixed graph with
+/// interleaved readouts, device publications and guarded G2R1 reports.
+pub fn compact_planned_sweep(path: &Path, add: &Path, reverse: bool) -> Result<()> {
+    sweep(path, add, Trial::Planned, reverse)
+}
+
+/// Isolate reordering when both arms already elide redundant signals.
+pub fn compact_planned_sync_sweep(path: &Path, add: &Path, reverse: bool) -> Result<()> {
+    sweep(path, add, Trial::PlannedSync, reverse)
+}
+
+/// Compare a complete mixed fork/join schedule to the train policy
+/// and to each of the two individual scheduling optimizations.
+pub fn compact_branch_sweep(path: &Path, add: &Path, reverse: bool) -> Result<()> {
+    sweep(path, add, Trial::Branches, reverse)
+}
+
+/// Compare fast synchronization with both existing schedulers on the
+/// same workloads, including a checked report from each ARC per window.
+pub fn compact_fast_sync_sweep(path: &Path, add: &Path, reverse: bool) -> Result<()> {
+    sweep(path, add, Trial::FastSync, reverse)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Trial {
+    FastSync,
+    PlannedSync,
+    Branches,
     Relays,
     Fusion,
     Trains,
     Independent,
+    Planned,
 }
 
 fn sweep(path: &Path, add: &Path, trial: Trial, reverse: bool) -> Result<()> {
-    let fusion = matches!(trial, Trial::Fusion | Trial::Independent);
+    let planned = matches!(trial, Trial::Planned | Trial::PlannedSync);
+    let branches = trial == Trial::Branches;
+    let audited = planned || branches;
+    let fusion = planned || matches!(trial, Trial::Fusion | Trial::Independent);
     let paired = trial != Trial::Relays;
     let raw = fs::read(path)?;
     let kernel = SPEC.authenticate_u32_slice(Kernel::binary(&raw)?, SLICE)?;
     let add = fs::read(add)?;
     let auth = BF16_ADD.authenticate(Kernel::binary(&add)?)?;
-    let mut s = DagSession::open_compact_mme(DagConfig {
+    let config = DagConfig {
         hbm_bytes: 64 << 20,
         shared_bytes: 12 << 20,
-    })?;
+    };
+    let mut s = if audited || trial == Trial::FastSync {
+        let mut owner = DagSession::open_compact_mme_reports(config)?;
+        owner.configure_reports(true, audited)?;
+        owner
+    } else {
+        DagSession::open_compact_mme(config)?
+    };
     let writer = Writer {
         kernel: &kernel,
         code: s.stage_kernel(&kernel)?,
@@ -291,18 +449,20 @@ fn sweep(path: &Path, add: &Path, trial: Trial, reverse: bool) -> Result<()> {
     let add = (s.stage_kernel(&auth)?, &auth);
     let free = s.free_command_pages();
     check_offsets(&mut s, &writer)?;
-    let mut initial = vec![POISON; BYTES];
-    initial[ORIGIN..ORIGIN + 19 * STAGES * 4].fill(0);
-    s.upload(writer.routes, &initial)?;
-    let f = Fixture {
+    let shifted = branches.then(|| shifted_bank(&mut s)).transpose()?;
+    let fields = FIELDS + (MAX_READERS - 1) * usize::from(branches);
+    let mut f = Fixture {
         fusion,
         independent: trial == Trial::Independent,
+        planned,
+        readers: 3,
+        shifted: shifted.as_ref().map(|&(bank, _)| bank),
         writer,
         add,
         input: s.alloc_sram(SMALL as u64)?,
         identity: s.alloc_hbm(512 * 512 * 2)?,
         bank: s.alloc_hbm(16 * SHAPE.matrix_bytes() as u64)?,
-        scratch: s.alloc_sram((STAGES * FIELDS * PITCH) as u64)?,
+        scratch: s.alloc_sram((STAGES * fields * PITCH) as u64)?,
     };
     // Identity for stock products and four copies of a cyclic permutation
     // for each bank. Every result is a small, exactly representable integer.
@@ -324,15 +484,135 @@ fn sweep(path: &Path, add: &Path, trial: Trial, reverse: bool) -> Result<()> {
     s.upload(f.identity, &identity)?;
     let pi = s.compute_pi();
     // Smoke test, one-window control and longer multi-window schedule.
-    for n in [1, 4, STAGES] {
+    let sizes: &[usize] = if trial == Trial::FastSync {
+        &[1, 4, 9, STAGES]
+    } else {
+        &[1, 4, STAGES]
+    };
+    let mut cases = Vec::new();
+    for &n in sizes {
+        if branches {
+            for readers in 2..=MAX_READERS {
+                if n > 1 && !matches!(readers, 3 | 5) {
+                    continue;
+                }
+                for baseline in [Matchup::VsTrains, Matchup::VsFast, Matchup::VsPlanned] {
+                    if n == 1 && baseline != Matchup::VsFast {
+                        continue;
+                    }
+                    cases.push((n, readers, baseline));
+                }
+            }
+        } else {
+            cases.push((n, 3, Matchup::VsFast));
+        }
+    }
+    for (n, readers, baseline) in cases {
+        f.readers = readers;
+        let mut initial = vec![POISON; BYTES];
+        initial[ORIGIN..ORIGIN + f.stride() * STAGES * 4].fill(0);
+        s.upload(f.writer.routes, &initial)?;
         let bind = |b: &DagBinder<'_>| f.bind(b, n);
         let programs = match trial {
+            Trial::FastSync => {
+                fast_sync::compare(&mut s, &mut f, &initial, n, reverse)?;
+                continue;
+            }
             Trial::Relays => [s.prepare_windowed(bind)?, s.prepare_paired_relays(bind)?],
             Trial::Fusion => [s.prepare_windowed(bind)?, s.prepare_fused(bind)?],
             Trial::Trains => [s.prepare_fused(bind)?, s.prepare_tpc_trains(bind)?],
             Trial::Independent => [s.prepare_tpc_trains(bind)?, s.prepare_independent(bind)?],
+            Trial::Planned => [s.prepare_independent(bind)?, s.prepare_planned(bind)?],
+            Trial::Branches | Trial::PlannedSync => baseline.plans(&mut s, bind)?,
         };
-        if trial == Trial::Independent {
+        if audited {
+            let report = programs[1]
+                .schedule_report()
+                .ok_or("missing mixed planner report")?;
+            let publications = report
+                .groups
+                .iter()
+                .filter(|group| group.kind == crate::packets::dag::WorkKind::Publication)
+                .count();
+            let (control, chains, trains) = if branches {
+                (
+                    if baseline == Matchup::VsPlanned {
+                        2 * n
+                    } else {
+                        0
+                    },
+                    0,
+                    vec![],
+                )
+            } else {
+                (1, n.div_ceil(2), vec![3; n / 2])
+            };
+            if programs[0].fused_chains() != control
+                || programs[1].fused_chains() != chains
+                || programs[1].tpc_train_lengths() != trains
+                || branches
+                    && (report
+                        .groups
+                        .iter()
+                        .filter(|g| {
+                            g.kind == crate::packets::dag::WorkKind::MatrixRun
+                                && g.nodes.len() == readers
+                        })
+                        .count()
+                        != n
+                        || report.branches.len() != 2 * n
+                        || report
+                            .branches
+                            .iter()
+                            .filter(|b| b.other_input.is_some())
+                            .count()
+                            != n
+                        || !report.order().eq((0..n).flat_map(|i| {
+                            let stride = 10 + readers;
+                            (0..stride).map(move |j| {
+                                stride * i
+                                    + match j {
+                                        5 => 6,
+                                        6 => 5,
+                                        _ => j,
+                                    }
+                            })
+                        })))
+                || branches
+                    && baseline == Matchup::VsPlanned
+                    && programs[0].schedule_report().is_none_or(|old| {
+                        old.branches != report.branches || !old.order().eq(report.order())
+                    })
+                || programs[0].compact_records() != programs[1].compact_records()
+                || publications != n
+                || !branches && n > 1 && programs[1].increments() >= programs[0].increments()
+                || branches
+                    && report
+                        .groups
+                        .iter()
+                        .filter(|g| {
+                            matches!(g.kind, crate::packets::dag::WorkKind::MatrixToTpc { .. })
+                        })
+                        .count()
+                        != 2 * n
+            {
+                return Err(format!("unexpected mixed plan, stages {n} {report:?}").into());
+            }
+            if trial != Trial::Planned {
+                println!(
+                    "mixed branches={branches} arms={:?} readers={readers}",
+                    baseline.labels()
+                );
+            }
+            println!(
+                "mixed stages={n} CG={:?} windows={:?} chains={:?} trains={:?} pairs={:?} fenced={publications}",
+                programs.each_ref().map(PreparedDag::increments),
+                programs.each_ref().map(PreparedDag::window_increments),
+                programs.each_ref().map(PreparedDag::fused_chains),
+                programs.each_ref().map(PreparedDag::tpc_train_lengths),
+                programs.each_ref().map(PreparedDag::independent_pairs)
+            );
+        } else if trial == Trial::Independent {
             if programs[0].independent_pairs() != 0
                 || programs[1].independent_pairs() != n / 2
                 || programs.iter().any(|p| {
@@ -373,6 +653,12 @@ fn sweep(path: &Path, add: &Path, trial: Trial, reverse: bool) -> Result<()> {
         let mut samples: [Samples; 2] = Default::default();
         let trials = if n == 1 { 2 } else { 52 + u32::from(paired) };
         for step in 0..trials {
+            if audited && step == 0 {
+                s.configure_reports(true, true)?;
+            }
+            if audited && step == 4 {
+                s.set_mme_completion_reports(true)?;
+            }
             // Switch tables on *every* paired run, reversing which table
             // comes first in the second lease. ABBA would compare a table
             // switch with a cached replay within individual pairs.
@@ -396,8 +682,18 @@ fn sweep(path: &Path, add: &Path, trial: Trial, reverse: bool) -> Result<()> {
                 s.upload(f.input, &input)?;
                 s.upload(f.writer.source, &encode_slots(&src))?;
                 s.upload(f.scratch, &vec![POISON; f.scratch.bytes() as usize])?;
-                let short = if fusion { n.div_ceil(2) } else { 0 };
-                samples[arm].execute(&mut s, &programs[arm], n, short, step)?;
+                let expected = Expected {
+                    stages: n,
+                    stock: if branches { (4 + readers) * n } else { 3 * n },
+                    tpcs: if branches {
+                        4 * n
+                    } else if fusion {
+                        5 * n - 2 * n.div_ceil(2)
+                    } else {
+                        5 * n
+                    },
+                };
+                samples[arm].execute(&mut s, &programs[arm], expected, step, audited)?;
                 f.check(&mut s, n, &src, &values)?;
                 if s.download(f.input)? != input {
                     return Err("relay input changed".into());
@@ -417,7 +713,11 @@ fn sweep(path: &Path, add: &Path, trial: Trial, reverse: bool) -> Result<()> {
                 .zip(&samples[0].drains)
                 .filter(|(a, b)| a < b)
                 .count();
-            let label = if f.independent {
+            let label = if branches || trial == Trial::PlannedSync {
+                "PLANNED-SYNC"
+            } else if planned {
+                "PLANNED"
+            } else if f.independent {
                 "INDEPENDENT"
             } else if fusion {
                 "FUSION"
@@ -445,6 +745,11 @@ fn sweep(path: &Path, add: &Path, trial: Trial, reverse: bool) -> Result<()> {
             println!("PASS stages={n} chain_fusion={fusion}");
         }
     }
+    if let Some((other, expected)) = shifted {
+        if s.download(other)? != expected {
+            return Err("secondary bank changed".into());
+        }
+    }
     if paired {
         s.check_kernel_image(f.add.0, &auth.image())?;
         s.check_kernel_image(f.writer.code, &kernel.image())?;
@@ -463,6 +768,12 @@ fn sweep(path: &Path, add: &Path, trial: Trial, reverse: bool) -> Result<()> {
         }
     }
     let bytes = s.compute_pi().wrapping_sub(pi);
+    if audited {
+        s.set_mme_completion_reports(false)?;
+    } else if trial == Trial::FastSync {
+        s.set_mme_completion_reports(false)?;
+        println!("PASS Compact fast sync CG {:?}", s.completions());
+    }
     s.restore_mme_passthrough()?;
     if u64::from(bytes) < 2 * CCB
         || s.free_command_pages() != free
@@ -477,6 +788,12 @@ fn sweep(path: &Path, add: &Path, trial: Trial, reverse: bool) -> Result<()> {
     s.close()
 }
 
+struct Expected {
+    stages: usize,
+    stock: usize,
+    tpcs: usize,
+}
+
 #[derive(Default)]
 struct Samples {
     host: Vec<Duration>,
@@ -488,9 +805,9 @@ impl Samples {
         &mut self,
         s: &mut DagSession,
         p: &PreparedDag,
-        n: usize,
-        short: usize,
+        expected: Expected,
         step: u32,
+        reports: bool,
     ) -> Result<()> {
         let before = s.completions();
         let traced = step >= 36;
@@ -503,7 +820,15 @@ impl Samples {
                 .iter()
                 .map(|&w| usize::from(w) - 1)
                 .sum::<usize>();
-            let count = n * (5 * 2 + 5 * 24) - (short * 2 + saved) * 24 - 2 * p.fused_chains();
+            let coalesced = p.schedule_report().map_or(0, |r| {
+                r.groups
+                    .iter()
+                    .filter(|g| g.kind == crate::packets::dag::WorkKind::MatrixRun)
+                    .map(|g| g.nodes.len() - 1)
+                    .sum::<usize>()
+            });
+            let lists = expected.stock + 2 * expected.stages - p.fused_chains() - coalesced;
+            let count = 2 * lists + (expected.tpcs - saved) * 24;
             if capture.workers.len() != count {
                 return Err(format!(
                     "unexpected fused queue coverage {} vs {count}",
@@ -528,14 +853,20 @@ impl Samples {
             r
         };
         let tx = u64::from(traced);
+        let rx = if reports {
+            p.window_increments().len() as u64
+        } else {
+            0
+        };
         if r.sobs[..2] != p.counters()
-            || (r.mme_patched, r.mme_skipped, r.mme_passthrough) != (16 * n as u32, 0, 3 * n as u32)
+            || (r.mme_patched, r.mme_skipped, r.mme_passthrough)
+                != (16 * expected.stages as u32, 0, expected.stock as u32)
             || !(p.increments()..=p.increments() + 1).contains(&r.compute_increments)
             || s.completions()
                 != [
                     before[0] + u64::from(r.compute_increments),
                     before[1] + tx,
-                    before[2] + 2 * tx,
+                    before[2] + 2 * tx + rx,
                 ]
         {
             return Err(format!("relay accounting {r:?}").into());

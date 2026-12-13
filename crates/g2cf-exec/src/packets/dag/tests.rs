@@ -219,7 +219,11 @@ fn thirty_one_edges_two_rows_and_one_sealed_ccb() {
     }
     let first_job = match d.dispatches[0] {
         Dispatch::Single(job, _, _) => job,
-        Dispatch::Fused([(job, _, _), _]) | Dispatch::Independent([(job, _, _), _]) => job,
+        Dispatch::Fused([(job, _, _), _])
+        | Dispatch::Independent([(job, _, _), _])
+        | Dispatch::Pipeline([(job, _, _), _])
+        | Dispatch::Prefixed([(job, _, _), _])
+        | Dispatch::Forward([(job, _, _), _]) => job,
     };
     let ccb = || Ccb::new(252, 256, 4).unwrap();
     let mut valid = d.enqueue(ccb(), 1, CG, [4, 24], 65).unwrap();
@@ -803,6 +807,28 @@ fn verified_h6_admits_mixed_dag_and_rejects_overlap_or_mismatch() {
     ];
     let binding = KernelBinding::from_authenticated(code(), &lookup);
 
+    let fast = |h6| {
+        Dag::new_with_capabilities(
+            &nodes,
+            &[data()],
+            commands(),
+            &[binding],
+            &pool(),
+            h6,
+            Signaling::Fused {
+                table: None,
+                depth: 0,
+                policy: Fusion::FastSync,
+            },
+        )
+    };
+    assert!(matches!(fast(None), Err(PacketError::Sync)));
+    assert!(matches!(
+        fast(Some((&proof, wrong_table))),
+        Err(PacketError::Sync)
+    ));
+    assert!(fast(Some((&proof, table))).unwrap().needs_h6());
+
     // Without H6 proof -> rejected.
     assert!(matches!(
         Dag::new_with_h6(&nodes, &[data()], commands(), &[binding], &pool(), None),
@@ -1060,6 +1086,25 @@ fn compact_train_256_bank_both_geometries_and_tpc_producer_fences() {
         Signaling::Compact(compact_table),
     )
     .unwrap();
+    // A single routed dispatch resets its cursor on the final MME
+    // signal. Fast synchronization must leave the entire program intact.
+    let fast = Dag::new_with_capabilities(
+        &fused_nodes,
+        &buffers,
+        commands(),
+        &[route_binding],
+        &pool(),
+        None,
+        Signaling::Fused {
+            table: Some(compact_table),
+            depth: 128,
+            policy: Fusion::FastSync,
+        },
+    )
+    .unwrap();
+    assert_eq!(fast.image(), fused.image());
+    assert!(fast.compact_plan().unwrap().resets_wd_seq);
+    assert_eq!(fast.counters(), [2, 24]);
     assert!(fused.uses_compact_mme());
     assert_eq!(fused.counters(), [2, 24]);
     // 1 fused barrier + 1 TPC signal + 1 MME signal = 3 CG increments!
@@ -1369,6 +1414,19 @@ fn compact_table_tracks_contiguous_stock_positions_across_tpc_work() {
         Err(PacketError::Completion)
     ));
     assert!(matches!(build(&make(63), table), Err(PacketError::Length)));
+    // The coalesced trailing stock interval is the first record on page two.
+    let wider = build(&make(63), span(10 << 20, 2 * PAGE as u64)).unwrap();
+    let plan = wider.compact_plan().unwrap();
+    assert_eq!(plan.cfg.table_entries, 65);
+    assert_eq!(plan.table_span.bytes(), 4096 + 64);
+    assert_eq!(
+        G2cfMmeCompactRun::from_le_bytes(&plan.table_bytes[PAGE..]).unwrap(),
+        G2cfMmeCompactRun::passthrough(131)
+    );
+    assert_eq!(
+        plan.passthrough_zero_spans[1],
+        routes.subspan(129 * 4, 8).unwrap()
+    );
     assert!(matches!(
         build(&nodes, table.subspan(0, 4095).unwrap()),
         Err(PacketError::Length)
@@ -1470,7 +1528,30 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
         train(2, 4),
         train(3, 4),
     ];
+    let linked = Dag::with_data_dependencies(
+        vec![
+            product(0, 1, 2, vec![]),
+            writer(1),
+            train(0, 1),
+            train(1, 1),
+            writer(17),
+            train(2, 4),
+            train(3, 4),
+        ]
+        .into_iter()
+        .map(|mut node| {
+            node.after.clear();
+            node
+        })
+        .collect(),
+        &[data()],
+    )
+    .unwrap();
+    for (old, new) in nodes.iter().zip(&linked) {
+        assert_eq!(old.after, new.after);
+    }
     let dag = build(&nodes, &[data()]).unwrap();
+    assert_eq!(build(&linked, &[data()]).unwrap().image(), dag.image());
     assert_eq!(
         dag.dispatches
             .iter()
@@ -1511,6 +1592,37 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
     mixed[5].after = vec![4];
     let baseline = build(&mixed, &[data()]).unwrap();
     let optimized = grouped(&mixed).unwrap();
+    let planned = Dag::new_with_capabilities(
+        &mixed,
+        &[data()],
+        commands(),
+        &[KernelBinding::from_authenticated(code(), &auth)],
+        &pool(),
+        None,
+        Signaling::Fused {
+            table: Some(table),
+            depth: 5,
+            policy: Fusion::Planned,
+        },
+    )
+    .unwrap();
+    let report = planned.schedule_report().unwrap();
+    assert!(report.order().eq(0..mixed.len()));
+    assert_eq!(
+        report.blocked_chains,
+        [(2, ChainBlock::Publication), (5, ChainBlock::Publication)]
+    );
+    assert_eq!(
+        report
+            .groups
+            .iter()
+            .filter(|g| g.kind == WorkKind::Publication)
+            .map(|g| g.nodes.as_slice())
+            .collect::<Vec<_>>(),
+        [&[2, 3], &[5, 6]]
+    );
+    assert_eq!(planned.image(), optimized.image());
+    assert!(planned.windows.len() >= 3);
     assert_eq!(baseline.increments(), optimized.increments() + 1);
     assert_eq!(optimized.counters(), [12, 48]);
     let before = baseline.compact_plan().unwrap();
@@ -1564,9 +1676,11 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
             .iter()
             .flat_map(|dispatch| match *dispatch {
                 Dispatch::Single(job, _, _) => vec![job.ecb],
-                Dispatch::Fused(pair) | Dispatch::Independent(pair) => {
-                    pair.map(|(j, _, _)| j.ecb).to_vec()
-                }
+                Dispatch::Fused(pair)
+                | Dispatch::Independent(pair)
+                | Dispatch::Pipeline(pair)
+                | Dispatch::Prefixed(pair)
+                | Dispatch::Forward(pair) => pair.map(|(j, _, _)| j.ecb).to_vec(),
             })
             .collect::<Vec<_>>()
     };
@@ -1597,6 +1711,24 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
         plan(&mixed, 128, true).unwrap().increments(),
         optimized.increments()
     );
+    let fast = |nodes, depth| {
+        Dag::new_with_capabilities(
+            nodes,
+            &[data()],
+            commands(),
+            &[KernelBinding::from_authenticated(code(), &auth)],
+            &pool(),
+            None,
+            Signaling::Fused {
+                table: Some(table),
+                depth,
+                policy: Fusion::FastSync,
+            },
+        )
+    };
+    let hardware = fast(&mixed, 5).unwrap();
+    fast_sync::check_publication_windows(&hardware, &optimized);
+    assert!(matches!(fast(&mixed, 4), Err(PacketError::Completion)));
     let split = windowed(&mixed, 5).unwrap();
     assert_eq!(split.image(), optimized.image());
     assert_eq!(split.compact_plan().unwrap().table_bytes, after.table_bytes);
@@ -1685,6 +1817,7 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
 // Three broadcast TPC jobs and two dual-rank MME trains.
 // Static signals and relays consume no trace space.
 fn check_worker_lists(original: &Dag) {
+    worker_trace::check_streams(original, 3 * 24 + 2 * 2);
     let scratch = span(8 << 20, 8 * 4096);
     assert_eq!(original.worker_pages(), 8);
     assert!(original.worker_markers(span(8 << 20, 7 * 4096)).is_err());
@@ -1702,7 +1835,11 @@ fn check_worker_lists(original: &Dag) {
         let programs = base + workers * 256;
         let job = match marked.dispatches[slot.dispatch] {
             Dispatch::Single(j, ..) => j,
-            Dispatch::Fused(pair) | Dispatch::Independent(pair) => {
+            Dispatch::Fused(pair)
+            | Dispatch::Independent(pair)
+            | Dispatch::Pipeline(pair)
+            | Dispatch::Prefixed(pair)
+            | Dispatch::Forward(pair) => {
                 pair.iter().find(|(j, ..)| j.group == slot.group).unwrap().0
             }
         };
@@ -2137,5 +2274,21 @@ fn compact_windows_never_split_a_chain_or_consume_its_route_positions() {
 }
 
 mod tpc_trains;
+mod worker_trace;
 
 mod independent;
+
+mod planning;
+
+mod branches;
+mod capacity;
+mod fast_sync;
+mod long_runs;
+mod mixed_pipeline;
+mod pipeline;
+mod reduction_pipeline;
+mod reused_contexts;
+mod routed_pipeline;
+mod short_programs;
+mod wide;
+mod wide_compact;

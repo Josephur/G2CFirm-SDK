@@ -30,6 +30,21 @@ fn slot(body: &mut Vec<Bundle>, at: usize) -> &mut Bundle {
     &mut body[at]
 }
 
+// KERNEL_CONFIG.IRF_32BIT_COMPATIBILITY is the only MMIO change.
+// Use the qualified lookup prologue for H6. It omits LU invalidation.
+pub(super) fn entry(start: u8, h6: bool) -> Vec<Bundle> {
+    let mut setup = vec![Bundle::default(); 18];
+    setup[0].load = Some(Load::Event);
+    setup[1].store = Some(Store::Invalidate);
+    setup[2].load = Some(Load::Config(start));
+    setup[6].scalar = Some(Scalar::Compatibility(start));
+    setup[13].store = Some(Store::Config(start));
+    if h6 {
+        setup.remove(1);
+    }
+    setup
+}
+
 pub(super) fn lower(plan: Plan) -> Result<Code> {
     if !matches!(plan.unroll, 1 | 2 | 4 | 8) {
         return Err(Error::Length);
@@ -37,14 +52,7 @@ pub(super) fn lower(plan: Plan) -> Result<Code> {
     let n = usize::from(plan.unroll);
     let start = plan.kernel.ops().len() as u8;
     let constants = plan.kernel.constants();
-    // Fixed Gaudi 2 entry. Only KERNEL_CONFIG.IRF_32BIT_COMPATIBILITY
-    // changes. The temporary SRF follows all caller scalar arguments.
-    let mut setup = vec![Bundle::default(); 18];
-    setup[0].load = Some(Load::Event);
-    setup[1].store = Some(Store::Invalidate);
-    setup[2].load = Some(Load::Config(start));
-    setup[6].scalar = Some(Scalar::Compatibility(start));
-    setup[13].store = Some(Store::Config(start));
+    let mut setup = entry(start, false);
 
     // I0 is the box origin and I1 its size. I3 is free for reuse only
     // after extracting the exclusive end. Broadcast BF16 scalars once.

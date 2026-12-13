@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Host timings and optional QMAN publication boundaries on one device clock.
 use super::*;
+use crate::runtime::clock::{Bracket, read_clock};
 mod queues;
-pub use queues::{QueueProfile, WorkerInterval};
+pub use queues::{PreparedQueueTrace, QueueCapture, QueueProfile, WorkerInterval};
 
-/// Rank-zero QMAN boundaries in raw 50 MHz ticks. An independent pair
+/// Rank-zero QMAN boundaries in 50 MHz ticks on the PSOC time base. An independent pair
 /// uses its earlier start or later end at a boundary. The end marker uses
 /// an engine barrier. The exact V3 completion still drains every worker.
 #[derive(Clone, Copy, Debug)]
@@ -65,35 +66,48 @@ impl DagSession {
 
     /// Profile the same checked sequence with rank-zero device markers.
     /// Both lists of an independent pair are sampled at a sequence boundary.
-    /// Reserves one trailing free shared page per occurrence for the duration
+    /// Reserves trailing shared pages for each occurrence for the duration
     /// of this call. Repeats use independent slots. Trace staging and readback
     /// occur outside the measured sequence. Original handles, tables,
     /// cursor logic, dependency waits and exact credit targets are unchanged.
     pub fn run_sequence_traced(&mut self, programs: &[&PreparedDag]) -> Result<SequenceProfile> {
         self.validate_for_execution(programs)?;
-        let scratch = self.state.trace_scratch(programs.len())?;
+        let pages = programs
+            .iter()
+            .try_fold(0usize, |n, p| n.checked_add(p.graph.marker_pages()))
+            .ok_or("sequence trace size overflow")?;
+        let scratch = self.state.trace_scratch(pages)?;
         let mut commands = Vec::with_capacity(programs.len());
         let mut bytes = Vec::with_capacity(scratch.bytes() as usize);
-        for (i, p) in programs.iter().enumerate() {
-            let marked = p.graph.marked(scratch.subspan(i as u64 * PAGE, PAGE)?)?;
+        let mut spans = Vec::with_capacity(programs.len());
+        let mut byte_off = 0usize;
+        for p in programs {
+            let len = p.graph.marker_pages() * PAGE as usize;
+            let marked = p
+                .graph
+                .marked(scratch.subspan(byte_off as u64, len as u64)?)?;
             self.session.preflight_graph(&marked)?;
             bytes.extend_from_slice(marked.image().1);
             commands.push(marked);
+            spans.push(byte_off..byte_off + len);
+            byte_off += len;
         }
         let result = (|| {
             self.session.upload(scratch, &bytes)?;
             if self.session.download(scratch)? != bytes {
                 return Err("sequence trace command readback mismatch".into());
             }
+            let before = read_clock(&self.session)?;
             let mut profile = self.profile_sequence(programs, Some(&commands))?;
+            let clock = Bracket::new(&before, &read_clock(&self.session)?)?;
             let raw = self.session.download(scratch)?;
             let mut prev = None;
             for (i, run) in profile.runs.iter_mut().enumerate() {
-                let offset = i * PAGE as usize;
-                let page = &raw[offset..offset + PAGE as usize];
+                let range = spans[i].clone();
                 let markers = parse_page(
-                    page,
-                    &bytes[offset..offset + PAGE as usize],
+                    clock,
+                    &raw[range.clone()],
+                    &bytes[range],
                     prev,
                     programs[i].graph.independent_endpoints(),
                 )?;
@@ -113,20 +127,38 @@ impl DagSession {
         programs: &[&PreparedDag],
         marked: Option<&[Dag]>,
     ) -> Result<SequenceProfile> {
+        self.profile_sequence_with(programs, marked, |_, s, d| s.encode_graph(d))
+    }
+
+    fn profile_sequence_with(
+        &mut self,
+        programs: &[&PreparedDag],
+        marked: Option<&[Dag]>,
+        mut encode: impl FnMut(usize, &Session, &Dag) -> Result<(Ccb, Vec<Ccb>)>,
+    ) -> Result<SequenceProfile> {
         let start = Instant::now();
         self.validate_for_execution(programs)?;
         let validation = start.elapsed();
         let mut runs = Vec::with_capacity(programs.len());
-        let mut prior = None;
+        let mut prior = self
+            .state
+            .take_carried_idle(self.compact_setup.carry_verified_idle_state);
         for (i, program) in programs.iter().enumerate() {
             let commands = marked.map_or(&program.graph, |m| &m[i]);
-            let (report, drained, host) = self.run_validated::<true>(program, commands, prior)?;
+            let (report, drained, host) =
+                self.run_validated::<true>(program, commands, prior, i > 0, |s, d| {
+                    encode(i, s, d)
+                })?;
             runs.push(ProfiledRun {
                 report,
                 host,
                 device: None,
             });
             prior = Some(drained);
+        }
+        if let Some(drained) = prior {
+            self.state
+                .store_carried_idle(self.compact_setup.carry_verified_idle_state, drained);
         }
         Ok(SequenceProfile {
             started: start,
@@ -138,12 +170,14 @@ impl DagSession {
 }
 
 fn parse_page(
+    clock: Bracket,
     page: &[u8],
     expected: &[u8],
     prev: Option<u64>,
     extra: [bool; 2],
 ) -> Result<DeviceMarkers> {
-    if page.len() != PAGE as usize || expected.len() != page.len() {
+    if page.is_empty() || !page.len().is_multiple_of(PAGE as usize) || expected.len() != page.len()
+    {
         return Err("sequence trace size mismatch".into());
     }
     let mut samples = [0; 4];
@@ -156,11 +190,8 @@ fn parse_page(
         if page[guard..offset] != expected[guard..offset] {
             return Err("sequence trace guard changed".into());
         }
-        samples[i] = u64::from_le_bytes(page[offset..offset + 8].try_into()?);
-        if samples[i] == 0 {
-            return Err("missing sequence marker".into());
-        }
-        guard = offset + 8;
+        samples[i] = clock.lift(u32::from_le_bytes(page[offset..offset + 4].try_into()?))?;
+        guard = offset + 4;
     }
     if page[guard..] != expected[guard..] {
         return Err("sequence trace guard or ECB changed".into());
@@ -200,7 +231,7 @@ mod tests {
         let input = |samples: [u64; 4]| {
             let mut page = expected;
             for (slot, value) in page.chunks_exact_mut(128).zip(samples) {
-                slot[..8].copy_from_slice(&value.to_le_bytes());
+                slot[..4].copy_from_slice(&(value as u32).to_le_bytes());
             }
             page
         };
@@ -216,11 +247,11 @@ mod tests {
             ),
         ] {
             let mut page = input(samples);
-            let d = parse_page(&page, &expected, None, used).unwrap();
+            let d = parse_page(Bracket::wrap_fixture(), &page, &expected, None, used).unwrap();
             assert_eq!((d.start, d.end), pair);
-            for i in [8, 136, 264, 392, 4095] {
+            for i in [4, 7, 132, 135, 8, 136, 264, 392, 4095] {
                 page[i] = 1;
-                assert!(parse_page(&page, &expected, None, used).is_err());
+                assert!(parse_page(Bracket::wrap_fixture(), &page, &expected, None, used).is_err());
                 page[i] = 0;
             }
         }
@@ -230,26 +261,106 @@ mod tests {
             [11, 19, 18, 17],
             [0, 19, 10, 20],
         ] {
-            assert!(parse_page(&input(samples), &expected, None, [true, true]).is_err());
+            assert!(
+                parse_page(
+                    Bracket::wrap_fixture(),
+                    &input(samples),
+                    &expected,
+                    None,
+                    [true, true]
+                )
+                .is_err()
+            );
         }
         let page = input([11, 19, 9, 20]);
-        assert!(parse_page(&page, &expected, Some(10), [true, true]).is_err());
-        assert!(parse_page(&page, &expected, None, [false, true]).is_err());
+        assert!(
+            parse_page(
+                Bracket::wrap_fixture(),
+                &page,
+                &expected,
+                Some(10),
+                [true, true]
+            )
+            .is_err()
+        );
+        assert!(
+            parse_page(
+                Bracket::wrap_fixture(),
+                &page,
+                &expected,
+                None,
+                [false, true]
+            )
+            .is_err()
+        );
     }
     #[test]
     fn enforce_marker_order_wrap_and_immutable_bytes() {
         let expected = [0; PAGE as usize];
         let mut page = expected;
-        assert!(parse_page(&page, &expected, None, [false; 2]).is_err());
-        page[..8].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+        assert!(parse_page(Bracket::wrap_fixture(), &page, &expected, None, [false; 2]).is_err());
+        page[..4].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
         page[128..136].copy_from_slice(&5u64.to_le_bytes());
-        let markers = parse_page(&page, &expected, Some(u64::MAX - 7), [false; 2]).unwrap();
+        let markers = parse_page(
+            Bracket::wrap_fixture(),
+            &page,
+            &expected,
+            Some(u64::MAX - 7),
+            [false; 2],
+        )
+        .unwrap();
         assert_eq!((markers.span_ticks, markers.gap_ticks), (7, Some(6)));
-        assert!(parse_page(&page, &expected, Some(1), [false; 2]).is_err());
-        for i in [8, 127, 136, 512, 4095] {
+        assert!(
+            parse_page(
+                Bracket::wrap_fixture(),
+                &page,
+                &expected,
+                Some(1),
+                [false; 2]
+            )
+            .is_err()
+        );
+        for i in [4, 7, 132, 135, 8, 127, 136, 512, 4095] {
             page[i] = 1;
-            assert!(parse_page(&page, &expected, None, [false; 2]).is_err());
+            assert!(
+                parse_page(Bracket::wrap_fixture(), &page, &expected, None, [false; 2]).is_err()
+            );
             page[i] = 0;
         }
+        // Two-page marker buffer (e.g., two large multi-chunk endpoints) guards every byte.
+        let expected2 = vec![0u8; 2 * PAGE as usize];
+        let mut page2 = expected2.clone();
+        page2[..8].copy_from_slice(&100u64.to_le_bytes());
+        page2[128..136].copy_from_slice(&150u64.to_le_bytes());
+        let m2 = parse_page(
+            Bracket::wrap_fixture(),
+            &page2,
+            &expected2,
+            None,
+            [false; 2],
+        )
+        .unwrap();
+        assert_eq!(m2.span_ticks, 50);
+        page2[2 * PAGE as usize - 1] = 1;
+        assert!(
+            parse_page(
+                Bracket::wrap_fixture(),
+                &page2,
+                &expected2,
+                None,
+                [false; 2]
+            )
+            .is_err()
+        );
+        assert!(
+            parse_page(
+                Bracket::wrap_fixture(),
+                &page2[..PAGE as usize + 1],
+                &expected2[..PAGE as usize + 1],
+                None,
+                [false; 2]
+            )
+            .is_err()
+        );
     }
 }

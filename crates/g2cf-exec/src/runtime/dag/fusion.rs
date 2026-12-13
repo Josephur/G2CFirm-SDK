@@ -1,8 +1,25 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Cross-chain data dependencies. Each matrix rotates the input by one
 //! column, so every store has a different, independently predictable value.
+pub(super) mod branches;
+pub use branches::branch_sweep;
 mod independent;
-pub use independent::independent_sweep;
+mod long_runs;
+mod matrices;
+mod pipeline;
+mod reduction_pipeline;
+mod short_programs;
+pub use long_runs::long_run_sweep;
+pub use matrices::matrix_run_sweep;
+pub use pipeline::{long_pipeline_sweep, pipeline_sweep};
+pub use reduction_pipeline::reduction_pipeline_sweep;
+pub use short_programs::short_program_sweep;
+mod planning;
+mod wide;
+pub use independent::{fast_sync_sweep, independent_sweep};
+pub(super) use planning::Matchup;
+pub use planning::{planned_sweep, planned_sync_sweep};
+pub use wide::wide_pair_sweep;
 
 use super::comparison::Comparison;
 use super::*;

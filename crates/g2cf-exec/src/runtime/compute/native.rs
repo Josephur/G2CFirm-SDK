@@ -2,6 +2,7 @@
 //! Optional qualification of native pointwise kernels with stock firmware.
 //! Only the separate comparison mode reads compiler-generated fixtures.
 use super::*;
+pub mod bf16;
 use crate::{
     golden::bf16,
     kernel::Kernel,

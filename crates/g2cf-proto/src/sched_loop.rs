@@ -108,3 +108,5 @@ mod tests {
 
 mod mixed;
 pub use mixed::*;
+mod graph;
+pub use graph::*;

@@ -6,6 +6,7 @@ use crate::runtime::{edma, sched, sync::Resources};
 use g2cf_proto::{sched as abi, sched_loop as wire, tpc_indirect};
 mod body;
 mod child;
+pub mod graph;
 mod mailbox;
 mod typed;
 use crate::runtime::sync;

@@ -21,7 +21,9 @@ pub use chain::MmeTpcMme;
 mod engine;
 #[path = "packets/sync.rs"]
 mod sync;
-pub use engine::{mme_context, mme_ecb, mme_program, qman_nop, static_ecb, tpc_ecb};
+pub use engine::{
+    mme_context, mme_ecb, mme_program, mme_program_after, qman_nop, static_ecb, tpc_ecb,
+};
 pub use sync::{MonitorPlan, SyncPool, qman_fence3};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Per-worker QMAN envelopes for a checked resident sequence.
 use super::*;
+mod prepared;
 use crate::{
     packets::dag::WorkerSlot,
     trace::{self, Coverage, Engine, Interval},
 };
+pub use prepared::{PreparedQueueTrace, QueueCapture};
 
 #[derive(Clone, Copy, Debug)]
 pub struct WorkerInterval {
@@ -12,6 +14,8 @@ pub struct WorkerInterval {
     pub program: usize,
     /// Zero-based scheduler dispatch within the graph, counting static
     /// dispatches too. A fused producer and train have the same index.
+    /// With a planner, use [PreparedDag::dispatch_map] on the original
+    /// program to locate this interval's entire work group.
     pub dispatch: usize,
     pub rank: u32,
     pub interval: Interval,
@@ -32,6 +36,11 @@ impl PreparedDag {
     pub fn queue_trace_pages(&self) -> usize {
         self.graph.worker_pages()
     }
+
+    /// Additional pages per occurrence in a reusable, tightly packed trace.
+    pub fn resident_queue_trace_pages(&self) -> usize {
+        self.graph.worker_layout_pages(true)
+    }
 }
 
 impl DagSession {
@@ -42,34 +51,16 @@ impl DagSession {
     /// do not establish hardware idle time. See DIRECT_SCAL_TRACE.md.
     pub fn run_sequence_queues(&mut self, programs: &[&PreparedDag]) -> Result<QueueProfile> {
         self.validate_for_execution(programs)?;
-        let count = programs
-            .iter()
-            .try_fold(0usize, |n, p| n.checked_add(p.queue_trace_pages()))
-            .ok_or("queue trace size overflow")?;
-        let scratch = self.state.trace_scratch(count)?;
-        let mut bytes = Vec::with_capacity(scratch.bytes() as usize);
-        let mut commands = Vec::with_capacity(programs.len());
-        let mut slots = Vec::new();
-        for (i, p) in programs.iter().enumerate() {
-            let offset = bytes.len();
-            let part = scratch.subspan(offset as u64, p.queue_trace_pages() as u64 * PAGE)?;
-            let (marked, layout) = p.graph.worker_markers(part)?;
-            self.session.preflight_graph(&marked)?;
-            slots.extend(layout.into_iter().map(|mut slot| {
-                slot.offset += offset;
-                (i, slot)
-            }));
-            bytes.extend_from_slice(marked.image().1);
-            commands.push(marked);
-        }
+        let scratch = self.state.trace_scratch(page_count(programs, false)?)?;
+        let image = QueueImage::build(programs, scratch, false, |g| {
+            self.session.preflight_graph(g)
+        })?;
         let result = (|| {
-            self.session.upload(scratch, &bytes)?;
-            if self.session.download(scratch)? != bytes {
-                return Err("queue trace staging mismatch".into());
-            }
-            let profile = self.profile_sequence(programs, Some(&commands))?;
-            let raw = self.session.download(scratch)?;
-            let workers = parse_workers(&slots, raw, &bytes)?;
+            image.stage(&mut self.session)?;
+            let before = read_clock(&self.session)?;
+            let profile = self.profile_sequence(programs, Some(&image.commands))?;
+            let clock = Bracket::new(&before, &read_clock(&self.session)?)?;
+            let workers = image.read_workers(&mut self.session, clock, &[])?;
             let coverage = trace::analyze(&workers.iter().map(|w| w.interval).collect::<Vec<_>>())?;
             Ok(QueueProfile {
                 profile,
@@ -84,30 +75,123 @@ impl DagSession {
     }
 }
 
+fn page_count(programs: &[&PreparedDag], packed: bool) -> Result<usize> {
+    programs
+        .iter()
+        .try_fold(0usize, |n, p| {
+            n.checked_add(p.graph.worker_layout_pages(packed))
+        })
+        .ok_or_else(|| "queue trace size overflow".into())
+}
+
+// One-shot and reusable captures emit the same QMAN stream per worker.
+struct QueueImage {
+    scratch: Span,
+    commands: Vec<Dag>,
+    bytes: Vec<u8>,
+    slots: Vec<(usize, WorkerSlot)>,
+}
+
+impl QueueImage {
+    fn build(
+        programs: &[&PreparedDag],
+        scratch: Span,
+        packed: bool,
+        mut preflight: impl FnMut(&Dag) -> Result<()>,
+    ) -> Result<Self> {
+        let mut bytes = Vec::with_capacity(scratch.bytes() as usize);
+        let mut commands = Vec::with_capacity(programs.len());
+        let mut slots = Vec::new();
+        for (i, p) in programs.iter().enumerate() {
+            let offset = bytes.len();
+            let part = scratch.subspan(
+                offset as u64,
+                p.graph.worker_layout_pages(packed) as u64 * PAGE,
+            )?;
+            let (marked, layout) = if packed {
+                p.graph.worker_layout(part, true)?
+            } else {
+                p.graph.worker_markers(part)?
+            };
+            preflight(&marked)?;
+            slots.extend(layout.into_iter().map(|mut slot| {
+                slot.offset += offset;
+                (i, slot)
+            }));
+            bytes.extend_from_slice(marked.image().1);
+            commands.push(marked);
+        }
+        Ok(Self {
+            scratch,
+            commands,
+            bytes,
+            slots,
+        })
+    }
+
+    fn stage(&self, session: &mut Session) -> Result<()> {
+        session.upload(self.scratch, &self.bytes)?;
+        session.consume_download(self.scratch, |raw| {
+            if raw != self.bytes {
+                return Err("queue trace staging mismatch".into());
+            }
+            Ok(())
+        })
+    }
+
+    fn read_workers(
+        &self,
+        session: &mut Session,
+        clock: Bracket,
+        last: &[[u32; 2]],
+    ) -> Result<Vec<WorkerInterval>> {
+        session.consume_download(self.scratch, |raw| {
+            parse_workers(clock, last, &self.slots, raw, &self.bytes)
+        })
+    }
+}
+
 fn parse_workers(
+    clock: Bracket,
+    last_words: &[[u32; 2]],
     slots: &[(usize, WorkerSlot)],
-    mut raw: Vec<u8>,
+    raw: &[u8],
     expected: &[u8],
 ) -> Result<Vec<WorkerInterval>> {
+    if (!last_words.is_empty() && last_words.len() != slots.len()) || raw.len() != expected.len() {
+        return Err("wrong queue trace size".into());
+    }
     let mut workers = Vec::with_capacity(slots.len());
+    let mut guard = 0;
     let mut last = [[None; 24]; 2];
     let mut prior_end = None;
     let mut latest = None;
     let mut current = 0;
-    for &(program, slot) in slots {
-        let mut read = |offset| -> Result<u64> {
-            let bytes = raw
-                .get_mut(offset..offset + 8)
-                .ok_or("missing worker slot")?;
-            let tick = u64::from_le_bytes((&*bytes).try_into()?);
-            bytes.fill(0);
-            if tick == 0 {
-                return Err(format!("unwritten worker sample {program} {slot:?}").into());
+    for (index, &(program, slot)) in slots.iter().enumerate() {
+        let mut read = |offset: usize, endpoint: usize| -> Result<u64> {
+            let bytes = raw.get(offset..offset + 4).ok_or("missing worker slot")?;
+            if offset < guard || raw[guard..offset] != expected[guard..offset] {
+                return Err("queue trace guard, packet or ECB changed".into());
             }
-            Ok(tick)
+            guard = offset + 4;
+            let raw_tick = u32::from_le_bytes(bytes.try_into()?);
+            // Even if a replay starts a whole timer period later, a missed
+            // store leaves exactly the previous word at this physical slot.
+            if last_words
+                .get(index)
+                .is_some_and(|old| old[endpoint] == raw_tick)
+            {
+                return Err(format!(
+                    "unchanged worker timestamp {program} {slot:?} endpoint {endpoint}"
+                )
+                .into());
+            }
+            clock.lift(raw_tick).map_err(|err| {
+                format!("{err}, program {program} {slot:?} endpoint {endpoint}").into()
+            })
         };
-        let start = read(slot.offset)?;
-        let end = read(slot.offset + 128)?;
+        let start = read(slot.offset, 0)?;
+        let end = read(slot.offset + 128, 1)?;
         if program != current {
             prior_end = latest;
             latest = None;
@@ -139,7 +223,7 @@ fn parse_workers(
             interval: Interval { engine, start, end },
         });
     }
-    if raw != expected {
+    if raw[guard..] != expected[guard..] {
         return Err("queue trace guard, packet or ECB changed".into());
     }
     Ok(workers)
@@ -148,6 +232,46 @@ fn parse_workers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn no_stale_word_survives_even_if_epoch_aliases() {
+        use crate::scal::TimeSync;
+        let t = |raw: u64| TimeSync {
+            device_time: (4 << 32) + raw,
+            host_time: raw * 20,
+            ..Default::default()
+        };
+        let c = Bracket::new(&t(10), &t(100)).unwrap();
+        let slots = [(
+            0,
+            WorkerSlot {
+                dispatch: 0,
+                group: Group::Mme,
+                rank: 0,
+                offset: 0,
+            },
+        )];
+        let mut raw = [0u8; 256];
+        raw[0] = 20;
+        raw[128] = 80;
+        let expected = [0; 256];
+        let read = |last: &[[u32; 2]]| parse_workers(c, last, &slots, &raw, &expected);
+        let fresh = read(&[[19, 79]]).unwrap();
+        assert_eq!(fresh[0].interval.start, t(20).device_time);
+        assert_eq!(fresh[0].interval.end, t(80).device_time);
+        for stale in [[20, 79], [19, 80], [20, 80]] {
+            assert!(
+                read(&[stale])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unchanged")
+            );
+        }
+        assert!(read(&[[10, 11], [12, 13]]).is_err());
+        let mut high = raw;
+        high[4] = 4;
+        assert!(parse_workers(c, &[], &slots, &high, &expected).is_err());
+    }
+
     #[test]
     fn worker_guards_and_sequence_order() {
         let expected = vec![0; 4096];
@@ -169,23 +293,64 @@ mod tests {
                 },
             ),
         ];
-        assert!(parse_workers(&slots, raw.clone(), &expected).is_err());
-        for (i, v) in [u64::MAX - 3, 5, 6, 10].into_iter().enumerate() {
-            raw[i * 128..i * 128 + 8].copy_from_slice(&v.to_le_bytes());
+        assert!(parse_workers(Bracket::wrap_fixture(), &[], &slots, &raw, &expected).is_err());
+        for (i, v) in [u32::MAX - 3, 5, 6, 10].into_iter().enumerate() {
+            raw[i * 128..i * 128 + 4].copy_from_slice(&v.to_le_bytes());
         }
         assert_eq!(
-            parse_workers(&slots, raw.clone(), &expected).unwrap().len(),
+            parse_workers(Bracket::wrap_fixture(), &[], &slots, &raw, &expected)
+                .unwrap()
+                .len(),
             2
         );
-        for i in [8, 136, 511, 512, 4095] {
+        assert!(
+            parse_workers(
+                Bracket::wrap_fixture(),
+                &[],
+                &slots,
+                &raw[..4095],
+                &expected
+            )
+            .is_err()
+        );
+        assert!(
+            parse_workers(
+                Bracket::wrap_fixture(),
+                &[],
+                &slots,
+                &raw[..300],
+                &expected[..300]
+            )
+            .is_err()
+        );
+        assert!(
+            parse_workers(
+                Bracket::wrap_fixture(),
+                &[],
+                &[slots[0], slots[0]],
+                &raw,
+                &expected
+            )
+            .is_err()
+        );
+        for i in [0, 128, 256, 384] {
+            let mut missing = raw.clone();
+            missing[i..i + 8].fill(0);
+            assert!(
+                parse_workers(Bracket::wrap_fixture(), &[], &slots, &missing, &expected).is_err()
+            );
+        }
+        for i in [4, 7, 132, 135, 8, 136, 511, 512, 4095] {
             raw[i] = 1;
-            assert!(parse_workers(&slots, raw.clone(), &expected).is_err());
+            assert!(parse_workers(Bracket::wrap_fixture(), &[], &slots, &raw, &expected).is_err());
             raw[i] = 0;
         }
         raw[256] = 4;
-        assert!(parse_workers(&slots, raw.clone(), &expected).is_err());
+        assert!(parse_workers(Bracket::wrap_fixture(), &[], &slots, &raw, &expected).is_err());
         assert!(
             parse_workers(
+                Bracket::wrap_fixture(),
+                &[],
                 &[
                     (0, slot),
                     (
@@ -196,7 +361,7 @@ mod tests {
                         }
                     )
                 ],
-                raw,
+                &raw,
                 &expected
             )
             .is_err()

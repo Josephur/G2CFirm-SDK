@@ -16,17 +16,22 @@ pub(super) struct Mailbox<'a> {
     map: Mapping,
     seq: u32,
     late: bool,
+    caps: u32,
     pub(super) mhz: f64,
 }
 
 impl<'a> Mailbox<'a> {
     pub(super) fn open(session: &'a Session) -> Result<Self> {
+        Self::with_caps(session, abi::MIXED_CAPS)
+    }
+
+    pub(super) fn with_caps(session: &'a Session, caps: u32) -> Result<Self> {
         let map = Mapping::scheduler(&session.dev)?;
         let ring = &session.compute.ring;
         let host = ring.info.core_address;
         let page = session.shared.info.core_address;
         let c = sched::snapshot(&map);
-        if !sched::ready_with_caps(&c, host, abi::MIXED_CAPS)
+        if !sched::ready_with_caps(&c, host, caps)
             || !abi::valid_buffers(host, ring.bytes.try_into()?, page)
             || c.seq | c.ack | c.count | c.ecr | c.eret | c.efa | c.erstatus != 0
             || !ring.info.host_address.cast::<u32>().is_aligned()
@@ -49,6 +54,7 @@ impl<'a> Mailbox<'a> {
             session,
             map,
             seq: 0,
+            caps,
             late: false,
             mhz,
         })
@@ -101,6 +107,12 @@ impl<'a> Mailbox<'a> {
         self.map.read(off!(reason))
     }
 
+    /// After terminal ACK, read the child's target without taking a second
+    /// complete control snapshot. The owner still verifies all fields.
+    pub(super) fn count(&self) -> u32 {
+        self.map.read(off!(count))
+    }
+
     pub(super) fn snapshot(&self) -> abi::Ctrl {
         sched::snapshot(&self.map)
     }
@@ -109,7 +121,7 @@ impl<'a> Mailbox<'a> {
         let c = self.snapshot();
         let base = self.session.compute.ring.info.core_address;
         if self.late
-            || !sched::ready_with_caps(&c, base, abi::MIXED_CAPS)
+            || !sched::ready_with_caps(&c, base, self.caps)
             || (c.seq, c.ack, c.flag_page, c.host_base, c.size)
                 != (
                     self.seq,
@@ -134,6 +146,19 @@ impl<'a> Mailbox<'a> {
                 .cast::<wire::Trace>()
                 .read_volatile()
         }
+    }
+
+    pub(super) fn token(&self, slot: u32) -> Result<u32> {
+        if slot >= abi::SLOTS {
+            return Err("invalid scheduler ring slot".into());
+        }
+        // SAFETY: called after terminal ACK. Every slot lies within the
+        // retained, aligned region-9 CCB and has a valid u32 representation.
+        Ok(unsafe {
+            self.buf()
+                .add((abi::RING_OFFSET / 4 + slot) as usize)
+                .read_volatile()
+        })
     }
 
     pub(super) fn audit(&mut self) -> Result<[u32; wire::WORKERS]> {

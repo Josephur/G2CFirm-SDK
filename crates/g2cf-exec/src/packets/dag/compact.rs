@@ -317,4 +317,70 @@ impl DagCompactPlan {
     pub(crate) fn router_hbm_off(route_base: u64) -> u32 {
         route_base as u32 & G2CF_HBM_WINDOW_MASK
     }
+
+    /// Prove that every MME work descriptor in `[wd_start, wd_start + wds)`
+    /// executes pure stock passthrough under this Compact Mode 3 plan (writing
+    /// only `0xb14c`, `0xb154`, and `0xb004`, with zero-checked route words and
+    /// monotonic `wd_seq` across lists). Fails closed on any ambiguity.
+    pub(crate) fn proves_passthrough(&self, wd_start: u32, wds: u32) -> bool {
+        use g2cf_proto::mme_indirect::{
+            COMPACT_RUN_BYTES, CTRL_FLAG_COMPACT_BUCKETS, CTRL_FLAG_RESET_ON_ALLOC_BARRIER,
+            CTRL_FLAG_RESET_ON_DISPATCH_ECB, MODE_BUCKET_V2, validate_ctrl_config,
+        };
+        let Some(wd_end) = wd_start.checked_add(wds) else {
+            return false;
+        };
+        if wds == 0
+            || wd_end > self.total_mme_wds
+            || self.resets_wd_seq
+            || self.cfg.mode != MODE_BUCKET_V2
+            || (self.cfg.flags & CTRL_FLAG_COMPACT_BUCKETS) == 0
+            || (self.cfg.flags
+                & (CTRL_FLAG_RESET_ON_DISPATCH_ECB | CTRL_FLAG_RESET_ON_ALLOC_BARRIER))
+                != 0
+            || validate_ctrl_config(&self.cfg).is_err()
+        {
+            return false;
+        }
+        if self.table_bytes.len() != self.cfg.table_entries as usize * COMPACT_RUN_BYTES {
+            return false;
+        }
+        let mut runs = Vec::with_capacity(self.cfg.table_entries as usize);
+        for chunk in self.table_bytes.chunks_exact(COMPACT_RUN_BYTES) {
+            let Ok(run) = G2cfMmeCompactRun::from_le_bytes(chunk) else {
+                return false;
+            };
+            runs.push(run);
+        }
+        if validate_compact_runs(&runs, self.total_mme_wds).is_err() {
+            return false;
+        }
+        let mut start = 0u32;
+        let mut matched_run = None;
+        for run in &runs {
+            if start <= wd_start && wd_end <= run.end {
+                if *run == G2cfMmeCompactRun::passthrough(run.end) {
+                    matched_run = Some((start, run.end));
+                }
+                break;
+            }
+            start = run.end;
+        }
+        let Some((run_start, run_end)) = matched_run else {
+            return false;
+        };
+        let want_off =
+            u64::from(self.cfg.router_hbm_off) + u64::from(wd_start) * COMPACT_SLOT_BYTES as u64;
+        let want_bytes = u64::from(wds) * COMPACT_SLOT_BYTES as u64;
+        let run_off =
+            u64::from(self.cfg.router_hbm_off) + u64::from(run_start) * COMPACT_SLOT_BYTES as u64;
+        let run_bytes = u64::from(run_end - run_start) * COMPACT_SLOT_BYTES as u64;
+        self.passthrough_zero_spans.iter().any(|span| {
+            let span_off = u64::from(span.address() as u32 & G2CF_HBM_WINDOW_MASK);
+            span_off == run_off
+                && span.bytes() == run_bytes
+                && want_off >= span_off
+                && want_off + want_bytes <= span_off + span.bytes()
+        })
+    }
 }

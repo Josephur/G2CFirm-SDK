@@ -11,6 +11,7 @@ use core::mem::{offset_of, size_of};
 use crate::{ProtoError, read_u32_le, read_u64_le, write_u32_le, write_u64_le};
 
 mod compact;
+pub mod profile;
 pub mod report;
 mod v2;
 pub use compact::*;
@@ -1152,7 +1153,10 @@ mod tests {
         // Exact end of 256 MiB window succeeds (offset 0x0FFF_FFE0 + 32 == 0x1000_0000)
         let exact_end = validate_hbm_table_window(0x1001_60FF_0FFF_FFE0, 1).unwrap();
         assert_eq!(exact_end.win_msb, 0x1001_60FF);
-        assert_eq!(exact_end.table_off + exact_end.table_bytes, G2CF_HBM_WINDOW_SIZE);
+        assert_eq!(
+            exact_end.table_off + exact_end.table_bytes,
+            G2CF_HBM_WINDOW_SIZE
+        );
 
         // Crossing 256 MiB window boundary fails with FAULT_TABLE_OOB
         assert_eq!(
@@ -1208,19 +1212,40 @@ mod tests {
             assert_eq!(validate_sync_sob_lbu_addr(first), Ok(()));
             assert_eq!(validate_sync_sob_lbu_addr(last), Ok(()));
             // Misaligned inside range rejected
-            assert_eq!(validate_sync_sob_lbu_addr(first + 2), Err(FAULT_BAD_SYNC_ADDR));
+            assert_eq!(
+                validate_sync_sob_lbu_addr(first + 2),
+                Err(FAULT_BAD_SYNC_ADDR)
+            );
             // One word past last SOB (MON region) rejected
-            assert_eq!(validate_sync_sob_lbu_addr(last + 4), Err(FAULT_BAD_SYNC_ADDR));
+            assert_eq!(
+                validate_sync_sob_lbu_addr(last + 4),
+                Err(FAULT_BAD_SYNC_ADDR)
+            );
         }
         assert_eq!(sm_sob_lbu_addr(4, 0), None);
         assert_eq!(sm_sob_lbu_addr(0, 8192), None);
 
         // Non-SOB DCORE/LBU addresses rejected
-        assert_eq!(validate_sync_sob_lbu_addr(0xF400_0000), Err(FAULT_BAD_SYNC_ADDR));
-        assert_eq!(validate_sync_sob_lbu_addr(0xF420_0000), Err(FAULT_BAD_SYNC_ADDR));
-        assert_eq!(validate_sync_sob_lbu_addr(0xF410_8000), Err(FAULT_BAD_SYNC_ADDR));
-        assert_eq!(validate_sync_sob_lbu_addr(0xF490_0000), Err(FAULT_BAD_SYNC_ADDR));
-        assert_eq!(validate_sync_sob_lbu_addr(0x8000_2400), Err(FAULT_BAD_SYNC_ADDR));
+        assert_eq!(
+            validate_sync_sob_lbu_addr(0xF400_0000),
+            Err(FAULT_BAD_SYNC_ADDR)
+        );
+        assert_eq!(
+            validate_sync_sob_lbu_addr(0xF420_0000),
+            Err(FAULT_BAD_SYNC_ADDR)
+        );
+        assert_eq!(
+            validate_sync_sob_lbu_addr(0xF410_8000),
+            Err(FAULT_BAD_SYNC_ADDR)
+        );
+        assert_eq!(
+            validate_sync_sob_lbu_addr(0xF490_0000),
+            Err(FAULT_BAD_SYNC_ADDR)
+        );
+        assert_eq!(
+            validate_sync_sob_lbu_addr(0x8000_2400),
+            Err(FAULT_BAD_SYNC_ADDR)
+        );
     }
 
     #[test]
