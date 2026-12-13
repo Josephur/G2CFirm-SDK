@@ -169,7 +169,9 @@ fn validate_environment(images: Images) -> Result<()> {
                         "sched_g2cf_cmpt.bin",
                         if matches!(images, Images::SchedulerGraph) {
                             &[
-                                // V4 with scalar and burst HBM readback, respectively.
+                                // Qualified fast default: V4 burst + GCC 16.2 -O2 + ARCv2 sched_asm.S.
+                                "38207e93829229698becb9259e1651873e302502839a0831cb975e5bd9e8d202",
+                                // Legacy GCC 13.1 -Os V4 with scalar and burst HBM readback.
                                 "d5d58e45a4b8d7359f6657d7aef3df947480a55fdaf39de6e81d9c05c5444cca",
                                 "4c8932eb69787c427b2ba689765cb2f80ffd527a17acaf13adcbf73c9911b913",
                             ]
@@ -195,11 +197,15 @@ fn validate_environment(images: Images) -> Result<()> {
             include_bytes!("../mme-sram.json"),
             "eng_g2cf_mme.bin",
             &[
-                // G2CF_MME_PROFILES=1 build: G2R1 + paired ECB + direct-offset + deferred passthrough
-                // waits + G2P1 retained profiles, at -O2 with 128-byte table-line invalidation.
+                // Unified default (arc-2026.09 GCC 16.2 -O2, 128-byte table lines,
+                // G2CF_MME_ASM_ECB=1, G2CF_MME_PROFILES=1): G2R1 + paired ECB +
+                // direct-offset + deferred passthrough waits + G2P1 retained profiles.
+                "abcfd127b63ac2b985c24cb216f023143fa94d4f27f7c113450822e39751ba05",
+                // Opt-out no-profiles ARCv2 ASM build (G2CF_MME_PROFILES=0, GCC 16.2 -O2).
+                "fdb30fb85985d78f8e42a6d8ee955c420d2b8a70a92256c6c5c5d4b9d8fa3797",
+                // Prior GCC 13.1 -O2 / 128-byte C builds (G2CF_MME_ASM_ECB=0):
+                // with profiles (94fb7784) and without profiles (ff037370).
                 "94fb77845f2e5a23443d950b8314be0df42c25642f3727c142c85ce34973e506",
-                // Default plain build (no profiles): G2R1 + paired ECB +
-                // direct-offset + deferred passthrough waits, -O2, 128-byte table-line invalidation.
                 "ff0373702979000347be001e8e23f8721648cb4aeb4d15c769dac179d762419c",
                 // Legacy -Os / 64-byte table-line builds:
                 // G2R1 with serial, paired first ECB reads, paired + direct nonzero wd_seq_start,

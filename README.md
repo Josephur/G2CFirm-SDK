@@ -41,19 +41,24 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
-The current snapshot makes the faster Compact MME image and setup path
-the default. `DagSession::open_compact_mme_reports` accepts the current
-G2R1 build and a build with the retained profile selector, and still
-accepts the five earlier G2R1 images. A Compact session starts with
-`CompactSetupPolicy::default()`, which shares one table between programs
-with identical Compact records, carries verified idle state between
-programs and uses the fast profile handshake where the image offers it.
-`CompactSetupPolicy::NONE` turns these off. The bounded completion poll
-`set_completion_spin_limit` stays off because it occupies a host CPU.
-See the [execution guide](crates/g2cf-exec/README.md#compact-completion-reports)
-for the image digests.
+The current snapshot adds accepted pins for the unified `arc-2026.09`
+(GCC 16.2 `-O2` + ARCv2 assembly) MME default image (including G2P1
+retained profiles with zero measured drain overhead), its opt-out
+no-profiles ARCv2 assembly MME build, and the qualified V4-burst Stage-5
+scheduler default image. `DagSession::open_compact_mme_reports` accepts
+both new ARCv2 assembly builds and still accepts all seven earlier G2R1
+images; `runtime::scheduler_graph` accepts the new V4-burst scheduler
+build alongside the two legacy `-Os` builds. See the
+[execution guide](crates/g2cf-exec/README.md#compact-completion-reports)
+for the MME image digests.
 
-It also adds schedules for resident graphs on one session:
+The [fast-defaults snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/48a97cef4bc6759539c83eff9d21f75025b799b6)
+corresponds to upstream revision `0bce7146`. It made the faster Compact
+MME image and `CompactSetupPolicy::default()` setup path the default
+(shared identical tables, carried verified idle state and fast profile
+handshake; `CompactSetupPolicy::NONE` turns these off;
+`set_completion_spin_limit` stays off because it occupies a host CPU) and
+added schedules for resident graphs on one session:
 `prepare_fast_sync`, `prepare_planned`, `prepare_pipelined`,
 `prepare_long_pipeline`, `prepare_long_runs`, `prepare_wide_pairs`,
 `prepare_short_programs`, `prepare_reused_contexts`,
@@ -127,7 +132,7 @@ corresponds to upstream revision `44437fa4`. All eight snapshots use the same fi
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`0bce714642703b94ea6f89599d31375634a303b1`. The SDK ships their Rust
+`5770bcbbfe286f36556da4bc8d14ef961960b4b5`. The SDK ships their Rust
 implementation and tests. The checks against the six matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.

@@ -97,8 +97,10 @@ to the process. A failed live check terminates the run.
 | Image | SHA-256 | Both MME cores |
 |:--|:--|:--|
 | Original Compact | `ea2502fe92eb28deb6eb275d5452bf463209eed1b05de97644c40f94a73a2269` | `0x1ff` |
-| G2R1, current build | `ff0373702979000347be001e8e23f8721648cb4aeb4d15c769dac179d762419c` | `0x3ff` |
-| G2R1 with retained profiles | `94fb77845f2e5a23443d950b8314be0df42c25642f3727c142c85ce34973e506` | `0x7ff` |
+| G2R1 unified default (ARCv2 ASM + retained profiles) | `abcfd127b63ac2b985c24cb216f023143fa94d4f27f7c113450822e39751ba05` | `0x7ff` |
+| G2R1 ARCv2 ASM without profiles (opt-out) | `fdb30fb85985d78f8e42a6d8ee955c420d2b8a70a92256c6c5c5d4b9d8fa3797` | `0x3ff` |
+| G2R1 prior GCC 13.1 `-O2` with retained profiles | `94fb77845f2e5a23443d950b8314be0df42c25642f3727c142c85ce34973e506` | `0x7ff` |
+| G2R1 prior GCC 13.1 `-O2` without profiles | `ff0373702979000347be001e8e23f8721648cb4aeb4d15c769dac179d762419c` | `0x3ff` |
 | G2R1 sequential reads | `645661f15496ea5d652f0845f41354b6336c33255eb4c684fb3a76c38275585c` | `0x3ff` |
 | G2R1 paired reads | `31d2ed263eed0dcb50c8677b93abf11983bd559a4ffc27a0ddf2a50fdda25a8f` | `0x3ff` |
 | G2R1 direct offset | `eb97c311e8fab444fc061b9aa6c33b319b7c62da64b9dc8256a6fd94cd434506` | `0x3ff` |
@@ -107,8 +109,10 @@ to the process. A failed live check terminates the run.
 
 `DagSession::open_compact_mme` accepts only the original image.
 `DagSession::open_compact_mme_reports` accepts every G2R1 image. Use
-the current build unless you need the retained profile selector. The
-five older images remain accepted. The image controls initial command
+the unified default build (`abcfd127…`), which includes the retained
+profile selector with no measured drain overhead; the no-profiles ARCv2
+assembly build (`fdb30fb8…`) and the seven older G2R1 images remain
+accepted. The image controls initial command
 fetch order. Both openers start with serial MMIO. For parallel MMIO,
 call `set_parallel_mme_readback(true)` on an idle owner with two CPUs.
 
