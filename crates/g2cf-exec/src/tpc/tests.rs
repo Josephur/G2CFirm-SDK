@@ -381,14 +381,18 @@ fn pair_contract_checks_shapes_bias_and_grid() {
     ] {
         assert!(
             kernel
-                .launch(&owned, code, &tensors, &[0x40e0], bad_space, Cache::Prefetch)
+                .launch(
+                    &owned,
+                    code,
+                    &tensors,
+                    &[0x40e0],
+                    bad_space,
+                    Cache::Prefetch
+                )
                 .is_err()
         );
     }
-    let bad_out = [
-        tensors[0],
-        Tensor::dense(dst, &[128, 2, 8]).unwrap(),
-    ];
+    let bad_out = [tensors[0], Tensor::dense(dst, &[128, 2, 8]).unwrap()];
     assert!(
         kernel
             .launch(&owned, code, &bad_out, &[0x40e0], space, Cache::Prefetch)
@@ -488,6 +492,27 @@ fn partial_u32_contract_preserves_descriptors_and_narrows_only_the_selected_stor
         assert_eq!(checked.context(), full.context());
         let actual = dst.subspan(len - 64, 64).unwrap();
         assert_eq!(checked.views[2].span, actual);
+        assert_eq!(checked.views[2].descriptor, t[2]);
+        let next = dst.subspan(256, len).unwrap();
+        let moved = launch(&tensors(next, offset + 16), offset, space).unwrap();
+        let base = next.address();
+        assert_eq!(
+            moved.program_after(&checked).unwrap(),
+            [
+                (base >> 32) as u32,
+                0x81b6_8000,
+                base as u32,
+                0x81b6_7c00,
+                0,
+                0xc1bb_a000
+            ]
+        );
+        if offset > 0 {
+            // Logical stores are both 16 words. The physical descriptor
+            // shrank by a word and must be fully reprogrammed.
+            let short = launch(&tensors(dst, 15 + offset), offset - 1, space).unwrap();
+            assert_eq!(short.program_after(&checked).unwrap(), short.program());
+        }
         assert_eq!(slice.descriptor(dst, actual).unwrap(), (t[2], offset));
         assert_eq!(full.views[2].span, t[2].buffer);
         for i in [0, 1, 3] {
@@ -553,4 +578,168 @@ fn slice_descriptor_checks_both_the_prefix_and_destination() {
             .descriptor(sram.buffer, sram.buffer.subspan(0, 64).unwrap())
             .is_err()
     );
+}
+
+#[test]
+fn train_reuses_only_compatible_physical_descriptors() {
+    let (owned, code, views) = allocations();
+    let k = addon();
+    let make = |t: &[Tensor], bias| {
+        k.launch(&owned, code, t, &[bias], SPACE, Cache::Prefetch)
+            .unwrap()
+    };
+    let a = make(&views, BIAS);
+    assert_eq!(a.program_after(&a).unwrap(), [0, 0xc1bb_a000]);
+    assert_eq!(
+        make(&views, 0x3f80).program_after(&a).unwrap(),
+        [0x3f80, 0x81bb_2000, 0, 0xc1bb_a000],
+    );
+    let mut spec = BF16_ADD;
+    spec.text_sha384 = sha384(&TEXT);
+    spec.validate = |_, _, _| Ok(());
+    let other = spec.authenticate(Kernel::binary(&TEXT).unwrap()).unwrap();
+    let mut pitched = views;
+    pitched[0].size[1] -= 4;
+    let b = other
+        .launch(&owned, code, &pitched, &[BIAS], SPACE, Cache::Resident)
+        .unwrap();
+    pitched[0].stride[1] += 1;
+    let c = other
+        .launch(&owned, code, &pitched, &[BIAS], SPACE, Cache::Resident)
+        .unwrap();
+    assert_eq!(b.program_after(&a).unwrap(), b.program());
+    assert_eq!(c.program_after(&b).unwrap(), c.program());
+}
+
+#[test]
+fn typed_plan_checks_the_last_active_argument_and_binding() {
+    let (_, code, [x, y]) = allocations();
+    let h = x.buffer;
+    let s = y.buffer;
+    let make = |buffer| TypedBinding {
+        tensor: Tensor::dense(buffer, &[128, 24]).unwrap(),
+        step: 6144,
+    };
+    let bindings = [make(h), make(s)];
+    let kernel = addon();
+    let plan = TypedPlan {
+        grid: [1; 5],
+        split: 1,
+        ecb: 0x5000_4000,
+        completion: Some(17001),
+        hbm: Some(h),
+        sram: Some(s),
+        code,
+        bindings: &bindings,
+        repeat: 3,
+        scalars: Scalars::PerDispatch {
+            width: 1,
+            words: &[0x3f80, 0x4000, 0x4100],
+        },
+        refresh: Refresh::Resident,
+    };
+    let page = plan.encode(&kernel, 5).unwrap();
+    assert_eq!(&page[24 + 14..24 + 16], &[6144, 0]);
+    assert_eq!(&page[40 + 14..40 + 16], &[6144, 1]);
+    assert_eq!(&page[287..290], &[0x3f80, 0x4000, 0x4100]);
+    let mut short = bindings;
+    short[1].tensor.buffer = s.subspan(0, 3 * 6144 - 1).unwrap();
+    for invalid in [
+        TypedPlan {
+            bindings: &short,
+            ..plan
+        },
+        TypedPlan {
+            bindings: &bindings[..1],
+            ..plan
+        },
+        TypedPlan {
+            scalars: Scalars::PerDispatch {
+                width: 1,
+                words: &[0, 1, 0x7f80],
+            },
+            ..plan
+        },
+        TypedPlan {
+            scalars: Scalars::Fixed(&[1, 2]),
+            ..plan
+        },
+        TypedPlan {
+            scalars: Scalars::PerDispatch {
+                width: 1,
+                words: &[0, 1],
+            },
+            ..plan
+        },
+        TypedPlan {
+            grid: [1, 2, 1, 1, 1],
+            ..plan
+        },
+        TypedPlan { split: 5, ..plan },
+        TypedPlan {
+            hbm: Some(code),
+            ..plan
+        },
+        TypedPlan { code: h, ..plan },
+        TypedPlan { sram: None, ..plan },
+        TypedPlan { repeat: 65, ..plan },
+    ] {
+        assert!(invalid.encode(&kernel, 5).is_err(), "accepted {invalid:?}");
+    }
+    let mut fixed = bindings;
+    fixed[0].step = 0;
+    TypedPlan {
+        bindings: &fixed,
+        scalars: Scalars::Fixed(&[0x3f80]),
+        ..plan
+    }
+    .encode(&kernel, 5)
+    .unwrap();
+}
+
+#[test]
+fn typed_pages_exclude_special_and_partial_contracts() {
+    let (_, code, [x, y]) = allocations();
+    let operands = [Operand::Input(Element::U32), Operand::Output(Element::U32)];
+    let spec = contract(&operands, 1);
+    let bindings = [x, y].map(|v| TypedBinding {
+        tensor: Tensor::dense(v.buffer, &[64, 24]).unwrap(),
+        step: 0,
+    });
+    let plan = TypedPlan {
+        grid: [1; 5],
+        split: 1,
+        ecb: 0x5000_0900,
+        completion: None,
+        hbm: Some(x.buffer),
+        sram: Some(y.buffer),
+        code,
+        bindings: &bindings,
+        repeat: 1,
+        scalars: Scalars::Fixed(&[0]),
+        refresh: Refresh::Full,
+    };
+    let file = || Kernel::binary(&TEXT).unwrap();
+    plan.encode(&spec.authenticate(file()).unwrap(), 1).unwrap();
+    let partial = spec
+        .authenticate_u32_slice(
+            file(),
+            U32Slice {
+                output: 1,
+                offset_scalar: 0,
+                words: 16,
+            },
+        )
+        .unwrap();
+    assert_eq!(plan.encode(&partial, 1), Err(Error::Job));
+    let mut lookup = TEXT;
+    lookup[16..].copy_from_slice(&((9u128 << 18) | (1u128 << 23)).to_le_bytes());
+    let special = KernelSpec {
+        text_sha384: sha384(&lookup),
+        ..spec
+    }
+    .authenticate(Kernel::binary(&lookup).unwrap())
+    .unwrap();
+    assert!(special.needs_h6());
+    assert_eq!(plan.encode(&special, 1), Err(Error::Job));
 }

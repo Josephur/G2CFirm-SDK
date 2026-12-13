@@ -22,7 +22,7 @@ const ECB: usize = 3328;
 pub struct MmeTpcMme {
     commands: Span,
     image: Vec<u8>,
-    jobs: [Job; 2],
+    pub(super) jobs: [Job; 2],
 }
 
 fn matrices(plan: &Gemm, owned: &[Span]) -> Result<[Span; 3]> {
@@ -41,7 +41,9 @@ fn matrices(plan: &Gemm, owned: &[Span]) -> Result<[Span; 3]> {
     Ok([a?, b?, c?])
 }
 
-fn validate_links(
+// Also used after DAG-wide validation. The DAG already proved disjoint
+// storage, command/code ownership and the full set of read/write hazards.
+pub(super) fn validate_links(
     owned: &[Span],
     commands: Span,
     first: &Gemm,
@@ -51,12 +53,7 @@ fn validate_links(
     let [a, b, x] = matrices(first, owned)?;
     let [y, weight, result] = matrices(last, owned)?;
     let reserved = |s: Span| s.overlaps(commands) || s.overlaps(launch.code);
-    if !Span::disjoint(owned)
-        || launch.code.overlaps(commands)
-        || [commands, launch.code]
-            .iter()
-            .any(|&s| !owned.iter().any(|p| p.contains(s)))
-        || [a, b, x, y, weight, result].into_iter().any(reserved)
+    if [a, b, x, y, weight, result].into_iter().any(reserved)
         || [a, b, x].iter().any(|&s| s.overlaps(result))
         || [y, weight].iter().any(|&s| s.overlaps(x))
     {
@@ -133,6 +130,28 @@ impl MmeTpcMme {
         launch: &Launch,
         last: &Gemm,
     ) -> Result<Self> {
+        if !Span::disjoint(owned)
+            || launch.code.overlaps(commands)
+            || [commands, launch.code]
+                .iter()
+                .any(|&s| !owned.iter().any(|p| p.contains(s)))
+        {
+            return Err(PacketError::Address);
+        }
+        validate_links(owned, commands, first, launch, last)?;
+        Self::encode(commands, first, launch, last, &[vec![], vec![]])
+    }
+
+    // Only for triples with validated complete links. An incoming gate
+    // runs on each MME CP before its first descriptor. No gate can move
+    // between the first store and the virtual waits.
+    pub(super) fn encode(
+        commands: Span,
+        first: &Gemm,
+        launch: &Launch,
+        last: &Gemm,
+        gates: &[Vec<u32>; 2],
+    ) -> Result<Self> {
         let base = commands.address();
         if !base.is_multiple_of(PAGE as u64)
             || commands.bytes() != Self::COMMAND_BYTES
@@ -142,13 +161,19 @@ impl MmeTpcMme {
             return Err(PacketError::Address);
         }
         Arena::hbm(base, commands.bytes()).map_err(|_| PacketError::Address)?;
-        validate_links(owned, commands, first, launch, last)?;
-
-        let mut program = Vec::with_capacity(4 * 184);
-        for engine in 0..2 {
+        if gates[0].len() != gates[1].len()
+            || !gates[0].len().is_multiple_of(6)
+            || gates[0].len() > Self::MAX_GATES * 6
+        {
+            return Err(PacketError::Length);
+        }
+        let prefix = (gates[0].len() * 4) as u32;
+        let mut program = Vec::with_capacity(CONTEXT / 4);
+        for (engine, gate) in gates.iter().enumerate() {
+            program.extend_from_slice(gate);
             for gemm in [first, last] {
                 let desc = gemm
-                    .descriptor(0, engine, 0)
+                    .descriptor(0, engine as u32, 0)
                     .map_err(|_| PacketError::Job)?;
                 program.extend(mme_program(desc.words())?);
             }
@@ -167,7 +192,7 @@ impl MmeTpcMme {
         let (mme_page, tpc_page) = image.split_at_mut(PAGE);
         write_words(&mut mme_page[..CONTEXT], &program)?;
         write_words(&mut mme_page[CONTEXT..ECB], &[producer, consumer].concat())?;
-        write_words(&mut mme_page[ECB..], &engine::mme_pair_ecb())?;
+        write_words(&mut mme_page[ECB..], &engine::mme_pair_ecb(prefix))?;
         write_words(&mut tpc_page[..CONTEXT], launch.program())?;
         write_words(&mut tpc_page[CONTEXT..ECB], &tpc)?;
         write_words(&mut tpc_page[ECB..], &tpc_ecb(tpc_bytes)?)?;
@@ -182,7 +207,7 @@ impl MmeTpcMme {
             completions: group.expected_completions(),
         };
         let jobs = [
-            job(Group::Mme, base, 2 * 736),
+            job(Group::Mme, base, 2 * 736 + prefix),
             job(Group::Tpc, base + PAGE as u64, tpc_bytes),
         ];
         for job in jobs {
@@ -194,6 +219,9 @@ impl MmeTpcMme {
             jobs,
         })
     }
+
+    // One MSG_LONG and one FENCE per predecessor on both MME CPs.
+    pub(super) const MAX_GATES: usize = (CONTEXT - 4 * 736) / (2 * 24);
 
     /// Upload this image to its bound span and verify readback before use.
     pub fn image(&self) -> (Span, &[u8]) {

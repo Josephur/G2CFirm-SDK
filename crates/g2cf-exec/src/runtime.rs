@@ -6,9 +6,14 @@ mod compute;
 pub use compute::bf16_silu::bf16_silu_test;
 pub use compute::fp32::{Fp32Binding, Fp32Request, Memory, fp32_batch, fp32_sweep};
 pub use compute::lookup::{PreparedTpc, TpcContext};
+pub use compute::mixed::{
+    MixedTrial, scheduler_mixed, scheduler_mixed_audit, scheduler_mixed_preflight,
+    scheduler_mixed_steps, typed_tpc, typed_tpc_preflight,
+};
 pub use compute::mme::{MmeLayout, MmeOutput, MmeTrain, mme_check, mme_preflight, mme_train};
+pub use compute::native::{native_bench, native_check, native_tpc};
 pub use compute::special::{special_check, special_test};
-pub use compute::vlm::{dag_vlm_test, special_vlm_test};
+pub use compute::vlm::{dag_vlm_test, dag_vlm_train_test, special_vlm_test};
 mod control;
 pub mod dag;
 mod edma;
@@ -56,9 +61,12 @@ enum Images {
     Stock,
     Mme(MmeLayout),
     DagCompactMme,
+    DagCompactReports,
     Tpc,
     Edma,
     Scheduler,
+    Mixed,
+    MixedTyped,
 }
 
 fn check_image(dir: &Path, name: &str, digests: &[&str]) -> Result<()> {
@@ -79,11 +87,26 @@ fn check_image(dir: &Path, name: &str, digests: &[&str]) -> Result<()> {
     {
         return Err(format!("unexpected digest for {name}").into());
     }
-    // Only unchanged stock symlinks may accompany the audited image.
+    Ok(())
+}
+
+type ImagePin = (&'static str, &'static [&'static str]);
+
+fn check_images(expected: &[u8], pins: &[ImagePin]) -> Result<()> {
+    let value = env::var_os("HABANA_SCAL_BIN_PATH").ok_or("no private image directory")?;
+    let dir = Path::new(&value);
+    let cfg = env::var_os("SCAL_CFG_OVERRIDE_PATH").ok_or("no SCAL override")?;
+    if env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some() || fs::read(cfg)? != expected {
+        return Err("unexpected Stage 5 configuration".into());
+    }
+    for &(name, digests) in pins {
+        check_image(dir, name, digests)?;
+    }
+    // Only unchanged stock symlinks may accompany the audited images.
     for item in fs::read_dir(dir)? {
         let item = item?;
         let n = item.file_name();
-        if n != name
+        if !pins.iter().any(|&(name, _)| n == name)
             && (!item.file_type()?.is_symlink()
                 || fs::read_link(item.path())? != Path::new("/opt/habanalabs/engines_fw").join(&n))
         {
@@ -95,6 +118,30 @@ fn check_image(dir: &Path, name: &str, digests: &[&str]) -> Result<()> {
 
 fn validate_environment(images: Images) -> Result<()> {
     let image: Option<(&[u8], &str, &[&str])> = match images {
+        Images::Mixed | Images::MixedTyped => {
+            return check_images(
+                include_bytes!("../combined.json"),
+                &[
+                    ("eng_g2cf_mme.bin", MmeLayout::Compact.pins()),
+                    (
+                        "eng_g2cf_edma.bin",
+                        &["ca51f97217cbc07d398634d44c57c5998af3a9bc5e2a1828776e7674e2208cb7"],
+                    ),
+                    (
+                        "eng_g2cf_tpc.bin",
+                        if matches!(images, Images::MixedTyped) {
+                            &["ba0a379df85dd0ecbbef98ace187d9a950b245c0be06409f4920f9b62b38439d"]
+                        } else {
+                            &["742c0e3c655d2ef52dd703a594cc747873430211694246fb733d64981e350a17"]
+                        },
+                    ),
+                    (
+                        "sched_g2cf_cmpt.bin",
+                        &["3da75a9a8572190d4d1f4a8130c67e408820f4905880d552485dfc17a180a280"],
+                    ),
+                ],
+            );
+        }
         Images::Stock => None,
         Images::Mme(layout) => Some((
             include_bytes!("../mme.json"),
@@ -105,6 +152,15 @@ fn validate_environment(images: Images) -> Result<()> {
             include_bytes!("../mme-sram.json"),
             "eng_g2cf_mme.bin",
             MmeLayout::Compact.pins(),
+        )),
+        Images::DagCompactReports => Some((
+            include_bytes!("../mme-sram.json"),
+            "eng_g2cf_mme.bin",
+            &[
+                // G2R1 with serial and paired first ECB reads, respectively.
+                "645661f15496ea5d652f0845f41354b6336c33255eb4c684fb3a76c38275585c",
+                "31d2ed263eed0dcb50c8677b93abf11983bd559a4ffc27a0ddf2a50fdda25a8f",
+            ],
         )),
         Images::Tpc => Some((
             include_bytes!("../tpc.json"),
@@ -123,12 +179,7 @@ fn validate_environment(images: Images) -> Result<()> {
         )),
     };
     if let Some((expected, name, digest)) = image {
-        let dir = env::var_os("HABANA_SCAL_BIN_PATH").ok_or("no private image directory")?;
-        let cfg = env::var_os("SCAL_CFG_OVERRIDE_PATH").ok_or("no SCAL override")?;
-        if env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some() || fs::read(cfg)? != expected {
-            return Err("unexpected Stage 5 configuration".into());
-        }
-        return check_image(Path::new(&dir), name, digest);
+        return check_images(expected, &[(name, digest)]);
     }
     if env::var_os("HABANA_SCAL_BIN_PATH").is_some()
         || env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some()
@@ -184,6 +235,13 @@ fn libraries() -> Result<Api> {
 /// Check the loader, ABI version pins and local SCAL patch without opening a card.
 pub fn preflight() -> Result<()> {
     validate_environment(Images::Stock)?;
+    drop(libraries()?);
+    Ok(())
+}
+
+/// Check either pinned G2R1 image and the libraries without opening a card.
+pub fn dag_report_preflight() -> Result<()> {
+    validate_environment(Images::DagCompactReports)?;
     drop(libraries()?);
     Ok(())
 }
@@ -807,14 +865,16 @@ pub fn geometry() -> Result<()> {
     with_session(Session::geometry)
 }
 
-/// Authenticate the BF16 add fixture before acquiring a stock context.
+/// Authenticate the original BF16 add or a pinned native unroll width
+/// before acquiring a stock context.
 /// Accept its pinned raw text or the matching relocation-free ELF section.
 pub fn chain(path: &Path) -> Result<()> {
-    with_add(path, |s, k| s.chain(k))
+    with_add(path, true, |s, k| s.chain(k))
 }
 
 fn with_add(
     path: &Path,
+    allow_unroll: bool,
     run: impl FnOnce(&mut Session, &crate::tpc::Authenticated<'_>) -> Result<()>,
 ) -> Result<()> {
     use crate::{kernel::Kernel, tpc::BF16_ADD};
@@ -824,20 +884,47 @@ fn with_add(
     } else {
         Kernel::binary(&data)?
     };
-    let add = BF16_ADD.authenticate(kernel)?;
+    let add = if allow_unroll && g2cf_proto::crypto::sha384(kernel.text()) != BF16_ADD.text_sha384 {
+        crate::tpc::native::Pointwise::Bf16Add
+            .identify(kernel.text())?
+            .authenticate(kernel)?
+    } else {
+        BF16_ADD.authenticate(kernel)?
+    };
     with_session(|s| run(s, &add))
+}
+
+fn copy_fixture(text: &[u8], dynamic: bool) -> Result<Vec<u8>> {
+    // Preserve the original fixed fixture and its independent pin.
+    if let Ok(image) = crate::tpc::kernel_image(text) {
+        return Ok(image);
+    }
+    let plan = crate::tpc::native::Pointwise::Bf16Copy.identify(text)?;
+    // Dynamic firmware accepts any per-rank row count. The stock
+    // overlap context uses the same fixed row count on all 24 ranks.
+    let context = crate::tpc::copy_context();
+    let group = u32::from(plan.unroll);
+    if (dynamic && group != 1)
+        || !context[6].is_multiple_of(group)
+        || !context[11].is_multiple_of(group)
+    {
+        return Err("unsupported TPC copy group width".into());
+    }
+    Ok(plan
+        .authenticate(crate::kernel::Kernel::binary(text)?)?
+        .image())
 }
 
 /// Compare resident BF16 GEMM and broadcast TPC copy submissions.
 pub fn overlap(path: &Path) -> Result<()> {
-    let kernel = crate::tpc::kernel_image(&fs::read(path)?)?;
+    let kernel = copy_fixture(&fs::read(path)?, false)?;
     with_session(|s| s.overlap(&kernel))
 }
 
 /// Load only the pinned TPC engine override, with a separate boot check.
 pub fn tpc_engine(path: Option<&Path>) -> Result<()> {
     let kernel = match path {
-        Some(path) => crate::tpc::kernel_image(&fs::read(path)?)?,
+        Some(path) => copy_fixture(&fs::read(path)?, true)?,
         None => Vec::new(),
     };
     with_images(Images::Tpc, |s| s.tpc_live(&kernel, path.is_none()))

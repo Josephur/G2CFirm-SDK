@@ -41,7 +41,7 @@ impl DagSession {
     /// Includes waits and workers with no assigned data. Gaps in coverage
     /// do not establish hardware idle time. See DIRECT_SCAL_TRACE.md.
     pub fn run_sequence_queues(&mut self, programs: &[&PreparedDag]) -> Result<QueueProfile> {
-        self.state.validate_sequence(programs)?;
+        self.validate_for_execution(programs)?;
         let count = programs
             .iter()
             .try_fold(0usize, |n, p| n.checked_add(p.queue_trace_pages()))

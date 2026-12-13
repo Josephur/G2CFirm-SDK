@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Independent batches and complete chains embedded in a validated schedule.
+use super::*;
+
+pub(super) struct Grouped<'a> {
+    pub nodes: &'a [Node],
+    pub consumers: Vec<usize>,
+    pub fusion: Option<(Fusion, &'a [Span])>,
+}
+
+pub(super) struct Candidate<'a> {
+    pub first: usize,
+    pub last: usize,
+    pub a: &'a Gemm,
+    pub tpc: &'a Launch,
+    pub b: &'a Gemm,
+}
+
+impl<'a> Grouped<'a> {
+    // Look only at consecutive single-node steps in the validated order.
+    // Internal producers must have no other outgoing edge (including
+    // control edges). All successors of the last MME retain real signals.
+    pub(super) fn candidate(
+        &self,
+        schedule: &[validate::ScheduleStep],
+        commands: Span,
+    ) -> Option<Candidate<'a>> {
+        use validate::ScheduleStep::Single;
+        let (_, buffers) = self.fusion?;
+        let &[Single(first), Single(mid), Single(last), ..] = schedule else {
+            return None;
+        };
+        let [x, y, z] = [first, mid, last].map(|i| &self.nodes[i]);
+        let (Operation::Gemm(a), Operation::Tpc(tpc), Operation::Gemm(b)) = (&x.op, &y.op, &z.op)
+        else {
+            return None;
+        };
+        if x.after.len() > MmeTpcMme::MAX_GATES
+            || y.after != [first]
+            || z.after != [mid]
+            || self.consumers[first] != 1
+            || self.consumers[mid] != 1
+        {
+            return None;
+        }
+        // A partial matrix edge can be valid for a general DAG. Only
+        // this stricter shape test falls back. Encoding errors propagate.
+        chain::validate_links(buffers, commands, a, tpc, b).ok()?;
+        Some(Candidate {
+            first,
+            last,
+            a,
+            tpc,
+            b,
+        })
+    }
+}
+
+impl Dag {
+    /// Like [`Self::new_grouped`], automatically fusing eligible adjacent
+    /// MME → TPC → MME triples in the validated topological order. The
+    /// caller must verify the stock compute SO and reset monitor pools.
+    /// Each barrier allocates and releases its own set, as in a grouped DAG.
+    pub fn new_fused(
+        nodes: &[Node],
+        buffers: &[Span],
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+    ) -> Result<Self> {
+        Self::stock(
+            nodes,
+            buffers,
+            commands,
+            kernels,
+            pool,
+            Signaling::Fused {
+                table: None,
+                depth: 0,
+                policy: Fusion::Chains,
+            },
+        )
+    }
+
+    /// Number of MME → TPC → MME triples sharing a hardware barrier.
+    /// Excludes Compact publications and paired static relays.
+    pub fn fused_chains(&self) -> usize {
+        self.dispatches
+            .iter()
+            .filter(|d| {
+                matches!(d, Dispatch::Fused([(a, ..), (b, ..)])
+                if a.group == Group::Mme && b.group == Group::Tpc
+                    && a.context.is_some() && b.context.is_some())
+            })
+            .count()
+    }
+
+    /// Tier B HCL gaudi2_arc_host_packets.h, SO_SET_COUNT. Budget a full
+    /// set per chain without relying on mid-publication recycling.
+    pub const MAX_CHAINS: usize = 16;
+
+    /// Offline, table-free stock plan for independent MME → TPC → MME
+    /// triples. Each triple starting at `i` has edges `[]`, `[i]`, `[i+1]`.
+    /// Supply the configured compute SO set count, distinct from CG depth.
+    /// As for [`Self::new`], the caller owns the mapping and must upload
+    /// and verify all images before submitting. The resident runtime's
+    /// `DagSession::prepare_chains` performs these checks on the live owner.
+    pub fn new_chains(
+        nodes: &[Node],
+        buffers: &[Span],
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+        so_sets: usize,
+    ) -> Result<Self> {
+        if so_sets > Self::MAX_CHAINS || Self::chain_pages(nodes)? / 2 > so_sets {
+            return Err(PacketError::Sync);
+        }
+        Self::stock(nodes, buffers, commands, kernels, pool, Signaling::Chains)
+    }
+
+    pub(crate) fn chain_pages(nodes: &[Node]) -> Result<usize> {
+        if nodes.is_empty() {
+            return Err(PacketError::Empty);
+        }
+        if !nodes.len().is_multiple_of(3) || nodes.len() / 3 > Self::MAX_CHAINS {
+            return Err(PacketError::Length);
+        }
+        for (i, triple) in nodes.chunks_exact(3).enumerate() {
+            if !triple[0].after.is_empty()
+                || triple[1].after != [3 * i]
+                || triple[2].after != [3 * i + 1]
+            {
+                return Err(PacketError::Job);
+            }
+        }
+        Ok(2 * (nodes.len() / 3))
+    }
+
+    // validate::order has proved ownership, access independence, staged
+    // kernel identity, cache order and any H6 requirement across the group.
+    // The stricter chain contract requires two complete matrix edges.
+    pub(super) fn independent_chains(&mut self, nodes: &[Node], buffers: &[Span]) -> Result<()> {
+        Self::chain_pages(nodes)?;
+        for triple in nodes.chunks_exact(3) {
+            let (Operation::Gemm(first), Operation::Tpc(tpc), Operation::Gemm(last)) =
+                (&triple[0].op, &triple[1].op, &triple[2].op)
+            else {
+                return Err(PacketError::Job);
+            };
+            chain::validate_links(buffers, self.storage, first, tpc, last)?;
+            self.stage_chain(first, tpc, last, &[vec![], vec![]])?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn stage_chain(
+        &mut self,
+        first: &Gemm,
+        tpc: &Launch,
+        last: &Gemm,
+        gates: &[Vec<u32>; 2],
+    ) -> Result<()> {
+        let commands = self
+            .storage
+            .subspan(self.image.len() as u64, MmeTpcMme::COMMAND_BYTES)
+            .map_err(|_| PacketError::Length)?;
+        let chain = MmeTpcMme::encode(commands, first, tpc, last, gates)?;
+        self.image.extend_from_slice(chain.image().1);
+        self.dispatches
+            .push(Dispatch::Fused(chain.jobs.map(|job| (job, 1, 1))));
+        Ok(())
+    }
+}

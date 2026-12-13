@@ -2,12 +2,14 @@
 //! Exact partial-store qualification with a reviewed one-point TPC image.
 mod grouped;
 mod relays;
-pub use relays::relay_sweep;
+pub use relays::{
+    compact_fusion_sweep, compact_independent_sweep, compact_train_sweep, relay_sweep,
+};
 mod windows;
 use super::*;
 use crate::tpc::{Element, KernelSpec, Operand, U32Slice};
 pub use grouped::grouped_sweep;
-pub use windows::{queue_sweep, snapshot_sweep, window_sweep};
+pub use windows::{queue_sweep, report_sweep, snapshot_sweep, window_sweep};
 
 const SLICE: U32Slice = U32Slice {
     output: 1,

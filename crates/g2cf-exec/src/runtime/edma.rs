@@ -11,7 +11,7 @@ macro_rules! off {
     };
 }
 
-struct Worker {
+pub(super) struct Worker {
     map: Mapping,
     rank: u32,
     arc: u32,
@@ -31,6 +31,9 @@ fn snapshot(m: &Mapping) -> Ctrl {
 }
 
 fn identity(c: &Ctrl, arc: u32) -> bool {
+    identity_with_caps(c, arc, CAPS)
+}
+fn identity_with_caps(c: &Ctrl, arc: u32, caps: u32) -> bool {
     (
         c.magic,
         c.abi,
@@ -39,11 +42,11 @@ fn identity(c: &Ctrl, arc: u32) -> bool {
         c.fault,
         c.arc,
         c.rank_count,
-    ) == (MAGIC, ABI, CAPS, STATE_READY, 0, arc, COMPUTE_RANKS)
+    ) == (MAGIC, ABI, caps, STATE_READY, 0, arc, COMPUTE_RANKS)
         && c.rank < COMPUTE_RANKS
 }
 
-fn discover(dev: &Device) -> Result<Vec<Worker>> {
+pub(super) fn discover(dev: &Device, caps: u32) -> Result<Vec<Worker>> {
     dev.cluster(c"compute_edma", COMPUTE_RANKS)?;
     let mut workers = Vec::new();
     let mut seen = 0u32;
@@ -55,7 +58,7 @@ fn discover(dev: &Device) -> Result<Vec<Worker>> {
             std::thread::sleep(Duration::from_millis(1));
         }
         let c = snapshot(&map);
-        if !identity(&c, arc)
+        if !identity_with_caps(&c, arc, caps)
             || seen & (1 << c.rank) != 0
             || c.seq | c.ack | c.issued | c.completed != 0
         {
@@ -74,9 +77,80 @@ fn discover(dev: &Device) -> Result<Vec<Worker>> {
         });
     }
     println!(
-        "PASS five eDMA ARCs 33..37, magic={MAGIC:#x}, ABI={ABI}, caps={CAPS:#x}, unique ranks, advancing heartbeats"
+        "PASS five eDMA ARCs 33..37, magic={MAGIC:#x}, ABI={ABI}, caps={caps:#x}, unique ranks, advancing heartbeats"
     );
     Ok(workers)
+}
+
+impl Worker {
+    // Caller has validated the ring and drained all earlier generations.
+    pub(super) fn publish_ring(&self, page: u32, seq: u32) -> Result<u32> {
+        let c = snapshot(&self.map);
+        if (page & 0xf000_0fff) != 0x5000_0000
+            || !identity_with_caps(&c, self.arc, LOOP_CAPS)
+            || c.rank != self.rank
+            || seq == 0
+            || c.ack != seq - 1
+            || c.seq != c.ack
+            || c.issued != c.completed
+        {
+            return Err(format!("invalid eDMA ring publication {c:#x?}").into());
+        }
+        for (reg, value) in [
+            (off!(direction), MODE_RING),
+            (off!(pool_lo), page),
+            (off!(pool_hi), 0),
+            (off!(pool_bytes), 0),
+        ] {
+            self.map.write(reg, value);
+            if self.map.read(reg) != value {
+                return Err("eDMA ring readback".into());
+            }
+        }
+        self.map.write(off!(seq), seq);
+        Ok(c.completed)
+    }
+
+    pub(super) fn drain_ring(&self, seq: u32, issued: u32, sob: u32, size: u32) -> Result<()> {
+        let start = Instant::now();
+        let mut late = false;
+        while self.map.read(off!(ack)) != seq {
+            if matches!(self.map.read(off!(fault)), 1..=16)
+                && self.map.read(off!(state)) == STATE_FAULT
+                && self.map.read(off!(issued)) == self.map.read(off!(completed))
+            {
+                break;
+            }
+            if !late && start.elapsed() > Duration::from_secs(2) {
+                eprintln!(
+                    "eDMA pending, retaining mappings {:#x?}",
+                    snapshot(&self.map)
+                );
+                late = true;
+            }
+            if late {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let c = snapshot(&self.map);
+        if late
+            || !identity_with_caps(&c, self.arc, LOOP_CAPS)
+            || c.rank != self.rank
+            || (
+                c.ack,
+                c.seq,
+                c.direction,
+                c.issued,
+                c.completed,
+                c.last_sob,
+                c.last_slot,
+                c.last_bytes,
+            ) != (seq, seq, MODE_RING, issued, issued, sob, 0, size)
+        {
+            return Err(format!("eDMA ring did not drain exactly {c:#x?}").into());
+        }
+        Ok(())
+    }
 }
 
 fn counters(target: u32) -> [u32; 8] {
@@ -184,7 +258,7 @@ fn compare(what: &str, got: &[u8], expected: &[u8]) -> Result<()> {
 
 impl Session {
     pub(super) fn edma_live(&mut self, boot_only: bool) -> Result<()> {
-        let workers = discover(&self.dev)?;
+        let workers = discover(&self.dev, CAPS)?;
         let sync = Resources::discover(&self.dev)?;
         if sync.all_counters() != [0; 8]
             || self.hbm.bytes() != u64::from(POOL_BYTES)

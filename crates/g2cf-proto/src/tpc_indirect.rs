@@ -3,14 +3,19 @@
 //! The host owns one HBM patch page and a separate tensor pool. Publish
 //! complete contents before dispatch and retain both until all engines drain.
 
+mod list;
+mod typed;
 use crate::{ProtoError, mme_indirect::is_valid_user_hbm_va, write_u32_le};
 use core::mem::{offset_of, size_of};
+pub use list::*;
+pub use typed::*;
 
 /// Byte offset in each TPC ARC's DCCM.
 pub const CTRL_OFFSET: u32 = 0x3000;
 pub const MAGIC: u32 = 0x3154_3247;
 pub const ABI: u32 = 1;
 pub const CAPS: u32 = 3;
+pub const LOOP_CAPS: u32 = 15;
 pub const STATE_BOOT: u32 = 1;
 pub const STATE_READY: u32 = 2;
 pub const STATE_FAULT: u32 = 3;

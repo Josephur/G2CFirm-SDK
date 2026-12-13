@@ -6,10 +6,13 @@ use super::super::engine::{ALL, CHUNK_WORDS, NOP, SWITCH, YIELD, finish_chunk, q
 use super::*;
 
 const CHUNK: usize = CHUNK_WORDS * 4;
-const MARKERS: usize = CHUNK;
-const FIRST_ECB: usize = 2 * CHUNK;
 
 impl Dag {
+    pub(crate) fn independent_endpoints(&self) -> [bool; 2] {
+        [self.dispatches.first(), self.dispatches.last()]
+            .map(|d| matches!(d, Some(Dispatch::Independent(_))))
+    }
+
     pub(crate) fn marked(&self, page: Span) -> Result<Self> {
         let base = page.address();
         if page.bytes() != PAGE as u64
@@ -20,65 +23,83 @@ impl Dag {
             return Err(PacketError::Address);
         }
         let mut image = vec![0; PAGE];
-        for (i, end) in [false, true].into_iter().enumerate() {
-            let packet = qman_timestamp(base + i as u64 * 128, end)?;
-            chain::write_words(&mut image[MARKERS + i * 16..], &packet)?;
+        let extra = self.independent_endpoints();
+        let markers = if extra.contains(&true) {
+            2 * CHUNK
+        } else {
+            CHUNK
+        };
+        for (i, used) in [true, true, extra[0], extra[1]].into_iter().enumerate() {
+            if used {
+                let packet = qman_timestamp(base + i as u64 * 128, i % 2 != 0)?;
+                chain::write_words(&mut image[markers + i * 16..], &packet)?;
+            }
         }
         let mut dispatches = self.dispatches.clone();
         let last = dispatches.len().checked_sub(1).ok_or(PacketError::Empty)?;
-        let mut offset = FIRST_ECB;
+        let mut offset = markers + CHUNK;
         for (i, dispatch) in dispatches.iter_mut().enumerate() {
             if i != 0 && i != last {
                 continue;
             }
-            // The fused TPC is the producer. Compact plans always end
-            // with a separate static signal on the MME group.
-            let (job, dyn_chunks, st_chunks) = match dispatch {
-                Dispatch::Single(job, d, s) => (job, d, s),
-                Dispatch::Fused(pair) if i != last => {
+            let mut stamp =
+                |job: &mut Job, dyn_chunks: u32, st_chunks: &mut u32, peer: bool| -> Result<()> {
+                    let src = job
+                        .ecb
+                        .checked_sub(self.storage.address() as u32)
+                        .ok_or(PacketError::Address)? as usize;
+                    let dynamic = dyn_chunks as usize * CHUNK;
+                    let stride = *st_chunks as usize * CHUNK;
+                    let engines = if job.per_engine { 2 } else { 1 };
+                    let old = self
+                        .image
+                        .get(src..src + dynamic + engines * stride)
+                        .ok_or(PacketError::Length)?;
+                    job.ecb = (base as u32)
+                        .checked_add(offset as u32)
+                        .ok_or(PacketError::Address)?;
+                    image
+                        .get_mut(offset..offset + dynamic)
+                        .ok_or(PacketError::Length)?
+                        .copy_from_slice(&old[..dynamic]);
+                    offset += dynamic;
+                    let marker = base + markers as u64 + u64::from(peer) * 32;
+                    if (marker + 31) >> 32 != job.program >> 32 {
+                        return Err(PacketError::Address);
+                    }
+                    let rel = marker
+                        .checked_sub(job.program)
+                        .ok_or(PacketError::Address)? as u32;
+                    for (rank, list) in old[dynamic..].chunks_exact(stride).enumerate() {
+                        let rebuilt = static_markers(list, rel, i == 0, i == last)?;
+                        let chunks = rebuilt.len() / CHUNK_WORDS;
+                        if rank != 0 && *st_chunks as usize != chunks {
+                            return Err(PacketError::Length);
+                        }
+                        *st_chunks = chunks as u32;
+                        chain::write_words(
+                            image.get_mut(offset..).ok_or(PacketError::Length)?,
+                            &rebuilt,
+                        )?;
+                        offset += chunks * CHUNK;
+                    }
+                    Ok(())
+                };
+            match dispatch {
+                Dispatch::Single(job, d, s) => stamp(job, *d, s, false)?,
+                // A chain starts and ends on its MME list. A Compact
+                // publication starts on the writer and has a static tail.
+                Dispatch::Fused(pair) if i != last || pair[0].0.group == Group::Mme => {
                     let (job, d, s) = &mut pair[0];
-                    (job, d, s)
+                    stamp(job, *d, s, false)?;
+                }
+                // Neither independent list is ordered before the other.
+                Dispatch::Independent(pair) => {
+                    for (j, (job, d, s)) in pair.iter_mut().enumerate() {
+                        stamp(job, *d, s, j != 0)?;
+                    }
                 }
                 _ => return Err(PacketError::Job),
-            };
-            let src = job
-                .ecb
-                .checked_sub(self.storage.address() as u32)
-                .ok_or(PacketError::Address)? as usize;
-            let dynamic = *dyn_chunks as usize * CHUNK;
-            let stride = *st_chunks as usize * CHUNK;
-            let engines = if job.per_engine { 2 } else { 1 };
-            let old = self
-                .image
-                .get(src..src + dynamic + engines * stride)
-                .ok_or(PacketError::Length)?;
-            job.ecb = (base as u32)
-                .checked_add(offset as u32)
-                .ok_or(PacketError::Address)?;
-            image
-                .get_mut(offset..offset + dynamic)
-                .ok_or(PacketError::Length)?
-                .copy_from_slice(&old[..dynamic]);
-            offset += dynamic;
-            let marker = base + MARKERS as u64;
-            if (marker + 31) >> 32 != job.program >> 32 {
-                return Err(PacketError::Address);
-            }
-            let rel = marker
-                .checked_sub(job.program)
-                .ok_or(PacketError::Address)? as u32;
-            for (rank, list) in old[dynamic..].chunks_exact(stride).enumerate() {
-                let rebuilt = static_markers(list, rel, i == 0, i == last)?;
-                let chunks = rebuilt.len() / CHUNK_WORDS;
-                if rank != 0 && *st_chunks as usize != chunks {
-                    return Err(PacketError::Length);
-                }
-                *st_chunks = chunks as u32;
-                chain::write_words(
-                    image.get_mut(offset..).ok_or(PacketError::Length)?,
-                    &rebuilt,
-                )?;
-                offset += chunks * CHUNK;
             }
         }
         Ok(Self {
@@ -91,6 +112,7 @@ impl Dag {
             needs_h6: self.needs_h6,
             compact: self.compact.clone(),
             stock_mme_wds: self.stock_mme_wds,
+            tpc_train_lengths: self.tpc_train_lengths.clone(),
         })
     }
 }

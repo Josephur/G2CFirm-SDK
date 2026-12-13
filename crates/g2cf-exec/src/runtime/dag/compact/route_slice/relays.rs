@@ -12,6 +12,8 @@ const FIELDS: usize = 9;
 const ORIGIN: usize = GUARD + 28 * 4;
 
 struct Fixture<'a> {
+    fusion: bool,
+    independent: bool,
     writer: Writer<'a>,
     add: (StagedKernel, &'a Authenticated<'a>),
     input: ResidentBuffer,
@@ -64,31 +66,55 @@ impl Fixture<'_> {
             // Even stages form a chain. Odd stages fan out after the first
             // add and join both producers at the following stock product.
             let fork = i % 2 == 1;
+            let short = self.fusion && !fork;
+            let mut after: Vec<_> = base.checked_sub(1).into_iter().collect();
+            if short && base != 0 {
+                // Exercise both MME and TPC incoming gates. The previous
+                // stage ends in a product, four nodes after its publisher.
+                after.push(base - 5);
+            }
             nodes.push(Node {
                 op: product(current, field(0)?)?,
-                after: base.checked_sub(1).into_iter().collect(),
+                after,
             });
-            nodes.push(Node {
-                op: add(0, 1, 1)?,
-                after: vec![base],
-            });
-            nodes.push(Node {
-                op: add(1, 2, 2)?,
-                after: vec![base + 1],
-            });
-            let from = if fork { 1 } else { 2 };
-            nodes.push(Node {
-                op: add(from, 3, 3)?,
-                after: vec![base + from],
-            });
+            if short {
+                nodes.push(Node {
+                    op: add(0, 3, 6)?,
+                    after: vec![base],
+                });
+            } else {
+                let from = if fork { 1 } else { 2 };
+                nodes.extend([
+                    Node {
+                        op: add(0, 1, 1)?,
+                        after: vec![base],
+                    },
+                    Node {
+                        op: add(1, 2, 2)?,
+                        after: vec![base + 1],
+                    },
+                    Node {
+                        op: add(from, 3, 3)?,
+                        after: vec![base + from],
+                    },
+                ]);
+            }
             nodes.push(Node {
                 op: product(field(3)?, field(4)?)?,
                 after: if fork {
                     vec![base + 2, base + 3]
                 } else {
-                    vec![base + 3]
+                    vec![nodes.len() - 1]
                 },
             });
+            let independent = self.independent && fork;
+            if independent {
+                // The two siblings read the first add. Run the third
+                // add before its product, then the second add alongside
+                // that product. Join both branches at the publisher.
+                nodes[base + 2..base + 5].rotate_left(1);
+                nodes[base + 3].after = vec![base + 2];
+            }
             let routes = self
                 .writer
                 .routes
@@ -96,7 +122,11 @@ impl Fixture<'_> {
             let writer = nodes.len();
             nodes.push(Node {
                 op: self.writer.publish(b, routes, i as u32)?,
-                after: vec![writer - 1],
+                after: if independent {
+                    vec![writer - 2, writer - 1]
+                } else {
+                    vec![writer - 1]
+                },
             });
             for j in 0..2 {
                 if j == 1 {
@@ -163,7 +193,9 @@ impl Fixture<'_> {
             save(0, &x);
             for (f, bias) in [(1, 1), (2, 3), (3, if i % 2 == 1 { 4 } else { 6 })] {
                 let y: Vec<_> = x.iter().map(|v| v + bias).collect();
-                save(f, &y);
+                if !self.fusion || i % 2 == 1 || f == 3 {
+                    save(f, &y);
+                }
                 if f == 3 {
                     x = y;
                 }
@@ -210,6 +242,38 @@ impl Fixture<'_> {
 
 /// Compare scheduler dispatch counts while retaining all signal and relay jobs.
 pub fn relay_sweep(path: &Path, add: &Path) -> Result<()> {
+    sweep(path, add, Trial::Relays, false)
+}
+
+/// Compare windowed and automatically fused plans on identical joins,
+/// stock chains and device-published routes in the same checked owner.
+pub fn compact_fusion_sweep(path: &Path, add: &Path, reverse: bool) -> Result<()> {
+    sweep(path, add, Trial::Fusion, reverse)
+}
+
+/// Compare the same three independent or dependent add WDs in separate
+/// lists and a TPC train. Keep both Compact route fences in each stage.
+pub fn compact_train_sweep(path: &Path, add: &Path, reverse: bool) -> Result<()> {
+    sweep(path, add, Trial::Trains, reverse)
+}
+
+/// Compare paired siblings and separate lists in the same windowed
+/// Compact graph, interleaved with chains, trains and routed work.
+pub fn compact_independent_sweep(path: &Path, add: &Path, reverse: bool) -> Result<()> {
+    sweep(path, add, Trial::Independent, reverse)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trial {
+    Relays,
+    Fusion,
+    Trains,
+    Independent,
+}
+
+fn sweep(path: &Path, add: &Path, trial: Trial, reverse: bool) -> Result<()> {
+    let fusion = matches!(trial, Trial::Fusion | Trial::Independent);
+    let paired = trial != Trial::Relays;
     let raw = fs::read(path)?;
     let kernel = SPEC.authenticate_u32_slice(Kernel::binary(&raw)?, SLICE)?;
     let add = fs::read(add)?;
@@ -231,6 +295,8 @@ pub fn relay_sweep(path: &Path, add: &Path) -> Result<()> {
     initial[ORIGIN..ORIGIN + 19 * STAGES * 4].fill(0);
     s.upload(writer.routes, &initial)?;
     let f = Fixture {
+        fusion,
+        independent: trial == Trial::Independent,
         writer,
         add,
         input: s.alloc_sram(SMALL as u64)?,
@@ -240,13 +306,16 @@ pub fn relay_sweep(path: &Path, add: &Path) -> Result<()> {
     };
     // Identity for stock products and four copies of a cyclic permutation
     // for each bank. Every result is a small, exactly representable integer.
-    for id in 0..16 {
+    let bank_matrix = |id: usize| {
         let mut matrix = vec![0; SHAPE.matrix_bytes()];
         for c in 0..2048 {
             let idx = ((c + id) % 512 * 2048 + c) * 2;
             matrix[idx..idx + 2].copy_from_slice(&bf16_exact_i32(1));
         }
-        s.upload_range(f.bank, (id * SHAPE.matrix_bytes()) as u64, &matrix)?;
+        matrix
+    };
+    for id in 0..16 {
+        s.upload_range(f.bank, (id * SHAPE.matrix_bytes()) as u64, &bank_matrix(id))?;
     }
     let mut identity = vec![0; 512 * 512 * 2];
     for i in 0..512 {
@@ -254,21 +323,71 @@ pub fn relay_sweep(path: &Path, add: &Path) -> Result<()> {
     }
     s.upload(f.identity, &identity)?;
     let pi = s.compute_pi();
-    // Smoke test, then isolate pairing within one window before testing
-    // the longer chain where pairing also removes a drain.
+    // Smoke test, one-window control and longer multi-window schedule.
     for n in [1, 4, STAGES] {
         let bind = |b: &DagBinder<'_>| f.bind(b, n);
-        let programs = [s.prepare_windowed(bind)?, s.prepare_paired_relays(bind)?];
-        if programs[0].counters() != programs[1].counters()
+        let programs = match trial {
+            Trial::Relays => [s.prepare_windowed(bind)?, s.prepare_paired_relays(bind)?],
+            Trial::Fusion => [s.prepare_windowed(bind)?, s.prepare_fused(bind)?],
+            Trial::Trains => [s.prepare_fused(bind)?, s.prepare_tpc_trains(bind)?],
+            Trial::Independent => [s.prepare_tpc_trains(bind)?, s.prepare_independent(bind)?],
+        };
+        if trial == Trial::Independent {
+            if programs[0].independent_pairs() != 0
+                || programs[1].independent_pairs() != n / 2
+                || programs.iter().any(|p| {
+                    p.fused_chains() != n.div_ceil(2) || p.tpc_train_lengths() != vec![2; n / 2]
+                })
+                || programs[0].increments() != programs[1].increments() + 2 * (n / 2) as u32
+                || programs[0].compact_records() != programs[1].compact_records()
+                || programs[0].counters() != programs[1].counters()
+            {
+                return Err("unexpected independent policy totals".into());
+            }
+        } else if trial == Trial::Trains {
+            // Each serial stage saves two relays, dispatches and signals.
+            // A fork already shared one signal in the control.
+            if programs.iter().any(|p| p.fused_chains() != 0)
+                || !programs[0].tpc_train_lengths().is_empty()
+                || programs[1].tpc_train_lengths() != vec![3; n]
+                || programs[0].increments() != (24 * n - n / 2) as u32
+                || programs[1].increments() != 18 * n as u32
+                || programs[0].compact_records() != programs[1].compact_records()
+            {
+                return Err("unexpected train policy totals".into());
+            }
+        } else if fusion {
+            let count = n.div_ceil(2);
+            if programs[0].fused_chains() != 0
+                || programs[1].fused_chains() != count
+                || programs[0].increments() != programs[1].increments() + 5 * count as u32
+                || programs[0].compact_records() != programs[1].compact_records()
+            {
+                return Err("unexpected fusion policy totals".into());
+            }
+        } else if programs[0].counters() != programs[1].counters()
             || programs[0].increments() <= programs[1].increments()
         {
             return Err("unexpected relay policy totals".into());
         }
         let mut samples: [Samples; 2] = Default::default();
-        let trials = if n == 1 { 2 } else { 52 };
+        let trials = if n == 1 { 2 } else { 52 + u32::from(paired) };
         for step in 0..trials {
-            for arm in [0, 1].map(|x| x ^ (step as usize % 2)) {
-                let seed = step + arm as u32 * 8;
+            // Switch tables on *every* paired run, reversing which table
+            // comes first in the second lease. ABBA would compare a table
+            // switch with a cached replay within individual pairs.
+            let first = if paired {
+                usize::from(reverse)
+            } else {
+                step as usize % 2
+            };
+            for arm in [first, 1 - first] {
+                let seed = if paired {
+                    s.upload(f.writer.routes, &initial)?;
+                    step
+                } else {
+                    step + arm as u32 * 8
+                };
                 let src = source(seed);
                 let values: Vec<_> = (0..SIZE)
                     .map(|i| ((i * 7 + seed as usize) % 32) as i32 + 1)
@@ -277,12 +396,35 @@ pub fn relay_sweep(path: &Path, add: &Path) -> Result<()> {
                 s.upload(f.input, &input)?;
                 s.upload(f.writer.source, &encode_slots(&src))?;
                 s.upload(f.scratch, &vec![POISON; f.scratch.bytes() as usize])?;
-                samples[arm].execute(&mut s, &programs[arm], n, step)?;
+                let short = if fusion { n.div_ceil(2) } else { 0 };
+                samples[arm].execute(&mut s, &programs[arm], n, short, step)?;
                 f.check(&mut s, n, &src, &values)?;
                 if s.download(f.input)? != input {
                     return Err("relay input changed".into());
                 }
             }
+        }
+        if paired && n > 1 {
+            let wins = samples[1]
+                .host
+                .iter()
+                .zip(&samples[0].host)
+                .filter(|(a, b)| a < b)
+                .count();
+            let drains = samples[1]
+                .drains
+                .iter()
+                .zip(&samples[0].drains)
+                .filter(|(a, b)| a < b)
+                .count();
+            let label = if f.independent {
+                "INDEPENDENT"
+            } else if fusion {
+                "FUSION"
+            } else {
+                "TRAINS"
+            };
+            println!("{label} {wins}/32 host wins, {drains}/32 drain wins");
         }
         for (arm, p) in programs.into_iter().enumerate() {
             if n > 1 {
@@ -291,7 +433,34 @@ pub fn relay_sweep(path: &Path, add: &Path) -> Result<()> {
             s.verify_program(&p)?;
             s.release(p)?;
         }
-        println!("PASS relay stages={n}");
+        if f.independent {
+            println!(
+                "PASS stages={n} independent={} chains={}",
+                n / 2,
+                n.div_ceil(2)
+            );
+        } else if trial == Trial::Trains {
+            println!("PASS stages={n} TPC trains={n}");
+        } else {
+            println!("PASS stages={n} chain_fusion={fusion}");
+        }
+    }
+    if paired {
+        s.check_kernel_image(f.add.0, &auth.image())?;
+        s.check_kernel_image(f.writer.code, &kernel.image())?;
+        if s.download(f.identity)? != identity {
+            return Err("identity matrix changed".into());
+        }
+        for id in 0..16 {
+            if s.download_range(
+                f.bank,
+                (id * SHAPE.matrix_bytes()) as u64,
+                SHAPE.matrix_bytes() as u64,
+            )? != bank_matrix(id)
+            {
+                return Err("routed matrix changed".into());
+            }
+        }
     }
     let bytes = s.compute_pi().wrapping_sub(pi);
     s.restore_mme_passthrough()?;
@@ -310,21 +479,50 @@ pub fn relay_sweep(path: &Path, add: &Path) -> Result<()> {
 
 #[derive(Default)]
 struct Samples {
+    host: Vec<Duration>,
     drains: Vec<Duration>,
     ticks: Vec<u64>,
 }
 impl Samples {
-    fn execute(&mut self, s: &mut DagSession, p: &PreparedDag, n: usize, step: u32) -> Result<()> {
+    fn execute(
+        &mut self,
+        s: &mut DagSession,
+        p: &PreparedDag,
+        n: usize,
+        short: usize,
+        step: u32,
+    ) -> Result<()> {
         let before = s.completions();
         let traced = step >= 36;
-        let r = if traced {
+        let r = if step == 52 {
+            let capture = s.run_sequence_queues(&[p])?;
+            // Each stock triple replaces two MME lists with one. Count
+            // every remaining rank, including both Compact train pairs.
+            let saved = p
+                .tpc_train_lengths()
+                .iter()
+                .map(|&w| usize::from(w) - 1)
+                .sum::<usize>();
+            let count = n * (5 * 2 + 5 * 24) - (short * 2 + saved) * 24 - 2 * p.fused_chains();
+            if capture.workers.len() != count {
+                return Err(format!(
+                    "unexpected fused queue coverage {} vs {count}",
+                    capture.workers.len()
+                )
+                .into());
+            }
+            capture.profile.runs[0].report
+        } else if traced {
             let run = s.run_sequence_traced(&[p])?.runs[0];
             self.ticks
                 .push(run.device.ok_or("missing marker")?.span_ticks);
             run.report
         } else {
+            let start = Instant::now();
             let r = s.run(p)?;
+            let elapsed = start.elapsed();
             if step >= 4 {
+                self.host.push(elapsed);
                 self.drains.push(r.submit_to_drain);
             }
             r
@@ -348,10 +546,11 @@ impl Samples {
         self.ticks.sort_unstable();
         let span = (self.ticks[7] + self.ticks[8]) as f64 / 100.;
         println!(
-            "RELAY arm={arm} CG={} windows={:?} SOB={:?} p50 us drain={:.3} marker={span:.3}",
+            "RELAY arm={arm} CG={} windows={:?} SOB={:?} p50 us host={:.3} drain={:.3} marker={span:.3}",
             p.increments(),
             p.window_increments(),
             p.counters(),
+            percentiles(&mut self.host).0,
             percentiles(&mut self.drains).0
         );
     }

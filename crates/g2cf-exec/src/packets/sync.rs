@@ -91,6 +91,27 @@ impl SyncPool {
         message(self.sm + 4 * word as u64, data)
     }
 
+    /// Configure one private monitor to add one to a distinct short SOB.
+    /// The owner must verify both counters are idle before programming the
+    /// returned words. The scheduler owns the separate ARM and target.
+    pub fn receipt_configuration(
+        &self,
+        source: u32,
+        row: u32,
+        destination: u32,
+    ) -> Result<[(usize, u32); 4]> {
+        if row >= self.monitor_count || source == destination {
+            return Err(PacketError::Sync);
+        }
+        self.sob_address(source)?;
+        Ok(monitor_words(
+            (self.first_monitor + row) as usize,
+            self.first_sob + source,
+            self.sob_address(destination)?,
+            SOB_INCREMENT,
+        ))
+    }
+
     /// Plan one monitor per consumer for a short SOB reaching `target`.
     /// With `None`, every consumer must execute one [qman_fence3]. With
     /// `Some(offset)`, all monitors increment the same diagnostic SOB,
@@ -121,7 +142,6 @@ impl SyncPool {
         let id = self.first_sob + sob;
         // MSB_SID extends the low 8 group bits. Cleared mask bits
         // participate. SOP=0 tests >= so no producer increment is lost.
-        let cfg = (id >> 11) << 16;
         let mask = 0xff ^ (1 << (id & 7));
         let arm = ((id >> 3) & 0xff) | (mask << 8) | (target << 17);
         let mut configuration = Vec::with_capacity(4 * count as usize);
@@ -133,12 +153,7 @@ impl SyncPool {
                 Some(addr) => (addr, SOB_INCREMENT),
                 None => (fence, 1),
             };
-            configuration.extend([
-                (0x10000 / 4 + row, cfg),
-                (0x8000 / 4 + row, dst as u32),
-                (0xa000 / 4 + row, (dst >> 32) as u32),
-                (0xc000 / 4 + row, data),
-            ]);
+            configuration.extend(monitor_words(row, id, dst, data));
             arms.push((0xe000 / 4 + row, arm));
         }
         Ok(MonitorPlan {
@@ -146,6 +161,15 @@ impl SyncPool {
             arms,
         })
     }
+}
+
+fn monitor_words(row: usize, id: u32, dst: u64, data: u32) -> [(usize, u32); 4] {
+    [
+        (0x10000 / 4 + row, (id >> 11) << 16),
+        (0x8000 / 4 + row, dst as u32),
+        (0xa000 / 4 + row, (dst >> 32) as u32),
+        (0xc000 / 4 + row, data),
+    ]
 }
 
 pub(super) fn fence_address(group: Group, i: u32) -> u64 {
@@ -173,4 +197,26 @@ pub(super) fn message(addr: u64, value: u32) -> [u32; 4] {
 /// FENCE_CFG_ID is in the first word. `CTL[4:0]` is the predicate.
 pub const fn qman_fence3() -> [u32; 2] {
     [(3 << 30) | (1 << 16) | 1, 8 << 24]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn one_receipt_needs_only_one_monitor() {
+        let pool = SyncPool::new(SM0, 2047, 5, 2047, 1).unwrap();
+        let dst = SM0 + 4 * 2051;
+        assert_eq!(
+            pool.receipt_configuration(1, 0, 4).unwrap(),
+            [
+                (0x4000 + 2047, 1 << 16),
+                (0x2000 + 2047, dst as u32),
+                (0x2800 + 2047, (dst >> 32) as u32),
+                (0x3000 + 2047, 0x8000_0001)
+            ]
+        );
+        for (src, row, dst) in [(1, 1, 4), (1, 0, 1), (5, 0, 4), (1, 0, 5)] {
+            assert!(pool.receipt_configuration(src, row, dst).is_err());
+        }
+    }
 }

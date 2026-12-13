@@ -684,8 +684,32 @@ pub fn resident_sweep(add_path: &Path, special_path: &Path, table_path: &Path) -
             out_b,
         )
     };
+    // Separate graph on the same checked views. Keep the two data
+    // branches independent, with no additional cross-branch control
+    // edges. Both kernels prefetch, including the switch to H6.
+    let bind_pairs = |binder: &DagBinder<'_>| {
+        let [x, product, special, add, output]: [Node; 5] = bind_b(binder)?
+            .try_into()
+            .map_err(|_| "unexpected mixed graph")?;
+        Ok(vec![
+            product,
+            Node {
+                op: add.op,
+                after: vec![0],
+            },
+            x,
+            Node {
+                op: special.op,
+                after: vec![2],
+            },
+            Node {
+                op: output.op,
+                after: vec![0, 1],
+            },
+        ])
+    };
     let rejected = session.prepare(bind_b);
-    if rejected.is_ok() {
+    if rejected.is_ok() || session.prepare_independent(bind_pairs).is_ok() {
         return Err("mixed H6 DAG unexpectedly succeeded before install_h6".into());
     }
     let stage_a_time = stage_start.elapsed();
@@ -821,6 +845,67 @@ pub fn resident_sweep(add_path: &Path, special_path: &Path, table_path: &Path) -
     compute::report_distribution("H6 grouped", grouped);
     session.verify_program(&grouped_b)?;
     session.release(grouped_b)?;
+
+    // The last checked B run supplies exact reference bytes for all
+    // intermediates, including the three tolerance-checked H6 outputs.
+    let paired = session.prepare_independent(bind_pairs)?;
+    if !paired.needs_h6()
+        || paired.independent_pairs() != 2
+        || paired.increments() != 6
+        || paired.counters() != [4, 24]
+        || paired.queue_trace_pages() != 7
+    {
+        return Err("unexpected independent H6 plan".into());
+    }
+    let mut reference = Vec::new();
+    for buf in [
+        sram_x_buf,
+        sram_t1_buf,
+        sram_f32_in_buf,
+        sram_tanh_buf,
+        sram_rsqrt_buf,
+        sram_sqrt_buf,
+        out_b_buf,
+    ] {
+        reference.push((buf, session.download(buf)?));
+    }
+    for arm in 0..3 {
+        for (buf, _) in &reference {
+            session.upload(*buf, &vec![POISON; buf.bytes() as usize])?;
+        }
+        let before = session.completions();
+        let expected = match arm {
+            0 => {
+                session.run(&paired)?;
+                [6, 0, 0]
+            }
+            1 => {
+                let p = session.run_sequence_traced(&[&paired, &paired])?;
+                if p.runs[1].device.and_then(|m| m.gap_ticks).is_none() {
+                    return Err("missing independent H6 gap".into());
+                }
+                [12, 1, 2]
+            }
+            _ => {
+                let q = session.run_sequence_queues(&[&paired])?;
+                if q.workers.len() != 54 {
+                    return Err("missing independent H6 ranks".into());
+                }
+                [6, 1, 2]
+            }
+        };
+        if delta(session.completions(), before) != expected {
+            return Err("independent H6 credit mismatch".into());
+        }
+        for (buf, bytes) in &reference {
+            if session.download(*buf)? != *bytes {
+                return Err("independent H6 result or guard mismatch".into());
+            }
+        }
+    }
+    session.verify_program(&paired)?;
+    session.release(paired)?;
+    println!("PASS two independent FP32/TPC pairs, H6, 54 ranks and all guarded views");
 
     // 8. Checked incremental command-page reuse after synchronous drain.
     let reused_slot = prog_a.command_span();

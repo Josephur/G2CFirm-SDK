@@ -18,7 +18,9 @@ pub mod mem_map;
 pub mod mme_indirect;
 pub mod regs;
 pub mod sched;
+pub mod sched_loop;
 pub mod tpc_indirect;
+pub mod window;
 
 /// Protocol parsing, encoding, and validation errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

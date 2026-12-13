@@ -7,7 +7,7 @@ use super::*;
 use crate::{
     kernel::Kernel,
     packets::dag::{Node, Operation},
-    runtime::dag::{DagConfig, DagSession},
+    runtime::dag::{DagBinder, DagConfig, DagSession},
     tpc::{
         Authenticated, BF16_ADD, Cache, Coefficients,
         Element::Bf16,
@@ -322,11 +322,7 @@ pub fn special_vlm_test(text: &Path, table: &Path) -> Result<()> {
         RUNS - 1
     );
 
-    let expected_counts = [
-        1 + RUNS as u64,
-        3 + 3 + RUNS as u64,
-        3 + 3 + RUNS as u64,
-    ];
+    let expected_counts = [1 + RUNS as u64, 3 + 3 + RUNS as u64, 3 + 3 + RUNS as u64];
     let actual = ctx.completions();
     if actual != expected_counts {
         return Err(format!("completion mismatch {actual:?} vs {expected_counts:?}").into());
@@ -338,12 +334,22 @@ pub fn special_vlm_test(text: &Path, table: &Path) -> Result<()> {
 /// Mixed `DagSession` qualification combining:
 /// - Graph A (H6-free, `small_vlm = 0`): `MME BF16 GEMM (64x64x64) -> BF16_ADD`
 /// - Graph B (mixed H6+12 KiB VLM + H6-free):
-///   `VLM_RMSNORM (HBM -> SRAM, small_vlm = 1) -> BF16_ADD (SRAM -> HBM, small_vlm = 0)`
+///   `VLM_RMSNORM -> VLM_RMSNORM -> BF16_ADD` (two SRAM intermediates)
 ///
 /// Alternates Graph A and Graph B across prefetch and 16 resident pairs to prove
 /// `KERNEL_CONFIG.small_vlm` transitions cleanly between 1 and 0 inside a single
 /// persistent `DagSession` and within a single multi-node DAG.
 pub fn dag_vlm_test(add_text: &Path, vlm_text: &Path, table: &Path) -> Result<()> {
+    dag_vlm(add_text, vlm_text, table, false)
+}
+
+/// Also compare the two lookup WDs and the table-free add as one TPC list.
+/// Require bitwise agreement on both intermediates and the guarded output.
+pub fn dag_vlm_train_test(add_text: &Path, vlm_text: &Path, table: &Path) -> Result<()> {
+    dag_vlm(add_text, vlm_text, table, true)
+}
+
+fn dag_vlm(add_text: &Path, vlm_text: &Path, table: &Path, trains: bool) -> Result<()> {
     let add_bytes = fs::read(add_text)?;
     let add_kernel = BF16_ADD.authenticate(Kernel::binary(&add_bytes)?)?;
     if add_kernel.needs_h6() || add_kernel.small_vlm() {
@@ -355,7 +361,9 @@ pub fn dag_vlm_test(add_text: &Path, vlm_text: &Path, table: &Path) -> Result<()
     let h6 = Coefficients::verify(H6_VERSION, &raw)?;
 
     let mut session = DagSession::open(DagConfig::default())?;
-    session.install_h6(&h6)?;
+    if !trains {
+        session.install_h6(&h6)?;
+    }
     let staged_add = session.stage_kernel(&add_kernel)?;
     let staged_vlm = session.stage_kernel(&vlm_kernel)?;
 
@@ -449,7 +457,7 @@ pub fn dag_vlm_test(add_text: &Path, vlm_text: &Path, table: &Path) -> Result<()
             },
         ])
     })?;
-    let prog_b = session.prepare(|binder| {
+    let bind = |binder: &DagBinder<'_>| -> Result<Vec<Node>> {
         let vlm_cold = binder.tpc_launch(
             staged_vlm,
             &vlm_kernel,
@@ -505,7 +513,24 @@ pub fn dag_vlm_test(add_text: &Path, vlm_text: &Path, table: &Path) -> Result<()
                 after: vec![1],
             },
         ])
-    })?;
+    };
+    if trains {
+        let before = session.completions();
+        if session.prepare_tpc_trains(bind).is_ok() || session.completions() != before {
+            return Err("train admitted uninstalled H6 or changed completion counts".into());
+        }
+        session.install_h6(&h6)?;
+    }
+    let prog_b = session.prepare(bind)?;
+    let train = if trains {
+        let p = session.prepare_tpc_trains(bind)?;
+        if p.tpc_train_lengths() != [3] || p.window_increments() != [1] || p.counters() != [0, 0] {
+            return Err("unexpected H6 train schedule".into());
+        }
+        Some(p)
+    } else {
+        None
+    };
 
     let mut times_a = Vec::with_capacity(RUNS);
     let mut times_b = Vec::with_capacity(RUNS);
@@ -544,6 +569,11 @@ pub fn dag_vlm_test(add_text: &Path, vlm_text: &Path, table: &Path) -> Result<()
         session.upload(in_b_guarded, &in_buf)?;
         session.upload(w_b_guarded, &w_buf)?;
         session.upload(out_b_guarded, &poison_b)?;
+        let poison = [POISON; TENSOR_BYTES];
+        if trains {
+            session.upload(sram_b, &poison)?;
+            session.upload(sram_b2, &poison)?;
+        }
         let rep_b = session.run(&prog_b)?;
         times_b.push(rep_b.submit_to_drain);
         let got_in = session.download(in_b_guarded)?;
@@ -558,6 +588,35 @@ pub fn dag_vlm_test(add_text: &Path, vlm_text: &Path, table: &Path) -> Result<()
             &expected_b,
             &mut stats,
         )?;
+        if let Some(p) = &train {
+            let first = session.download(sram_b)?;
+            let second = session.download(sram_b2)?;
+            session.upload(sram_b, &poison)?;
+            session.upload(sram_b2, &poison)?;
+            session.upload(out_b_guarded, &poison_b)?;
+            let [cg, tx, rx] = session.completions();
+            let r = session.run(p)?;
+            if session.completions() != [cg + 1, tx, rx]
+                || r.sobs != [0; 8]
+                || r.compute_increments != 1
+                || session.download(in_b_guarded)? != in_buf
+                || session.download(w_b_guarded)? != w_buf
+                || session.download(sram_b)? != first
+                || session.download(sram_b2)? != second
+                || session.download(out_b_guarded)? != got_b
+            {
+                return Err(format!("H6 train differs from single WDs at run {run}").into());
+            }
+        }
+    }
+    if let Some(p) = train {
+        session.verify_program(&p)?;
+        session.release(p)?;
+        println!("PASS H6 trains, {RUNS} exact intermediate + output comparisons");
+    }
+    for p in [prog_a, prog_b] {
+        session.verify_program(&p)?;
+        session.release(p)?;
     }
 
     let mut warm_a = times_a[1..].to_vec();
@@ -593,13 +652,7 @@ mod tests {
 
         let mut stats = VlmStats::default();
         check_guarded_outputs(
-            &in_buf,
-            &w_buf,
-            &in_buf,
-            &w_buf,
-            &out_buf,
-            &expected,
-            &mut stats,
+            &in_buf, &w_buf, &in_buf, &w_buf, &out_buf, &expected, &mut stats,
         )
         .unwrap();
         assert_eq!(stats.checked_elements, ELEMENTS);

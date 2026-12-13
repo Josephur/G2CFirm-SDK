@@ -125,7 +125,7 @@ pub fn tpc_ecb(program_bytes: u32) -> Result<Vec<u32>> {
 
 /// Two WDs on each MME, with separate DMA destinations and matching
 /// per-engine static chunks. Programs are [engine][activation][word].
-pub(super) fn mme_pair_ecb() -> Vec<u32> {
+pub(super) fn mme_pair_ecb(prefix: u32) -> Vec<u32> {
     let mut out = Vec::with_capacity(3 * CHUNK_WORDS);
     out.extend([LIST_START, NOP | SWITCH]);
     let bytes = Group::Mme.context_bytes();
@@ -139,14 +139,12 @@ pub(super) fn mme_pair_ecb() -> Vec<u32> {
         out.push(2 | YIELD | (1 << 5) | (id << 11));
     }
     finish_chunk(&mut out);
-    for engine in 0..2 {
+    let mut offset = 0;
+    for _ in 0..2 {
         out.push(LIST_START);
-        for activation in 0..2 {
-            const BYTES: u32 = 736;
-            out.extend([
-                5 | YIELD | (ALL << 8) | (BYTES << 16) | (1 << 29),
-                (2 * engine + activation) * BYTES,
-            ]);
+        for bytes in [736 + prefix, 736] {
+            out.extend([5 | YIELD | (ALL << 8) | (bytes << 16) | (1 << 29), offset]);
+            offset += bytes;
         }
         out.push(NOP | SWITCH);
         finish_chunk(&mut out);

@@ -17,6 +17,9 @@ use crate::{
 use g2cf_mme_desc::{Bf16Matrix, Gemm};
 use std::time::Duration;
 
+mod chains;
+pub use chains::chain_sweep;
+
 const ROWS: usize = 8;
 const K1: usize = 2048;
 const N1: usize = 1024;

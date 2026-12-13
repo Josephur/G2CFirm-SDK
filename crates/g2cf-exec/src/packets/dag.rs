@@ -10,7 +10,9 @@ use crate::{
 };
 use g2cf_mme_desc::{BLayout, CMD_COMMIT, Fp32Gemm, Gemm, Input, PairedReduction};
 
+mod chains;
 mod compact;
+mod independent;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 mod markers;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
@@ -19,6 +21,7 @@ mod workers;
 pub(crate) use workers::WorkerSlot;
 #[cfg(test)]
 mod tests;
+mod tpc_train;
 mod validate;
 mod windows;
 use windows::{Partition, Window};
@@ -68,6 +71,14 @@ impl KernelBinding {
 enum Dispatch {
     Single(Job, u32, u32),
     Fused([(Job, u32, u32); 2]),
+    Independent([(Job, u32, u32); 2]),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fusion {
+    Chains,
+    Trains,
+    Independent,
 }
 
 // Compact graphs keep all train boundaries, including the static MME
@@ -76,6 +87,12 @@ enum Dispatch {
 pub(crate) enum Signaling {
     PerNode,
     Grouped,
+    Fused {
+        table: Option<Span>,
+        depth: u32,
+        policy: Fusion,
+    },
+    Chains,
     Compact(Span),
     CompactGrouped(Span),
     Windowed(WindowPolicy),
@@ -101,6 +118,7 @@ pub struct Dag {
     needs_h6: bool,
     compact: Option<DagCompactPlan>,
     stock_mme_wds: u32,
+    tpc_train_lengths: Vec<u8>,
 }
 
 impl Dag {
@@ -243,6 +261,12 @@ impl Dag {
     ) -> Result<Self> {
         let compact_table = match signaling {
             Signaling::Compact(table) | Signaling::CompactGrouped(table) => Some(table),
+            Signaling::Fused {
+                table: Some(table),
+                depth,
+                ..
+            } if depth > 1 => Some(table),
+            Signaling::Fused { table: Some(_), .. } => return Err(PacketError::Sync),
             Signaling::CompactWindowed(table, policy) if policy.depth > 1 => Some(table),
             Signaling::Windowed(_) | Signaling::CompactWindowed(..) => {
                 return Err(PacketError::Sync);
@@ -276,29 +300,43 @@ impl Dag {
             return Err(PacketError::Sync);
         }
         dag.configuration.extend_from_slice(config.configuration());
+        if matches!(signaling, Signaling::Chains) {
+            dag.independent_chains(nodes, buffers)?;
+            return Ok(dag);
+        }
+        let mut schedule = validated.schedule.as_slice();
         let grouped = matches!(
             signaling,
-            Signaling::Grouped | Signaling::CompactGrouped(_) | Signaling::CompactWindowed(..)
-        );
-        let mut schedule = validated.schedule.as_slice();
-        let mut consumed = Vec::new();
-        if grouped {
-            consumed.resize(nodes.len(), false);
+            Signaling::Grouped
+                | Signaling::CompactGrouped(_)
+                | Signaling::CompactWindowed(..)
+                | Signaling::Fused { .. }
+        )
+        .then(|| {
+            let mut consumers = vec![0usize; nodes.len()];
             // Edges crossing a train boundary also require a real signal.
             for node in nodes {
                 for &dep in &node.after {
-                    consumed[dep] = true;
+                    consumers[dep] += 1;
                 }
             }
             if dag.compact.is_some() {
                 // Preserve the trailing static list, including a stock tail.
                 if let Some(&validate::ScheduleStep::Single(last)) = schedule.last() {
-                    consumed[last] = true;
+                    consumers[last] += 1;
                 }
             }
-        }
+            chains::Grouped {
+                nodes,
+                consumers,
+                fusion: match signaling {
+                    Signaling::Fused { policy, .. } => Some((policy, buffers)),
+                    _ => None,
+                },
+            }
+        });
         while let Some((&step, rest)) = schedule.split_first() {
-            if grouped {
+            if let Some(plan) = &grouped {
                 // Never group across a train or its fused TPC writer. Both
                 // retain the per-node encoder below and all original signals.
                 let len = schedule
@@ -311,14 +349,7 @@ impl Dag {
                     })
                     .count();
                 if len != 0 {
-                    dag.grouped(
-                        nodes,
-                        &schedule[..len],
-                        pool,
-                        &mut signals,
-                        &consumed,
-                        &mut partition,
-                    )?;
+                    dag.grouped(plan, &schedule[..len], pool, &mut signals, &mut partition)?;
                     schedule = &schedule[len..];
                     continue;
                 }
@@ -343,17 +374,8 @@ impl Dag {
                     };
                     partition.before_tpc(&dag, &nodes[tpc].after, &signals);
                     // Emit any incoming SM2 relay for the TPC producer first.
-                    let mut tpc_gates = build_gates(pool, &nodes[tpc].after, &signals, None)?;
-                    let mut tpc_program = Vec::new();
-                    if !tpc_gates[0].is_empty() {
-                        for (engine, gate) in tpc_gates.iter_mut().enumerate() {
-                            for i in (engine as u32..Group::Tpc.engines()).step_by(2) {
-                                gate.extend(sync::message(sync::fence_address(Group::Tpc, i), 1));
-                            }
-                        }
-                        dag.page(Group::Mme, &tpc_gates.concat(), true, None)?;
-                        tpc_program.extend(qman_fence3());
-                    }
+                    let tpc_gates = build_gates(pool, &nodes[tpc].after, &signals, None)?;
+                    let mut tpc_program = dag.tpc_prefix(tpc_gates)?;
                     tpc_program.extend(tpc_launch.program());
                     let tpc_job = dag.stage_page(
                         Group::Tpc,
@@ -380,23 +402,64 @@ impl Dag {
 
     fn grouped(
         &mut self,
-        nodes: &[Node],
-        schedule: &[validate::ScheduleStep],
+        plan: &chains::Grouped<'_>,
+        mut schedule: &[validate::ScheduleStep],
         pool: &SyncPool,
         signals: &mut [(u32, u32)],
-        consumed: &[bool],
         partition: &mut Partition,
     ) -> Result<()> {
-        // The validated order is topological. An edge inside the current
-        // run (including a control edge) must end it before the consumer.
-        // Any transitive path within the run would contain such an edge.
+        // A new chain or train ends an ordinary signal group. Otherwise
+        // an edge inside the current run (including a control edge) must
+        // end it before the consumer. The validated order is topological.
         let mut pending = Vec::new();
         let mut group = None;
-        for &step in schedule {
+        while let Some((&step, rest)) = schedule.split_first() {
+            let chain = plan.candidate(schedule, self.storage);
+            let pair = plan.independent(schedule, self.storage, partition);
+            let train = if pair.is_none() {
+                plan.tpc_run(schedule)
+            } else {
+                None
+            };
+            if chain.is_some() || train.is_some() || pair.is_some() {
+                if let Some(prev) = group.take() {
+                    self.flush_group(pool, prev, &mut pending, signals)?;
+                    partition.boundary(self, 0)?;
+                }
+            }
+            if let Some(pair) = pair {
+                let used = pair.len();
+                self.stage_independent(plan, pair, pool, signals, partition)?;
+                schedule = &schedule[used..];
+                continue;
+            }
+            if let Some(mut run) = train {
+                let gates = build_gates(pool, &run.incoming, signals, None)?;
+                let prefix = self.tpc_prefix(gates)?;
+                let job = self.stage_tpc_run(&run.work, prefix)?;
+                self.dispatches.push(Dispatch::Single(job, 1, 1));
+                self.flush_group(pool, Group::Tpc, &mut run.outgoing, signals)?;
+                partition.boundary(self, 0)?;
+                schedule = &schedule[run.work.len()..];
+                continue;
+            }
+            if let Some(chain) = chain {
+                let gates = build_gates(pool, &plan.nodes[chain.first].after, signals, None)?;
+                self.stage_chain(chain.a, chain.tpc, chain.b, &gates)?;
+                partition.stock(&plan.nodes[chain.first].op);
+                partition.stock(&plan.nodes[chain.last].op);
+                if plan.consumers[chain.last] != 0 {
+                    self.emit_signal(pool, Group::Mme, chain.last, signals)?;
+                }
+                partition.boundary(self, 0)?;
+                schedule = &schedule[3..];
+                continue;
+            }
+            schedule = rest;
             let validate::ScheduleStep::Single(id) = step else {
                 return Err(PacketError::Job);
             };
-            let node = &nodes[id];
+            let node = &plan.nodes[id];
             let next = match node.op {
                 Operation::Tpc(_) => Group::Tpc,
                 Operation::Gemm(_) | Operation::Fp32(_) | Operation::Reduction(_) => Group::Mme,
@@ -417,7 +480,7 @@ impl Dag {
             let gates = build_gates(pool, &node.after, signals, None)?;
             self.work(&node.op, gates)?;
             partition.stock(&node.op);
-            if consumed[id] {
+            if plan.consumers[id] != 0 {
                 pending.push(id);
             }
             group = Some(next);
@@ -477,6 +540,7 @@ impl Dag {
             needs_h6,
             compact,
             stock_mme_wds,
+            tpc_train_lengths: vec![],
         }
     }
 
@@ -560,7 +624,7 @@ impl Dag {
                 Dispatch::Single(job, dyn_c, st_c) => {
                     ccb.compute_lists_dispatch(stream, cg, &[(*job, *dyn_c, *st_c)])?;
                 }
-                Dispatch::Fused(pair) => {
+                Dispatch::Fused(pair) | Dispatch::Independent(pair) => {
                     ccb.compute_lists_dispatch(stream, cg, pair)?;
                 }
             }
@@ -572,7 +636,29 @@ impl Dag {
         Ok(ccb)
     }
 
-    fn work(&mut self, op: &Operation, mut gates: [Vec<u32>; 2]) -> Result<Group> {
+    fn tpc_prefix(&mut self, mut gates: [Vec<u32>; 2]) -> Result<Vec<u32>> {
+        let prefix = Self::tpc_relay(&mut gates);
+        if !prefix.is_empty() {
+            self.page(Group::Mme, &gates.concat(), true, None)?;
+        }
+        Ok(prefix)
+    }
+
+    fn tpc_relay(gates: &mut [Vec<u32>; 2]) -> Vec<u32> {
+        if gates[0].is_empty() {
+            return vec![];
+        }
+        // Both CPs consume every predecessor credit before each releases
+        // its half of the 24 TPC ranks. All ranks consume one fence.
+        for (engine, gate) in gates.iter_mut().enumerate() {
+            for i in (engine as u32..Group::Tpc.engines()).step_by(2) {
+                gate.extend(sync::message(sync::fence_address(Group::Tpc, i), 1));
+            }
+        }
+        qman_fence3().to_vec()
+    }
+
+    fn work(&mut self, op: &Operation, gates: [Vec<u32>; 2]) -> Result<Group> {
         let tiles = match op {
             Operation::Gemm(g) => g.tile_count(),
             Operation::Fp32(g) => g.tile_count(),
@@ -596,43 +682,36 @@ impl Dag {
                 return Ok(Group::Mme);
             }
             Operation::Tpc(t) => {
-                let mut program = Vec::new();
-                if !gates[0].is_empty() {
-                    // Split the broadcast across the two CPs. Each has
-                    // consumed ALL predecessor credits before releasing
-                    // exactly its own half of the TPC group.
-                    for (engine, gate) in gates.iter_mut().enumerate() {
-                        for i in (engine as u32..Group::Tpc.engines()).step_by(2) {
-                            gate.extend(sync::message(sync::fence_address(Group::Tpc, i), 1));
-                        }
-                    }
-                    self.page(Group::Mme, &gates.concat(), true, None)?;
-                    program.extend(qman_fence3());
-                }
-                program.extend(t.program());
-                self.page(Group::Tpc, &program, false, Some(t.context()))?;
+                let prefix = self.tpc_prefix(gates)?;
+                let job = self.stage_tpc_run(&[t], prefix)?;
+                self.dispatches.push(Dispatch::Single(job, 1, 1));
                 return Ok(Group::Tpc);
             }
         };
         for tile in 0..tiles {
-            let mut programs = Vec::new();
-            for (engine, gate) in gates.iter().enumerate() {
-                if tile == 0 {
-                    programs.extend_from_slice(gate);
-                }
-                let desc = match op {
-                    Operation::Gemm(g) => g.descriptor(tile, engine as u32, 0),
-                    Operation::Fp32(g) => g.descriptor(tile, engine as u32, 0),
-                    Operation::Tpc(_) | Operation::CompactMme(_) | Operation::Reduction(_) => {
-                        unreachable!()
-                    }
-                }
-                .map_err(|_| PacketError::Job)?;
-                programs.extend(mme_program(desc.words())?);
-            }
-            self.page(Group::Mme, &programs, true, Some(&mme_context(CMD_COMMIT)))?;
+            let job = self.stage_tile(op, tile, &gates)?;
+            self.dispatches.push(Dispatch::Single(job, 1, 1));
         }
         Ok(Group::Mme)
+    }
+
+    fn stage_tile(&mut self, op: &Operation, tile: u32, gates: &[Vec<u32>; 2]) -> Result<Job> {
+        let mut programs = Vec::new();
+        for (engine, gate) in gates.iter().enumerate() {
+            if tile == 0 {
+                programs.extend_from_slice(gate);
+            }
+            let desc = match op {
+                Operation::Gemm(g) => g.descriptor(tile, engine as u32, 0),
+                Operation::Fp32(g) => g.descriptor(tile, engine as u32, 0),
+                Operation::Tpc(_) | Operation::CompactMme(_) | Operation::Reduction(_) => {
+                    unreachable!()
+                }
+            }
+            .map_err(|_| PacketError::Job)?;
+            programs.extend(mme_program(desc.words())?);
+        }
+        self.stage_page(Group::Mme, &programs, true, Some(&mme_context(CMD_COMMIT)))
     }
 
     fn stage_train(

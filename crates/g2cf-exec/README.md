@@ -17,9 +17,9 @@ export SCAL_CFG_OVERRIDE_PATH="$PWD/crates/g2cf-exec/full-sram.json"
 target/release/g2cf-direct --preflight
 ```
 
-Preflight needs the pinned 1.24.2 libraries, and does no device I/O. The
-[copy kernel build](tpc/README.md) is needed for the legacy overlap and
-isolated TPC fixtures. The [add kernel](tpc/add.c)
+Preflight needs the pinned 1.24.2 libraries, and does no device I/O. Use
+the [native generator or compiler control](tpc/README.md) for the
+legacy overlap and isolated TPC fixtures. The [add kernel](tpc/add.c)
 has a separate pin. Build it with `crates/g2cf-exec/tpc/build-add.sh target/g2cf-add.bin`.
 The other modes below each require a fresh exclusive lease. Set
 `GAUDI_CARDLOCK_DIR` to the directory containing the queue's holder
@@ -87,6 +87,46 @@ shared memory separately for kernel windows and command pages.
 
 The included `tpc/build-route.sh` builds the generic publisher. Use
 `--dag-compact-preflight` before the guarded `--dag-compact` fixture.
+
+## Compact completion reports
+
+Select the session opener explicitly. All three images use the
+[Compact SRAM override](mme-sram.json). Keep the staged image private
+to the process. A failed live check terminates the run.
+
+| Image | SHA-256 | Both MME cores |
+|:--|:--|:--|
+| Original Compact | `ea2502fe92eb28deb6eb275d5452bf463209eed1b05de97644c40f94a73a2269` | `0x1ff` |
+| G2R1 sequential reads | `645661f15496ea5d652f0845f41354b6336c33255eb4c684fb3a76c38275585c` | `0x3ff` |
+| G2R1 paired reads | `31d2ed263eed0dcb50c8677b93abf11983bd559a4ffc27a0ddf2a50fdda25a8f` | `0x3ff` |
+
+`DagSession::open_compact_mme` accepts only the original image.
+`DagSession::open_compact_mme_reports` accepts the two G2R1 images.
+The image controls initial command fetch order. Both openers start
+with serial MMIO. For parallel MMIO, call
+`set_parallel_mme_readback(true)` on an idle owner with two CPUs.
+
+On G2R1, `set_mme_completion_reports(true)` enables a guarded receive
+of both complete records after each drained window. Disable the other
+reader before switching. The first enable uses one TX and two RX
+completions for setup and verification. Account for one RX per window
+afterwards, including stock work. Preserve all fences, progress and
+completion checks. Call `close` even on failure.
+
+## Optional graph schedules
+
+Use the same graph, explicit edges and buffer lifetimes for comparisons.
+Each option adds to the preceding one. All retain Compact route fences.
+
+| Method | Additional work considered | Prepared graph metric |
+|:--|:--|:--|
+| `prepare_fused` | Eligible MME → TPC → MME chains | `fused_chains()` |
+| `prepare_tpc_trains` | Up to eight consecutive TPC operations per list | `tpc_train_lengths()` |
+| `prepare_independent` | Adjacent independent single-tile MME and TPC lists | `independent_pairs()` |
+
+Record `window_increments()` and `command_pages()` too. Compare wall
+time on the intended workload. The number of eligible groups depends
+on the actual graph.
 
 ## Sequence measurements
 

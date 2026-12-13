@@ -143,7 +143,7 @@ fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> {
                 .views
                 .iter()
                 .map(|v| {
-                    if !buffers.iter().any(|b| b.contains(v.buffer)) {
+                    if !buffers.iter().any(|b| b.contains(v.descriptor.buffer)) {
                         return Err(PacketError::Address);
                     }
                     let kind = v.operand.element();
@@ -250,13 +250,15 @@ pub(super) fn order(
     verified_h6_table: Option<Span>,
     compact_table: Option<Span>,
 ) -> Result<ValidatedGraph> {
-    // Even the shortest list consumes at least 56 CCB bytes. Bound graph
-    // scratch before allocating the transitive closure.
+    // Retain the conservative node cap before allocating the transitive
+    // closure. Up to eight TPC WDs can share one page. Each encoder checks
+    // its actual command footprint before writing the image.
     let n = nodes.len();
     if n == 0 {
         return Err(PacketError::Empty);
     }
-    if n > (RING - 256) / 56 || n as u64 > commands.bytes() / PAGE as u64 {
+    if n > (RING - 256) / 56 || n.div_ceil(tpc_train::SLOTS) as u64 > commands.bytes() / PAGE as u64
+    {
         return Err(PacketError::Length);
     }
     for &KernelBinding {

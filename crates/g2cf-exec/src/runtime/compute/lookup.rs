@@ -72,7 +72,12 @@ pub struct TpcContext {
 
 impl TpcContext {
     pub fn open() -> Result<Self> {
-        let session = Session::acquire(Images::Stock)?;
+        Self::with_shared(1 << 20)
+    }
+
+    // Large qualification matrices need a fresh immutable code window per job.
+    pub(super) fn with_shared(bytes: u64) -> Result<Self> {
+        let session = Session::acquire_sized(Images::Stock, 32 << 20, bytes)?;
         let (tables, data) = Tables::partition(session.hbm)?;
         let shared = session.shared_span()?;
         let mut code = Arena::hbm(shared.address(), shared.bytes())?;

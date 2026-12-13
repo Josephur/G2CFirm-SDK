@@ -19,7 +19,17 @@ fn tail(s: &mut DagSession, d: &Data<'_>, dst: ResidentBuffer) -> Result<Prepare
     })
 }
 
-pub(super) fn compare(mut s: DagSession, mut first: Data<'_>, free: usize) -> Result<()> {
+pub(super) fn compare(
+    mut s: DagSession,
+    mut first: Data<'_>,
+    free: usize,
+    reports: Option<bool>,
+) -> Result<()> {
+    if let Some(reverse) = reports {
+        println!("G2R1 arm 0 parallel MMIO, arm 1 guarded reports, reverse={reverse}");
+    } else if s.set_mme_completion_reports(true).is_ok() {
+        return Err("expected legacy Compact image to refuse G2R1".into());
+    }
     // Keep both programs live. Vary only the number of auxiliary producers
     // to change the natural cuts without changing WD counts or bypass slots.
     first.additions = |i| 12 + usize::from(i.is_multiple_of(4));
@@ -76,8 +86,21 @@ pub(super) fn compare(mut s: DagSession, mut first: Data<'_>, free: usize) -> Re
         let seq = [&plans[parity].0, &plans[1 - parity].0, &plans[1 - parity].1];
         let inputs = [source(step), source(step + 7)];
         let profiled = step % 2 == 1;
-        for arm in [0, 1].map(|i| i ^ ((step as usize / 4) % 2)) {
-            s.set_parallel_mme_readback(arm == 1)?;
+        let order = ((step as usize / 4) % 2) ^ usize::from(reports.unwrap_or(false));
+        for arm in [0, 1].map(|i| i ^ order) {
+            let hbm = reports.is_some() && arm == 1;
+            if hbm {
+                s.set_parallel_mme_readback(false)?;
+                s.configure_reports(true, step < 4)?;
+            } else if reports.is_some() {
+                s.set_mme_completion_reports(false)?;
+                s.set_parallel_mme_readback(true)?;
+                if step == 0 && s.set_mme_completion_reports(true).is_ok() {
+                    return Err("MME reports accepted with a parallel reader".into());
+                }
+            } else {
+                s.set_parallel_mme_readback(arm == 1)?;
+            }
             for (d, src) in data.iter().zip(&inputs) {
                 // Both arms start from zeros, even for the same input IDs.
                 // A missed publication cannot inherit the prior arm's words.
@@ -89,7 +112,7 @@ pub(super) fn compare(mut s: DagSession, mut first: Data<'_>, free: usize) -> Re
             }
             let mut want = vec![POISON; dst.bytes() as usize];
             s.upload(dst, &want)?;
-            samples[arm].run(&mut s, &seq, profiled, step >= 4)?;
+            samples[arm].run(&mut s, &seq, profiled, step >= 4, hbm)?;
             for (d, src) in data.iter().zip(&inputs) {
                 d.check(&mut s, src, STAGES)?;
             }
@@ -105,6 +128,20 @@ pub(super) fn compare(mut s: DagSession, mut first: Data<'_>, free: usize) -> Re
         }
     }
     s.set_parallel_mme_readback(false)?;
+    if reports.is_some() {
+        s.set_mme_completion_reports(false)?;
+        for (kind, a, b) in [
+            ("plain", samples[0].plain.clone(), samples[1].plain.clone()),
+            (
+                "profiled",
+                samples[0].profiled.iter().map(|v| v[0]).collect(),
+                samples[1].profiled.iter().map(|v| v[0]).collect(),
+            ),
+        ] {
+            let wins = a.iter().zip(&b).filter(|(x, y)| y < x).count();
+            println!("G2R1 {kind} wins={wins}/{}", a.len());
+        }
+    }
     for (i, a) in samples.iter_mut().enumerate() {
         a.report(i);
     }
@@ -141,12 +178,18 @@ impl Samples {
         seq: &[&PreparedDag],
         profiled: bool,
         measure: bool,
+        hbm: bool,
     ) -> Result<()> {
         let cursor = s.mme_counters()?.ok_or("missing ARC pair")?[0].wd_seq;
         let reset = !cursor.is_multiple_of(720);
         if measure && !reset {
             return Err("stock tail did not require a cursor reset".into());
         }
+        let extra_rx = if hbm {
+            seq.iter().map(|p| p.window_increments().len() as u64).sum()
+        } else {
+            0
+        };
         let before = s.completions();
         let reports = if profiled {
             let p = s.run_sequence_profiled(seq)?;
@@ -184,7 +227,7 @@ impl Samples {
             credits += u64::from(r.compute_increments);
         }
         if reports.len() != seq.len()
-            || s.completions() != [before[0] + credits, before[1], before[2]]
+            || s.completions() != [before[0] + credits, before[1], before[2] + extra_rx]
         {
             return Err("snapshot credit mismatch".into());
         }

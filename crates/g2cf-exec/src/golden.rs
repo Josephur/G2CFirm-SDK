@@ -23,7 +23,7 @@ pub struct Golden {
 
 // Finite normals here have at most 19 significant bits in each exact sum.
 // Round to nearest with ties to even at the BF16 mantissa boundary.
-fn bf16(x: f32) -> u16 {
+pub(crate) fn bf16(x: f32) -> u16 {
     let bits = x.to_bits();
     ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
 }

@@ -23,6 +23,14 @@ pub(super) struct Partition {
 impl Partition {
     pub(super) fn new(signaling: Signaling) -> Self {
         match signaling {
+            Signaling::Fused {
+                table: Some(_),
+                depth,
+                ..
+            } => Self {
+                depth,
+                ..Self::default()
+            },
             Signaling::CompactWindowed(_, policy) => Self {
                 depth: policy.depth,
                 pair_relays: policy.pair_relays,
@@ -40,6 +48,10 @@ impl Partition {
             let target = dag.counters[sob as usize];
             self.candidate = target != 0 && after.iter().any(|&id| signals[id] == (sob, target));
         }
+    }
+
+    pub(super) fn fits_group(&self, credits: u32) -> bool {
+        self.depth == 0 || credits < self.depth
     }
 
     pub(super) fn stock(&mut self, op: &Operation) {

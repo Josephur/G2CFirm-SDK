@@ -5,6 +5,7 @@ use crate::runtime::control::Mme;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 mod reader;
+pub(in crate::runtime) mod reports;
 use reader::Reader;
 
 type Cores = [G2cfMmeCtrlV1; 2];
@@ -139,6 +140,7 @@ pub(in crate::runtime) fn check_progress(
 pub(in crate::runtime) struct Pair {
     // Join before either mapping is released, including on early drop.
     reader: Option<Reader>,
+    reporter: Option<reports::Reporter>,
     arcs: [Arc<Mutex<Mme>>; 2],
     layout: MmeLayout,
     boot: Cores,
@@ -151,6 +153,7 @@ impl Pair {
         let boot = [arcs[0].snapshot()?, arcs[1].snapshot()?];
         let pair = Self {
             reader: None,
+            reporter: None,
             arcs: arcs.map(|arc| Arc::new(Mutex::new(arc))),
             layout,
             boot,
@@ -179,6 +182,8 @@ impl Pair {
     pub fn set_parallel_readback(&mut self, enabled: bool) -> Result<()> {
         if !enabled {
             self.reader = None;
+        } else if self.reports_enabled() {
+            return Err("disable MME completion reports first".into());
         } else if self.reader.is_none() {
             self.reader = Some(Reader::start(self.arcs[1].clone())?);
         }
@@ -194,7 +199,16 @@ impl Pair {
     // Read both complete control blocks after the exact drain. Attribute only
     // fresh byte acquisition to readback. Configuration and progress checks
     // stay in the enclosing mme_check interval.
-    pub fn read_boundary<const PROFILE: bool>(&mut self, elapsed: &mut Duration) -> Result<Cores> {
+    pub fn read_boundary<const PROFILE: bool>(
+        &mut self,
+        s: &mut Session,
+        elapsed: &mut Duration,
+        check_sobs: impl FnOnce(&Session) -> Result<Duration>,
+    ) -> Result<Cores> {
+        if self.reports_enabled() {
+            return self.report_boundary(s, PROFILE.then(Instant::now), elapsed, check_sobs);
+        }
+        check_sobs(s)?;
         let start = PROFILE.then(Instant::now);
         let bytes = if let Some(reader) = &mut self.reader {
             reader.both(|| {

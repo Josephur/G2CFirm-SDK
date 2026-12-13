@@ -12,15 +12,20 @@ use crate::{
 use submit::Timing;
 use sync::Resources;
 mod compact;
+mod comparison;
 mod fixture;
+mod fusion;
 mod large;
 mod resident;
 mod session;
 mod slices;
+mod tpc_trains;
 pub use compact::{
-    compact_sweep, grouped_sweep, queue_sweep, reduction_sweep, relay_sweep, route_slice_sweep,
-    snapshot_sweep, window_sweep,
+    compact_fusion_sweep, compact_independent_sweep, compact_report_mixed, compact_sweep,
+    compact_train_sweep, grouped_sweep, queue_sweep, reduction_sweep, relay_sweep, report_sweep,
+    route_slice_sweep, snapshot_sweep, window_sweep,
 };
+pub use fusion::{fusion_sweep, independent_sweep};
 pub use large::large_sweep;
 pub use resident::resident_sweep;
 pub use session::{
@@ -28,6 +33,34 @@ pub use session::{
     MAX_SHARED_BYTES, MIN_HBM_BYTES, MIN_SHARED_BYTES, PreparedDag, ProfiledRun, QueueProfile,
     ResidentBuffer, RunProfile, RunReport, SequenceProfile, StagedKernel, WorkerInterval,
 };
+pub use slices::chain_sweep;
+pub use tpc_trains::tpc_train_sweep;
+
+/// Read-only G2R1 port qualification, optionally followed by a guarded
+/// mode-zero request. No compute work is submitted by this probe.
+pub fn report_probe(request: bool) -> Result<()> {
+    let mut owner = DagSession::open_compact_mme_reports(DagConfig::default())?;
+    let before = owner.completions();
+    if request {
+        owner.set_mme_completion_reports(true)?;
+        owner.set_mme_completion_reports(false)?;
+        owner.set_mme_completion_reports(true)?;
+        owner.set_mme_completion_reports(false)?;
+    }
+    let expected = if request { [0, 1, 2] } else { [0; 3] };
+    if delta(owner.completions(), before) != expected
+        || owner
+            .mme_counters()?
+            .ok_or("missing report ARCs")?
+            .iter()
+            .any(|c| c.mode != 0 || c.flags != 0 || c.wd_seq != 0 || c.fault_code != 0)
+    {
+        return Err("unexpected probe counters or MME state".into());
+    }
+    owner.close()?;
+    println!("PASS G2R1 boot ports, window and mode zero, request={request}, credits={expected:?}");
+    Ok(())
+}
 
 /// One complete allocation, including any guards. Supply expected final
 /// bytes for every buffer (the initial bytes again for read-only inputs).
@@ -69,12 +102,18 @@ pub fn execute(
 
 /// Run paired serial and single-publication qualification under one lease.
 pub fn sweep(path: &Path) -> Result<()> {
-    with_add(path, fixture::run)
+    with_add(path, false, fixture::run)
 }
 
 /// Run paired 3-publication and single-publication fan-in / fan-out slice DAG
 /// qualification under one lease.
 pub fn slices(path: &Path) -> Result<()> {
+    with_pair(path, |pair| {
+        with_hbm_session(slices::HBM_POOL, |s| slices::run(s, pair))
+    })
+}
+
+fn with_pair(path: &Path, run: impl FnOnce(&Authenticated<'_>) -> Result<()>) -> Result<()> {
     use crate::{kernel::Kernel, tpc::BF16_PAIR};
     let data = fs::read(path)?;
     let kernel = if data.starts_with(b"\x7fELF") {
@@ -83,7 +122,7 @@ pub fn slices(path: &Path) -> Result<()> {
         Kernel::binary(&data)?
     };
     let pair = BF16_PAIR.authenticate(kernel)?;
-    with_hbm_session(slices::HBM_POOL, |s| slices::run(s, &pair))
+    run(&pair)
 }
 
 fn delta(end: [u64; 3], start: [u64; 3]) -> [u64; 3] {

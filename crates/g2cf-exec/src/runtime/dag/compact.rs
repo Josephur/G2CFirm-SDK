@@ -29,7 +29,8 @@ use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm, Input};
 use g2cf_proto::mme_indirect::G2cfMmeCompactSlot;
 pub use reduction::reduction_sweep;
 pub use route_slice::{
-    grouped_sweep, queue_sweep, relay_sweep, route_slice_sweep, snapshot_sweep, window_sweep,
+    compact_fusion_sweep, compact_independent_sweep, compact_train_sweep, grouped_sweep,
+    queue_sweep, relay_sweep, report_sweep, route_slice_sweep, snapshot_sweep, window_sweep,
 };
 use std::time::{Duration, Instant};
 
@@ -463,6 +464,20 @@ fn direct_fixed_reference(
 /// Run the complete resident Compact MME + TPC publication fence qualification
 /// and benchmark suite on HL-225 under an exclusive `gaudi-card` lease.
 pub fn compact_sweep(route_path: &Path, special_and_h6: Option<(&Path, &Path)>) -> Result<()> {
+    compact_sweep_inner(route_path, special_and_h6, false)
+}
+
+/// Audit G2R1 across FP8, BF16, zero-row skips and H6 on the same owner.
+/// Return to ordinary MMIO for the original throughput and capacity tests.
+pub fn compact_report_mixed(route_path: &Path, special: &Path, h6: &Path) -> Result<()> {
+    compact_sweep_inner(route_path, Some((special, h6)), true)
+}
+
+fn compact_sweep_inner(
+    route_path: &Path,
+    special_and_h6: Option<(&Path, &Path)>,
+    reports: bool,
+) -> Result<()> {
     let route_raw = fs::read(route_path)?;
     let route_auth = load_route_kernel(&route_raw)?;
     let special_raw_and_h6 = match special_and_h6 {
@@ -479,10 +494,18 @@ pub fn compact_sweep(route_path: &Path, special_and_h6: Option<(&Path, &Path)>) 
     };
 
     let t_open = Instant::now();
-    let mut session = DagSession::open_compact_mme(DagConfig {
+    let config = DagConfig {
         hbm_bytes: HBM_POOL_BYTES,
         shared_bytes: SHARED_POOL_BYTES,
-    })?;
+    };
+    let mut session = if reports {
+        let mut s = DagSession::open_compact_mme_reports(config)?;
+        // Initialize both guards before H6 uses the same private page.
+        s.configure_reports(true, true)?;
+        s
+    } else {
+        DagSession::open_compact_mme(config)?
+    };
     let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
     if !session.has_compact_mme() {
         return Err("expected Compact MME session".into());
@@ -1033,7 +1056,7 @@ pub fn compact_sweep(route_path: &Path, special_and_h6: Option<(&Path, &Path)>) 
                     != [
                         before[0] + u64::from(expected),
                         before[1] + u64::from(iter == 0),
-                        before[2] + 2 * u64::from(iter == 0),
+                        before[2] + 2 * u64::from(iter == 0) + u64::from(reports),
                     ]
             {
                 return Err("unexpected cursor reset or data transfer during resident run".into());
@@ -1094,6 +1117,12 @@ pub fn compact_sweep(route_path: &Path, special_and_h6: Option<(&Path, &Path)>) 
         }
         session.verify_program(&fused_multi)?;
         session.release(fused_multi)?;
+        if reports {
+            session.set_mme_completion_reports(false)?;
+            println!(
+                "PASS G2R1 + independent MMIO including FP8, BF16, zero-row skips, stock, H6 and trace"
+            );
+        }
         if let (Some(staged), Some((special, _))) = (staged_special, &special_h6) {
             transitions::Fixture {
                 route: (staged_route, &route_auth),
@@ -1391,6 +1420,9 @@ pub fn compact_sweep(route_path: &Path, special_and_h6: Option<(&Path, &Path)>) 
     println!(
         "PASS {PROGRAMS} resident Compact programs, two rounds with stock MME, CG=[{credits},0,0], high slot reused"
     );
+    if reports {
+        session.configure_reports(true, true)?;
+    }
     let canary_rep = session.run(&canary)?;
     if canary_rep.mme_patched != 0 || canary_rep.mme_skipped != 0 || canary_rep.mme_passthrough != 1
     {

@@ -11,6 +11,7 @@ use core::mem::{offset_of, size_of};
 use crate::{ProtoError, read_u32_le, read_u64_le, write_u32_le, write_u64_le};
 
 mod compact;
+pub mod report;
 mod v2;
 pub use compact::*;
 pub use v2::*;
@@ -133,7 +134,7 @@ pub const CAP_V2: u32 = CAP_PASSTHROUGH
     | CAP_ROUTER_SYNC
     | CAP_WAIT_VIRT_TPC_SOB
     | CAP_INDIRECT_V2;
-/// All capabilities advertised by the current image.
+/// Capabilities of the default Compact image. Optional images add extra bits.
 pub const CAP_ALL: u32 = CAP_V2 | CAP_COMPACT_BUCKETS;
 
 // ---------------------------------------------------------------------------
@@ -281,7 +282,7 @@ pub struct G2cfMmeCtrlV1 {
     pub magic: u32,
     /// `0x04`: [`G2CF_MME_ABI_VERSION`] (`1`).
     pub abi_version: u32,
-    /// `0x08`: [`CAP_PASSTHROUGH`]..[`CAP_COMPACT_BUCKETS`] bitmask.
+    /// `0x08`: Capabilities including any optional [`report::CAP_REPORTS`] bit.
     pub caps: u32,
     /// `0x0c`: [`STATE_BOOT`], [`STATE_RUN`], or [`STATE_FAULT`].
     pub state: u32,

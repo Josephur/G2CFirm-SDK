@@ -61,11 +61,14 @@ fn code() -> Span {
     span(12 << 20, 65536)
 }
 fn add(k: &Authenticated<'_>, dst: usize, cache: Cache) -> Operation {
+    add_from(k, 2, dst, cache)
+}
+fn add_from(k: &Authenticated<'_>, src: usize, dst: usize, cache: Cache) -> Operation {
     Operation::Tpc(
         k.launch(
             &[data(), code()],
             code(),
-            &[2, dst].map(|i| Tensor::dense(matrix(i), &[128, 32]).unwrap()),
+            &[src, dst].map(|i| Tensor::dense(matrix(i), &[128, 32]).unwrap()),
             &[0x4000],
             IndexSpace {
                 base: [0; 5],
@@ -216,7 +219,7 @@ fn thirty_one_edges_two_rows_and_one_sealed_ccb() {
     }
     let first_job = match d.dispatches[0] {
         Dispatch::Single(job, _, _) => job,
-        Dispatch::Fused([(job, _, _), _]) => job,
+        Dispatch::Fused([(job, _, _), _]) | Dispatch::Independent([(job, _, _), _]) => job,
     };
     let ccb = || Ccb::new(252, 256, 4).unwrap();
     let mut valid = d.enqueue(ccb(), 1, CG, [4, 24], 65).unwrap();
@@ -1561,7 +1564,9 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
             .iter()
             .flat_map(|dispatch| match *dispatch {
                 Dispatch::Single(job, _, _) => vec![job.ecb],
-                Dispatch::Fused(pair) => pair.map(|(j, _, _)| j.ecb).to_vec(),
+                Dispatch::Fused(pair) | Dispatch::Independent(pair) => {
+                    pair.map(|(j, _, _)| j.ecb).to_vec()
+                }
             })
             .collect::<Vec<_>>()
     };
@@ -1697,7 +1702,9 @@ fn check_worker_lists(original: &Dag) {
         let programs = base + workers * 256;
         let job = match marked.dispatches[slot.dispatch] {
             Dispatch::Single(j, ..) => j,
-            Dispatch::Fused(pair) => pair.iter().find(|(j, ..)| j.group == slot.group).unwrap().0,
+            Dispatch::Fused(pair) | Dispatch::Independent(pair) => {
+                pair.iter().find(|(j, ..)| j.group == slot.group).unwrap().0
+            }
         };
         assert!(job.context.is_some());
         let ecb = job.ecb as usize - scratch.address() as u32 as usize;
@@ -1727,3 +1734,408 @@ fn check_worker_lists(original: &Dag) {
     }
     assert_eq!(next, marked.image.len());
 }
+
+fn triples(k: &Authenticated<'_>, n: usize) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    for i in 0..n {
+        let x = 2 + 3 * i;
+        let cache = if i == 0 {
+            Cache::Prefetch
+        } else {
+            Cache::Resident
+        };
+        // All chains share A and B. Only read-only aliases are legal.
+        nodes.extend([
+            product(0, 1, x, vec![]),
+            Node {
+                op: add_from(k, x, x + 1, cache),
+                after: vec![3 * i],
+            },
+            product(x + 1, 1, x + 2, vec![3 * i + 1]),
+        ]);
+    }
+    nodes
+}
+
+#[test]
+fn stock_chain_batch_preserves_each_barrier_and_both_waits_across_wrap() {
+    let k = kernel(&[0; 32]);
+    for count in [1, 2, 8, Dag::MAX_CHAINS] {
+        let nodes = triples(&k, count);
+        let storage = span(0, count as u64 * MmeTpcMme::COMMAND_BYTES);
+        let dag =
+            Dag::new_chains(&nodes, &[data()], storage, &[(code(), &k)], &pool(), count).unwrap();
+        assert_eq!(dag.image().0, storage);
+        assert_eq!(dag.increments(), count as u32);
+        assert_eq!(dag.stock_mme_wds(), 2 * count as u32);
+        assert_eq!(dag.counters(), [0, 0]);
+        assert!(dag.windows.is_empty());
+        let mut single = Vec::new();
+        for (i, triple) in nodes.chunks_exact(3).enumerate() {
+            let (Operation::Gemm(a), Operation::Tpc(tpc), Operation::Gemm(b)) =
+                (&triple[0].op, &triple[1].op, &triple[2].op)
+            else {
+                unreachable!()
+            };
+            let step = MmeTpcMme::COMMAND_BYTES;
+            let cmd = storage.subspan(i as u64 * step, step).unwrap();
+            let chain = MmeTpcMme::new(&[data(), code(), storage], cmd, a, tpc, b).unwrap();
+            assert_eq!(&dag.image().1[i * 8192..][..8192], chain.image().1);
+            let mme = words(&dag, 2 * i);
+            let t = words(&dag, 2 * i + 1);
+            assert_eq!(mme[CONTEXT / 4 + 10], 0x0100_0101);
+            assert_eq!(mme[CONTEXT / 4 + 11], 32);
+            assert_eq!(t[CONTEXT / 4 + 15], 0x0002_0100);
+            assert_eq!(t[CONTEXT / 4 + 17], 1 << 16);
+            single.push(chain);
+        }
+        for pi in (0..256).step_by(4).map(|off| u32::MAX - 255 + off) {
+            let mut expected = Vec::new();
+            for chain in &single {
+                let pos = pi.wrapping_add(4 * expected.len() as u32);
+                let mut c = Ccb::new(pos, 256, 4).unwrap();
+                chain.enqueue(&mut c, 1, CG, [4, 24]).unwrap();
+                expected.extend(c.finish().unwrap());
+            }
+            let mut ccb = dag
+                .enqueue(
+                    Ccb::new(pi, 256, 4).unwrap(),
+                    1,
+                    CG,
+                    [4, 24],
+                    count as u32 + 1,
+                )
+                .unwrap();
+            assert_eq!(ccb.compute(1, CG, &single[0].jobs), Err(PacketError::Sync));
+            assert_eq!(ccb.finish().unwrap(), expected);
+        }
+        for (cg, counts, depth) in [
+            (CG, [4, 24], count as u32),
+            (CG, [4, 23], 128),
+            (CG, [2, 24], 128),
+            (
+                Completion {
+                    force_order_inc: 0,
+                    ..CG
+                },
+                [4, 24],
+                128,
+            ),
+        ] {
+            assert!(matches!(
+                dag.enqueue(Ccb::new(0, 256, 4).unwrap(), 1, cg, counts, depth),
+                Err(PacketError::Completion)
+            ));
+        }
+        let marked = dag.marked(span(1 << 20, 4096)).unwrap();
+        assert_eq!(marked.increments(), dag.increments());
+        let (queues, workers) = dag
+            .worker_markers(span(1 << 20, count as u64 * 3 * 4096))
+            .unwrap();
+        assert_eq!(workers.len(), count * 26);
+        assert_eq!(queues.increments(), dag.increments());
+    }
+}
+
+#[test]
+fn chain_batch_rejects_unverified_partial_and_cross_chain_aliases() {
+    let k = kernel(&[0; 32]);
+    let nodes = triples(&k, 2);
+    let build = |nodes: &[Node], cmd, bindings: &[(Span, &Authenticated<'_>)]| {
+        Dag::new_chains(nodes, &[data()], cmd, bindings, &pool(), Dag::MAX_CHAINS)
+    };
+    let bindings = [(code(), &k)];
+    for sets in [0, 1, Dag::MAX_CHAINS + 1] {
+        assert!(Dag::new_chains(&nodes, &[data()], commands(), &bindings, &pool(), sets).is_err());
+    }
+    let check = |n: &[Node]| build(n, commands(), &bindings);
+    assert!(check(&[]).is_err());
+    assert!(check(&nodes[..5]).is_err());
+    assert!(check(&triples(&k, Dag::MAX_CHAINS + 1)).is_err());
+    assert!(build(&nodes, span(0, 4 * 4096 - 1), &bindings).is_err());
+    assert!(build(&nodes, data(), &bindings).is_err());
+    assert!(build(&nodes, code(), &bindings).is_err());
+    assert!(build(&nodes, commands(), &[]).is_err());
+    let other = kernel(&[1; 32]);
+    assert!(build(&nodes, commands(), &[(code(), &other)]).is_err());
+    let mut v = triples(&k, 2);
+    v[3].after.push(2);
+    assert!(check(&v).is_err());
+    v[3] = product(4, 1, 5, vec![]); // second A reads the first result
+    assert!(check(&v).is_err());
+    v[3] = product(0, 1, 5, vec![]);
+    v[5] = product(6, 1, 4, vec![4]); // both results write the same span
+    assert!(check(&v).is_err());
+    let mut v = triples(&k, 2);
+    v[1].op = add_from(&k, 2, 3, Cache::Resident);
+    assert!(check(&v).is_err());
+    v[1].op = add_from(&k, 2, 3, Cache::Prefetch);
+    v[2].op = Operation::Gemm(Gemm::bf16(32, 64, 64, bf(3), bf(1), bf(4)).unwrap());
+    // A general dense slice is valid, but a chain requires a full edge.
+    assert!(Dag::new_grouped(&v, &[data()], commands(), &bindings, &pool()).is_ok());
+    assert!(check(&v).is_err());
+    v[2] = product(3, 1, 4, vec![1]);
+    v[0] = product(7, 1, 2, vec![]); // a later chain overwrites a prior input
+    assert!(check(&v).is_err());
+}
+
+#[test]
+fn adjacent_chains_preserve_external_gates_fanout_and_topological_order() {
+    let k = kernel(&[0; 32]);
+    let mut nodes = vec![
+        product(6, 1, 7, vec![4]), // consumer appears before both producers
+        product(0, 1, 2, vec![]),
+        Node {
+            op: add_from(&k, 0, 3, Cache::Prefetch),
+            after: vec![],
+        },
+        product(2, 3, 4, vec![1, 2]),
+        product(5, 1, 6, vec![5]),
+        Node {
+            op: add_from(&k, 4, 5, Cache::Resident),
+            after: vec![3],
+        },
+        product(6, 1, 8, vec![4]),
+    ];
+    let plan =
+        |nodes: &[Node]| Dag::new_fused(nodes, &[data()], commands(), &[(code(), &k)], &pool());
+    let graph = plan(&nodes).unwrap();
+    assert_eq!(graph.fused_chains(), 1);
+    assert_eq!(graph.stock_mme_wds(), 5);
+    assert_eq!(graph.counters(), [4, 24]);
+    assert_eq!(graph.increments(), 8);
+    assert_eq!(graph.image().1.len(), 9 * PAGE);
+    let mme = words(&graph, 4);
+    let stride = 1472 + 2 * 24;
+    for engine in 0..2 {
+        let start = engine * stride / 4;
+        let list = ECB / 4 + (engine + 1) * 64;
+        assert_eq!(
+            &mme[list + 1..list + 5],
+            &[
+                0x2310_fe15,
+                (engine * stride) as u32,
+                0x22e0_fe15,
+                (engine * stride + 784) as u32
+            ]
+        );
+        for (i, (sob, target)) in [(0, 2), (1, 24)].into_iter().enumerate() {
+            let mon = pool()
+                .monitor_plan(sob, 0, target, Group::Mme, None)
+                .unwrap();
+            let p = start + 6 * i;
+            assert_eq!(mme[p..p + 4], pool().arm_message(&mon, engine));
+            assert_eq!(mme[p + 4..p + 6], qman_fence3());
+        }
+        assert_eq!(mme[start + 12], 91);
+        assert_eq!(mme[start + 12 + 184], 91);
+    }
+    assert_eq!(mme[CONTEXT / 4 + 11], 32);
+    assert_eq!(words(&graph, 5)[CONTEXT / 4 + 17], 1 << 16);
+    assert_eq!(words(&graph, 6)[..4], pool().signal(0).unwrap());
+    for i in [7, 8] {
+        assert_eq!(words(&graph, i)[0], (4 << 17) | 0xfe40);
+    }
+    // Dropping the only path from the second input producer is still invalid.
+    nodes[3].after.pop();
+    assert!(matches!(plan(&nodes), Err(PacketError::Address)));
+    nodes[3].after.push(2);
+    nodes[2].op = add_from(&k, 0, 3, Cache::Resident);
+    assert!(matches!(plan(&nodes), Err(PacketError::Job)));
+}
+
+#[test]
+fn ineligible_triples_match_grouped_commands_and_invalid_graphs_still_fail() {
+    let k = kernel(&[0; 32]);
+    let bindings = [(code(), &k)];
+    let compile = |nodes: &[Node]| Dag::new_fused(nodes, &[data()], commands(), &bindings, &pool());
+    let unchanged = |nodes: &[Node]| {
+        let reference = Dag::new_grouped(nodes, &[data()], commands(), &bindings, &pool()).unwrap();
+        let graph = compile(nodes).unwrap();
+        assert_eq!(graph.fused_chains(), 0);
+        assert_eq!(graph.image(), reference.image());
+        assert_eq!(graph.counters(), reference.counters());
+        for pi in [0, 248, 65532, u32::MAX - 3] {
+            let ccb = |d: &Dag| {
+                d.enqueue(Ccb::new(pi, 256, 4).unwrap(), 1, CG, [4, 24], 128)
+                    .unwrap()
+                    .finish()
+                    .unwrap()
+            };
+            assert_eq!(ccb(&graph), ccb(&reference));
+        }
+    };
+    for producer in 0..=1 {
+        let mut nodes = triples(&k, 1);
+        nodes.push(product(2 + producer, 1, 5, vec![producer]));
+        unchanged(&nodes);
+    }
+    let mut nodes = triples(&k, 1);
+    nodes[2].op = Operation::Gemm(Gemm::bf16(32, 64, 64, bf(3), bf(1), bf(4)).unwrap());
+    unchanged(&nodes); // dense subview
+    nodes[2] = product(0, 1, 4, vec![1]);
+    unchanged(&nodes); // control-only edge
+    nodes[2] = product(3, 1, 4, vec![0, 1]);
+    unchanged(&nodes); // explicit second dependency
+    nodes[2] = product(3, 1, 4, vec![1]);
+    nodes.extend([
+        product(0, 1, 5, vec![]),
+        product(0, 1, 6, vec![]),
+        product(0, 1, 7, vec![]),
+    ]);
+    nodes[0].after = vec![3, 4, 5];
+    unchanged(&nodes); // exceeds the first program's prefix budget
+    nodes[0].after = vec![1];
+    assert!(matches!(compile(&nodes), Err(PacketError::Job)));
+    nodes[0].after.clear();
+    nodes[1].after.clear();
+    assert!(matches!(compile(&nodes), Err(PacketError::Address)));
+    nodes[1].after = vec![0];
+    assert!(Dag::new_fused(&nodes, &[data()], commands(), &[], &pool()).is_err());
+    assert!(Dag::new_fused(&nodes, &[data()], span(0, 4 * 4096), &bindings, &pool()).is_err());
+}
+
+#[test]
+fn connected_chains_rearm_both_workers_and_preserve_the_full_drain() {
+    let k = kernel(&[0; 32]);
+    let n = Dag::MAX_CHAINS + 1;
+    let mut nodes = triples(&k, n);
+    for i in 1..n {
+        nodes[3 * i] = product(3 * i + 1, 1, 3 * i + 2, vec![3 * i - 1]);
+    }
+    let graph = Dag::new_fused(&nodes, &[data()], commands(), &[(code(), &k)], &pool()).unwrap();
+    assert_eq!(graph.fused_chains(), n);
+    assert_eq!(graph.increments(), (2 * n - 1) as u32);
+    assert_eq!(graph.counters(), [2 * (n as u32 - 1), 0]);
+    assert_eq!(graph.stock_mme_wds(), 2 * n as u32);
+    for i in 1..n {
+        let mme = words(&graph, 3 * i);
+        for engine in 0..2 {
+            let offset = engine * (1472 + 24) / 4;
+            assert_eq!(mme[offset], ((i as u32) << 18) | 0xfe40);
+            assert_eq!(mme[offset + 4..offset + 6], qman_fence3());
+            assert_eq!(mme[offset + 6], 91);
+        }
+    }
+    let pi = u32::MAX - 3;
+    let encode = |depth| graph.enqueue(Ccb::new(pi, 256, 4).unwrap(), 1, CG, [4, 24], depth);
+    assert!(matches!(
+        encode(graph.increments()),
+        Err(PacketError::Completion)
+    ));
+    assert!(encode(graph.increments() + 1).unwrap().finish().is_ok());
+    let (marked, workers) = graph
+        .worker_markers(span(8 << 20, n as u64 * 3 * 4096))
+        .unwrap();
+    assert_eq!(workers.len(), n * 26);
+    assert_eq!(marked.increments(), graph.increments());
+    assert_eq!(
+        graph.marked(span(8 << 20, 4096)).unwrap().increments(),
+        graph.increments()
+    );
+}
+
+#[test]
+fn compact_windows_never_split_a_chain_or_consume_its_route_positions() {
+    let k = kernel(&[0; 32]);
+    let table = span(10 << 20, 4096);
+    let mut nodes = triples(&k, 2);
+    let routes = matrix(90);
+    nodes.insert(
+        3,
+        Node {
+            op: Operation::CompactMme(
+                CompactTrain::packed(
+                    64,
+                    64,
+                    1,
+                    8,
+                    &[(8, Input::Bf16)],
+                    matrix(11).subspan(0, 1024).unwrap(),
+                    matrix(12),
+                    1,
+                    matrix(13).subspan(0, 1024).unwrap(),
+                    routes.subspan(8, 32).unwrap(),
+                )
+                .unwrap(),
+            ),
+            after: vec![2],
+        },
+    );
+    nodes[4].after = vec![3];
+    nodes[5].after = vec![4];
+    nodes[6].after = vec![5];
+    let build = |signaling| {
+        Dag::new_with_capabilities(
+            &nodes,
+            &[data()],
+            commands(),
+            &[KernelBinding::from_authenticated(code(), &k)],
+            &pool(),
+            None,
+            signaling,
+        )
+    };
+    let baseline = build(Signaling::CompactGrouped(table)).unwrap();
+    let plan = |depth| {
+        build(Signaling::Fused {
+            table: Some(table),
+            depth,
+            policy: Fusion::Chains,
+        })
+    };
+    assert!(matches!(plan(2), Err(PacketError::Completion)));
+    let fused = plan(3).unwrap();
+    assert_eq!(fused.fused_chains(), 2);
+    assert_eq!(fused.increments(), 6);
+    assert_eq!(fused.counters(), [6, 0]);
+    assert_eq!(
+        fused.windows,
+        [
+            Window {
+                end: 2,
+                stock: 2,
+                routed: 0,
+                counters: [2, 0]
+            },
+            Window {
+                end: 4,
+                stock: 2,
+                routed: 8,
+                counters: [4, 0]
+            },
+            Window {
+                end: 6,
+                stock: 4,
+                routed: 8,
+                counters: [6, 0]
+            },
+        ]
+    );
+    let original = baseline.compact_plan().unwrap();
+    let optimized = fused.compact_plan().unwrap();
+    assert_eq!(original.table_bytes, optimized.table_bytes);
+    assert_eq!(
+        original.passthrough_zero_spans,
+        optimized.passthrough_zero_spans
+    );
+    assert_eq!(
+        optimized.passthrough_zero_spans,
+        [
+            routes.subspan(0, 8).unwrap(),
+            routes.subspan(40, 8).unwrap()
+        ]
+    );
+    assert_eq!(
+        fused
+            .window_ccbs(Ccb::new(65532, 256, 4).unwrap(), 1, CG, [4, 24], 3)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(plan(7).unwrap().windows.is_empty());
+}
+
+mod tpc_trains;
+
+mod independent;

@@ -14,32 +14,9 @@ use g2cf_proto::crypto::sha384;
 const MAX_TENSORS: usize = 16;
 const MAX_SCALARS: usize = 32;
 
-/// Tensor format codes from the Gaudi 2 TPC descriptor generator (Tier B).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum Element {
-    I8 = 0,
-    I16 = 1,
-    I32 = 2,
-    U8 = 3,
-    U16 = 4,
-    U32 = 5,
-    Bf16 = 6,
-    F32 = 7,
-    F16 = 8,
-    Fp8_152 = 9,
-    Fp8_143 = 10,
-}
-
-impl Element {
-    pub(crate) fn bytes(self) -> u64 {
-        match self {
-            Self::I8 | Self::U8 | Self::Fp8_152 | Self::Fp8_143 => 1,
-            Self::I16 | Self::U16 | Self::Bf16 | Self::F16 => 2,
-            Self::I32 | Self::U32 | Self::F32 => 4,
-        }
-    }
-}
+pub use g2cf_proto::tpc_indirect::Element;
+mod typed;
+pub use typed::{TypedBinding, TypedPlan};
 
 /// Slot order, access and format are part of the trusted kernel contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,7 +253,9 @@ impl<'a> KernelSpec<'a> {
         {
             return Err(Error::Length);
         }
-        if sha384(kernel.text()) != self.text_sha384 {
+        if sha384(kernel.text()) != self.text_sha384
+            || super::native::known_stall(kernel.text(), &self.text_sha384)
+        {
             return Err(Error::Job);
         }
         let needs_h6 = super::scan::needs_h6(kernel.text())?;
@@ -308,6 +287,7 @@ pub struct Launch {
     pub(crate) small_vlm: bool,
     pub(crate) cache: Cache,
     pub(crate) views: Vec<View>,
+    scalars: Vec<u32>,
     program: Vec<u32>,
     context: [u32; 22],
 }
@@ -315,9 +295,9 @@ pub struct Launch {
 pub(crate) struct View {
     pub(crate) span: Span,
     pub(crate) operand: Operand,
-    // Retain the whole bound buffer for ownership checks. The tensor
-    // describes the logical access, which can be a strict subrange.
-    pub(crate) buffer: Span,
+    // The descriptor includes the aligned prefix of a U32 slice. Keep
+    // this separate from the exact logical access used by the graph.
+    pub(crate) descriptor: Tensor,
     pub(crate) tensor: Tensor,
 }
 
@@ -340,6 +320,45 @@ impl View {
 }
 
 impl Launch {
+    // Only within a single ordered train. All ranks received the complete
+    // first descriptor. No other list can change their CFG_QM registers.
+    pub(crate) fn program_after(&self, previous: &Self) -> Result<Vec<u32>, Error> {
+        if self.code != previous.code || self.digest != previous.digest {
+            if self.cache != Cache::Prefetch {
+                return Err(Error::Job);
+            }
+            return Ok(self.program.clone());
+        }
+        if self.small_vlm != previous.small_vlm
+            || self.scalars.len() != previous.scalars.len()
+            || self.views.len() != previous.views.len()
+            || self.views.iter().zip(&previous.views).any(|(a, b)| {
+                a.operand != b.operand
+                    || a.descriptor.size != b.descriptor.size
+                    || a.descriptor.stride != b.descriptor.stride
+            })
+        {
+            return Ok(self.program.clone());
+        }
+        let mut out = Vec::new();
+        for (i, (a, b)) in self.views.iter().zip(&previous.views).enumerate() {
+            let addr = a.descriptor.buffer.address();
+            if addr != b.descriptor.buffer.address() {
+                // Always write both halves, upper then lower, even if a
+                // single half changed. Never patch indirect address slots.
+                super::absolute(&mut out, super::tensor_base(i), addr);
+            }
+        }
+        for (i, (&a, &b)) in self.scalars.iter().zip(&previous.scalars).enumerate() {
+            if a != b {
+                super::scalar(&mut out, i, a);
+            }
+        }
+        // Even an identical launch needs its own return to the ARC queue.
+        super::return_to_arc(&mut out);
+        Ok(out)
+    }
+
     pub fn program(&self) -> &[u32] {
         &self.program
     }
@@ -439,7 +458,7 @@ impl Authenticated<'_> {
             views.push(View {
                 span,
                 operand,
-                buffer: tensor.buffer,
+                descriptor: tensor,
                 tensor: access,
             });
         }
@@ -460,6 +479,7 @@ impl Authenticated<'_> {
             small_vlm,
             cache,
             views,
+            scalars: scalars.to_vec(),
             program,
             context,
         })

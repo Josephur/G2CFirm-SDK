@@ -186,7 +186,10 @@ impl Drop for Mapping {
 
 // Tier B gaudi2_blocks.h DCORE0/2_MME_QM_DCCM. Restrict writes to
 // the MME host-owned words, independent of the TPC control offsets.
-use g2cf_proto::mme_indirect::{G2CF_MME_CTRL_DCCM_OFF, G2cfMmeCtrlV1};
+use g2cf_proto::mme_indirect::{
+    G2CF_MME_CTRL_DCCM_OFF, G2cfMmeCtrlV1,
+    report::{self, PortV1},
+};
 pub(super) struct Mme(Mapping);
 
 // SAFETY: this owns a process-wide driver mmap with no thread-local
@@ -229,6 +232,64 @@ impl Mme {
         }
         bytes
     }
+    // Only the G2R1 owner uses these words. No offset or destination size
+    // comes from the caller. Reads are aligned in the 32 KiB driver VMA.
+    const PORT: usize = report::DCCM_OFF as usize;
+
+    pub(super) fn report_port(&self) -> PortV1 {
+        const _: () = assert!(
+            report::DCCM_OFF.is_multiple_of(4)
+                && report::DCCM_OFF as usize + report::PORT_BYTES <= ENGINE_ARC_DCCM_SIZE as usize
+        );
+        PortV1::from_words(std::array::from_fn(|i| {
+            // SAFETY: the array covers exactly the 16 ABI words checked above.
+            u32::from_le(unsafe { self.0.base.as_ptr().add(Self::PORT / 4 + i).read_volatile() })
+        }))
+    }
+
+    pub(super) fn install_report_destination(&self, base: u64) {
+        for (off, value) in [
+            (offset_of!(PortV1, base_lo), base as u32),
+            (offset_of!(PortV1, base_hi), (base >> 32) as u32),
+            (offset_of!(PortV1, bytes), report::PAIR_BYTES as u32),
+        ] {
+            // SAFETY: only aligned, host-owned destination fields of G2R1.
+            unsafe {
+                self.0
+                    .base
+                    .as_ptr()
+                    .byte_add(Self::PORT + off)
+                    .write_volatile(value.to_le())
+            }
+        }
+        fence(Ordering::SeqCst);
+    }
+
+    pub(super) fn request_report(&self, seq: u32) {
+        const SEQ: usize = Mme::PORT + offset_of!(PortV1, seq);
+        fence(Ordering::SeqCst);
+        // SAFETY: only the host-owned, aligned G2R1 request word.
+        unsafe {
+            self.0
+                .base
+                .as_ptr()
+                .byte_add(SEQ)
+                .write_volatile(seq.to_le())
+        }
+    }
+
+    pub(super) fn report_ack(&self) -> u32 {
+        const ACK: usize = Mme::PORT + offset_of!(PortV1, ack);
+        // SAFETY: aligned G2R1 acknowledgement in the same engine block.
+        u32::from_le(unsafe { self.0.base.as_ptr().byte_add(ACK).read_volatile() })
+    }
+
+    pub(super) fn report_status(&self) -> u32 {
+        const STATUS: usize = Mme::PORT + offset_of!(PortV1, status);
+        // SAFETY: aligned G2R1 status in the same engine block.
+        u32::from_le(unsafe { self.0.base.as_ptr().byte_add(STATUS).read_volatile() })
+    }
+
     pub(super) fn publish(&self, ctrl: G2cfMmeCtrlV1) {
         let bytes = ctrl.to_le_bytes();
         const SEQ: usize = offset_of!(G2cfMmeCtrlV1, cfg_seq) / 4;
@@ -356,6 +417,29 @@ mod tests {
         file.write_all_at(&18u32.to_le_bytes(), ack_off).unwrap();
         assert_eq!(mme.ack_seq(), 18);
         assert_eq!(mme.snapshot().unwrap().ack_seq, 18);
+        let original = mme.snapshot().unwrap();
+        let pattern: [u32; 18] = std::array::from_fn(|i| 0x1111_0000 + i as u32);
+        let offset = 4096 + u64::from(report::DCCM_OFF) - 4;
+        file.write_all_at(pattern.map(u32::to_le_bytes).as_flattened(), offset)
+            .unwrap();
+        let mut want = pattern;
+        mme.install_report_destination(0x1001_6000_5200_1800);
+        want[5..8].copy_from_slice(&[0x5200_1800, 0x1001_6000, 512]);
+        assert_eq!(
+            mme.report_port(),
+            PortV1::from_words(want[1..17].try_into().unwrap())
+        );
+        mme.request_report(18);
+        want[3] = 18;
+        assert_eq!(mme.report_ack(), want[4]);
+        assert_eq!(mme.report_status(), want[8]);
+        let mut observed = [0; 72];
+        file.read_exact_at(&mut observed, offset).unwrap();
+        assert_eq!(observed, want.map(u32::to_le_bytes).as_flattened());
+        assert_eq!(
+            mme.snapshot().unwrap().to_le_bytes()[..124],
+            original.to_le_bytes()[..124]
+        );
         drop(mme);
     }
 }

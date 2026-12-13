@@ -178,24 +178,41 @@ pub fn snapshot_sweep(path: &Path) -> Result<()> {
     sweep(path, Sweep::Snapshots)
 }
 
+/// Compare parallel MMIO and G2R1 at identical boundaries, auditing
+/// both sources in the warmups before measuring each independently.
+pub fn report_sweep(path: &Path, reverse: bool) -> Result<()> {
+    sweep(path, Sweep::Reports(reverse))
+}
+
 enum Sweep {
     Windows,
     Queues,
     Snapshots,
+    Reports(bool),
 }
 
 fn sweep(path: &Path, mode: Sweep) -> Result<()> {
     let queues = matches!(mode, Sweep::Queues);
     let raw = fs::read(path)?;
     let kernel = SPEC.authenticate_u32_slice(Kernel::binary(&raw)?, SLICE)?;
-    let mut s = DagSession::open_compact_mme(DagConfig {
-        hbm_bytes: if matches!(mode, Sweep::Snapshots) {
+    let config = DagConfig {
+        hbm_bytes: if matches!(mode, Sweep::Snapshots | Sweep::Reports(_)) {
             96 << 20
         } else {
             64 << 20
         },
         shared_bytes: 48 << 20,
-    })?;
+    };
+    let mut s = if matches!(mode, Sweep::Reports(_)) {
+        let mut owner = DagSession::open_compact_mme_reports(config)?;
+        owner.configure_reports(true, true)?;
+        if owner.set_parallel_mme_readback(true).is_ok() {
+            return Err("concurrent MME readback modes accepted".into());
+        }
+        owner
+    } else {
+        DagSession::open_compact_mme(config)?
+    };
     let code = s.stage_kernel(&kernel)?;
     let source_buf = s.alloc_hbm(256)?;
     let mut writer = Writer {
@@ -238,8 +255,10 @@ fn sweep(path: &Path, mode: Sweep) -> Result<()> {
         stock: s.alloc_sram((2 * GUARD + STAGES * STOCK_STRIDE) as u64)?,
         out: s.alloc_sram((STAGES * OUTPUT_STRIDE) as u64)?,
     };
-    if matches!(mode, Sweep::Snapshots) {
-        return snapshots::compare(s, data, free);
+    match mode {
+        Sweep::Snapshots => return snapshots::compare(s, data, free, None),
+        Sweep::Reports(reverse) => return snapshots::compare(s, data, free, Some(reverse)),
+        _ => {}
     }
     let before = s.completions();
     let err = s

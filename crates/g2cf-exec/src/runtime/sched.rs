@@ -16,7 +16,7 @@ const _: () = {
     assert!(CCB == CCB_BYTES as u64);
 };
 
-fn snapshot(map: &Mapping) -> Ctrl {
+pub(super) fn snapshot(map: &Mapping) -> Ctrl {
     macro_rules! fields {
         ($($f:ident),+) => {
             Ctrl { $($f:map.read(off!($f)),)+ }
@@ -59,7 +59,10 @@ fn snapshot(map: &Mapping) -> Ctrl {
 }
 
 fn ready(c: &Ctrl, base: u32) -> bool {
-    (c.magic, c.abi, c.caps, c.state, c.fault, c.arc) == (MAGIC, ABI, CAPS, 2, 0, 0)
+    ready_with_caps(c, base, CAPS)
+}
+pub(super) fn ready_with_caps(c: &Ctrl, base: u32, caps: u32) -> bool {
+    (c.magic, c.abi, c.caps, c.state, c.fault, c.arc) == (MAGIC, ABI, caps, 2, 0, 0)
         && c.config_bytes == 0x50c
         && c.clock_build & 0x100 != 0
         && c.bound_base == base
@@ -69,7 +72,7 @@ fn ready(c: &Ctrl, base: u32) -> bool {
 
 // Estimate TIMER0 ticks per microsecond against a monotonic host clock.
 // Both endpoint reads have the same direction and register latency.
-fn calibrate(map: &Mapping) -> Result<f64> {
+pub(super) fn calibrate(map: &Mapping) -> Result<f64> {
     let mut mhz = [0.0; 5];
     for sample in &mut mhz {
         let t0 = Instant::now();
@@ -96,7 +99,7 @@ const BASE: Command = Command {
     stop_after: 16,
     initial_stop: false,
 };
-fn cases() -> [Command; 6] {
+pub(super) fn cases() -> [Command; 6] {
     [
         Command {
             initial_stop: true,
@@ -128,7 +131,7 @@ fn cases() -> [Command; 6] {
     ]
 }
 
-fn timing_valid(c: &Ctrl) -> bool {
+pub(super) fn timing_valid(c: &Ctrl) -> bool {
     let gaps = c.count.saturating_sub(1);
     if c.gaps != gaps || c.count > SLOTS {
         return false;

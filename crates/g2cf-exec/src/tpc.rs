@@ -16,13 +16,15 @@ mod add;
 mod h6;
 pub use h6::{Coefficients, H6_BYTES, H6_SHA256, H6_VERSION};
 mod launch;
+pub mod native;
 mod pair;
 mod route;
 mod scan;
 pub use add::BF16_ADD;
+pub use g2cf_proto::tpc_indirect::{Refresh, Scalars};
 pub use launch::{
-    Authenticated, Cache, Element, IndexSpace, KernelSpec, Launch, Operand, Tensor, U32Slice,
-    ValidateArgs,
+    Authenticated, Cache, Element, IndexSpace, KernelSpec, Launch, Operand, Tensor, TypedBinding,
+    TypedPlan, U32Slice, ValidateArgs,
 };
 pub use pair::BF16_PAIR;
 pub use route::U32_ROUTE;
@@ -188,6 +190,18 @@ fn absolute(out: &mut Vec<u32>, reg: u32, base: u64) {
     write(out, reg, base as u32, MB);
 }
 
+fn tensor_base(i: usize) -> u32 {
+    0xb5dc + i as u32 * 0x50
+}
+
+fn scalar(out: &mut Vec<u32>, i: usize, value: u32) {
+    write(out, 0xbb20 + 4 * i as u32, value, MB);
+}
+
+fn return_to_arc(out: &mut Vec<u32>) {
+    write(out, 0xbba0, 0, MB | SWITCH); // KERNEL_ID_INC
+}
+
 fn encode(
     kernel: u64,
     tensors: &[Tensor],
@@ -203,7 +217,7 @@ fn encode(
     }
     absolute(&mut out, 0xbae4, kernel);
     for (i, (t, operand)) in tensors.iter().zip(operands).enumerate() {
-        let reg = 0xb5dc + i as u32 * 0x50;
+        let reg = tensor_base(i);
         absolute(&mut out, reg, t.buffer.address());
         tensor(&mut out, reg, t, operand.element());
     }
@@ -226,14 +240,9 @@ fn finish(mut out: Vec<u32>, scalars: &[u32], small_vlm: bool) -> Vec<u32> {
     write(&mut out, 0xbb18, 0, MB); // KERNEL_ID
     for i in 0..scalars.len().max(1) {
         // The zero-argument copy's audited program explicitly clears SRF_0.
-        write(
-            &mut out,
-            0xbb20 + 4 * i as u32,
-            scalars.get(i).copied().unwrap_or(0),
-            MB,
-        );
+        scalar(&mut out, i, scalars.get(i).copied().unwrap_or(0));
     }
-    write(&mut out, 0xbba0, 0, MB | SWITCH); // KERNEL_ID_INC, return to ARC
+    return_to_arc(&mut out);
     out
 }
 

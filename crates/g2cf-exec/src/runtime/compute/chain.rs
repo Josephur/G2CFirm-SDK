@@ -311,7 +311,7 @@ impl Session {
         )
     }
 
-    fn ordered(&mut self, chain: &MmeTpcMme) -> Result<Timing> {
+    pub(in crate::runtime) fn ordered(&mut self, chain: &MmeTpcMme) -> Result<Timing> {
         if !self.shared_span()?.contains(chain.image().0) || self.compute.state.sos_num <= 1 {
             return Err("invalid command mapping or completion depth".into());
         }

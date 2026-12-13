@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! G2CF engine DMA control ABI shared with `g2cf-arc-edma/edma_abi.h`.
-//! The host reserves the full HBM pool, both SRAM slots and one short SM2
+//! V2 accepts caller-owned windows and completion objects. In V1 the
+//! host reserves the full HBM pool, both SRAM slots and one short SM2
 //! SOB per active rank. Ranks are dense compute-cluster indices. Physical
 //! ARC numbers need not be consecutive within the active cluster.
 
+mod ring;
 use crate::ProtoError;
 use crate::mem_map::{SRAM_BASE_ADDR, SRAM_SIZE};
 use crate::mme_indirect::is_valid_user_hbm_va;
 use core::mem::{offset_of, size_of};
+pub use ring::*;
 
 pub const CTRL_OFFSET: u32 = 0x3000;
 pub const MAGIC: u32 = 0x3144_3247;
 pub const ABI: u32 = 1;
 pub const CAPS: u32 = 3;
+pub const LOOP_CAPS: u32 = 15;
 pub const STATE_BOOT: u32 = 1;
 pub const STATE_READY: u32 = 2;
 pub const STATE_FAULT: u32 = 3;

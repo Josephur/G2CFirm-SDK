@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Offline only. Build the pinned BF16 copy kernel with the Gaudi 2 SDK.
+# Optional offline compiler comparison for the original BF16 copy fixture.
 set -euo pipefail
 src=${1:?usage: build-copy.sh path/to/ga_copy_gaudi2.c output.bin}
 out=${2:?supply an output path}

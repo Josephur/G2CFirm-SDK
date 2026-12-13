@@ -68,8 +68,8 @@ fn snapshot(map: &Mapping) -> Ctrl {
     )
 }
 
-fn check_identity(c: &Ctrl, arc: u32) -> Result<()> {
-    if (c.magic, c.abi, c.caps, c.state, c.fault, c.arc) != (MAGIC, ABI, CAPS, STATE_READY, 0, arc)
+fn check_identity(c: &Ctrl, arc: u32, caps: u32) -> Result<()> {
+    if (c.magic, c.abi, c.caps, c.state, c.fault, c.arc) != (MAGIC, ABI, caps, STATE_READY, 0, arc)
         || c.rank >= ENGINES
     {
         return Err(format!(
@@ -80,7 +80,8 @@ fn check_identity(c: &Ctrl, arc: u32) -> Result<()> {
     Ok(())
 }
 
-struct Engine {
+pub(super) struct Engine {
+    caps: u32,
     map: Mapping,
     arc: u32,
     rank: u32,
@@ -88,7 +89,7 @@ struct Engine {
 }
 
 impl Engine {
-    fn discover(dev: &Device) -> Result<Vec<Self>> {
+    pub(super) fn discover(dev: &Device, caps: u32) -> Result<Vec<Self>> {
         let mut ranks = 0u32;
         let mut engines = Vec::new();
         for i in 0..ENGINES {
@@ -101,7 +102,7 @@ impl Engine {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let c = snapshot(&map);
-            check_identity(&c, arc)?;
+            check_identity(&c, arc, caps)?;
             if ranks & (1 << c.rank) != 0
                 || (c.seq, c.ack, c.dispatched, c.patched, c.last_generation) != (0, 0, 0, 0, 0)
             {
@@ -109,6 +110,7 @@ impl Engine {
             }
             ranks |= 1 << c.rank;
             engines.push(Self {
+                caps,
                 map,
                 arc,
                 rank: c.rank,
@@ -122,11 +124,11 @@ impl Engine {
     }
 
     // An acknowledgement is insufficient if the ARC has since stopped.
-    fn wait_ready(&mut self, generation: u32) -> Result<Ctrl> {
+    pub(super) fn wait_ready(&mut self, generation: u32) -> Result<Ctrl> {
         let start = Instant::now();
         loop {
             let c = snapshot(&self.map);
-            check_identity(&c, self.arc)?;
+            check_identity(&c, self.arc, self.caps)?;
             if c.rank != self.rank || c.seq != generation || c.ack > generation {
                 return Err(format!("TPC ARC {} unexpected rank or sequence", self.arc).into());
             }
@@ -152,7 +154,7 @@ fn config(c: &Ctrl) -> [u32; 4] {
 
 // TODO(rusty-bends-overhaul): Validate the entire cluster before publishing
 // anything. The only write after initial setup is the generation doorbell.
-fn publish(engines: &mut [Engine], cfg: &[u32; 4], generation: u32) -> Result<()> {
+pub(super) fn publish(engines: &mut [Engine], cfg: &[u32; 4], generation: u32) -> Result<()> {
     for e in &mut *engines {
         let c = e.wait_ready(generation - 1)?;
         if generation > 1 && config(&c) != *cfg {
@@ -318,7 +320,7 @@ impl Session {
         if self.tpc.num_engines != ENGINES || self.tpc.num_completions != ENGINES {
             return Err("expected 24 active TPC engines and 24 completions".into());
         }
-        let mut engines = Engine::discover(&self.dev)?;
+        let mut engines = Engine::discover(&self.dev, CAPS)?;
         println!(
             "PASS TPC ARCs 6..29 magic={MAGIC:#x} ABI={ABI} caps={CAPS:#x} ready, unique ranks and advancing heartbeats"
         );
@@ -450,7 +452,7 @@ mod tests {
             rank: 23,
             ..Ctrl::default()
         };
-        check_identity(&good, 6).unwrap();
+        check_identity(&good, 6, CAPS).unwrap();
         for bad in [
             Ctrl { magic: 0, ..good },
             Ctrl { abi: 0, ..good },
@@ -463,7 +465,7 @@ mod tests {
             Ctrl { arc: 7, ..good },
             Ctrl { rank: 24, ..good },
         ] {
-            assert!(check_identity(&bad, 6).is_err());
+            assert!(check_identity(&bad, 6, CAPS).is_err());
         }
     }
 

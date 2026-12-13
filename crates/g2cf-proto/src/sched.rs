@@ -10,6 +10,7 @@ pub const MAGIC: u32 = 0x3153_3247;
 pub const ABI: u32 = 1;
 /// Bounded branch, HBM stop polling and four-byte ring writes.
 pub const CAPS: u32 = 7;
+pub const MIXED_CAPS: u32 = 31;
 pub const CTRL_OFFSET: u32 = 0x3000;
 pub const OPCODE: u32 = 0x3150_4f4c;
 pub const RING_OFFSET: u32 = 0x1000;

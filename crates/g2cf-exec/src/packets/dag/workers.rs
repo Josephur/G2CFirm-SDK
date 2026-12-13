@@ -26,7 +26,9 @@ impl Dag {
             .iter()
             .map(|d| match d {
                 Dispatch::Single(j, ..) => pages(j),
-                Dispatch::Fused(pair) => pair.iter().map(|(j, ..)| pages(j)).sum(),
+                Dispatch::Fused(pair) | Dispatch::Independent(pair) => {
+                    pair.iter().map(|(j, ..)| pages(j)).sum()
+                }
             })
             .sum()
     }
@@ -70,7 +72,7 @@ impl Dag {
             };
             match item {
                 Dispatch::Single(j, d, s) => mark(j, *d, s)?,
-                Dispatch::Fused(pair) => {
+                Dispatch::Fused(pair) | Dispatch::Independent(pair) => {
                     for (j, d, s) in pair {
                         mark(j, *d, s)?;
                     }
@@ -88,6 +90,7 @@ impl Dag {
                 needs_h6: self.needs_h6,
                 compact: self.compact.clone(),
                 stock_mme_wds: self.stock_mme_wds,
+                tpc_train_lengths: self.tpc_train_lengths.clone(),
             },
             slots,
         ))

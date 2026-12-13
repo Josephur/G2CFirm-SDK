@@ -4,10 +4,47 @@ use super::*;
 use crate::packets::{self, Group, Job, SyncPool};
 use crate::scal::{SmInfo, SoPoolInfo};
 
-const SM: u32 = 2;
-const SOB: u32 = 512;
-const MON: u32 = 640;
+pub(super) const SM: u32 = 2;
+pub(super) const SOB: u32 = 512;
+pub(super) const MON: u32 = 640;
 const BASE: u64 = 0x1000_007f_fc50_0000;
+
+impl Device {
+    // Read-only verification. These two SM3 pools belong exclusively to
+    // the stock compute scheduler. They are separate from our SM2 counters
+    // and from the completion group's rolling credit window.
+    pub(super) fn check_chain_pools(&self) -> Result<()> {
+        let api = &self.api;
+        let sob = self.find(c"compute_sos_set_sos", api.scal_get_so_pool_handle_by_name)?;
+        let mon = self.find(
+            c"compute_sos_set_monitors",
+            api.scal_get_so_monitor_handle_by_name,
+        )?;
+        let mut s = SoPoolInfo::default();
+        let mut m = SoPoolInfo::default();
+        // SAFETY: Both named handles belong to this live SCAL instance.
+        // The two LP64 pool information records have identical layouts.
+        unsafe {
+            check("compute SO sets", (api.scal_so_pool_get_info)(sob, &mut s))?;
+            check(
+                "SO set reset monitors",
+                (api.scal_monitor_pool_get_info)(mon, &mut m),
+            )?;
+        }
+        if s.scal != self.scal || m.scal != self.scal || !chain_pools_match(&s, &m) {
+            return Err("unexpected compute SO set allocation".into());
+        }
+        Ok(())
+    }
+}
+
+fn chain_pools_match(s: &SoPoolInfo, m: &SoPoolInfo) -> bool {
+    // Tier B gaudi2_arc_host_packets.h and SCAL gaudi2/default.json:
+    // 128 SOBs and one reset monitor per set.
+    const SETS: u32 = packets::dag::Dag::MAX_CHAINS as u32;
+    (s.sm_index, s.base_idx, s.size) == (3, 2048, SETS * 128)
+        && (m.sm_index, m.base_idx, m.size) == (3, 0, SETS)
+}
 
 pub(super) struct Resources {
     pub(super) pool: SyncPool,
@@ -96,7 +133,7 @@ impl Resources {
     }
 
     pub(super) fn configure(&self, api: &Api, configuration: &[(usize, u32)]) -> Result<()> {
-        // Only these two complete payloads are used in a stock session.
+        // Both profiles reserve the first two complete monitor rows.
         // Validate all indices before doing any mapped writes.
         let fields = [0x10000 / 4, 0x8000 / 4, 0xa000 / 4, 0xc000 / 4];
         if configuration.len() != 8
@@ -117,6 +154,39 @@ impl Resources {
                     return Err("monitor readback mismatch".into());
                 }
             }
+        }
+        Ok(())
+    }
+
+    // The mixed scheduler owns both ARM writes. Program one payload per
+    // producer now, while both named pools are still idle.
+    pub(super) fn mixed_monitors(&self, api: &Api) -> Result<()> {
+        if self.all_counters() != [0; 8] {
+            return Err("busy mixed counters".into());
+        }
+        let ticket = self.pool.receipt_configuration(0, 0, 2)?;
+        let receipt = self.pool.receipt_configuration(1, 1, 4)?;
+        self.configure(api, &[ticket, receipt].concat())
+    }
+
+    // Only after the exact scheduler and child ACKs, raw totals and both
+    // monitor payloads have been verified. No host write can issue a ticket.
+    pub(super) fn clear_mixed(&self, api: &Api, expected: [u32; 8]) -> Result<()> {
+        if self.all_counters() != expected || expected[5..] != [0; 3] {
+            return Err(format!(
+                "mixed counters {:?}, expected {expected:?}",
+                self.all_counters()
+            )
+            .into());
+        }
+        for i in 0..5 {
+            // SAFETY: private, idle short SOB pool verified in discover().
+            unsafe {
+                (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + i), 0);
+            }
+        }
+        if self.all_counters() != [0; 8] {
+            return Err("mixed counters failed to clear".into());
         }
         Ok(())
     }
@@ -237,5 +307,30 @@ impl Session {
             timing.drained.as_secs_f64() * 1e6
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chain_capacity_requires_both_scheduler_pools() {
+        let sob = SoPoolInfo {
+            sm_index: 3,
+            base_idx: 2048,
+            size: 2048,
+            ..Default::default()
+        };
+        let mon = SoPoolInfo {
+            sm_index: 3,
+            size: 16,
+            ..Default::default()
+        };
+        assert!(chain_pools_match(&sob, &mon));
+        assert!(!chain_pools_match(&SoPoolInfo { size: 2047, ..sob }, &mon));
+        assert!(!chain_pools_match(&sob, &SoPoolInfo { size: 15, ..mon }));
+        assert!(!chain_pools_match(&SoPoolInfo { sm_index: 2, ..sob }, &mon));
+        assert!(!chain_pools_match(&sob, &SoPoolInfo { base_idx: 1, ..mon }));
     }
 }

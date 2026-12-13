@@ -1,8 +1,23 @@
 # Direct TPC copy fixture
 
-The optional overlap benchmark requires a separately supplied BF16 copy
-kernel. The build script pins both its source and the compiled text. Use
-the Gaudi 2 SDK, GNU objcopy and sha256sum from the SDK workspace root.
+Use the [native Rust generator](../src/tpc/native.rs) to make a
+checked copy image without a compiler installation, headers or another
+checkout. The one-row loop supports both the dynamic copy fixture and
+the fixed overlap benchmark. The latter also accepts 2, 4 and 8.
+
+```sh
+cargo build --locked --release -p g2cf-exec --bin g2cf-tpc
+target/release/g2cf-tpc emit copy 1 target/copy-1.bin
+target/release/g2cf-tpc check copy 1 target/copy-1.bin
+```
+
+## Historical compiler control
+
+For comparison the overlap benchmark retains its original 1,120-byte
+control. The optional script accepts a caller-supplied copy source at
+SHA-256 `24b639bbd353767d19ca7606c8bd67319dba42004b31519d8b2f328f33132e40`
+from revision `db5bf3b05a7d4de00d29a887fdc163f7ec552446`. It needs the
+Gaudi 2 compiler, GNU objcopy and sha256sum. Run from the repository root.
 
 ```sh
 mkdir -p target
@@ -17,7 +32,7 @@ prefetch touches that full range. Keep this allocation immutable and both
 
 ## Derivation and checks
 
-The offline reference came from a single BF16 copy node on SynapseAI
+The offline reference came from one copy node on SynapseAI
 1.24.2 with two persistent BF16 tensors of shape `[128, 49152]` and
 `DEFAULT_PIPELINE_DEPTH=1`. The default pipeline depth in the first probe
 produced three activations. With depth one, one 88-byte work distribution
