@@ -33,8 +33,7 @@ fn images() -> Result<()> {
 /// patch and shared library pins without opening an accelerator.
 pub fn queue_preflight() -> Result<()> {
     images()?;
-    drop(libraries()?);
-    Ok(())
+    check_libraries()
 }
 
 // Scope this guard inside the borrowing operation. It runs *before* any

@@ -4,7 +4,8 @@
 pub mod capture;
 pub mod queue;
 use super::{
-    Device, Images, Result, check_images, control::RoleMapping, libraries, validate_environment,
+    Device, Images, Result, check_images, check_libraries, control::RoleMapping,
+    validate_environment,
 };
 use crate::pdma::{OVERRIDE_BOTH_JSON, OVERRIDE_RX_JSON, OVERRIDE_TX_JSON};
 use g2cf_proto::{
@@ -47,7 +48,7 @@ impl Workers {
     /// Validate the images, configuration and loader without opening a device.
     pub fn preflight(self) -> Result<()> {
         validate_environment(Images::Pdma(self))?;
-        drop(libraries()?);
+        check_libraries()?;
         Ok(())
     }
 

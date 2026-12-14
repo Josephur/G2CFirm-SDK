@@ -4,7 +4,7 @@
 //! An independent ABI uses [crate::firmware::Deployment::configure] and
 //! its own host implementation instead of this V5 adapter.
 
-use super::{Images, Result, libraries, scheduler_program};
+use super::{Images, Result, check_libraries, scheduler_program};
 use crate::firmware::{Abi, Deployment, Layout, Plan, Role, Source};
 use g2cf_proto::{edma, mme_indirect as mme, sched, sched_loop, tpc_indirect as tpc};
 
@@ -95,17 +95,20 @@ fn validate(layout: Layout, source: impl Fn(Role) -> Source) -> Result<u32> {
 /// Verify the independently pinned deployment, process environment, V5
 /// contract and local shared libraries. Never opens a device or trusts an
 /// arbitrary manifest as proof of a compatible implementation.
+/// See [crate::runtime::install_signal_restore_hook] before loading SCAL.
 pub fn preflight(deployment: &Deployment<'_>) -> Result<()> {
     profile(deployment.plan())?;
     deployment.check_active()?;
-    drop(libraries()?);
-    Ok(())
+    check_libraries()
 }
 
 /// Open the checked V5 owner in a fresh process with explicitly trusted
 /// external firmware for any subset of the four compute roles. The other
 /// thirteen slots must use stock images. Supports both V5 scheduler ABIs.
 /// The normal idle, generation, live ABI and DMA retirement checks apply.
+/// Register [crate::runtime::install_signal_restore_hook] before preflight
+/// to restore shutdown and SIGPIPE handling before the callback, on failed
+/// opens and during teardown.
 ///
 /// # Safety
 ///

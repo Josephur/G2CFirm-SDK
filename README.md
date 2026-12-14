@@ -45,9 +45,21 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 The minimum toolchain is Rust 1.87. The two `no_std` crates also check
 on bare-metal AArch64. Offline planning, including the MME context replay
 validator, builds on AArch64 Linux. Direct-SCAL execution targets Linux
-x86-64.
+x86-64. On dynamically linked Linux x86-64 with glibc, the loader tests
+use a C11 compiler (`cc` or `CC`) to build temporary test libraries.
+They need no vendor installation or hardware.
 
 ## Snapshots
+
+### Service shutdown
+
+The first SCAL load can change SIGINT, SIGTERM and SIGPIPE even during a
+failed open. A service can now register its own setup function once with
+`g2cf_exec::runtime::install_signal_restore_hook` before preflight.
+See [shutdown and broken pipes](FIRMWARE.md#preserve-shutdown-and-broken-pipe-handling)
+for the timing, cleanup checks and limits of the hook. This opt-in change
+keeps the image pins and default behavior of the
+[per-role snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/0d00e8a2a3a8e9316107fcffd5dfb312a6121f4b).
 
 ### Per-role firmware selection
 
@@ -183,8 +195,8 @@ own image capability checks.
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`d53336ca0cb9e3022d605d3ddd930b75f1167843`. The SDK ships their Rust
-implementation and tests. Checks against matching firmware C headers
+`b1709b73f0a528c46913e30ae2dcc0c551f65808`. The SDK ships their Rust
+implementation, tests and local C11 loader fixtures. Checks against matching firmware C headers
 and ARC executables run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.
 

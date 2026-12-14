@@ -460,7 +460,7 @@ pub fn preflight(images: Option<Encoding>) -> Result<()> {
             Encoding::Mixed => Images::MixedTyped,
             Encoding::Graph => Images::SchedulerGraph,
         })?;
-        drop(libraries()?);
+        check_libraries()?;
     }
     let layout = Layout::new(Arena::hbm(0x1001_6000_5000_0000, SHARED)?.backing())?;
     for work in [

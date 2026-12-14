@@ -3,11 +3,10 @@
 use crate::{
     firmware::{Base, Deployment, Image, Layout, MmeImage, Overrides, Role, Source},
     runtime::{
-        Device, Images, Result,
+        Device, Images, Result, check_libraries,
         collective::live_inventory,
         control::Mapping,
         dag::{DagConfig, DagSession},
-        libraries,
         topology::{ArcStatus, ZeroNicKinds},
     },
 };
@@ -207,11 +206,12 @@ impl TrustedDag<'_> {
 /// Check the complete full-SRAM deployment and libraries without opening a
 /// device. Returns the exact MME variant, or `None` for stock. This cannot
 /// establish which NIC ports are present or validate their private controls.
+/// See [crate::runtime::install_signal_restore_hook] before loading SCAL.
 pub fn dag_preflight(deployment: &Deployment<'_>) -> Result<Option<MmeImage>> {
     let p = deployment.plan();
     let mme = profile(p.layout(), p.files())?;
     deployment.check_active()?;
-    drop(libraries()?);
+    check_libraries()?;
     Ok(mme)
 }
 
@@ -232,6 +232,10 @@ pub fn dag_preflight(deployment: &Deployment<'_>) -> Result<Option<MmeImage>> {
 /// for up to three seconds to permit slow private heartbeats.
 /// [crate::firmware::External::with_zero_nic_kind] requires a zero common
 /// type and the exact physical ARC ID in every private sample for that slot.
+///
+/// SCAL can replace shutdown and SIGPIPE handlers even on failed opens.
+/// Register [crate::runtime::install_signal_restore_hook] before preflight
+/// to restore the application policy before `confirm` and during cleanup.
 ///
 /// # Safety
 ///

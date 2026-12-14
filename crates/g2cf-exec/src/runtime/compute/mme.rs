@@ -59,8 +59,7 @@ pub struct MmeOutput {
 /// Check the selected override and pinned libraries without opening a device.
 pub fn mme_preflight(layout: MmeLayout) -> Result<()> {
     validate_environment(Images::Mme(layout))?;
-    drop(libraries()?);
-    Ok(())
+    check_libraries()
 }
 
 /// Acquire one exclusive SCAL session, execute the requested train and drain.

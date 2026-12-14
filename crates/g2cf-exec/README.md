@@ -8,6 +8,16 @@ The fixed SDK contract and one-context design are deliberate. Never run
 the tests in a process with another accelerator runtime or reuse a pool
 while a submission is outstanding.
 
+### Shutdown and disconnected clients
+
+The SCAL logger can replace SIGINT, SIGTERM and SIGPIPE handlers during a
+preflight or a successful, failed or repeated open. Services can register
+their existing setup routine with `runtime::install_signal_restore_hook`
+before the first load. The runtime reapplies it before owner callbacks
+and during cleanup. Check `runtime::signal_restore_status()` after drop.
+The [signal guide](../../FIRMWARE.md#preserve-shutdown-and-broken-pipe-handling)
+describes what can still happen inside a vendor call.
+
 ## Bring your own firmware
 
 The [deployment guide](../../FIRMWARE.md) covers all 17 Stage 5 slots.

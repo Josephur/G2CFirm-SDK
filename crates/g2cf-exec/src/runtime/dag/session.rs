@@ -1956,6 +1956,12 @@ impl DagBinder<'_> {
 /// Synchronous calls and scoped [Self::with_flights] queues exclusively
 /// borrow the owner through drain. Command reuse, H6 reinstallation and
 /// teardown are unavailable while work is in flight.
+///
+/// All openers load SCAL, which can replace application shutdown handlers
+/// and SIGPIPE handling even if initialization fails. Services should
+/// register [crate::runtime::install_signal_restore_hook] before preflight
+/// so their policy is reapplied on each open, close and drop. Perform
+/// shutdown in ordinary code after draining the queue.
 pub struct DagSession {
     // Declared BEFORE `session` so MME DCCM mappings are restored to mode 0
     // and unmapped before SCAL teardown even on early drop.
@@ -2001,6 +2007,7 @@ impl DagSession {
     /// Always starts cold without H6 installed, even if SCAL recycles virtual
     /// addresses from a previous session. Requests exceeding the card's actual
     /// free `global_hbm` pool fail closed cleanly before allocating.
+    /// See [DagSession] for process signal handling on success and failure.
     pub fn open(config: DagConfig) -> Result<Self> {
         Self::open_inner(config, None, Images::Stock)
     }
@@ -2065,6 +2072,7 @@ impl DagSession {
     /// boot port checks and private HBM1 window. Host readback stays serial
     /// until explicitly configured. The ordinary Compact and stock openers
     /// keep their original digest policy.
+    /// See [DagSession] for process signal handling on success and failure.
     pub fn open_compact_mme_reports(config: DagConfig) -> Result<Self> {
         Self::open_inner(config, None, Images::DagCompactReports)
     }
@@ -3545,6 +3553,8 @@ impl DagSession {
 
     /// Restore MME ARCs to `mode == 0` (when opened with Compact MME), unmap
     /// DCCM mappings, and close the exclusive SCAL context.
+    /// The registered signal hook runs during teardown even on failure.
+    /// For implicit drop, check [crate::runtime::signal_restore_status].
     pub fn close(mut self) -> Result<()> {
         let mut restore_err = if self.mme.as_ref().is_some_and(Pair::has_profiles)
             && self.state.check_healthy().is_ok()
@@ -3559,11 +3569,8 @@ impl DagSession {
             }
             drop(pair);
         }
-        let close_res = self.session.dev.close();
-        if let Some(e) = restore_err {
-            return Err(e);
-        }
-        close_res
+        let result = Device::combine(restore_err.map_or(Ok(()), Err), self.session.dev.close());
+        after_unload(self, result)
     }
 }
 

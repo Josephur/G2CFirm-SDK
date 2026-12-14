@@ -2,7 +2,7 @@
 //! Opt-in SCAL 1.24.2 qualification with both vendor NIC images.
 //! These profiles run isolated local jobs. No QP, NIC packet, HCCL
 //! stream or peer is configured, including with replacement schedulers.
-use super::{Device, Images, Result, libraries, pdma, rot, topology, validate_environment};
+use super::{Device, Images, Result, check_libraries, pdma, rot, topology, validate_environment};
 use super::{Session, control::RoleMapping, scheduler_program as v5, sync::Resources};
 use g2cf_proto::{collective as c, network as n, topology::ArcCore};
 use std::fmt::Debug;
@@ -80,7 +80,7 @@ impl Profile {
     /// Verify the JSON, all image pins and the loader without opening hardware.
     pub fn preflight(self) -> Result<()> {
         validate_environment(Images::Collective(self))?;
-        drop(libraries()?);
+        check_libraries()?;
         Ok(())
     }
 

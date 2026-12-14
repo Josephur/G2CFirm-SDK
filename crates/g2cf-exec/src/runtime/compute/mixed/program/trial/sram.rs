@@ -265,8 +265,7 @@ pub(super) fn offline(shared: Span) -> Result<()> {
 pub fn preflight_sram() -> Result<()> {
     preflight(false)?;
     validate_environment(Images::SchedulerProgramSram)?;
-    drop(libraries()?);
-    Ok(())
+    check_libraries()
 }
 
 /// Verify idle uploads and readbacks before exercising autonomous consumers.

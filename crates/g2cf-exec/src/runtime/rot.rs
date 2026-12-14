@@ -8,7 +8,7 @@ pub use queue::{Queue, Rotation, queue_preflight, run_queue, with_queue};
 
 use super::control::RoleMapping;
 use super::sync::{self, Resources};
-use super::{Device, Images, Result, Session, check, libraries, scal, validate_environment};
+use super::{Device, Images, Result, Session, check, check_libraries, scal, validate_environment};
 use crate::arena::{Arena, Span};
 use crate::rot::{Boot, Counters, Path, Plan, Plane, Turn};
 use g2cf_proto::rot::*;
@@ -107,8 +107,7 @@ pub enum Trial {
 /// Validate the pinned image, override and shared libraries without opening a device.
 pub fn preflight() -> Result<()> {
     validate_environment(Images::Rot)?;
-    drop(libraries()?);
-    Ok(())
+    check_libraries()
 }
 
 fn control(map: &RoleMapping) -> Ctrl {

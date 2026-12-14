@@ -63,6 +63,8 @@ impl Tables {
 
 /// Exclusive, synchronous stock-SCAL TPC execution. Keep the card lease
 /// through close. A fresh context always starts without coefficients.
+/// For process signals on open, error and close, see
+/// [crate::runtime::install_signal_restore_hook].
 pub struct TpcContext {
     session: Session,
     tables: Tables,
@@ -183,7 +185,8 @@ impl TpcContext {
     }
 
     pub fn close(mut self) -> Result<()> {
-        self.session.dev.close()
+        let result = self.session.dev.close();
+        after_unload(self, result)
     }
 }
 

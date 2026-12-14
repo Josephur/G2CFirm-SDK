@@ -67,6 +67,9 @@ pub struct ProgramOwner<'a> {
 /// Acquire one fresh, exclusively leased SCAL context for V5 autonomous programs.
 ///
 /// Requires the pinned V5 scheduler, TPC Mode 5, Compact MME and eDMA ring set.
+/// SCAL can change SIGINT, SIGTERM and SIGPIPE even on failed opens.
+/// Register [crate::runtime::install_signal_restore_hook] before preflight
+/// to restore the application policy before `f` and during cleanup.
 pub fn with_program_owner<T>(
     shared_bytes: u64,
     with_h6: bool,
@@ -77,6 +80,7 @@ pub fn with_program_owner<T>(
 
 /// Open a separate V5 profile with the SRAM B and pitched Compact MME
 /// image. The aperture belongs to the exclusive owner for its entire life.
+/// See [with_program_owner] for signal handling before `f` and on return.
 pub fn with_sram_program_owner<T>(
     shared_bytes: u64,
     with_h6: bool,
@@ -94,7 +98,7 @@ pub(in crate::runtime) fn with_profile<T>(
     if !(PAGE..=1 << 28).contains(&shared_bytes) || !shared_bytes.is_multiple_of(PAGE) {
         return Err("invalid V5 shared HBM allocation".into());
     }
-    let mut s = Session::acquire_sized(images, 32 << 20, shared_bytes)?;
+    let s = Session::acquire_sized(images, 32 << 20, shared_bytes)?;
     let result = in_session(
         &s,
         with_h6,

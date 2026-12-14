@@ -298,6 +298,87 @@ directory unused. After all children close, the application can remove
 its private directory. To roll back, launch a new process with the previous
 plan. Never switch images underneath an active context.
 
+### Check the serving process before opening the card
+
+Direct-SCAL rejects a process that maps `libSynapse.so`. A media or codec
+library can load it indirectly during startup, even on a text-only path.
+If setup reports `unexpected Synapse mapping`, check which libraries the
+actual worker loaded. For a text-only worker, select CPU media handling
+before media initialization. Keep components that require Synapse in a
+separate process and preserve exclusive device ownership.
+
+Call `runtime::custom::dag_preflight` or `runtime::custom::preflight` in
+the worker after its optional libraries load. A successful check in a
+separate launcher covers only that launcher's mappings. The
+[runtime](crates/g2cf-exec/src/runtime.rs) repeats the library check
+before opening the device.
+
+### Preserve shutdown and broken-pipe handling
+
+SCAL 1.24.2 loads `libhl_logger.so`. On the tested Linux x86-64 build,
+loading that library replaced the process handlers for `SIGINT` and
+`SIGTERM` and the application's choice to ignore `SIGPIPE`. The service
+can miss its stop request or enter the vendor logger when a client
+disconnects. Even a preflight or an open that later fails can cause this.
+Changing firmware images does not fix it.
+
+Install the application's policy at startup. Before *any* SCAL operation,
+register its existing idempotent setup function once. For example, a
+service with a function called `restore_service_signals` can use
+
+```rust
+use g2cf_exec::runtime::{install_signal_restore_hook, signal_restore_status};
+
+restore_service_signals();
+install_signal_restore_hook(restore_service_signals)?;
+// Preflight, open, serve, drain and explicitly close the owner.
+signal_restore_status()?;
+```
+
+The function must be a thread-safe `fn()`. Restore only the dispositions,
+masks and flags the application owns. Keep a pending stop request set.
+Signal handlers should only notify the service. Stop accepting requests,
+drain work and close the owner in ordinary code. Check for OS errors in
+the application's setup code. Registration never runs the function and a
+second registration fails without changing the first one.
+
+* The hook runs in ordinary code on the calling thread after each loader
+  open attempt and release, including partial failures and repeated opens.
+  The high-level runtime also runs it after device open, SCAL initialization,
+  destruction and descriptor close. This covers owner callbacks before
+  application work begins and cleanup on early return or drop.
+* A raw `scal::Api` user owns signal handling across calls made directly
+  through function pointers. Without the hook, reapply the application
+  policy after both successful and failed operations, at entry to any
+  long-running owner callback and again after cleanup.
+* Never call SCAL, lock a mutex held across these operations, or panic in
+  the hook. A caught unwind blocks further loads and is visible through
+  `signal_restore_status`, including after implicit drop. This check reports
+  callback panics only. It cannot verify application OS calls. A build
+  with `panic = "abort"` terminates on a panic.
+* A signal can still arrive **inside** a vendor call. Coordinate delivery
+  across worker threads during startup and teardown. The SDK never installs
+  a signal handler itself or changes the alternate signal stack. The hook
+  cannot undo other vendor side effects automatically.
+
+**Verification.** A Linux child process inspected dispositions before and
+after loading the pinned libraries. Loading `libhl-thunk.so` alone preserved
+all three. The first SCAL load replaced all three. With the hook installed,
+two overlapping opens, both drops, two preflights and three failed opens
+without a lease preserved the application handlers, masks, restart flags,
+pending stop and an unrelated `SIGWINCH` handler. On HL-225, the Reports
+MME owner retained the policy through a checked 8 KiB round trip and
+explicit close. A separate V5 session verified the policy inside the
+owner callback and after return. No signal was delivered to the vendor
+handler.
+
+To exercise startup and teardown without an accelerator, run
+`cargo test --locked -p g2cf-exec --lib runtime::signal_restore` on
+dynamically linked Linux x86-64 with glibc and a C11 compiler. Child
+processes use local fixture libraries. The tests cover loader and device
+errors, repeated loads, callback panics, signal delivery to test handlers
+and a write to a closed pipe.
+
 ## Keep the stock scheduler and select an MME
 
 The [DAG example](crates/g2cf-exec/examples/custom_dag.rs) selects
@@ -361,8 +442,35 @@ including during failure and shutdown. NICs must stay idle or operate
 under an independently managed lifetime. The adapter owns the only
 compute handle. It supplies no writable mapping, shutdown hook, transport
 or permission to transmit. Quiesce all independently managed work before
-closing the session, even on failure. The external NIC path passed offline
-manifest and deployment checks only. Keep a stock-slot fallback.
+closing the session, even on failure. Keep a stock-slot fallback.
+
+### External NIC discovery on HL-225
+
+On 2026-12-14 UTC, a caller tested two independently supplied scale-up
+NIC images with each of the Compact, Reports and SRAM-B MME images
+(Tier A, SCAL 1.24.2). All six combinations passed in separate exclusive
+sessions. Each deployment changed exactly two of the 17 roles. The
+compute scheduler, scale-out NIC and 13 other roles stayed stock.
+
+To repeat this check with a compatible image, verify the per-role hashes
+and compare the live manifest and JSON patch with the offline deployment.
+The tested images used a guarded tag, a 16-word prefix, heartbeat word 3
+and physical ARC ID word 7, with zero in the common type field. These
+indices belong to the tested images. Supply your own image's contract.
+
+1. Open the full-SRAM DAG profile and check all **24** scale-up ARCs.
+   Confirm the expected assignment on every core, including idle cores.
+   The two images assigned roles to two and five cores respectively.
+   Require heartbeat progress, stable identity and clean fault fields.
+2. Verify the H6 table and install it. Allocate four 8 MiB HBM segments.
+   Write a distinct 128-byte pattern at both ends of each segment before
+   reading back any of the eight patterns. Require exact equality.
+3. Require a successful session close and an unchanged card reset count.
+
+All 48 pattern reads matched across the six sessions. The NIC check
+was read-only. It establishes boot and discovery alongside segmented
+compute memory. Network transmission, custom scale-out firmware and
+concurrent NIC commands still need separate qualification.
 
 ## Run compatible custom compute firmware
 

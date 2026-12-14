@@ -1,10 +1,25 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Single-context SCAL owner for the Gaudi 2 compute scheduler. All handles
 //! and mappings belong to one Device. No packet is sent during discovery.
+//!
+//! # Process signals
+//!
+//! The vendor loader can replace SIGINT, SIGTERM and SIGPIPE dispositions
+//! during preflight, failed startup or a later session. A server can lose
+//! its shutdown notification or fail on a disconnected client. Register
+//! [`install_signal_restore_hook`] before first use to reapply your own policy
+//! after loader and device operations, including cleanup. Without a hook,
+//! restore your handlers on both success and failure, before entering any
+//! long-running owner callback and after the owner returns or is dropped.
+
+pub use crate::scal::{install_signal_restore_hook, signal_restore_status};
 
 mod clock;
 pub mod collective;
 mod compute;
+#[cfg(all(test, target_env = "gnu", not(target_feature = "crt-static")))]
+#[path = "../tests/signal_restore/cases.rs"]
+mod signal_restore;
 mod worker_images;
 pub use compute::bf16_silu::bf16_silu_test;
 pub use compute::fp32::{
@@ -336,11 +351,26 @@ fn libraries() -> Result<Api> {
     Ok(api)
 }
 
+// A library destructor can be the last code that changes dispositions.
+// Check the latch after the owner and its API have both been dropped.
+// Preserve a primary operation or cleanup error if one already exists.
+fn after_unload<T>(owner: impl Sized, result: Result<T>) -> Result<T> {
+    drop(owner);
+    let value = result?;
+    signal_restore_status()?;
+    Ok(value)
+}
+
+fn check_libraries() -> Result<()> {
+    after_unload(libraries()?, Ok(()))
+}
+
 /// Check the loader, ABI version pins and local SCAL patch without opening a card.
+/// This can change SIGINT, SIGTERM and SIGPIPE even on failure.
+/// See [install_signal_restore_hook] before the first preflight.
 pub fn preflight() -> Result<()> {
     validate_environment(Images::Stock)?;
-    drop(libraries()?);
-    Ok(())
+    check_libraries()
 }
 
 /// Check the loader, ABI version pins and stock-SRAM SCAL patch (`stock-sram.json`,
@@ -348,30 +378,26 @@ pub fn preflight() -> Result<()> {
 /// opening a card.
 pub fn stock_sram_preflight() -> Result<()> {
     validate_environment(Images::StockSram)?;
-    drop(libraries()?);
-    Ok(())
+    check_libraries()
 }
 
 /// Check the pinned SRAM B and pitched Compact image without opening a card.
 pub fn dag_sram_b_preflight() -> Result<()> {
     validate_environment(Images::DagCompactSramB)?;
-    drop(libraries()?);
-    Ok(())
+    check_libraries()
 }
 
 /// Check a pinned G2R1 image and the libraries without opening a card.
 pub fn dag_report_preflight() -> Result<()> {
     validate_environment(Images::DagCompactReports)?;
-    drop(libraries()?);
-    Ok(())
+    check_libraries()
 }
 
 /// Check the combined full-SRAM + pinned Compact MME (`caps 0x1ff`) override
 /// (`mme-sram.json`) and libraries without opening a card.
 pub fn dag_compact_preflight() -> Result<()> {
     validate_environment(Images::DagCompactMme)?;
-    drop(libraries()?);
-    Ok(())
+    check_libraries()
 }
 
 struct Device {
@@ -393,8 +419,9 @@ impl Device {
     }
 
     /// Preserve both the original diagnostic and any error releasing SCAL.
-    fn finish<T>(&mut self, result: Result<T>) -> Result<T> {
-        Self::combine(result, self.close())
+    fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        let result = Self::combine(result, self.close());
+        after_unload(self, result)
     }
 
     fn combine<T>(result: Result<T>, closed: Result<()>) -> Result<T> {
@@ -411,8 +438,15 @@ impl Device {
         validate_environment(images)?;
         let api = libraries()?;
         lease()?;
+        Self::initialize(api, images)
+    }
+
+    // Only open() can admit a real API. Tests exercise the same cleanup
+    // path in a child process using local, verified fixture functions.
+    fn initialize(api: Api, images: Images) -> Result<Self> {
         // SAFETY: a single device lease is held. NULL selects the first Gaudi 2.
         let fd = unsafe { (api.hlthunk_open)(scal::HLTHUNK_DEVICE_GAUDI2, ptr::null()) };
+        let restored = scal::restore_signals();
         if fd < 0 {
             return Err(format!("hlthunk_open failed ({fd})").into());
         }
@@ -424,27 +458,38 @@ impl Device {
             firmware: Box::new(scal::GAUDI2_COMPUTE_CONFIG),
             dag_scheduler: None,
         };
+        // Take ownership before propagating a failed application callback.
+        if let Err(e) = restored {
+            return dev.finish(Err(e.into()));
+        }
+        // SAFETY: the descriptor belongs to this device.
+        let model = unsafe { (dev.api.hlthunk_get_device_name_from_fd)(fd) };
+        if model != scal::HLTHUNK_DEVICE_GAUDI2 {
+            return dev.finish(Err(
+                format!("expected Gaudi 2, got device enum {model}").into()
+            ));
+        }
+        let mut handle = ptr::null_mut();
         // SAFETY: fd is live. The fw configuration has the full union size,
         // stable storage through scal_destroy, and the Gaudi 2 sync scheme.
-        unsafe {
-            let model = (dev.api.hlthunk_get_device_name_from_fd)(fd);
-            if model != scal::HLTHUNK_DEVICE_GAUDI2 {
-                return Err(format!("expected Gaudi 2, got device enum {model}").into());
-            }
-            let mut handle = ptr::null_mut();
-            check(
-                "scal_init",
-                (dev.api.scal_init)(
-                    fd,
-                    c":/default.json".as_ptr(),
-                    &mut handle,
-                    dev.firmware.as_mut_ptr().cast(),
-                ),
-            )?;
-            if handle.is_null() {
-                return Err("null SCAL handle".into());
-            }
-            dev.scal = handle;
+        let rc = unsafe {
+            (dev.api.scal_init)(
+                fd,
+                c":/default.json".as_ptr(),
+                &mut handle,
+                dev.firmware.as_mut_ptr().cast(),
+            )
+        };
+        let restored = scal::restore_signals();
+        if let Err(e) = check("scal_init", rc) {
+            return dev.finish(Err(e));
+        }
+        if handle.is_null() {
+            return dev.finish(Err("null SCAL handle".into()));
+        }
+        dev.scal = handle;
+        if let Err(e) = restored {
+            return dev.finish(Err(e.into()));
         }
         if let Images::CustomDag(trusted) = images {
             if let Err(e) = trusted.confirm(&dev) {
@@ -586,30 +631,36 @@ impl Device {
     }
 
     fn close(&mut self) -> Result<()> {
-        let mut failure = None;
+        let mut errors = Vec::new();
+        let mut restored = Ok(());
         // SAFETY: runtime methods are synchronous. All work has drained before
         // either mappings or their parent instance can be destroyed.
-        unsafe {
-            for h in self.buffers.drain(..).rev() {
-                let rc = (self.api.scal_free_buffer)(h);
-                if rc != 0 {
-                    failure = Some(format!("scal_free_buffer returned {rc}"));
-                }
-            }
-            if !self.scal.is_null() {
-                (self.api.scal_destroy)(self.scal);
-                self.scal = ptr::null_mut();
-            }
-            if self.fd >= 0 {
-                let rc = (self.api.hlthunk_close)(self.fd);
-                self.fd = -1;
-                if rc != 0 {
-                    failure = Some(format!("hlthunk_close returned {rc}"));
-                }
+        for h in self.buffers.drain(..).rev() {
+            let rc = unsafe { (self.api.scal_free_buffer)(h) };
+            if rc != 0 {
+                errors.push(format!("scal_free_buffer returned {rc}"));
             }
         }
-        if let Some(msg) = failure {
-            return Err(msg.into());
+        if !self.scal.is_null() {
+            // SAFETY: this is the sole owner of the live SCAL handle.
+            unsafe { (self.api.scal_destroy)(self.scal) };
+            self.scal = ptr::null_mut();
+            restored = scal::restore_signals();
+        }
+        if self.fd >= 0 {
+            // SAFETY: device shutdown precedes the single descriptor close.
+            let rc = unsafe { (self.api.hlthunk_close)(self.fd) };
+            self.fd = -1;
+            restored = restored.and(scal::restore_signals());
+            if rc != 0 {
+                errors.push(format!("hlthunk_close returned {rc}"));
+            }
+        }
+        if let Err(e) = restored {
+            errors.push(e.to_owned());
+        }
+        if !errors.is_empty() {
+            return Err(errors.join(". ").into());
         }
         Ok(())
     }
@@ -1017,15 +1068,13 @@ fn with_session<T>(run: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
 fn with_hbm_session<T>(hbm_bytes: u64, run: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
     let mut session = Session::acquire_hbm(Images::Stock, hbm_bytes)?;
     let result = run(&mut session);
-    session.dev.close()?;
-    result
+    session.dev.finish(result)
 }
 
 fn with_images<T>(images: Images, run: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
     let mut session = Session::acquire(images)?;
     let result = run(&mut session);
-    session.dev.close()?;
-    result
+    session.dev.finish(result)
 }
 
 /// Exercise static QMAN notifications and the optional cross-engine fence.
@@ -1116,15 +1165,13 @@ pub fn tpc_engine(path: Option<&Path>) -> Result<()> {
 /// Check the entire isolated TPC loader configuration offline.
 pub fn tpc_preflight() -> Result<()> {
     validate_environment(Images::Tpc)?;
-    drop(libraries()?);
-    Ok(())
+    check_libraries()
 }
 
 /// Check the pinned compute eDMA override offline.
 pub fn edma_preflight() -> Result<()> {
     validate_environment(Images::Edma)?;
-    drop(libraries()?);
-    Ok(())
+    check_libraries()
 }
 
 /// Test eDMA boot alone or the two-bank HBM to SRAM round trip.
@@ -1135,16 +1182,14 @@ pub fn edma_engine(boot_only: bool) -> Result<()> {
 /// Validate the isolated compute scheduler image and config without a card.
 pub fn scheduler_preflight() -> Result<()> {
     validate_environment(Images::Scheduler)?;
-    drop(libraries()?);
-    Ok(())
+    check_libraries()
 }
 
 /// Verify ARCFARM_0 boot or run the autonomous conditional commands.
 pub fn scheduler(boot_only: bool) -> Result<()> {
     let mut dev = Device::open(Images::Scheduler)?;
     let result = sched::run(&mut dev, boot_only);
-    dev.close()?;
-    result
+    dev.finish(result)
 }
 
 #[cfg(test)]

@@ -254,7 +254,7 @@ pub(super) fn cases(text: &[u8], trial: MixedTrial) -> Vec<(Case, Option<Variant
 pub fn typed_tpc_preflight(path: &Path) -> Result<()> {
     let text = fs::read(path)?;
     validate_environment(Images::MixedTyped)?;
-    drop(libraries()?);
+    check_libraries()?;
     let mut arena = Arena::hbm(0x1001_6000_5000_0000, 8 << 20)?;
     let page = arena.persistent(PAGE, PAGE)?;
     let code = arena.persistent(crate::tpc::KERNEL_BYTES, crate::tpc::KERNEL_BYTES)?;

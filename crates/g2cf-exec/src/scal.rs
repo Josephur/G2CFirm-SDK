@@ -5,6 +5,9 @@
 //! `dependencies/qman_fw/engines-arc/include/gaudi2_arc_host_packets.h`,
 //! plus HabanaAI/hl-thunk-open `include/uapi/hlthunk.h`.
 //!
+//! Loading the vendor libraries can replace application signal handlers.
+//! See [`install_signal_restore_hook`] before the first loader call.
+//!
 //! # Safety
 //!
 //! All function pointers are unsafe. Keep their owning [`Api`] alive until
@@ -17,6 +20,10 @@
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ptr::NonNull;
+
+mod signals;
+pub(crate) use signals::restore as restore_signals;
+pub use signals::{install_signal_restore_hook, signal_restore_status};
 
 /// Opaque C handles. Null is appropriate for an unfilled out-parameter.
 pub type Handle = *mut c_void;
@@ -251,9 +258,14 @@ impl Library {
         // SAFETY: name is a terminated library name. As with link-time
         // dependencies, we require a trusted system loader search path.
         let handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW) };
-        NonNull::new(handle)
+        // Own the handle or copy dlerror before running application code.
+        let loaded = NonNull::new(handle)
             .map(Self)
-            .ok_or_else(|| Self::error(name))
+            .ok_or_else(|| Self::error(name));
+        let restored = restore_signals();
+        let library = loaded?;
+        restored?;
+        Ok(library)
     }
 
     fn symbol(&self, name: &CStr) -> Result<NonNull<c_void>, String> {
@@ -285,6 +297,8 @@ impl Drop for Library {
     fn drop(&mut self) {
         // SAFETY: exactly one matching dlclose per successful dlopen.
         unsafe { dlclose(self.0.as_ptr()) };
+        // Drop cannot return an error. A failed hook latches the status.
+        let _ = restore_signals();
     }
 }
 
@@ -309,7 +323,10 @@ macro_rules! bindings {
         impl Api {
             /// Resolve the complete API before opening a device. An absent
             /// library or symbol fails the load and releases both handles.
+            /// Even a failed load can change SIGINT, SIGTERM and SIGPIPE.
+            /// See [`install_signal_restore_hook`] before first use.
             pub fn load() -> Result<Self, String> {
+                signals::before_load()?;
                 let thunk = Library::open(c"libhl-thunk.so")?;
                 let scal = Library::open(c"libscal.so")?;
                 Self::resolve(Libraries { scal, thunk })

@@ -667,7 +667,7 @@ pub fn preflight(check_live_env: bool) -> Result<()> {
 
     if check_live_env {
         validate_environment(Images::SchedulerProgram)?;
-        drop(libraries()?);
+        check_libraries()?;
     }
     println!(
         "PASS V5 offline preflight: routed Compact, SRAM banks, W4/FP8, partial-grid Mode 5, 128-step wrap and concurrent streaming loopback"

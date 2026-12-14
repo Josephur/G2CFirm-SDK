@@ -21,8 +21,7 @@ use mme::pair::Pair;
 /// Verify the four private images and local library pins without opening a device.
 pub fn scheduler_mixed_preflight() -> Result<()> {
     validate_environment(Images::Mixed)?;
-    drop(libraries()?);
-    Ok(())
+    check_libraries()
 }
 
 /// Check bindings, all physical workers and the queue indices. No engine work.
@@ -79,10 +78,9 @@ fn run(test_steps: bool, work: Option<Work<'_>>) -> Result<()> {
         Some(Work { typed: Some(_), .. }) => Images::MixedTyped,
         _ => Images::Mixed,
     };
-    let mut s = Session::acquire_sized(images, 32 << 20, 8 << 20)?;
+    let s = Session::acquire_sized(images, 32 << 20, 8 << 20)?;
     let result = exercise(&s, test_steps, work);
-    s.dev.close()?;
-    result
+    s.dev.finish(result)
 }
 
 fn exercise(s: &Session, test_steps: bool, work: Option<Work<'_>>) -> Result<()> {

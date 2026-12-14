@@ -57,8 +57,9 @@ pub use tpc_trains::{tpc_fast_sync_sweep, tpc_train_sweep};
 /// Check the pinned Compact override and time-sync entry point offline.
 pub fn queue_trace_preflight() -> Result<()> {
     validate_environment(Images::DagCompactMme)?;
-    libraries()?.check_time_sync_symbol()?;
-    Ok(())
+    let api = libraries()?;
+    api.check_time_sync_symbol()?;
+    after_unload(api, Ok(()))
 }
 
 /// Read-only G2R1 port qualification, optionally followed by a guarded

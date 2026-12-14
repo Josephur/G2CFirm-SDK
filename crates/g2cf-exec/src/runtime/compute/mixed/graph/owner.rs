@@ -39,6 +39,10 @@ pub struct Owner<'a> {
 /// Acquire one fresh, exclusively leased SCAL context with the pinned
 /// graph images. Pass the required page-aligned shared HBM allocation
 /// size including metadata. No stock submissions or PDMA are permitted.
+///
+/// Register [crate::runtime::install_signal_restore_hook] before opening
+/// SCAL to restore shutdown and SIGPIPE handling before `f`, on startup
+/// failure and during teardown.
 pub fn with_owner<T>(shared_bytes: u64, f: impl FnOnce(&mut Owner<'_>) -> Result<T>) -> Result<T> {
     with_image(shared_bytes, false, f)
 }
@@ -56,14 +60,13 @@ pub(super) fn with_image<T>(
     } else {
         Images::SchedulerGraph
     };
-    let mut s = Session::acquire_sized(images, 32 << 20, shared_bytes)?;
+    let s = Session::acquire_sized(images, 32 << 20, shared_bytes)?;
     let result = Owner::open(&s, legacy).and_then(|mut owner| {
         let value = f(&mut owner)?;
         owner.verify()?;
         Ok(value)
     });
-    s.dev.close()?;
-    result
+    s.dev.finish(result)
 }
 
 fn trigger() -> Result<Vec<u8>> {
