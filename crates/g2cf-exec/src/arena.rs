@@ -52,7 +52,7 @@ impl Span {
         self.bytes
     }
 
-    // TODO(rusty-bends-overhaul): Every subspan stays within the parent without integer wrap.
+    // Every subspan stays within the parent without integer wrap.
     pub fn subspan(self, offset: u64, bytes: u64) -> Result<Self, Error> {
         if bytes == 0 {
             return Err(Error::Empty);
@@ -131,7 +131,7 @@ impl Arena {
         self.high - self.low
     }
 
-    // TODO(rusty-bends-overhaul): Both frontiers remain ordered, including alignment padding.
+    // Both frontiers remain ordered, including alignment padding.
     fn reserve(&mut self, bytes: u64, alignment: u64, scratch: bool) -> Result<Span, Error> {
         if !scratch && self.sealed {
             return Err(Error::Sealed);

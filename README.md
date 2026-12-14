@@ -31,6 +31,7 @@ From the workspace root, run
 cargo test --workspace --locked --offline
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo doc --workspace --no-deps --locked --offline
+cargo run --locked --offline -p g2cf-exec --example fp8_pipeline
 ```
 
 These checks require no card, firmware images, SDK installation or device
@@ -41,7 +42,24 @@ The TPC, eDMA and scheduler firmware fixtures are experimental.
 
 ## Snapshots
 
-The current snapshot adds accepted pins for the unified `arc-2026.09`
+The current snapshot adds FP8-143 inputs with BF16 or FP32 stores, native
+TPC quantization and activation kernels, and checked eDMA copies in compute
+graphs. It also adds two in-flight submissions, selective SRAM refresh,
+Compact SRAM weights and the opt-in V5 scheduler with streamed feedback.
+Start with [the offline example](crates/g2cf-exec/examples/fp8_pipeline.rs)
+and the [runtime guide](crates/g2cf-exec/README.md#choosing-a-compute-path).
+The stock route still works without custom images. V5 needs a compatible
+set of four separately supplied images.
+
+When upgrading from `5e8a28f`, check exhaustive matches on `Group` and
+`Operation` for `Edma`, and on the native BF16 `Image` for `PhasedSilu8`
+and `PhasedSiluMul8`. `RunProfile` has two more fields, `inter_window_gap`
+and `streaming`. `CpucpPacket::build` initializes the fence to
+`CPUCP_PACKET_PENDING` (`u32::MAX`). Check the completion fence before
+using the response.
+
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/5e8a28f1267e135cf4bfe14d58ce3f292eeec32b)
+corresponds to upstream revision `5770bcbb`. It added accepted pins for the unified `arc-2026.09`
 (GCC 16.2 `-O2` + ARCv2 assembly) MME default image (including G2P1
 retained profiles with zero measured drain overhead), its opt-out
 no-profiles ARCv2 assembly MME build, and the qualified V4-burst Stage-5
@@ -127,12 +145,13 @@ independent batches and explicit physical B layout. The [chain snapshot](https:/
 corresponds to upstream revision `2594ffd5` and introduced strided BF16
 geometry, checked TPC launches and MME → TPC → MME chains.
 The [initial snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/c8bf06ee4aadae4f42b8da4e71012e0ac598ba06)
-corresponds to upstream revision `44437fa4`. All eight snapshots use the same firmware ABI.
+corresponds to upstream revision `44437fa4`. Extended modes require their
+own image capability checks.
 
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`5770bcbbfe286f36556da4bc8d14ef961960b4b5`. The SDK ships their Rust
+`0eb83240b9db3d04ba9a7e181a36928c462ede8b`. The SDK ships their Rust
 implementation and tests. The checks against the six matching firmware C
 headers run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.

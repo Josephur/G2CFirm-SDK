@@ -208,6 +208,11 @@ pub fn queue_replay_sweep(path: &Path, reverse: bool) -> Result<()> {
     sweep(path, Sweep::Replay(reverse))
 }
 
+/// Compare per-window and credit-paced execution on the same 14+13+1 windows.
+pub fn stream_sweep(path: &Path, reverse: bool) -> Result<()> {
+    sweep(path, Sweep::Stream(reverse))
+}
+
 /// Compare serial and concurrent readback of both ARC controls at each drain.
 pub fn snapshot_sweep(path: &Path) -> Result<()> {
     sweep(path, Sweep::Snapshots)
@@ -348,6 +353,7 @@ enum Sweep {
     Windows,
     Queues,
     Replay(bool),
+    Stream(bool),
     Snapshots,
     Reports(bool),
     Setup {
@@ -366,7 +372,7 @@ fn sweep(path: &Path, mode: Sweep) -> Result<()> {
         hbm_bytes: if large
             || matches!(
                 mode,
-                Sweep::Snapshots | Sweep::Reports(_) | Sweep::Setup { .. }
+                Sweep::Snapshots | Sweep::Reports(_) | Sweep::Stream(_) | Sweep::Setup { .. }
             ) {
             96 << 20
         } else {
@@ -374,7 +380,11 @@ fn sweep(path: &Path, mode: Sweep) -> Result<()> {
         },
         shared_bytes: 48 << 20,
     };
-    let mut s = if large || matches!(mode, Sweep::Reports(_) | Sweep::Setup { .. }) {
+    let mut s = if large
+        || matches!(
+            mode,
+            Sweep::Reports(_) | Sweep::Stream(_) | Sweep::Setup { .. }
+        ) {
         let mut owner = if large {
             // The bank fills one segment, forcing a separate segment for
             // source data while all route words stay in the private arena.
@@ -442,8 +452,9 @@ fn sweep(path: &Path, mode: Sweep) -> Result<()> {
             return capacity::pairs::compare(s, data, free, reverse, smoke, trial);
         }
         Sweep::Capacity(reverse) => return capacity::compare(s, data, free, reverse),
-        Sweep::Snapshots => return snapshots::compare(s, data, free, None),
-        Sweep::Reports(reverse) => return snapshots::compare(s, data, free, Some(reverse)),
+        Sweep::Stream(reverse) => return snapshots::compare(s, data, free, Some(reverse), true),
+        Sweep::Snapshots => return snapshots::compare(s, data, free, None, false),
+        Sweep::Reports(reverse) => return snapshots::compare(s, data, free, Some(reverse), false),
         Sweep::Setup { reverse, smoke } => return setup::compare(s, data, free, reverse, smoke),
         _ => {}
     }

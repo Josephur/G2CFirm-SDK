@@ -123,6 +123,31 @@ impl Engine {
         Ok(engines)
     }
 
+    /// Read the entire block, including the reserved tail, for a terminal
+    /// V5 report. Only accept_report advances the heartbeat proof.
+    pub(super) fn terminal_snapshot(&self) -> Ctrl {
+        Ctrl {
+            reserved: std::array::from_fn(|i| self.map.read(offset!(reserved) + 4 * i as u32)),
+            ..snapshot(&self.map)
+        }
+    }
+
+    // Terminal V5 reports come from the same physical controllers after
+    // Q0 retirement. Never use them to authorize an unacknowledged launch.
+    pub(super) fn accept_report(&mut self, c: Ctrl, generation: u32) -> Result<Ctrl> {
+        check_identity(&c, self.arc, self.caps)?;
+        if c.rank != self.rank
+            || c.seq != generation
+            || c.ack != generation
+            || c.heartbeat == self.heartbeat
+            || c.reserved != [0; 8]
+        {
+            return Err(format!("invalid terminal TPC control on ARC {}: {c:?}", self.arc).into());
+        }
+        self.heartbeat = c.heartbeat;
+        Ok(c)
+    }
+
     // An acknowledgement is insufficient if the ARC has since stopped.
     pub(super) fn wait_ready(&mut self, generation: u32) -> Result<Ctrl> {
         let start = Instant::now();
@@ -152,7 +177,7 @@ fn config(c: &Ctrl) -> [u32; 4] {
     [c.page, c.pool_lo, c.pool_hi, c.pool_bytes]
 }
 
-// TODO(rusty-bends-overhaul): Validate the entire cluster before publishing
+// Validate the entire cluster before publishing
 // anything. The only write after initial setup is the generation doorbell.
 pub(super) fn publish(engines: &mut [Engine], cfg: &[u32; 4], generation: u32) -> Result<()> {
     for e in &mut *engines {

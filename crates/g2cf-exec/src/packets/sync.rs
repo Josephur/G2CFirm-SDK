@@ -43,7 +43,7 @@ pub struct SyncPool {
 }
 
 impl SyncPool {
-    // TODO(rusty-bends-overhaul): Both complete pools fit one SM with no arithmetic wrap.
+    // Both complete pools fit one SM with no arithmetic wrap.
     pub fn new(
         sm: u64,
         first_sob: u32,
@@ -91,6 +91,29 @@ impl SyncPool {
         message(self.sm + 4 * word as u64, data)
     }
 
+    /// Like [`Self::arm_message`] without an engine barrier (`MB=1, EB=0`).
+    /// Used only inside a multi-WD MME list after any earlier arm on this CP's
+    /// private monitor row has been retired by `qman_fence3()`, so the CP can
+    /// arm and wait for a separate engine group's SOB while an earlier MME WD
+    /// runs in a shadow slot.
+    pub(super) fn arm_message_nowait(&self, plan: &MonitorPlan, engine: usize) -> [u32; 4] {
+        let (word, data) = plan.arms[engine];
+        message_nowait(self.sm + 4 * word as u64, data)
+    }
+
+    // Tier B SCAL SobG2::buildVal: bit 31 selects add, and the entire
+    // low half is a signed two's-complement operand. No long-SOB mode.
+    // Only after the corresponding private monitor fence has retired.
+    pub(super) fn adjust_after_wait(&self, offset: u32, delta: i16) -> Result<[u32; 4]> {
+        if delta == 0 || delta == i16::MIN {
+            return Err(PacketError::Sync);
+        }
+        Ok(message_nowait(
+            self.sob_address(offset)?,
+            (1 << 31) | u32::from(delta as u16),
+        ))
+    }
+
     /// Configure one private monitor to add one to a distinct short SOB.
     /// The owner must verify both counters are idle before programming the
     /// returned words. The scheduler owns the separate ARM and target.
@@ -128,7 +151,7 @@ impl SyncPool {
         diagnostic_sob: Option<u32>,
     ) -> Result<MonitorPlan> {
         let count = consumers.engines();
-        // TODO(rusty-bends-overhaul): Reserve exactly one monitor for each consumer.
+        // Reserve exactly one monitor for each consumer.
         if target == 0
             || target > 0x7fff
             || count > self.monitor_count
@@ -177,6 +200,11 @@ pub(super) fn fence_address(group: Group, i: u32) -> u64 {
     // DCORE{0,2}_MME_QM and DCORE{0..3}_TPC{0..5}_QM.
     match group {
         Group::Mme => 0x1000_007f_fc0c_a2dc + u64::from(2 * i) * DCORE_STRIDE,
+        // Tier B dcore{0,1,2}_edma{0,1}_qm_regs.h, CP_FENCE3_RDATA_4.
+        // Stock compute_edma order D0.0, D0.1, D1.0, D1.1, D2.0.
+        Group::Edma => {
+            0x1000_007f_fc1c_a2dc + u64::from(i / 2) * DCORE_STRIDE + u64::from(i % 2) * 0x1_0000
+        }
         Group::Tpc => {
             0x1000_007f_fc00_a2dc + u64::from(i / 6) * DCORE_STRIDE + u64::from(i % 6) * 0x1_0000
         }
@@ -187,6 +215,15 @@ pub(super) fn message(addr: u64, value: u32) -> [u32; 4] {
     [
         value,
         (3 << 24) | (1 << 29) | (1 << 31),
+        addr as u32,
+        (addr >> 32) as u32,
+    ]
+}
+
+fn message_nowait(addr: u64, value: u32) -> [u32; 4] {
+    [
+        value,
+        (3 << 24) | (1 << 31),
         addr as u32,
         (addr >> 32) as u32,
     ]

@@ -54,7 +54,7 @@ impl std::error::Error for PacketError {}
 type Result<T> = std::result::Result<T, PacketError>;
 
 // Gaudi 2 Linux driver gaudi2.h and gaudi2P.h.
-// TODO(rusty-bends-overhaul): Each span stays in SRAM or in SCAL's HBM VA aperture.
+// Each span stays in SRAM or in SCAL's HBM VA aperture.
 fn device_span(start: u64, bytes: u32) -> bool {
     const SRAM: u64 = 0x1000_ffff_fd00_0000;
     let Some(end) = start.checked_add(u64::from(bytes)) else {
@@ -65,7 +65,7 @@ fn device_span(start: u64, bytes: u32) -> bool {
             || (start >= 0x1001_5000_0000_0000 && end <= 0x1001_7000_0000_0000))
 }
 
-// TODO(rusty-bends-overhaul): A host VA span cannot reach the virtual MSI-X aperture.
+// A host VA span cannot reach the virtual MSI-X aperture.
 fn host_span(start: u64, bytes: u32) -> bool {
     let Some(end) = start.checked_add(u64::from(bytes)) else {
         return false;
@@ -111,6 +111,8 @@ pub struct Transfer {
 pub enum Group {
     Mme = 0,
     Tpc = 1,
+    /// SCAL_EDMA_COMPUTE_GROUP. Excludes the three networking engines.
+    Edma = 2,
 }
 
 impl Group {
@@ -118,6 +120,7 @@ impl Group {
         match self {
             Self::Mme => 36,
             Self::Tpc => 88,
+            Self::Edma => 0, // Static LIN_DMA programs only.
         }
     }
 
@@ -125,6 +128,7 @@ impl Group {
         match self {
             Self::Mme => 2,
             Self::Tpc => 24,
+            Self::Edma => 5,
         }
     }
 
@@ -134,7 +138,7 @@ impl Group {
     }
 }
 
-/// One dynamic list and either one broadcast or two MME static lists.
+/// One dynamic list and either a broadcast or one static list per engine.
 /// For a WD job initialize SCAL with ARC_FW_GAUDI2_SYNC_SCHEME and pass
 /// the full device VA of the shared context whose low word equals the
 /// buffer's ARC core address.
@@ -142,7 +146,7 @@ impl Group {
 pub struct Job {
     pub group: Group,
     pub program: u64,
-    /// Size of one program. The pair must be contiguous when per_engine.
+    /// Size of one program. Per-engine programs must be contiguous.
     pub program_bytes: u32,
     pub context: Option<u64>,
     /// Core address of the first (dynamic) chunk.
@@ -153,18 +157,29 @@ pub struct Job {
 }
 
 impl Job {
-    // TODO(rusty-bends-overhaul): Programs fit before a low-word carry and ARC regions never wrap.
+    // Programs fit before a low-word carry and ARC regions never wrap.
     fn validate(&self) -> Result<()> {
-        if self.per_engine && self.group != Group::Mme {
+        if self.per_engine && self.group == Group::Tpc
+            || self.group == Group::Edma
+                && (!self.per_engine
+                    || self.context.is_some()
+                    || !device_span(self.program, self.program_bytes)
+                    || self.ecb >> 28 != 5)
+        {
             return Err(PacketError::Job);
         }
         engine::check_program_length(self.program_bytes)?;
-        let size = self.program_bytes * if self.per_engine { 2 } else { 1 };
+        let programs = if self.per_engine {
+            self.group.engines()
+        } else {
+            1
+        };
+        let size = self.program_bytes * programs;
         if !self.program.is_multiple_of(8)
             || !(device_span(self.program, size) || host_span(self.program, size))
             || (self.program as u32).checked_add(size - 1).is_none()
             || !self.ecb.is_multiple_of(256)
-            || !core_span(self.ecb, if self.per_engine { 768 } else { 512 })
+            || !core_span(self.ecb, 256 * (programs + 1))
         {
             return Err(PacketError::Address);
         }
@@ -224,7 +239,7 @@ impl Ccb {
     }
 
     fn push(&mut self, command: &[u32]) {
-        // TODO(rusty-bends-overhaul): Padding preserves PI alignment and every packet fits one fetch.
+        // Padding preserves PI alignment and every packet fits one fetch.
         let remaining = 256 - (self.start + (self.words.len() % 64) as u32 * 4) % 256;
         debug_assert!(command.len() <= 64);
         if command.len() * 4 > remaining as usize {
@@ -310,13 +325,16 @@ impl Ccb {
             return Err(PacketError::Sync);
         }
         if stream_index >= 3
-            || !(1..=2).contains(&jobs.len())
-            || (jobs.len() == 2 && jobs[0].0.group == jobs[1].0.group)
+            || !(1..=3).contains(&jobs.len())
+            || jobs
+                .iter()
+                .enumerate()
+                .any(|(i, (job, ..))| jobs[..i].iter().any(|(prev, ..)| prev.group == job.group))
         {
             return Err(PacketError::Job);
         }
         let mut groups = 0;
-        // TODO(rusty-bends-overhaul): Include the predecessor credit exactly once and fit 14 bits.
+        // Include the predecessor credit exactly once and fit 14 bits.
         let mut target = cg.force_order_inc;
         for (i, &(job, dynamic_chunks, static_chunks)) in jobs.iter().enumerate() {
             job.validate()?;
@@ -330,7 +348,11 @@ impl Ccb {
             let ecb_chunks = dynamic_chunks
                 .checked_add(
                     static_chunks
-                        .checked_mul(if job.per_engine { 2 } else { 1 })
+                        .checked_mul(if job.per_engine {
+                            job.group.engines()
+                        } else {
+                            1
+                        })
                         .ok_or(PacketError::Length)?,
                 )
                 .ok_or(PacketError::Length)?;
@@ -348,7 +370,7 @@ impl Ccb {
                 .ok_or(PacketError::Completion)?;
         }
         for &(job, _, _) in jobs {
-            // TODO(rusty-bends-overhaul): Initialize the static CQ upper
+            // Initialize the static CQ upper
             // word via PATCHING (0) even without a separate patching blob.
             // EXECUTE (1) shares the full VA. DYNAMIC (2) is ARC-readable.
             let mut update = [

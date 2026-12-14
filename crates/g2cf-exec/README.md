@@ -8,6 +8,77 @@ The fixed SDK contract and one-context design are deliberate. Never run
 the tests in a process with another accelerator runtime or reuse a pool
 while a submission is outstanding.
 
+## Choosing a compute path
+
+Start with the [offline FP8 example](examples/fp8_pipeline.rs). From the
+workspace root on Linux x86-64, run
+
+```sh
+cargo run --locked --offline -p g2cf-exec --example fp8_pipeline
+cargo run --locked --offline -p g2cf-exec --bin g2cf-matrix -- --offline
+cargo run --locked --offline -p g2cf-exec --bin g2cf-quant -- audit
+cargo run --locked --offline -p g2cf-exec --bin g2cf-activation -- audit
+cargo run --locked --offline -p g2cf-exec --bin g2cf-silu8 -- audit
+cargo run --locked --offline -p g2cf-exec --bin g2cf-sched-program -- --offline
+```
+
+These commands need no device or firmware. The example builds FP8-143
+products in both physical B orders, checks BF16 and FP32 store sizes and
+tests the rounding order of a native TPC postprocessing kernel. It verifies
+the decoded 128 KiB transfer and rejects a missing dependency. It uses
+synthetic addresses and times. Only the host reference row runs numerically.
+
+* **Fresh weights.** Start with direct HBM. For optional SRAM scratch, use
+  `WeightPlacement::fastest` with measured fill and reuse costs for the
+  same graph and wait policy. Ties keep the direct path. Use
+  `DagSession::prepare_weight_placement` to prepare the selected path.
+* **Required copies.** Add `Operation::Edma` and an explicit edge to
+  the consumer. Use `prepare_edma_pipeline` for eligible graphs or
+  `prepare_edma_pipeline_host_clear` for the host-clear control. Always
+  drain and check counters, even when the expected final count is zero.
+* **Repeated work.** Use `run_sequence_streamed` for a prepared sequence
+  or `with_flights` for two independent banks with ordered retirement.
+  Queue intervals and decoded issue lists describe commands. They cannot
+  establish physical engine activity or idle time.
+* **Autonomous execution.** `runtime::scheduler_program` runs mixed
+  MME, TPC and gated eDMA programs with bounded feedback. Use a separate
+  exclusive owner. A stop request can race with an in-progress step.
+  Consume the actual completed count and drain before reusing memory.
+
+### V5 image preflight
+
+Use the pinned 1.24.2 libraries and a private directory for each image
+set. Supply four regular files. Keep checksum manifests outside the image
+directory. The only permitted extra entries are same-name symlinks to
+unchanged stock files in `/opt/habanalabs/engines_fw`. The preferred set
+uses the following SHA-256 digests.
+
+| File | SHA-256 |
+|---|---|
+| `sched_g2cf_cmpt.bin` | `fcef117486231ae9ab2d7f0b22c55dd1baaaffbff8752b056d02ac94aec9f4e1` |
+| `eng_g2cf_tpc.bin` | `ab4938bff1d93c2d864c06bdac0d1f61f60385ab872a1e068bf506c2b94dadb6` |
+| `eng_g2cf_edma.bin` | `baca538208fbd58b563652deb181caec3a73a8667ed7dc0d7a58bf2547ba442a` |
+| `eng_g2cf_mme.bin` for Compact | `f84ceac2e650360ee2fbf0182e28094df96d77142d39ab4eec4113089f76bcff` |
+| `eng_g2cf_mme.bin` for SRAM B | `bbd277507535dece55d1e35405271544efadf85b8a5c35acad4599891294a713` |
+
+Set `V5_COMPACT` and `V5_SRAM_B` to the two absolute directories. Each
+contains one of the MME alternatives. The following checks load libraries
+and verify files without opening a device.
+
+```sh
+cargo build --locked --offline --release -p g2cf-exec --bin g2cf-sched-program
+(
+  unset HABANA_SCAL_DEBUG_BIN_PATH
+  export SCAL_CFG_OVERRIDE_PATH="$PWD/crates/g2cf-exec/combined.json"
+  HABANA_SCAL_BIN_PATH="$V5_COMPACT" target/release/g2cf-sched-program --preflight
+  HABANA_SCAL_BIN_PATH="$V5_SRAM_B" target/release/g2cf-sched-program --preflight-sram
+)
+```
+
+Use a fresh exclusive lease for each live run. With the corresponding
+environment, start with `--audit` for Compact or `--sram-probe` for SRAM B.
+The stock path below uses its own override and no private image directory.
+
 ## Offline checks
 
 ```sh
@@ -97,6 +168,8 @@ to the process. A failed live check terminates the run.
 | Image | SHA-256 | Both MME cores |
 |:--|:--|:--|
 | Original Compact | `ea2502fe92eb28deb6eb275d5452bf463209eed1b05de97644c40f94a73a2269` | `0x1ff` |
+| Compact, GCC 16.2 | `f84ceac2e650360ee2fbf0182e28094df96d77142d39ab4eec4113089f76bcff` | `0x1ff` |
+| Compact with SRAM B | `bbd277507535dece55d1e35405271544efadf85b8a5c35acad4599891294a713` | `0x1fff` |
 | G2R1 unified default (ARCv2 ASM + retained profiles) | `abcfd127b63ac2b985c24cb216f023143fa94d4f27f7c113450822e39751ba05` | `0x7ff` |
 | G2R1 ARCv2 ASM without profiles (opt-out) | `fdb30fb85985d78f8e42a6d8ee955c420d2b8a70a92256c6c5c5d4b9d8fa3797` | `0x3ff` |
 | G2R1 prior GCC 13.1 `-O2` with retained profiles | `94fb77845f2e5a23443d950b8314be0df42c25642f3727c142c85ce34973e506` | `0x7ff` |
@@ -107,13 +180,14 @@ to the process. A failed live check terminates the run.
 | G2R1 deferred waits | `6607b9e1911ac06528fed9d7e7a7f79ceb7ac72954a9e3ef1698615feaadcbf7` | `0x3ff` |
 | G2R1 deferred waits and profiles | `a4b305f4ca1ef57a73af2c7d13889b5bb3c4496629334d494ff2a6bf68c95d0e` | `0x7ff` |
 
-`DagSession::open_compact_mme` accepts only the original image.
-`DagSession::open_compact_mme_reports` accepts every G2R1 image. Use
+`DagSession::open_compact_mme` accepts both `0x1ff` builds.
+`DagSession::open_compact_mme_sram_b` requires the `0x1fff` image.
+`DagSession::open_compact_mme_reports` accepts the listed G2R1 images. Use
 the unified default build (`abcfd127…`), which includes the retained
 profile selector with no measured drain overhead; the no-profiles ARCv2
 assembly build (`fdb30fb8…`) and the seven older G2R1 images remain
 accepted. The image controls initial command
-fetch order. Both openers start with serial MMIO. For parallel MMIO,
+fetch order. Sessions start with serial MMIO. For parallel MMIO,
 call `set_parallel_mme_readback(true)` on an idle owner with two CPUs.
 
 A Compact session starts with `CompactSetupPolicy::default()`. It

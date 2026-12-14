@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Independent BF16 products with a direct FP32 COut0 store.
+//! Independent BF16 or FP8-143 products with a direct FP32 COut0 store.
 
-use super::{Bf16Matrix, Descriptor, Error, Gemm, LayoutError};
+use super::{Bf16Matrix, Descriptor, Error, Fp8Matrix, Gemm, Input, LayoutError};
 
 /// Physical row-major storage of the right operand. Logical B is always K × N.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,11 +54,37 @@ impl Fp32Gemm {
             a,
             b,
             (c.address, c.bytes, c.row_stride),
-            Some(layout),
+            layout,
+            true,
         )
         .map(Self)
     }
 
+    /// Full-K FP8-143 product with a direct FP32 store. The geometry,
+    /// storage order and bias restrictions of [`Gemm::fp8_143`] apply.
+    pub fn fp8_143(
+        m: u32,
+        k: u32,
+        n: u32,
+        layout: BLayout,
+        a: Fp8Matrix,
+        b: Fp8Matrix,
+        c: Fp32Matrix,
+    ) -> Result<Self, LayoutError> {
+        Gemm::checked_fp8(
+            [m, k, n],
+            layout,
+            a,
+            b,
+            (c.address, c.bytes, c.row_stride),
+            true,
+        )
+        .map(Self)
+    }
+
+    pub const fn input(&self) -> Input {
+        self.0.input()
+    }
     pub const fn dimensions(&self) -> [u32; 3] {
         self.0.dimensions()
     }
@@ -66,11 +92,11 @@ impl Fp32Gemm {
         self.0.row_strides()
     }
     pub const fn b_layout(&self) -> BLayout {
-        if self.0.layout.trans_b() {
-            BLayout::Nk
-        } else {
-            BLayout::Kn
-        }
+        self.0.b_layout()
+    }
+    /// Rebind B and check its full extent as in [Gemm::with_b_address].
+    pub fn with_b_address(self, address: u64) -> Result<Self, Error> {
+        self.0.with_b_address(address).map(Self)
     }
     /// Physical (base, bytes) ranges including gaps between active rows.
     pub fn matrix_spans(&self) -> [(u64, u64); 3] {

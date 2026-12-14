@@ -17,45 +17,37 @@ const _: () = {
 };
 
 pub(super) fn snapshot(map: &Mapping) -> Ctrl {
-    macro_rules! fields {
-        ($($f:ident),+) => {
-            Ctrl { $($f:map.read(off!($f)),)+ }
-        }
+    read_control::<true>(map)
+}
+
+// Stage and comparison commands have no timing or iteration results.
+// Read the same identity, binding, generation, state and trap fields
+// on every page without fetching unrelated statistics over PCIe.
+pub(super) fn receipt(map: &Mapping) -> Ctrl {
+    read_control::<false>(map)
+}
+
+fn read_control<const FULL: bool>(map: &Mapping) -> Ctrl {
+    let mut c = Ctrl::default();
+    macro_rules! read {
+        ($($f:ident),+) => { $(c.$f = map.read(off!($f));)+ }
     }
-    fields!(
-        magic,
-        abi,
-        caps,
-        state,
-        fault,
-        arc,
-        clock_build,
-        heartbeat,
-        seq,
-        ack,
-        flag_page,
-        host_base,
-        size,
-        reserved,
-        count,
-        reason,
-        ecr,
-        eret,
-        efa,
-        erstatus,
-        last_token,
-        flag,
-        polls,
-        gaps,
-        gap_min,
-        gap_max,
-        gap_sum,
-        span,
-        now,
-        bound_base,
-        bound_size,
-        config_bytes
-    )
+    read!(magic, abi, caps, state, fault, arc, clock_build);
+    if FULL {
+        read!(heartbeat);
+    }
+    read!(seq, ack, flag_page, host_base, size, reserved);
+    if FULL {
+        read!(count, reason);
+    }
+    read!(ecr, eret, efa, erstatus);
+    if FULL {
+        read!(
+            last_token, flag, polls, gaps, gap_min, gap_max, gap_sum, span, now
+        );
+    }
+    read!(bound_base, bound_size, config_bytes);
+    c
 }
 
 fn ready(c: &Ctrl, base: u32) -> bool {
@@ -75,8 +67,8 @@ pub(super) fn ready_with_caps(c: &Ctrl, base: u32, caps: u32) -> bool {
 pub(super) fn calibrate(map: &Mapping) -> Result<f64> {
     let mut mhz = [0.0; 5];
     for sample in &mut mhz {
-        let t0 = Instant::now();
         let a = map.read(off!(now));
+        let t0 = Instant::now();
         std::thread::sleep(Duration::from_millis(10));
         let b = map.read(off!(now));
         let elapsed = t0.elapsed().as_secs_f64();
@@ -153,7 +145,7 @@ pub(super) fn run(dev: &mut Device, boot_only: bool) -> Result<()> {
     let page = flag.info.core_address;
     let buf = compute.ring.info.host_address.cast::<u32>();
     let c = snapshot(&map);
-    // TODO(rusty-bends-overhaul): Match the ARC's own stream binding,
+    // Match the ARC's own stream binding,
     // both owned allocations and a quiescent generation before publishing.
     if !ready(&c, base)
         || !valid_buffers(base, u32::try_from(compute.ring.bytes)?, page)

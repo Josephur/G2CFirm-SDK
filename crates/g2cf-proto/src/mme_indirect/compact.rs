@@ -10,6 +10,10 @@ pub const COMPACT_RUN_BYTES: usize = 64;
 pub const COMPACT_SLOT_BYTES: usize = 4;
 pub const COMPACT_FP8: u32 = 1;
 pub const COMPACT_PASSTHROUGH: u32 = 2;
+/// Interpret the first three reserved words as physical element pitches.
+pub const COMPACT_PITCHED: u32 = 4;
+/// B has N physical rows of K. Requires [`COMPACT_PITCHED`] and [`COMPACT_FP8`].
+pub const COMPACT_TRANS_B: u32 = 8;
 pub const COMPACT_ROWS_SHIFT: u32 = 16;
 pub const COMPACT_ID_MASK: u32 = 0xffff;
 
@@ -28,9 +32,12 @@ pub struct G2cfMmeCompactRun {
     pub n: u32,
     /// Maximum allowed height, no larger than the static template.
     pub max_rows: u32,
-    /// BF16 (zero), [`COMPACT_FP8`] or [`COMPACT_PASSTHROUGH`].
+    /// BF16 (zero), [`COMPACT_FP8`] or canonical [`COMPACT_PASSTHROUGH`].
+    /// A routed run may opt into [`COMPACT_PITCHED`] and [`COMPACT_TRANS_B`].
     pub flags: u32,
     pub fp8_bias: u32,
+    /// With [`COMPACT_PITCHED`], [lda, ldb, ldc, 0] in elements.
+    /// Otherwise all four words must be zero.
     pub reserved: [u32; 4],
 }
 
@@ -127,7 +134,48 @@ impl G2cfMmeCompactRun {
         })
     }
 
-    fn validate(&self) -> Result<(), u32> {
+    /// Check the actual static pitches, both weight banks and complete A/C
+    /// subviews. Static descriptor operands may be in either data aperture.
+    /// Supply only the capability bits observed on both live ARCs.
+    pub fn validate_template_with_caps(
+        &self,
+        a: [u64; 2],
+        c: [u64; 2],
+        rows: u32,
+        caps: u32,
+    ) -> Result<(), u32> {
+        if caps & CAP_ALL != CAP_ALL {
+            return Err(FAULT_BAD_MODE);
+        }
+        self.validate(caps)?;
+        if self.flags == COMPACT_PASSTHROUGH
+            || !(self.max_rows..=G2CF_MME_MAX_DIM_V2).contains(&rows)
+        {
+            return Err(FAULT_BAD_BUCKET);
+        }
+        let [lda, _, ldc] = self.pitches();
+        let input = if self.flags & COMPACT_FP8 != 0 { 1 } else { 2 };
+        let used = |pitch, width| u64::from(rows - 1) * u64::from(pitch) + u64::from(width);
+        for i in 0..2 {
+            if !v2::operand_span_ok(a[i], used(lda, self.k), input, true)
+                || !v2::operand_span_ok(c[i], used(ldc, self.n), 2, true)
+            {
+                return Err(FAULT_BAD_ENTRY_ADDR);
+            }
+        }
+        Ok(())
+    }
+
+    fn pitches(&self) -> [u32; 3] {
+        if self.flags & COMPACT_PITCHED == 0 {
+            [self.k, self.n, self.n]
+        } else {
+            let [a, b, c, _] = self.reserved;
+            [a, b, c]
+        }
+    }
+
+    fn validate(&self, caps: u32) -> Result<(), u32> {
         if self.flags == COMPACT_PASSTHROUGH {
             return if *self == Self::passthrough(self.end) {
                 Ok(())
@@ -135,30 +183,55 @@ impl G2cfMmeCompactRun {
                 Err(FAULT_BAD_BUCKET)
             };
         }
-        if self.reserved != [0; 4]
-            || self.flags > COMPACT_FP8
-            || !(1..=G2CF_MME_TABLE_MAX_ENTRIES).contains(&self.count)
+        if !(1..=G2CF_MME_TABLE_MAX_ENTRIES).contains(&self.count)
             || !(1..=G2CF_MME_MAX_DIM_V2).contains(&self.k)
             || !(1..=G2CF_MME_MAX_DIM_V2).contains(&self.n)
             || !(1..=G2CF_MME_MAX_ROWS_V2).contains(&self.max_rows)
         {
             return Err(FAULT_BAD_BUCKET);
         }
-        if self.flags == COMPACT_FP8 {
+        let fp8 = self.flags & COMPACT_FP8 != 0;
+        let trans_b = self.flags & COMPACT_TRANS_B != 0;
+        let (height, columns) = if trans_b {
+            (self.n, self.k)
+        } else {
+            (self.k, self.n)
+        };
+        let [lda, ldb, ldc] = self.pitches();
+        if self.flags & COMPACT_PITCHED != 0 {
+            // Match compact_view_bytes() and the normalized DCCM row clips.
+            if caps & CAP_COMPACT_PITCHES == 0
+                || self.flags & !(COMPACT_PITCHED | COMPACT_TRANS_B | COMPACT_FP8) != 0
+                || (trans_b && !fp8)
+                || self.k > 8192
+                || !self.k.is_multiple_of(if fp8 { 128 } else { 64 })
+                || self.n > 4096
+                || self.max_rows > 64
+                || lda < self.k
+                || ldb < columns
+                || ldc < self.n
+                || [lda, ldb, ldc].iter().any(|&v| v > G2CF_MME_MAX_DIM_V2)
+                || self.reserved[3] != 0
+            {
+                return Err(FAULT_BAD_BUCKET);
+            }
+        } else if self.flags > COMPACT_FP8 || self.reserved != [0; 4] {
+            return Err(FAULT_BAD_BUCKET);
+        }
+        if fp8 {
             v2::validate_bias(self.fp8_bias)?;
         } else if self.fp8_bias != 0 {
             return Err(FAULT_BAD_BIAS);
         }
-        let width = if self.flags == COMPACT_FP8 { 1 } else { 2 };
-        let matrix = u64::from(self.k) * u64::from(self.n) * width;
+        let width = if fp8 { 1 } else { 2 };
+        let matrix = (u64::from(height - 1) * u64::from(ldb) + u64::from(columns)) * width;
         let stride = u64::from(self.stride_bytes);
         let span = u64::from(self.count - 1) * stride + matrix;
         if stride < matrix
             || stride & (width - 1) != 0
-            || !self
-                .b
-                .iter()
-                .all(|&base| v2::span_ok(base, span / width, width))
+            || !self.b.iter().all(|&base| {
+                v2::operand_span_ok(base, span / width, width, caps & CAP_COMPACT_SRAM_B != 0)
+            })
         {
             return Err(FAULT_BAD_ENTRY_ADDR);
         }
@@ -203,7 +276,10 @@ impl G2cfMmeCompactSlot {
 /// Require both ARCs to support compact routing in addition to the V2 checks.
 pub fn validate_compact_pair(cores: &[G2cfMmeCtrlV1; 2]) -> Result<(), u32> {
     validate_v2_pair(cores)?;
-    if cores.iter().any(|c| c.caps & CAP_COMPACT_BUCKETS == 0) {
+    let extensions = CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES;
+    if cores.iter().any(|c| c.caps & CAP_COMPACT_BUCKETS == 0)
+        || (cores[0].caps ^ cores[1].caps) & extensions != 0
+    {
         return Err(FAULT_BAD_MODE);
     }
     Ok(())
@@ -212,6 +288,19 @@ pub fn validate_compact_pair(cores: &[G2cfMmeCtrlV1; 2]) -> Result<(), u32> {
 /// Validate both banks and exact coverage of the complete slot array.
 /// Set `table_entries` to `runs.len()` and `router_entries` to `slots`.
 pub fn validate_compact_runs(runs: &[G2cfMmeCompactRun], slots: u32) -> Result<(), u32> {
+    validate_compact_runs_with_caps(runs, slots, CAP_ALL)
+}
+
+/// As [`validate_compact_runs`], with extra bindings enabled only by the
+/// intersection of both live capability masks. Pin the image separately.
+pub fn validate_compact_runs_with_caps(
+    runs: &[G2cfMmeCompactRun],
+    slots: u32,
+    caps: u32,
+) -> Result<(), u32> {
+    if caps & CAP_ALL != CAP_ALL {
+        return Err(FAULT_BAD_MODE);
+    }
     if runs.is_empty()
         || runs.len() > COMPACT_MAX_RUNS as usize
         || !(1..=G2CF_MME_ROUTER_MAX_ENTRIES).contains(&slots)
@@ -223,7 +312,7 @@ pub fn validate_compact_runs(runs: &[G2cfMmeCompactRun], slots: u32) -> Result<(
         if !(first < run.end && run.end <= slots) {
             return Err(FAULT_TABLE_OOB);
         }
-        run.validate()?;
+        run.validate(caps)?;
         first = run.end;
     }
     if first != slots {
@@ -303,11 +392,145 @@ mod tests {
             core.caps |= CAP_COMPACT_BUCKETS;
         }
         assert_eq!(validate_compact_pair(&cores), Ok(()));
+        for flag in [CAP_COMPACT_SRAM_B, CAP_COMPACT_PITCHES] {
+            cores[0].caps |= flag;
+            assert_eq!(validate_compact_pair(&cores), Err(FAULT_BAD_MODE));
+            cores[1].caps |= flag;
+            assert_eq!(validate_compact_pair(&cores), Ok(()));
+        }
         cores[0].cfg_seq = 2;
         assert_eq!(validate_compact_pair(&cores), Err(FAULT_BAD_MODE));
         cores[0].ack_seq = 2;
         cores[1].fault_code = FAULT_BAD_BIAS;
         assert_eq!(validate_compact_pair(&cores), Err(FAULT_BAD_BIAS));
+    }
+
+    #[test]
+    fn sram_is_a_b_only_opt_in_on_either_arc() {
+        use crate::mem_map::{SRAM_BASE_ADDR as S, SRAM_SIZE};
+        let caps = CAP_ALL | CAP_COMPACT_SRAM_B;
+        let r = G2cfMmeCompactRun {
+            b: [S; 2],
+            count: 3,
+            stride_bytes: 1 << 24,
+            k: 8192,
+            n: 1024,
+            flags: 0,
+            fp8_bias: 0,
+            ..bank()
+        };
+        assert_eq!(u64::from(r.count * r.stride_bytes), SRAM_SIZE);
+        assert_eq!(validate_compact_runs(&[r], 4), Err(FAULT_BAD_ENTRY_ADDR));
+        let check = |run| validate_compact_runs_with_caps(&[run], 4, caps);
+        assert_eq!(check(r), Ok(()));
+        assert_eq!(
+            r.validate_template([BASE; 2], [BASE; 2], 8),
+            Err(FAULT_BAD_ENTRY_ADDR)
+        );
+        assert_eq!(
+            r.validate_template_with_caps([BASE; 2], [BASE; 2], 8, caps),
+            Ok(())
+        );
+        for i in 0..2 {
+            let mut bad = r;
+            for b in [S - 2, S + 1, S + 2, S + SRAM_SIZE, u64::MAX - 1] {
+                bad.b[i] = b;
+                assert_eq!(check(bad), Err(FAULT_BAD_ENTRY_ADDR));
+            }
+            bad.b[i] = BASE;
+            assert_eq!(check(bad), Ok(()));
+            let mut byte = bank();
+            let bytes = (byte.count - 1) * byte.stride_bytes + byte.k * byte.n;
+            byte.b[i] = S + SRAM_SIZE - u64::from(bytes);
+            assert_eq!(check(byte), Ok(()));
+            byte.b[i] += 1;
+            assert_eq!(check(byte), Err(FAULT_BAD_ENTRY_ADDR));
+        }
+        assert_eq!(
+            check(G2cfMmeCompactRun { count: 257, ..r }),
+            Err(FAULT_BAD_ENTRY_ADDR)
+        );
+        let mut v2 = G2cfMmeExpertV2 {
+            a: [BASE; 2],
+            b: [BASE; 2],
+            c: [BASE; 2],
+            k: 128,
+            n: 256,
+            capacity: 8,
+            flags: 0,
+        };
+        assert_eq!(validate_expert_v2(&v2), Ok(()));
+        for operand in 0..3 {
+            [&mut v2.a, &mut v2.b, &mut v2.c][operand][0] = S;
+            assert_eq!(validate_expert_v2(&v2), Err(FAULT_BAD_ENTRY_ADDR));
+            [&mut v2.a, &mut v2.b, &mut v2.c][operand][0] = BASE;
+        }
+    }
+
+    #[test]
+    fn physical_pitch_is_authoritative_for_clips_and_bank_bounds() {
+        use crate::mem_map::{SRAM_BASE_ADDR, SRAM_SIZE};
+        let end = SRAM_BASE_ADDR + SRAM_SIZE;
+        let caps = CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES;
+        let r = G2cfMmeCompactRun {
+            b: [end - (255 * 135 + 128); 2],
+            count: 1,
+            flags: COMPACT_PITCHED | COMPACT_TRANS_B | COMPACT_FP8,
+            reserved: [131, 135, 261, 0],
+            ..bank()
+        };
+        let check = |r| validate_compact_runs_with_caps(&[r], 4, caps);
+        assert_eq!(check(r), Ok(()));
+        assert_eq!(
+            validate_compact_runs_with_caps(&[r], 4, caps & !CAP_COMPACT_PITCHES),
+            Err(FAULT_BAD_BUCKET)
+        );
+        assert_eq!(
+            validate_compact_runs_with_caps(&[r], 4, caps & !CAP_COMPACT_SRAM_B),
+            Err(FAULT_BAD_ENTRY_ADDR)
+        );
+        assert_eq!(
+            validate_compact_runs_with_caps(&[r], 4, caps & !CAP_COMPACT_BUCKETS),
+            Err(FAULT_BAD_MODE)
+        );
+        for flags in [0, 1, 2, 3, 5, 8, 9, 12, 14, 15, 29] {
+            assert_eq!(
+                check(G2cfMmeCompactRun { flags, ..r }),
+                Err(FAULT_BAD_BUCKET)
+            );
+        }
+        for reserved in [
+            [127, 135, 261, 0],
+            [131, 127, 261, 0],
+            [131, 135, 255, 0],
+            [131, 135, 261, 1],
+            [131, 65537, 261, 0],
+        ] {
+            assert_eq!(
+                check(G2cfMmeCompactRun { reserved, ..r }),
+                Err(FAULT_BAD_BUCKET)
+            );
+        }
+        assert_eq!(
+            check(G2cfMmeCompactRun {
+                reserved: [131, 136, 261, 0],
+                ..r
+            }),
+            Err(FAULT_BAD_ENTRY_ADDR)
+        );
+        assert_eq!(
+            check(G2cfMmeCompactRun {
+                stride_bytes: 255 * 135 + 127,
+                ..r
+            }),
+            Err(FAULT_BAD_ENTRY_ADDR)
+        );
+        let a = end - (7 * 131 + 128);
+        let c = end - 2 * (7 * 261 + 256);
+        let template = |a, c| r.validate_template_with_caps([BASE, a], [c, BASE], 8, caps);
+        assert_eq!(template(a, c), Ok(()));
+        assert_eq!(template(a + 1, c), Err(FAULT_BAD_ENTRY_ADDR));
+        assert_eq!(template(a, c + 2), Err(FAULT_BAD_ENTRY_ADDR));
     }
 
     #[test]
@@ -390,14 +613,14 @@ mod tests {
         for i in 0..2 {
             for mut run in [r, bf16] {
                 run.b[i] = END - 0x1a000;
-                assert_eq!(run.validate(), Ok(()));
+                assert_eq!(run.validate(CAP_ALL), Ok(()));
                 run.b[i] += 2;
-                assert_eq!(run.validate(), Err(FAULT_BAD_ENTRY_ADDR));
+                assert_eq!(run.validate(CAP_ALL), Err(FAULT_BAD_ENTRY_ADDR));
                 run.b[i] = BASE - 1;
-                assert_eq!(run.validate(), Err(FAULT_BAD_ENTRY_ADDR));
+                assert_eq!(run.validate(CAP_ALL), Err(FAULT_BAD_ENTRY_ADDR));
             }
             bf16.b[i] |= 1;
-            assert_eq!(bf16.validate(), Err(FAULT_BAD_ENTRY_ADDR));
+            assert_eq!(bf16.validate(CAP_ALL), Err(FAULT_BAD_ENTRY_ADDR));
             bf16.b[i] &= !1;
         }
         for stride in [0, 0x7ffe, 0x8001, 0x8000_0000] {
@@ -406,7 +629,7 @@ mod tests {
                     stride_bytes: stride,
                     ..bf16
                 }
-                .validate(),
+                .validate(CAP_ALL),
                 Err(FAULT_BAD_ENTRY_ADDR)
             );
         }
@@ -419,7 +642,7 @@ mod tests {
                     stride_bytes: 0xffff_fffe,
                     ..run
                 }
-                .validate(),
+                .validate(CAP_ALL),
                 Err(FAULT_BAD_ENTRY_ADDR)
             );
         }
@@ -439,7 +662,7 @@ mod tests {
                 ..r
             },
         ] {
-            assert_eq!(invalid.validate(), Err(FAULT_BAD_BUCKET));
+            assert_eq!(invalid.validate(CAP_ALL), Err(FAULT_BAD_BUCKET));
         }
         for run in [r, bf16] {
             assert_eq!(
@@ -447,7 +670,7 @@ mod tests {
                     fp8_bias: 0x67,
                     ..run
                 }
-                .validate(),
+                .validate(CAP_ALL),
                 Err(FAULT_BAD_BIAS)
             );
         }
@@ -469,7 +692,7 @@ mod tests {
             max_rows: 2048,
             ..bank()
         };
-        assert_eq!(run.validate(), Ok(()));
+        assert_eq!(run.validate(CAP_ALL), Ok(()));
         let pass = G2cfMmeCompactRun::passthrough(4);
         let word = |expert_id, m_rows| G2cfMmeCompactSlot { expert_id, m_rows };
         assert_eq!(word(0, 0).validate(&run), Ok(()));

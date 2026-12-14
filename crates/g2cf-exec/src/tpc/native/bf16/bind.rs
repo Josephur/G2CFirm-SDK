@@ -10,7 +10,7 @@ use crate::tpc::{
 impl Image {
     pub(super) fn spec(self) -> Result<KernelSpec<'static>> {
         let plan = self.plan();
-        plan.check()?;
+        self.check()?;
         use Operation::*;
         let operands: &[_] = match plan.kernel {
             Sum | SumSquares => &[Input(Bf16), Output(F32)],
@@ -42,6 +42,7 @@ fn choose<const K: u32>(plan: Plan) -> Result<ValidateArgs> {
         (true, 1) => Ok(arguments::<K, 1, false>),
         (true, 2) => Ok(arguments::<K, 2, false>),
         (true, 4) => Ok(arguments::<K, 4, false>),
+        (true, 8) => Ok(arguments::<K, 8, false>),
         _ => Err(Error::Length),
     }
 }

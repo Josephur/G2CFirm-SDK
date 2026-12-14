@@ -4,16 +4,24 @@
 
 mod clock;
 mod compute;
+mod worker_images;
 pub use compute::bf16_silu::bf16_silu_test;
-pub use compute::fp32::{Fp32Binding, Fp32Request, Memory, fp32_batch, fp32_sweep};
+pub use compute::fp32::{
+    Fp8Binding, Fp8Output, Fp8Request, Fp32Binding, Fp32Request, Memory, fp8_gemm, fp8_preflight,
+    fp8_sweep, fp32_batch, fp32_sweep,
+};
 pub use compute::lookup::{PreparedTpc, TpcContext};
 pub use compute::mixed::graph as scheduler_graph;
+pub use compute::mixed::program as scheduler_program;
 pub use compute::mixed::{
     MixedTrial, scheduler_mixed, scheduler_mixed_audit, scheduler_mixed_preflight,
     scheduler_mixed_steps, typed_tpc, typed_tpc_preflight,
 };
 pub use compute::mme::{MmeLayout, MmeOutput, MmeTrain, mme_check, mme_preflight, mme_train};
-pub use compute::native::{bf16 as native_bf16, native_bench, native_check, native_tpc};
+pub use compute::mme::{compact_sram_b_check, compact_sram_b_offline};
+pub use compute::native::{
+    bf16 as native_bf16, native_bench, native_check, native_tpc, quant as native_quant,
+};
 pub use compute::special::{special_check, special_test};
 pub use compute::vlm::{dag_vlm_test, dag_vlm_train_test, special_vlm_test};
 mod control;
@@ -31,6 +39,7 @@ use std::{env, ffi::CStr, fs, path::Path, ptr};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CCB: u64 = 64 << 10;
 const STAGING: u64 = 8 << 20;
+const MME_SRAM_B: &str = "bbd277507535dece55d1e35405271544efadf85b8a5c35acad4599891294a713";
 const CONFIG: &[u8] = include_bytes!("../full-sram.json");
 const STOCK_SRAM_CONFIG: &[u8] = include_bytes!("../stock-sram.json");
 
@@ -66,12 +75,15 @@ enum Images {
     Mme(MmeLayout),
     DagCompactMme,
     DagCompactReports,
+    DagCompactSramB,
     Tpc,
     Edma,
     Scheduler,
     Mixed,
     MixedTyped,
     SchedulerGraph,
+    SchedulerProgram,
+    SchedulerProgramSram,
 }
 
 fn check_image(dir: &Path, name: &str, digests: &[&str]) -> Result<()> {
@@ -148,39 +160,12 @@ fn check_stock_override(
 
 fn validate_environment(images: Images) -> Result<()> {
     let image: Option<(&[u8], &str, &[&str])> = match images {
-        Images::Mixed | Images::MixedTyped | Images::SchedulerGraph => {
-            return check_images(
-                include_bytes!("../combined.json"),
-                &[
-                    ("eng_g2cf_mme.bin", MmeLayout::Compact.pins()),
-                    (
-                        "eng_g2cf_edma.bin",
-                        &["ca51f97217cbc07d398634d44c57c5998af3a9bc5e2a1828776e7674e2208cb7"],
-                    ),
-                    (
-                        "eng_g2cf_tpc.bin",
-                        if matches!(images, Images::MixedTyped | Images::SchedulerGraph) {
-                            &["ba0a379df85dd0ecbbef98ace187d9a950b245c0be06409f4920f9b62b38439d"]
-                        } else {
-                            &["742c0e3c655d2ef52dd703a594cc747873430211694246fb733d64981e350a17"]
-                        },
-                    ),
-                    (
-                        "sched_g2cf_cmpt.bin",
-                        if matches!(images, Images::SchedulerGraph) {
-                            &[
-                                // Qualified fast default: V4 burst + GCC 16.2 -O2 + ARCv2 sched_asm.S.
-                                "38207e93829229698becb9259e1651873e302502839a0831cb975e5bd9e8d202",
-                                // Legacy GCC 13.1 -Os V4 with scalar and burst HBM readback.
-                                "d5d58e45a4b8d7359f6657d7aef3df947480a55fdaf39de6e81d9c05c5444cca",
-                                "4c8932eb69787c427b2ba689765cb2f80ffd527a17acaf13adcbf73c9911b913",
-                            ]
-                        } else {
-                            &["3da75a9a8572190d4d1f4a8130c67e408820f4905880d552485dfc17a180a280"]
-                        },
-                    ),
-                ],
-            );
+        Images::Mixed
+        | Images::MixedTyped
+        | Images::SchedulerGraph
+        | Images::SchedulerProgram
+        | Images::SchedulerProgramSram => {
+            return worker_images::check(images);
         }
         Images::Stock | Images::StockSram => None,
         Images::Mme(layout) => Some((
@@ -191,7 +176,13 @@ fn validate_environment(images: Images) -> Result<()> {
         Images::DagCompactMme => Some((
             include_bytes!("../mme-sram.json"),
             "eng_g2cf_mme.bin",
-            MmeLayout::Compact.pins(),
+            // Only the MME is overridden here. Keep the mixed-image sets independent.
+            &[compute::mme::CURRENT, worker_images::COMPACT],
+        )),
+        Images::DagCompactSramB => Some((
+            include_bytes!("../mme-sram.json"),
+            "eng_g2cf_mme.bin",
+            &[MME_SRAM_B],
         )),
         Images::DagCompactReports => Some((
             include_bytes!("../mme-sram.json"),
@@ -221,17 +212,26 @@ fn validate_environment(images: Images) -> Result<()> {
         Images::Tpc => Some((
             include_bytes!("../tpc.json"),
             "eng_g2cf_tpc.bin",
-            &["34fda775ab09be8e554d4a7103b1854d5351112b6b62d88f826092df982c974e"],
+            &[
+                "6dd5bd31380350fb9ece000eb6eabb7aea88aaa3719d2de91c55c7c39b8bf6f2",
+                "34fda775ab09be8e554d4a7103b1854d5351112b6b62d88f826092df982c974e",
+            ],
         )),
         Images::Scheduler => Some((
             include_bytes!("../sched.json"),
             "sched_g2cf_cmpt.bin",
-            &["c675f34e09a3e086e3b4ebbcf96fb1931270cd2135a7bca057d2b9ed780d6a0b"],
+            &[
+                "20069c73cd753161fb4d0f5d32e307778c32f77c486c3ab4399eceb5f4bf75a0",
+                "c675f34e09a3e086e3b4ebbcf96fb1931270cd2135a7bca057d2b9ed780d6a0b",
+            ],
         )),
         Images::Edma => Some((
             include_bytes!("../edma.json"),
             "eng_g2cf_edma.bin",
-            &["89032636a1af6f96680ded862823f15288d7d04b114b1145aae06c3299928f67"],
+            &[
+                "4a734adad19968c0b0af7c7ae5d50d2a02970930328c2ec329e2e2552d0ec009",
+                "89032636a1af6f96680ded862823f15288d7d04b114b1145aae06c3299928f67",
+            ],
         )),
     };
     if let Some((expected, name, digest)) = image {
@@ -300,6 +300,13 @@ pub fn preflight() -> Result<()> {
 /// opening a card.
 pub fn stock_sram_preflight() -> Result<()> {
     validate_environment(Images::StockSram)?;
+    drop(libraries()?);
+    Ok(())
+}
+
+/// Check the pinned SRAM B and pitched Compact image without opening a card.
+pub fn dag_sram_b_preflight() -> Result<()> {
+    validate_environment(Images::DagCompactSramB)?;
     drop(libraries()?);
     Ok(())
 }
@@ -455,7 +462,7 @@ impl Device {
                 (self.api.scal_buffer_get_info)(h, &mut info),
             )?;
         }
-        // TODO(rusty-bends-overhaul): The whole allocation lies within its actual SCAL pool.
+        // The whole allocation lies within its actual SCAL pool.
         let Some(offset) = info.device_address.checked_sub(p.device_base_address) else {
             return Err("buffer below pool".into());
         };
@@ -694,7 +701,12 @@ impl Session {
     // Keep the entire private segmented Compact allocation (H6, tables
     // and routes) in one HBM2 window. Device::allocate checks the actual VA.
     fn dag_private_alignment(images: Images, bytes: u64, segmented: bool) -> Result<u64> {
-        if segmented && matches!(images, Images::DagCompactMme | Images::DagCompactReports) {
+        if segmented
+            && matches!(
+                images,
+                Images::DagCompactMme | Images::DagCompactReports | Images::DagCompactSramB
+            )
+        {
             bytes
                 .checked_next_power_of_two()
                 .filter(|&align| align <= u64::from(g2cf_proto::mme_indirect::G2CF_HBM_WINDOW_SIZE))
@@ -853,6 +865,22 @@ impl Session {
         ))
     }
 
+    fn tpc_engine_ids(&self) -> Result<[u32; 24]> {
+        let mut ids = [0; 24];
+        for (id, &handle) in ids.iter_mut().zip(&self.tpc.engines) {
+            let mut core = scal::CoreInfo::default();
+            // SAFETY: cluster discovery checked all 24 engine handles.
+            check("compute TPC core", unsafe {
+                (self.dev.api.scal_control_core_get_info)(handle, &mut core)
+            })?;
+            if core.scal != self.dev.scal {
+                return Err("foreign TPC core".into());
+            }
+            *id = core.idx;
+        }
+        Ok(ids)
+    }
+
     fn install_h6(
         &mut self,
         table: Span,
@@ -873,18 +901,7 @@ impl Session {
         if g2cf_proto::crypto::sha256(&scheduler) != SCHED_SHA256 {
             return Err("unaudited compute scheduler".into());
         }
-        let mut ids = [0; 24];
-        for (id, &handle) in ids.iter_mut().zip(&self.tpc.engines) {
-            let mut core = scal::CoreInfo::default();
-            // SAFETY: cluster discovery checked all 24 engine handles.
-            check("compute TPC core", unsafe {
-                (self.dev.api.scal_control_core_get_info)(handle, &mut core)
-            })?;
-            if core.scal != self.dev.scal {
-                return Err("foreign TPC core".into());
-            }
-            *id = core.idx;
-        }
+        let ids = self.tpc_engine_ids()?;
         let plan = H6Plan::new(table, ids)?;
         let mut ccb = self.compute.builder()?;
         plan.emit(&mut ccb, readback.address() as u32)?;

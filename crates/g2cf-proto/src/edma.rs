@@ -17,6 +17,7 @@ pub const MAGIC: u32 = 0x3144_3247;
 pub const ABI: u32 = 1;
 pub const CAPS: u32 = 3;
 pub const LOOP_CAPS: u32 = 15;
+pub const STREAM_CAPS: u32 = 31;
 pub const STATE_BOOT: u32 = 1;
 pub const STATE_READY: u32 = 2;
 pub const STATE_FAULT: u32 = 3;
@@ -130,7 +131,7 @@ impl Plan {
     /// The 32 MiB HBM pool must be aligned to a 128-byte cache line.
     /// The caller must check rank membership and backing allocation
     /// ownership, then wait for each transfer before reusing its slot.
-    // TODO(rusty-bends-overhaul): All rank slices fit both slots and the disjoint HBM halves.
+    // All rank slices fit both slots and the disjoint HBM halves.
     pub fn new(base: u64, rank: u32, seq: u32) -> Result<Self, ProtoError> {
         if !base.is_multiple_of(u64::from(ALIGNMENT)) {
             return Err(ProtoError::InvalidAlignment);

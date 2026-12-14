@@ -4,6 +4,7 @@
 //! include waiting and descriptor processing even on inactive workers.
 use std::{ops::Range, time::Duration};
 
+pub mod activity;
 mod bounded;
 pub use bounded::{analyze_bounded, calibrate};
 

@@ -11,6 +11,11 @@ use reader::Reader;
 
 type Cores = [G2cfMmeCtrlV1; 2];
 
+const REPORT_CAPS: u32 = CAP_ALL | report::CAP_REPORTS;
+const PROFILE_CAPS: u32 = REPORT_CAPS | profile::CAP_PROFILES;
+pub(in crate::runtime) const SRAM_B_CAPS: u32 =
+    PROFILE_CAPS | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES;
+
 fn window(c: &G2cfMmeCtrlV1) -> [u32; 3] {
     [c.win_msb, c.win_lsb, c.win_ofs]
 }
@@ -102,6 +107,18 @@ pub(in crate::runtime) fn check_progress(
     compact: Option<(bool, u32, u32)>,
     stock_mme_wds: u32,
 ) -> Result<(u32, u32, u32)> {
+    check_cursors(before, after, compact, stock_mme_wds, 0)
+}
+
+// A DAG has a trailing zero-WD signal ECB. A V5 step ends on its
+// final real dispatch and leaves that dispatch's WD count visible.
+pub(in crate::runtime) fn check_cursors(
+    before: Cores,
+    after: Cores,
+    compact: Option<(bool, u32, u32)>,
+    stock_mme_wds: u32,
+    reset_cursor: u32,
+) -> Result<(u32, u32, u32)> {
     let mut totals = [(0u32, 0u32, 0u32); 2];
     for (i, (a, b)) in before.iter().zip(after).enumerate() {
         let patched = b.patched_count.wrapping_sub(a.patched_count);
@@ -110,10 +127,7 @@ pub(in crate::runtime) fn check_progress(
         match compact {
             Some((reset, routed, bypass)) => {
                 let expected_wd_seq = if reset {
-                    // Trailing static-only Group::Mme signal page dispatches a
-                    // 0-WD ECB that resets wd_seq back to 0 when
-                    // CTRL_FLAG_RESET_ON_DISPATCH_ECB is set.
-                    0
+                    reset_cursor
                 } else {
                     a.wd_seq
                         .checked_add(routed)
@@ -303,6 +317,10 @@ impl Pair {
             *elapsed += start.elapsed();
         }
         self.decode_and_check(bytes)
+    }
+
+    pub(in crate::runtime) fn capabilities(&self) -> u32 {
+        self.boot[0].caps
     }
 
     pub fn active_config(&self) -> G2cfMmeCtrlV1 {

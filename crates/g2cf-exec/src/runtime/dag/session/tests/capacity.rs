@@ -41,6 +41,41 @@ fn table_nodes(state: &mut ResidentState, records: u32) -> Vec<Node> {
 }
 
 #[test]
+fn independent_compact_flight_never_splits_to_escape_cg_depth() {
+    let mut state = make_compact_state(HBM_BASE, 16 << 20, 4 << 20);
+    let free = state.shared.free_command_pages();
+    let table_free = state.compact.as_ref().unwrap().free_table_pages();
+    let nodes = table_nodes(&mut state, 256);
+    let plan = |signaling| {
+        let (_, _, graph, _) = state
+            .plan_dag_with_sharing(&nodes, &sync_pool(), signaling, false)
+            .unwrap();
+        graph
+    };
+    let graph = plan(flights::independent_signaling(128));
+    assert!(graph.windows.is_empty());
+    let depth = graph.increments();
+    assert!(depth > 2);
+    for d in [0, 1, depth - 1, depth, depth + 1, 128] {
+        let fits = graph
+            .enqueue(Ccb::new(0, 256, 4).unwrap(), 1, CG, [4, 24], d)
+            .is_ok();
+        assert_eq!(fits, d > depth);
+        assert_eq!(flights::check_single_ccb(&graph, d).is_ok(), fits);
+    }
+    // Ordinary windowed planning succeeds at the same depth. Even if
+    // a later change routes that plan to a flight, admission must fail.
+    let split = plan(flights::independent_signaling(depth));
+    assert!(split.windows.len() > 1);
+    assert!(flights::check_single_ccb(&split, depth + 1).is_err());
+    assert_eq!(state.shared.free_command_pages(), free);
+    assert_eq!(
+        state.compact.as_ref().unwrap().free_table_pages(),
+        table_free
+    );
+}
+
+#[test]
 fn exact_table_lengths_and_firmware_limit() {
     let mut state = make_compact_state(HBM_BASE, 16 << 20, 4 << 20);
     let free = state.shared.free_command_pages();

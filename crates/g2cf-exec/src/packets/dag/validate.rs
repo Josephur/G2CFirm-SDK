@@ -3,7 +3,8 @@ use super::*;
 use g2cf_proto::mme_indirect::{
     COMPACT_MAX_RUNS, COMPACT_PASSTHROUGH, COMPACT_RUN_BYTES, COMPACT_SLOT_BYTES,
     CTRL_FLAG_COMPACT_BUCKETS, CTRL_FLAG_RESET_ON_DISPATCH_ECB, CTRL_FLAG_WAIT_VIRT_TPC_SOB,
-    G2cfMmeCompactRun, G2cfMmeCtrlV1, MODE_BUCKET_V2, validate_compact_runs, validate_ctrl_config,
+    G2cfMmeCompactRun, G2cfMmeCtrlV1, MODE_BUCKET_V2, validate_compact_runs_with_caps,
+    validate_ctrl_config,
 };
 
 mod dataflow;
@@ -12,14 +13,15 @@ const MAX_NODES: usize = (RING - 256) / 56;
 const MAX_WINDOWED_NODES: usize = 4096;
 const MAX_EDGES: usize = CONTEXT / (2 * 24);
 
-struct Access {
-    span: Span,
-    write: bool,
-    kind: Element,
-    dense: bool,
+#[derive(Clone)]
+pub(crate) struct Access {
+    pub(crate) span: Span,
+    pub(crate) write: bool,
+    pub(crate) kind: Element,
+    pub(crate) dense: bool,
     // Merge contiguous dimensions so dense edges can reshape, while
     // preserving every physical gap of a strided view.
-    axes: Vec<(u32, u32)>,
+    pub(crate) axes: Vec<(u32, u32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,11 +61,11 @@ pub(super) fn stock_counts(op: &Operation) -> (u32, u32) {
         Operation::Gemm(g) => (g.tile_count(), g.tile_count()),
         Operation::Fp32(g) => (g.tile_count(), g.tile_count()),
         Operation::Reduction(_) => (2, 1),
-        Operation::Tpc(_) | Operation::CompactMme(_) => (0, 0),
+        Operation::Tpc(_) | Operation::CompactMme(_) | Operation::Edma(_) => (0, 0),
     }
 }
 
-fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> {
+pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> {
     let (spans, [m, k, n], pitches, input, output, layout) = match op {
         Operation::Gemm(g) => (
             g.matrix_spans(),
@@ -74,13 +76,16 @@ fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> {
                 Input::Fp8_143 { .. } => Element::Fp8_143,
             },
             Element::Bf16,
-            BLayout::Kn,
+            g.b_layout(),
         ),
         Operation::Fp32(g) => (
             g.matrix_spans(),
             g.dimensions(),
             g.row_strides(),
-            Element::Bf16,
+            match g.input() {
+                Input::Bf16 => Element::Bf16,
+                Input::Fp8_143 { .. } => Element::Fp8_143,
+            },
             Element::F32,
             g.b_layout(),
         ),
@@ -110,23 +115,30 @@ fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> {
                 }
             }
             let kind = t.input_element();
+            let [lda, ldb, ldc] = t.row_strides();
+            let (b_rows, b_width) = if t.b_layout() == BLayout::Nk {
+                (t.n(), t.k())
+            } else {
+                (t.k(), t.n())
+            };
             let matrix_bytes = u64::from(t.k()) * u64::from(t.n()) * u64::from(t.input_width());
-            let b_dense = u64::from(t.stride_bytes()) == matrix_bytes;
+            let b_dense = b.bytes() == u64::from(t.count()) * matrix_bytes;
             let b_stride_elems = t.stride_bytes() / t.input_width();
+            let rows = t.slots() * t.rows();
             return Ok(vec![
                 Access {
                     span: a,
                     write: false,
                     kind,
-                    dense: true,
-                    axes: axes([(t.slots() * t.rows() * t.k(), 1)]),
+                    dense: rows == 1 || lda == t.k(),
+                    axes: axes([(t.k(), 1), (rows, lda)]),
                 },
                 Access {
                     span: b,
                     write: false,
                     kind,
                     dense: b_dense,
-                    axes: axes([(t.k() * t.n(), 1), (t.count(), b_stride_elems)]),
+                    axes: axes([(b_width, 1), (b_rows, ldb), (t.count(), b_stride_elems)]),
                 },
                 Access {
                     span: routes,
@@ -139,10 +151,29 @@ fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> {
                     span: c,
                     write: true,
                     kind: Element::Bf16,
-                    dense: true,
-                    axes: axes([(t.slots() * t.rows() * t.n(), 1)]),
+                    dense: rows == 1 || ldc == t.n(),
+                    axes: axes([(t.n(), 1), (rows, ldc)]),
                 },
             ]);
+        }
+        Operation::Edma(t) => {
+            return t
+                .views()
+                .into_iter()
+                .enumerate()
+                .map(|(i, (span, rows, width, pitch))| {
+                    if !buffers.iter().any(|b| b.contains(span)) {
+                        return Err(PacketError::Address);
+                    }
+                    Ok(Access {
+                        span,
+                        write: i == 1,
+                        kind: t.element(),
+                        dense: rows == 1 || width == pitch,
+                        axes: axes([(width, 1), (rows, pitch)]),
+                    })
+                })
+                .collect();
         }
         Operation::Tpc(t) => {
             return t
@@ -246,6 +277,21 @@ fn check_read(v: &Access, ancestors: &[bool], previous: &[(usize, Access)]) -> R
         return Err(PacketError::Address);
     }
     Ok(())
+}
+
+// Collect checked access footprints for opt-in flight admission. Keep all
+// possible Compact banks and strided padding, including read-only aliases.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn flight_accesses(nodes: &[Node], buffers: &[Span]) -> Result<Vec<(Span, bool)>> {
+    let mut out = Vec::new();
+    for n in nodes {
+        out.extend(
+            accesses(&n.op, buffers)?
+                .into_iter()
+                .map(|a| (a.span, a.write)),
+        );
+    }
+    Ok(out)
 }
 
 // Pairing a train is deliberately stricter than ordinary DAG validation.
@@ -378,7 +424,10 @@ pub(super) fn order(
                 }
                 has_compact = true;
             }
-            Operation::Gemm(_) | Operation::Fp32(_) | Operation::Reduction(_) => {}
+            Operation::Gemm(_)
+            | Operation::Fp32(_)
+            | Operation::Reduction(_)
+            | Operation::Edma(_) => {}
         }
         let views = accesses(&node.op, buffers)?;
         for v in &views {
@@ -601,13 +650,14 @@ pub(super) fn order(
                         .checked_add(1)
                         .ok_or(PacketError::Length)?;
                 }
-                Operation::Tpc(_) => {}
+                Operation::Tpc(_) | Operation::Edma(_) => {}
             }
             if runs.len() > COMPACT_MAX_RUNS as usize {
                 return Err(PacketError::Length);
             }
         }
-        validate_compact_runs(&runs, wd_offset).map_err(|_| PacketError::Job)?;
+        validate_compact_runs_with_caps(&runs, wd_offset, compact::KNOWN_CAPS)
+            .map_err(|_| PacketError::Job)?;
         let route_base = route_base.ok_or(PacketError::Address)?;
         let total_route_bytes = u64::from(wd_offset) * COMPACT_SLOT_BYTES as u64;
         let route_span = buffers

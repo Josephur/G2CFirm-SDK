@@ -214,6 +214,20 @@ mod tests {
     }
 
     #[test]
+    fn both_reports_must_match_the_published_compact_extensions() {
+        let mut pair = controls();
+        for core in &mut pair {
+            core.caps |= profile::CAP_PROFILES | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES;
+        }
+        assert_eq!(decode_pair(&records(pair, 11), 11), Ok(pair));
+        for bit in [CAP_COMPACT_SRAM_B, CAP_COMPACT_PITCHES] {
+            let mut mixed = pair;
+            mixed[1].caps &= !bit;
+            assert_eq!(decode_pair(&records(mixed, 11), 11), Err(FAULT_BAD_MODE));
+        }
+    }
+
+    #[test]
     fn report_port_is_exact_and_frozen() {
         let mut w = [0; 16];
         w[..2].copy_from_slice(&[MAGIC, ABI]);

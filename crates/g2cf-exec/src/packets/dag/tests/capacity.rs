@@ -75,6 +75,23 @@ fn large_windowed_graph_keeps_transitive_edges_page_and_ring_checks() {
     }
     assert_eq!(previous, d.increments());
     let first = || Ccb::new(u32::MAX - 3, 256, 4).unwrap();
+    // At four-byte submission alignment the split adds no padding.
+    // All encoded commands, fetch-boundary NOPs and barriers must match,
+    // even across PI wrap and a graph larger than the physical ring.
+    let parts = d.stream_batches(first(), 1, CG, [4, 24], 128).unwrap();
+    assert_eq!(parts.iter().map(|(_, n)| *n).sum::<u32>(), d.increments());
+    assert!(parts.iter().all(|(_, n)| (1..=42).contains(n)));
+    let words: Vec<_> = parts.into_iter().flat_map(|(words, _)| words).collect();
+    assert!(words.len() * 4 > RING);
+    let baseline: Vec<_> = d
+        .window_ccbs(first(), 1, CG, [4, 24], 128)
+        .unwrap()
+        .into_iter()
+        .flat_map(|ccb| ccb.finish().unwrap())
+        .collect();
+    assert_eq!(words, baseline);
+    assert!(d.stream_batches(first(), 1, CG, [4, 24], 1).is_err());
+    assert!(d.stream_batches(first(), 1, CG, [4, 23], 128).is_err());
     let ccbs = d.window_ccbs(first(), 1, CG, [4, 24], 128).unwrap();
     assert_eq!(ccbs.len(), d.windows.len());
     for ccb in ccbs {

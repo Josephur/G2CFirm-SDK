@@ -80,7 +80,7 @@ impl Pair {
             || self
                 .boot
                 .iter()
-                .any(|c| (c.caps & !profile::CAP_PROFILES) != (CAP_ALL | report::CAP_REPORTS))
+                .any(|c| !matches!(c.caps, REPORT_CAPS | PROFILE_CAPS | SRAM_B_CAPS))
             || area.bytes() != GUARDED as u64
         {
             return Err("MME reports require fresh G2R1 ports on both Compact ARCs".into());

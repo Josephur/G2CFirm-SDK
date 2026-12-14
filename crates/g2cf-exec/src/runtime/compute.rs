@@ -63,7 +63,7 @@ fn bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-// TODO(rusty-bends-overhaul): The three disjoint regions fit one aligned shared page.
+// The three disjoint regions fit one aligned shared page.
 fn pack(
     page: Span,
     group: Group,
@@ -121,6 +121,7 @@ impl Session {
         let completions = match group {
             Group::Mme => self.mme.num_completions,
             Group::Tpc => self.tpc.num_completions,
+            Group::Edma => return Err("eDMA requires a checked ranked DAG".into()),
         };
         let (job, image) = pack(page, group, completions, program, context, ecb)?;
         self.upload(page, &image)?;

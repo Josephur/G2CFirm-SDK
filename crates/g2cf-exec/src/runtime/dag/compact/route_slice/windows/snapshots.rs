@@ -7,8 +7,11 @@ pub(super) fn compare(
     mut first: Data<'_>,
     free: usize,
     reports: Option<bool>,
+    streaming: bool,
 ) -> Result<()> {
-    if let Some(reverse) = reports {
+    if streaming {
+        println!("STREAM arm 0 per-window G2R1, arm 1 credit-paced G2R1, reverse={reports:?}");
+    } else if let Some(reverse) = reports {
         println!("G2R1 arm 0 parallel MMIO, arm 1 guarded reports, reverse={reverse}");
     } else if s.set_mme_completion_reports(true).is_ok() {
         return Err("expected legacy Compact image to refuse G2R1".into());
@@ -52,6 +55,35 @@ pub(super) fn compare(
     s.upload(second.writer.routes, &initial)?;
     let data = [first, second];
     let dst = s.alloc_sram((2 * GUARD + 256) as u64)?;
+    if streaming {
+        // The same valid multi-window graph must fail as a single flight,
+        // before its command/table uploads or an MME activation.
+        use crate::packets::PacketError;
+        use crate::runtime::dag::FlightBank;
+        let snapshot = |s: &DagSession| -> Result<_> {
+            let cores = s.mme_counters()?.ok_or("missing MME controls")?;
+            Ok((
+                s.free_command_pages(),
+                s.compute_pi(),
+                s.completions(),
+                cores.map(|c| (c.mode, c.cfg_seq, c.wd_seq, c.fault_code)),
+            ))
+        };
+        let before = snapshot(&s)?;
+        for bank in [FlightBank::A, FlightBank::B] {
+            match s.prepare_flight_independent(bank, |b| data[0].bind(b, 0..STAGES)) {
+                Err(e) if e.downcast_ref::<PacketError>() == Some(&PacketError::Completion) => {}
+                Err(e) => {
+                    return Err(format!("unexpected flight rejection on {bank:?}: {e}").into());
+                }
+                Ok(_) => return Err("multi-window flight admitted".into()),
+            }
+            if snapshot(&s)? != before {
+                return Err("oversized flight changed command or worker state".into());
+            }
+        }
+        println!("PASS rejected oversized flights on both banks with no uploads or ARC setup");
+    }
     let mut plans = Vec::new();
     for (i, d) in data.iter().enumerate() {
         let p = s.prepare_windowed(|b| d.bind(b, 0..STAGES))?;
@@ -71,7 +103,7 @@ pub(super) fn compare(
         let profiled = step % 2 == 1;
         let order = ((step as usize / 4) % 2) ^ usize::from(reports.unwrap_or(false));
         for arm in [0, 1].map(|i| i ^ order) {
-            let hbm = reports.is_some() && arm == 1;
+            let hbm = reports.is_some() && (streaming || arm == 1);
             if hbm {
                 s.set_parallel_mme_readback(false)?;
                 s.configure_reports(true, step < 4)?;
@@ -95,7 +127,24 @@ pub(super) fn compare(
             }
             let mut want = vec![POISON; dst.bytes() as usize];
             s.upload(dst, &want)?;
-            samples[arm].run(&mut s, &seq, profiled, step >= 4, hbm)?;
+            samples[arm].run(
+                &mut s,
+                &seq,
+                profiled || streaming,
+                step >= 4,
+                hbm,
+                streaming && arm == 1,
+            )?;
+            if streaming && step >= 4 {
+                let phases = samples[arm]
+                    .profiled
+                    .last()
+                    .ok_or("missing window sample")?;
+                println!(
+                    "WINDOW step={step} arm={arm} phases_ns={:?}",
+                    phases.map(|d| d.as_nanos())
+                );
+            }
             for (d, src) in data.iter().zip(&inputs) {
                 d.check(&mut s, src, STAGES)?;
             }
@@ -121,6 +170,9 @@ pub(super) fn compare(
                 samples[1].profiled.iter().map(|v| v[0]).collect(),
             ),
         ] {
+            if a.is_empty() {
+                continue;
+            }
             let wins = a.iter().zip(&b).filter(|(x, y)| y < x).count();
             println!("G2R1 {kind} wins={wins}/{}", a.len());
         }
@@ -151,7 +203,7 @@ pub(super) fn compare(
 #[derive(Default)]
 struct Samples {
     plain: Vec<Duration>,
-    profiled: Vec<[Duration; 7]>,
+    profiled: Vec<[Duration; 10]>,
 }
 
 impl Samples {
@@ -162,21 +214,28 @@ impl Samples {
         profiled: bool,
         measure: bool,
         hbm: bool,
+        streamed: bool,
     ) -> Result<()> {
         let cursor = s.mme_counters()?.ok_or("missing ARC pair")?[0].wd_seq;
         let reset = !cursor.is_multiple_of(720);
         if measure && !reset {
             return Err("stock tail did not require a cursor reset".into());
         }
-        let extra_rx = if hbm {
+        let extra_rx = if streamed {
+            seq.len() as u64
+        } else if hbm {
             seq.iter().map(|p| p.window_increments().len() as u64).sum()
         } else {
             0
         };
         let before = s.completions();
         let reports = if profiled {
-            let p = s.run_sequence_profiled(seq)?;
-            let mut a = [Duration::ZERO; 7];
+            let p = if streamed {
+                s.run_sequence_streamed(seq)?
+            } else {
+                s.run_sequence_profiled(seq)?
+            };
+            let mut a = [Duration::ZERO; 10];
             a[0] = p.wall;
             for r in &p.runs {
                 a[1] += r.host.mme_check;
@@ -185,6 +244,23 @@ impl Samples {
                 a[4] += r.host.counters;
                 a[5] += r.host.clear_readback;
                 a[6] += r.report.submit_to_drain;
+                a[7] += r.host.inter_window_gap;
+                a[8] += r.report.doorbell;
+                if let Some(stats) = r.host.streaming {
+                    if stats.full_drains != 0
+                        || stats.peak_credits > 127
+                        || stats.peak_ring_bytes > 65536 - 256
+                    {
+                        return Err(format!("unexpected streaming credit state {stats:?}").into());
+                    }
+                    a[9] += stats.credit_wait;
+                    if !measure {
+                        println!("STREAM {stats:?}");
+                    }
+                }
+                if r.host.streaming.is_some() != streamed {
+                    return Err("stream mode mismatch".into());
+                }
             }
             if measure {
                 self.profiled.push(a);
@@ -217,12 +293,18 @@ impl Samples {
         Ok(())
     }
     fn report(&mut self, arm: usize) {
-        let medians: [f64; 7] = std::array::from_fn(|i| {
+        let medians: [f64; 10] = std::array::from_fn(|i| {
             percentiles(&mut self.profiled.iter().map(|a| a[i]).collect::<Vec<_>>()).0
         });
+        if !self.plain.is_empty() {
+            println!(
+                "SNAPSHOT arm={arm} us plain={:.3}",
+                percentiles(&mut self.plain).0
+            );
+        }
         println!(
-            "SNAPSHOT arm={arm} us plain={:.3} [profiled, checks, readback, validation, counters, clear, drain]={medians:.3?}",
-            percentiles(&mut self.plain).0
+            "SNAPSHOT arm={arm} n={} us [profiled, checks, readback, validation, counters, clear, drain, inter_window_gap, doorbell, credit_wait]={medians:.3?}",
+            self.profiled.len()
         );
     }
 }

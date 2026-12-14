@@ -142,7 +142,7 @@ impl Gemm {
         };
         let (read_a, read_b) = if wide { (1, 0x1e) } else { (0x11, 0x0c) };
         // Gaudi 2 MmeHeader.dataTypeOut: BF16=9, FP32=10.
-        let output = if self.layout.fp32.is_some() { 10 } else { 9 };
+        let output = if self.layout.fp32 { 10 } else { 9 };
         d[HEADER] = 1
             | (u32::from(trans_b) << 1)
             | (read_a << 11)
@@ -232,11 +232,13 @@ impl Gemm {
             for port in ports {
                 let lane = if wide { (port + 2) % 4 } else { port - 2 };
                 let i = input + 10 * port as usize;
-                let offset = b_col + (lane / pack) * 64 * pack;
                 if trans_b {
-                    d[i + 1] = offset * ldb;
+                    // Gaudi 2 mme_agu_simulator.cpp: a transposed port
+                    // always walks 64 spatial rows. FP8 doubles the dense
+                    // K line width, not the number of N rows per port.
+                    d[i + 1] = (b_col + lane * 64) * ldb;
                 } else {
-                    d[i] = offset;
+                    d[i] = b_col + (lane / pack) * 64 * pack;
                     d[i + 1] = (lane % pack) * ldb;
                 }
                 d[i + 2] = batch * b_plane;
@@ -311,7 +313,7 @@ impl PairedReduction {
     }
 
     pub const fn stores_fp32(&self) -> bool {
-        self.0.layout.fp32.is_some()
+        self.0.layout.fp32
     }
 
     /// Full descriptor pair for one engine. Both SOB addresses are zero

@@ -771,6 +771,9 @@ fn audit_plan_dispatch_map(
     let mut total_workers = 0usize;
     for (d, &info) in map.iter().enumerate() {
         match info {
+            DispatchInfo::Signal(Group::Edma) => {
+                return Err("unexpected eDMA signal in two-group pipeline".into());
+            }
             DispatchInfo::Work { tile, .. } => {
                 if tile != 0 {
                     return Err(format!("unexpected non-zero tile {tile} at dispatch {d}").into());
@@ -873,6 +876,9 @@ fn check_candidate_metadata(
     let mut boundary_relay = false;
     for (d, &info) in map.iter().enumerate() {
         match info {
+            DispatchInfo::Signal(Group::Edma) => {
+                return Err("unexpected eDMA signal in two-group pipeline".into());
+            }
             DispatchInfo::Work { group, tile } => {
                 if tile != 0 || group != batch_idx || batch_idx >= expected.batches.len() {
                     return Err(format!(

@@ -3,12 +3,17 @@
 
 use super::{PacketError, Result};
 use crate::{arena::Span, packets::train::MAX_WDS, tpc::Element};
-use g2cf_mme_desc::{Gemm, Input};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp8Matrix, Gemm, Input};
 use g2cf_proto::mme_indirect::{
-    COMPACT_FP8, COMPACT_MAX_RUNS, COMPACT_SLOT_BYTES, G2CF_HBM_WINDOW_MASK, G2CF_HBM_WINDOW_SIZE,
-    G2CF_MME_TABLE_MAX_ENTRIES, G2cfMmeCompactRun, G2cfMmeCtrlV1, fp8_143_bias,
-    is_valid_user_hbm_va, validate_compact_runs,
+    CAP_ALL, CAP_COMPACT_PITCHES, CAP_COMPACT_SRAM_B, COMPACT_FP8, COMPACT_MAX_RUNS,
+    COMPACT_PITCHED, COMPACT_RUN_BYTES, COMPACT_SLOT_BYTES, COMPACT_TRANS_B, G2CF_HBM_WINDOW_MASK,
+    G2CF_HBM_WINDOW_SIZE, G2CF_MME_TABLE_MAX_ENTRIES, G2cfMmeCompactRun, G2cfMmeCtrlV1,
+    fp8_143_bias, is_valid_user_hbm_va, validate_compact_runs_with_caps,
 };
+
+// Offline construction can encode every supported wire layout. Preparation
+// validates the sealed bytes against the actual pair before any DMA.
+pub(super) const KNOWN_CAPS: u32 = CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES;
 
 /// Maximum single-tile template height admitted for Compact MME trains inside a
 /// DAG (`Gemm::contiguous` keeps `tile_count() == 1` for `M <= 64` on both
@@ -44,7 +49,7 @@ pub(crate) fn share_hbm2_window(a: Span, b: Span) -> bool {
 ///
 /// Static descriptors bind `A` and `C` (in HBM or SRAM) with neutral `FP8_BIAS`
 /// (`0x77` for FP8-143, `0` for BF16). On each work descriptor, the pinned
-/// `eng_g2cf_mme.bin` (`caps 0x1ff`) reads one 4-byte `G2cfMmeCompactSlot` word
+/// `eng_g2cf_mme.bin` reads one 4-byte `G2cfMmeCompactSlot` word
 /// from `routes`, patches `B`, clips `A`/`C` `validElements[1]` to `m_rows`,
 /// applies the per-run hardware `FP8_BIAS`, or emits a null completion when
 /// `m_rows == 0`.
@@ -83,6 +88,50 @@ impl CompactTrain {
         c: Span,
         routes: Span,
     ) -> Result<Self> {
+        if !is_valid_user_hbm_va(b.address()) {
+            return Err(PacketError::Address);
+        }
+        Self::with_layout(
+            k,
+            n,
+            rows,
+            slots,
+            runs,
+            a,
+            b,
+            count,
+            stride_bytes,
+            c,
+            routes,
+            BLayout::Kn,
+            [k, n, n],
+        )
+    }
+
+    /// Opt in to caller-owned device SRAM B banks, independent row pitches,
+    /// or FP8-143 Nk storage. A and C consist of `slots * rows` physical rows,
+    /// ending at the last active element, without trailing padding. B holds
+    /// `count` matrices separated by `stride_bytes`. Pitches are in elements.
+    /// Each template must fit one paired activation. BF16 B uses Kn.
+    ///
+    /// The session verifies both live ARC capabilities before uploading the
+    /// plan. A producer must write the complete checked B view before use.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_layout(
+        k: u32,
+        n: u32,
+        rows: u32,
+        slots: u32,
+        runs: &[(u32, Input)],
+        a: Span,
+        b: Span,
+        count: u32,
+        stride_bytes: u32,
+        c: Span,
+        routes: Span,
+        b_layout: BLayout,
+        row_strides: [u32; 3],
+    ) -> Result<Self> {
         if !(1..=MAX_WDS as u32).contains(&slots)
             || !(1..=MAX_COMPACT_ROWS).contains(&rows)
             || runs.is_empty()
@@ -96,11 +145,19 @@ impl CompactTrain {
         if runs.iter().any(|(_, input)| input.bytes() != width) {
             return Err(PacketError::Job);
         }
-        let matrix_bytes = u64::from(k)
-            .checked_mul(u64::from(n))
-            .and_then(|e| e.checked_mul(u64::from(width)))
-            .filter(|&bytes| bytes > 0)
-            .ok_or(PacketError::Length)?;
+        let [lda, ldb, ldc] = row_strides;
+        let trans_b = b_layout == BLayout::Nk;
+        let (b_rows, b_width) = if trans_b { (n, k) } else { (k, n) };
+        if k == 0 || n == 0 || lda < k || ldb < b_width || ldc < n || (trans_b && width != 1) {
+            return Err(PacketError::Job);
+        }
+        let pitched = trans_b || row_strides != [k, n, n];
+        let extent = |height: u32, pitch: u32, columns: u32, bytes: u32| {
+            (u64::from(height - 1) * u64::from(pitch) + u64::from(columns))
+                .checked_mul(u64::from(bytes))
+                .ok_or(PacketError::Length)
+        };
+        let matrix_bytes = extent(b_rows, ldb, b_width, width)?;
         if u64::from(stride_bytes) < matrix_bytes || !stride_bytes.is_multiple_of(width) {
             return Err(PacketError::Alignment);
         }
@@ -109,16 +166,8 @@ impl CompactTrain {
             .and_then(|off| off.checked_add(matrix_bytes))
             .filter(|&span| span <= u64::from(u32::MAX))
             .ok_or(PacketError::Length)?;
-        let a_bytes = u64::from(slots)
-            .checked_mul(u64::from(rows))
-            .and_then(|r| r.checked_mul(u64::from(k)))
-            .and_then(|e| e.checked_mul(u64::from(width)))
-            .ok_or(PacketError::Length)?;
-        let c_bytes = u64::from(slots)
-            .checked_mul(u64::from(rows))
-            .and_then(|r| r.checked_mul(u64::from(n)))
-            .and_then(|e| e.checked_mul(2))
-            .ok_or(PacketError::Length)?;
+        let a_bytes = extent(slots * rows, lda, k, width)?;
+        let c_bytes = extent(slots * rows, ldc, n, 2)?;
         let routes_bytes = u64::from(slots) * COMPACT_SLOT_BYTES as u64;
         if a.bytes() != a_bytes
             || c.bytes() != c_bytes
@@ -126,8 +175,6 @@ impl CompactTrain {
             || b.bytes() < bank_span
             || !routes.address().is_multiple_of(COMPACT_SLOT_BYTES as u64)
             || !in_single_hbm2_window(routes.address(), routes.bytes())
-            || !is_valid_user_hbm_va(b.address())
-            || !is_valid_user_hbm_va(b.address() + bank_span - 1)
         {
             return Err(PacketError::Address);
         }
@@ -145,6 +192,12 @@ impl CompactTrain {
                     fp8_143_bias(bias_a.into(), bias_b.into(), 0).map_err(|_| PacketError::Job)?,
                 ),
             };
+            let (flags, reserved) = if pitched {
+                let order = if trans_b { COMPACT_TRANS_B } else { 0 };
+                (flags | COMPACT_PITCHED | order, [lda, ldb, ldc, 0])
+            } else {
+                (flags, [0; 4])
+            };
             compact_runs.push(G2cfMmeCompactRun {
                 b: [b.address(); 2],
                 end,
@@ -155,34 +208,47 @@ impl CompactTrain {
                 max_rows: rows,
                 flags,
                 fp8_bias,
-                reserved: [0; 4],
+                reserved,
             });
         }
-        validate_compact_runs(&compact_runs, slots).map_err(|_| PacketError::Job)?;
+        validate_compact_runs_with_caps(&compact_runs, slots, KNOWN_CAPS)
+            .map_err(|_| PacketError::Job)?;
 
         // Neutral static bias: non-default FP8 scales must always come from
         // the firmware's per-run 0xB298 write, never from static descriptors.
-        let template = if width == 2 {
-            Input::Bf16
-        } else {
-            Input::Fp8_143 {
-                bias_a: 7,
-                bias_b: 7,
-            }
-        };
         let mut plans = Vec::with_capacity(slots as usize);
-        let a_slot_bytes = u64::from(rows) * u64::from(k) * u64::from(width);
-        let c_slot_bytes = u64::from(rows) * u64::from(n) * 2;
+        let a_step = u64::from(rows) * u64::from(lda) * u64::from(width);
+        let c_step = u64::from(rows) * u64::from(ldc) * 2;
+        let a_used = extent(rows, lda, k, width)?;
+        let c_used = extent(rows, ldc, n, 2)?;
         for run in &compact_runs {
             for index in plans.len() as u32..run.end {
-                let src = a.address() + u64::from(index) * a_slot_bytes;
-                let dst = c.address() + u64::from(index) * c_slot_bytes;
-                if is_valid_user_hbm_va(src) && is_valid_user_hbm_va(dst) {
-                    run.validate_template([src; 2], [dst; 2], rows)
-                        .map_err(|_| PacketError::Address)?;
+                let src = a.address() + u64::from(index) * a_step;
+                let dst = c.address() + u64::from(index) * c_step;
+                run.validate_template_with_caps([src; 2], [dst; 2], rows, KNOWN_CAPS)
+                    .map_err(|_| PacketError::Address)?;
+                let output = Bf16Matrix::new(dst, c_used, ldc);
+                let gemm = if width == 2 {
+                    Gemm::bf16(
+                        rows,
+                        k,
+                        n,
+                        Bf16Matrix::new(src, a_used, lda),
+                        Bf16Matrix::new(b.address(), matrix_bytes, ldb),
+                        output,
+                    )
+                } else {
+                    Gemm::fp8_143(
+                        rows,
+                        k,
+                        n,
+                        b_layout,
+                        Fp8Matrix::new(src, a_used, lda, 7),
+                        Fp8Matrix::new(b.address(), matrix_bytes, ldb, 7),
+                        output,
+                    )
                 }
-                let gemm = Gemm::contiguous(rows, k, n, template, src, b.address(), dst)
-                    .map_err(|_| PacketError::Job)?;
+                .map_err(|_| PacketError::Job)?;
                 if gemm.tile_count() != 1 {
                     return Err(PacketError::Job);
                 }
@@ -244,6 +310,16 @@ impl CompactTrain {
 
     pub const fn slots(&self) -> u32 {
         self.slots
+    }
+
+    /// Physical A, B and C pitches in elements.
+    pub fn row_strides(&self) -> [u32; 3] {
+        self.plans[0].row_strides()
+    }
+
+    /// Storage order of each B matrix.
+    pub fn b_layout(&self) -> BLayout {
+        self.plans[0].b_layout()
     }
 
     pub const fn count(&self) -> u32 {
@@ -318,13 +394,28 @@ impl DagCompactPlan {
         route_base as u32 & G2CF_HBM_WINDOW_MASK
     }
 
+    /// Revalidate the exact serialized run table against the live pair.
+    pub(crate) fn validate_caps(&self, caps: u32) -> Result<Vec<G2cfMmeCompactRun>> {
+        if self.table_bytes.len() != self.cfg.table_entries as usize * COMPACT_RUN_BYTES {
+            return Err(PacketError::Length);
+        }
+        let runs = self
+            .table_bytes
+            .chunks_exact(COMPACT_RUN_BYTES)
+            .map(|chunk| G2cfMmeCompactRun::from_le_bytes(chunk).map_err(|_| PacketError::Job))
+            .collect::<Result<Vec<_>>>()?;
+        validate_compact_runs_with_caps(&runs, self.total_mme_wds, caps)
+            .map_err(|_| PacketError::Job)?;
+        Ok(runs)
+    }
+
     /// Prove that every MME work descriptor in `[wd_start, wd_start + wds)`
     /// executes pure stock passthrough under this Compact Mode 3 plan (writing
     /// only `0xb14c`, `0xb154`, and `0xb004`, with zero-checked route words and
     /// monotonic `wd_seq` across lists). Fails closed on any ambiguity.
     pub(crate) fn proves_passthrough(&self, wd_start: u32, wds: u32) -> bool {
         use g2cf_proto::mme_indirect::{
-            COMPACT_RUN_BYTES, CTRL_FLAG_COMPACT_BUCKETS, CTRL_FLAG_RESET_ON_ALLOC_BARRIER,
+            CTRL_FLAG_COMPACT_BUCKETS, CTRL_FLAG_RESET_ON_ALLOC_BARRIER,
             CTRL_FLAG_RESET_ON_DISPATCH_ECB, MODE_BUCKET_V2, validate_ctrl_config,
         };
         let Some(wd_end) = wd_start.checked_add(wds) else {
@@ -342,19 +433,9 @@ impl DagCompactPlan {
         {
             return false;
         }
-        if self.table_bytes.len() != self.cfg.table_entries as usize * COMPACT_RUN_BYTES {
+        let Ok(runs) = self.validate_caps(KNOWN_CAPS) else {
             return false;
-        }
-        let mut runs = Vec::with_capacity(self.cfg.table_entries as usize);
-        for chunk in self.table_bytes.chunks_exact(COMPACT_RUN_BYTES) {
-            let Ok(run) = G2cfMmeCompactRun::from_le_bytes(chunk) else {
-                return false;
-            };
-            runs.push(run);
-        }
-        if validate_compact_runs(&runs, self.total_mme_wds).is_err() {
-            return false;
-        }
+        };
         let mut start = 0u32;
         let mut matched_run = None;
         for run in &runs {
@@ -384,3 +465,6 @@ impl DagCompactPlan {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

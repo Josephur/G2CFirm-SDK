@@ -71,7 +71,9 @@ impl Signals {
                 | Fusion::RoutedPipeline
                 | Fusion::MixedPipeline
                 | Fusion::ReusedContexts
-                | Fusion::ShortPrograms,
+                | Fusion::ShortPrograms
+                | Fusion::EdmaPipeline
+                | Fusion::EdmaRetire,
             ..
         } = policy
         {
@@ -95,7 +97,9 @@ impl Signals {
                         | Fusion::RoutedPipeline
                         | Fusion::MixedPipeline
                         | Fusion::ReusedContexts
-                        | Fusion::ShortPrograms,
+                        | Fusion::ShortPrograms
+                        | Fusion::EdmaPipeline
+                        | Fusion::EdmaRetire,
                     ..
                 }
             ),
@@ -196,13 +200,18 @@ impl Signals {
             // TPC-to-TPC edges use virtual waits inside a train and
             // the physical fence between lists. An earlier release to
             // *every* rank covers that MME position in later TPC lists.
-            let Some(newest) = fast.next_release(after) else {
+            // An eDMA may complete later than any MME/TPC list fence.
+            // Wait for the newest copy on both relay CPs before the
+            // existing all-rank TPC release. Never borrow an MME proof.
+            let release = fast.next_release(after);
+            let copy = fast.latest(after, Group::Edma, None);
+            if release.is_none() && copy.is_none() {
                 return Ok([vec![], vec![]]);
-            };
-            fast.released_mme = newest;
-            // The release runs on the MME group itself in a subsequent
-            // fenced list. No self-notification or monitor round trip.
-            [vec![], vec![]]
+            }
+            if let Some(newest) = release {
+                fast.released_mme = newest;
+            }
+            build_gates(pool, copy.as_slice(), &self.targets, None)?
         } else {
             let gates = build_gates(pool, after, &self.targets, skip)?;
             if consumer == Group::Mme || gates[0].is_empty() {
@@ -228,10 +237,19 @@ impl FastSync {
             waited_tpc: 0,
             mandatory_mme: vec![false; nodes.len()],
         };
+        let mut last_mme = None;
         for (pos, &step) in schedule.iter().enumerate() {
             let (id, skip) = match step {
                 ScheduleStep::Single(i) if matches!(nodes[i].op, Operation::Tpc(_)) => {
                     plan.positions[i] = (Group::Tpc, pos + 1);
+                    continue;
+                }
+                ScheduleStep::Single(i) if matches!(nodes[i].op, Operation::Edma(_)) => {
+                    plan.positions[i] = (Group::Edma, pos + 1);
+                    // A copy arms its five monitors against actual signals.
+                    for &dep in &nodes[i].after {
+                        plan.last_waiter[dep] = usize::MAX;
+                    }
                     continue;
                 }
                 ScheduleStep::Single(i) => (i, None),
@@ -241,17 +259,21 @@ impl FastSync {
                 }
             };
             plan.positions[id] = (Group::Mme, pos + 1);
+            last_mme = Some(id);
             // A signal after the last required TPC list covers the earlier
             // ones too. Keep a producer if *any* consumer needs it.
             if let Some(dep) = plan.latest(&nodes[id].after, Group::Tpc, skip) {
-                plan.last_waiter[dep] = pos + 1;
+                plan.last_waiter[dep] = plan.last_waiter[dep].max(pos + 1);
             }
         }
-        // Never drop the terminal fenced list. A publication ends with
-        // its routed MME, whose first routed WD waits on the writer.
+        // A trailing copy publishes its own five receipts. It cannot
+        // provide the terminal Compact fence for a compute list.
         if compact {
             if let Some(&step) = schedule.last() {
                 let last = match step {
+                    ScheduleStep::Single(id) if plan.positions[id].0 == Group::Edma => {
+                        last_mme.unwrap_or(id)
+                    }
                     ScheduleStep::Single(id) => id,
                     ScheduleStep::FusedTpcCompact { compact, .. } => compact,
                 };
@@ -288,6 +310,11 @@ impl FastSync {
         // successive signal follows the entire preceding TPC group,
         // hence waiting for the greatest target covers every smaller one.
         let mut armed = Vec::new();
+        // One short SOB counts all five completions. As for TPC, a later
+        // copy is behind the group's physical list fence.
+        if let Some(copy) = self.latest(after, Group::Edma, skip) {
+            armed.push(copy);
+        }
         let mut latest = None;
         for &id in after {
             if Some(id) == skip {

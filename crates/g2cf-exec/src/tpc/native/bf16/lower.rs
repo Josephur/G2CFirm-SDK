@@ -2,7 +2,6 @@
 //! Static register assignments for one complete group of rows. Constants
 //! are hoisted. No input, accumulator or result lives across the back edge.
 use super::{
-    super::{self as native, Packing, encode},
     Image, Operation, Plan, Result,
     isa::{
         Bundle,
@@ -12,8 +11,9 @@ use super::{
     },
     schedule::Schedule,
 };
+use crate::tpc::native::{self, Packing, encode};
 
-pub(super) struct Code {
+pub(in crate::tpc::native) struct Code {
     pub range: Vec<native::Bundle>,
     pub constants: Vec<Bundle>,
     pub body: Vec<Bundle>,
@@ -21,6 +21,10 @@ pub(super) struct Code {
 
 impl Code {
     pub fn encode(&self, plan: Plan) -> Result<Vec<u8>> {
+        self.encode_loop(plan.args(), plan.unroll)
+    }
+
+    pub fn encode_loop(&self, args: u8, unroll: u8) -> Result<Vec<u8>> {
         let mut text = Vec::new();
         let mut body = Vec::new();
         let setup: Vec<encode::Issue> = self
@@ -32,20 +36,12 @@ impl Code {
             .collect();
         encode::block(&mut text, &setup, Packing::Paired, 0);
         encode::block(&mut body, &self.body, Packing::Paired, 4);
-        encode::finish(text, body, plan.args(), plan.unroll, Packing::Paired)
+        encode::finish(text, body, args, unroll, Packing::Paired)
     }
 }
 
-pub(super) fn build(image: Image) -> Result<Code> {
-    let plan = image.plan();
-    plan.check()?;
-    let start = plan.args();
-    let mut range = native::schedule::entry(start, plan.needs_h6());
-    let coords = plan.unroll.max(if plan.kernel == Operation::RmsNorm {
-        2
-    } else {
-        1
-    });
+pub(in crate::tpc::native) fn range(start: u8, h6: bool, coords: u8) -> Vec<native::Bundle> {
+    let mut range = native::schedule::entry(start, h6);
     let mut args = vec![native::Bundle::default(); usize::from(coords + 2).max(6)];
     args[0].scalar = Some(native::Scalar::End);
     args[1].scalar = Some(native::Scalar::ReadStart(start));
@@ -56,7 +52,18 @@ pub(super) fn build(image: Image) -> Result<Code> {
         args[at].load = Some(native::Load::Clear(native::Row(i)));
     }
     range.extend(args);
+    range
+}
 
+pub(super) fn build(image: Image) -> Result<Code> {
+    let plan = image.plan();
+    image.check()?;
+    let coords = plan.unroll.max(if plan.kernel == Operation::RmsNorm {
+        2
+    } else {
+        1
+    });
+    let range = range(plan.args(), plan.needs_h6(), coords);
     let mut setup = Schedule::new();
     let mut body = Schedule::new();
     if matches!(plan.kernel, Operation::Silu | Operation::SiluMul) {
@@ -64,7 +71,11 @@ pub(super) fn build(image: Image) -> Result<Code> {
         setup.alu(33, NegInf);
         setup.alu(34, Zero);
         setup.alu(39, Half);
-        activation(&mut body, image);
+        if plan.unroll == 8 {
+            phased_activation(&mut body, plan.kernel == Operation::SiluMul);
+        } else {
+            activation(&mut body, image);
+        }
     } else {
         masks(&mut setup, masks_base(plan));
         if plan.kernel == Operation::RmsNorm {
@@ -90,7 +101,7 @@ fn masks_base(plan: Plan) -> u8 {
 
 // Three masks select lane XOR 1, 2, 4 in each 8-lane FP32 group. Account
 // for the two groups per dual group and set the shuffle write enable.
-fn masks(s: &mut Schedule, base: u8) {
+pub(in crate::tpc::native) fn masks(s: &mut Schedule, base: u8) {
     s.alu(0, LaneId);
     s.alu(1, And32(0, 8));
     s.alu(0, And32(0, 7));
@@ -156,6 +167,22 @@ fn reduction(s: &mut Schedule, plan: Plan) {
             }
         }
     }
+    butterfly(s, n, base);
+    for r in 0..n {
+        let acc = 2 * r;
+        if !norm {
+            if cols > 1 {
+                s.push(Column(r, 0));
+            }
+            s.push(Store(r, 1, acc));
+        }
+    }
+    if norm {
+        normalize(s, cols);
+    }
+}
+
+pub(in crate::tpc::native) fn butterfly(s: &mut Schedule, n: u8, base: u8) {
     // Process all rows at each level of the butterfly. This leaves
     // up to seven other vector operations between a move and its add.
     for r in 0..n {
@@ -178,18 +205,6 @@ fn reduction(s: &mut Schedule, plan: Plan) {
             let acc = 2 * r;
             s.alu(acc, Add(acc, acc + 1));
         }
-    }
-    for r in 0..n {
-        let acc = 2 * r;
-        if !norm {
-            if cols > 1 {
-                s.push(Column(r, 0));
-            }
-            s.push(Store(r, 1, acc));
-        }
-    }
-    if norm {
-        normalize(s, cols);
     }
 }
 
@@ -276,14 +291,67 @@ fn activation(s: &mut Schedule, image: Image) {
         if plan.kernel == Operation::SiluMul && !interleaved {
             s.push(Load(r, 1, 35 + r));
         }
-        let z = x + 1;
-        let n = x + 2;
-        let class = x + 3;
-        let rem = x + 4;
-        let idx = x + 5;
-        let lut = x + 6;
-        let y = x + 7;
-        lanes.push(Activation {
+        lanes.push(Activation::new(Registers {
+            x,
+            z: x + 1,
+            n: x + 2,
+            class: x + 3,
+            rem: x + 4,
+            idx: x + 5,
+            lut: x + 6,
+            y: x + 7,
+            inverse: x + 4,
+            result: x + 7,
+        }));
+    }
+    if interleaved {
+        // Give X priority over gates. G0 fills the gap before X1 and
+        // the other gates still finish in the initial eight reads.
+        for r in 0..count {
+            s.push(Load(r, 1, 35 + r));
+        }
+    }
+    compute_activation(s, &lanes, interleaved);
+    for r in 0..count {
+        let y = r * 8 + 7;
+        let out = if plan.kernel == Operation::SiluMul {
+            s.alu(y, Mul16(y, 35 + r));
+            2
+        } else {
+            1
+        };
+        s.push(Store(r, out, y));
+    }
+}
+
+struct Registers {
+    x: u8,
+    z: u8,
+    n: u8,
+    class: u8,
+    rem: u8,
+    idx: u8,
+    lut: u8,
+    y: u8,
+    inverse: u8,
+    result: u8,
+}
+
+impl Activation {
+    fn new(regs: Registers) -> Self {
+        let Registers {
+            x,
+            z,
+            n,
+            class,
+            rem,
+            idx,
+            lut,
+            y,
+            inverse,
+            result,
+        } = regs;
+        Self {
             // z = -x and n = floor(0.5 + z * log2(e)). Split ln(2)
             // into two BF16 parts and round separately after each FMA.
             reduce: [
@@ -322,39 +390,35 @@ fn activation(s: &mut Schedule, image: Image) {
             // Only a NaN input can produce a NaN denominator, in which
             // case the final multiply handles it directly.
             product: [
-                Alu(rem, Reciprocal(y, lut)),
-                Alu(rem, Underflow(y, 34)),
-                Alu(y, Mul16(x, rem)),
+                Alu(inverse, Reciprocal(y, lut)),
+                Alu(inverse, Underflow(y, 34)),
+                Alu(result, Mul16(x, inverse)),
             ],
-        });
-    }
-    if interleaved {
-        // Give X priority over gates. G0 fills the gap before X1 and
-        // the other gates still finish in the initial eight reads.
-        for r in 0..count {
-            s.push(Load(r, 1, 35 + r));
         }
     }
-    across(s, &lanes, |r| &r.reduce);
+}
+
+fn compute_activation(s: &mut Schedule, lanes: &[Activation], interleaved: bool) {
+    across(s, lanes, |r| &r.reduce);
     if interleaved {
         // Reserve the early rows' table indices and independent clamps
         // before placing the later rows. Scale only needs the lookup and
         // exponent, so the clamps can fill its dependency gaps.
-        for row in &lanes {
+        for row in lanes {
             for op in row.exponential.into_iter().chain(row.clamp) {
                 s.push(op);
             }
         }
     } else {
-        across(s, &lanes, |r| &r.exponential);
+        across(s, lanes, |r| &r.exponential);
     }
-    for row in &lanes {
+    for row in lanes {
         s.push(row.scale);
     }
     if !interleaved {
-        across(s, &lanes, |r| &r.clamp);
+        across(s, lanes, |r| &r.clamp);
     }
-    for row in &lanes {
+    for row in lanes {
         s.push(row.classify);
     }
     // Prioritize the first two reciprocals before the last two mantissas
@@ -363,15 +427,81 @@ fn activation(s: &mut Schedule, image: Image) {
     for rows in lanes.chunks(if interleaved { 2 } else { lanes.len() }) {
         across(s, rows, |r| &r.denominator);
     }
-    across(s, &lanes, |r| &r.product);
-    for r in 0..count {
-        let y = r * 8 + 7;
-        let out = if plan.kernel == Operation::SiluMul {
-            s.alu(y, Mul16(y, 35 + r));
-            2
-        } else {
-            1
-        };
-        s.push(Store(r, out, y));
+    across(s, lanes, |r| &r.product);
+}
+
+// V0..V7 hold X and then their finished products. V8..V15 hold all
+// gates from the initial load through the final multiply. No tensor
+// traffic or gate-register reload is permitted in either arithmetic group.
+fn phased_activation(s: &mut Schedule, gated: bool) {
+    s.begin(0);
+    for r in 1..8 {
+        s.push(Offset(r));
+        s.push(Load(r, 0, r));
     }
+    if gated {
+        for r in 0..8 {
+            s.push(Load(r, 1, r + 8));
+        }
+    }
+    for base in [0, 4] {
+        s.finish_phase();
+        let rows = [0, 1, 2, 3].map(|lane| {
+            let x = base + lane;
+            let z = 16 + lane;
+            let n = 20 + lane;
+            let rem = 24 + lane;
+            // Each of the four rows has five temporary vectors. The
+            // class replaces dead z, y replaces the indexed remainder
+            // and the reciprocal replaces the consumed exponent.
+            Activation::new(Registers {
+                x,
+                z,
+                n,
+                rem,
+                idx: 28 + lane,
+                lut: 35 + lane,
+                class: z,
+                y: rem,
+                inverse: n,
+                result: x,
+            })
+        });
+        compute_activation(s, &rows, false);
+    }
+    if gated {
+        s.finish_phase();
+        for r in 0..8 {
+            s.alu(r, Mul16(r, r + 8));
+        }
+    }
+    s.finish_phase();
+    for r in 0..8 {
+        s.push(Store(r, if gated { 2 } else { 1 }, r));
+    }
+}
+
+// Fused pre-scaling keeps two channel vectors live in V28 and V29.
+// Four temporaries per vector suffice when the lookup index replaces
+// the reduced remainder and the exponent replaces its consumed integer.
+pub(in crate::tpc::native) fn scaled_group(s: &mut Schedule, base: u8, count: u8) {
+    let rows = [0, 1, 2, 3].map(|lane| {
+        let x = base + lane;
+        let z = 16 + lane;
+        let n = 20 + lane;
+        let rem = 24 + lane;
+        Activation::new(Registers {
+            x,
+            z,
+            n,
+            rem,
+            idx: rem,
+            lut: 35 + lane,
+            class: z,
+            y: n,
+            inverse: z,
+            result: x,
+        })
+    });
+    compute_activation(s, &rows[..usize::from(count)], false);
 }

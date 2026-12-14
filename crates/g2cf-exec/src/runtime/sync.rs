@@ -51,6 +51,17 @@ pub(super) struct Resources {
     objects: *mut u32,
 }
 
+// After a successful exact CG and eight-word counter check, only the
+// nonzero words of the retired bank still need a write and a readback.
+// A second flight may update only its own disjoint four-word bank.
+fn changed_words(second: bool, expected: [u32; 4]) -> impl Iterator<Item = usize> + Clone {
+    let first = if second { 4 } else { 0 };
+    expected
+        .into_iter()
+        .enumerate()
+        .filter_map(move |(i, value)| (value != 0).then_some(first + i))
+}
+
 impl Resources {
     pub(super) fn discover(dev: &Device) -> Result<Self> {
         let api = &dev.api;
@@ -85,7 +96,7 @@ impl Resources {
             m.sm_index,
             m.sm_base_addr
         );
-        // TODO(rusty-bends-overhaul): Accept only the two named private pools
+        // Accept only the two named private pools
         // reserved by this exact patch, with an aligned SCAL mapping.
         if info.idx != SM
             // The monitor query leaves smBaseAddr unset. Only the SOB
@@ -133,19 +144,73 @@ impl Resources {
     }
 
     pub(super) fn configure(&self, api: &Api, configuration: &[(usize, u32)]) -> Result<()> {
-        // Both profiles reserve the first two complete monitor rows.
+        self.configure_rows(api, configuration, MON)
+    }
+
+    // Resources::discover has checked the whole 8-SOB, 24-monitor pool.
+    // Keep the two flight slots disjoint even when the host clears the first
+    // bank while the other is incrementing.
+    pub(super) fn second_pool(&self) -> Result<SyncPool> {
+        Ok(SyncPool::new(BASE, SOB + 4, 4, MON + 8, 8)?)
+    }
+
+    pub(super) fn configure_second(&self, api: &Api, configuration: &[(usize, u32)]) -> Result<()> {
+        self.configure_rows(api, configuration, MON + 8)
+    }
+
+    /// Requires the full raw post-drain check on this bank and exclusive
+    /// ownership until a successful return. No publisher can still change it.
+    pub(super) fn clear_changed(&self, api: &Api, second: bool, expected: [u32; 4]) -> Result<()> {
+        let words = changed_words(second, expected);
+        for i in words.clone() {
+            // SAFETY: discover checked all eight mapped private SM2 words.
+            unsafe { (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + i), 0) };
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        for i in words {
+            // SAFETY: exact same drained private words as the writes above.
+            if unsafe { self.objects.add(SOB as usize + i).read_volatile() } != 0 {
+                return Err("private DAG counter failed to clear".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_bank(&self, api: &Api, second: bool, edma: [bool; 2]) -> Result<()> {
+        let base = if second { 4 } else { 0 };
+        for i in base..base + 2 {
+            // SAFETY: the exact owning CG target has retired. The other
+            // bank has distinct, private SOBs and monitor rows.
+            unsafe { (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + i), 0) };
+        }
+        for (slot, used) in edma.into_iter().enumerate() {
+            if used {
+                // SAFETY: bank-local eDMA SOB (offsets 2 and 3) retired with this CG target.
+                unsafe {
+                    (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + base + 2 + slot), 0)
+                };
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if self.all_counters()[base..base + 4] != [0; 4] {
+            return Err("flight SOBs did not clear".into());
+        }
+        Ok(())
+    }
+
+    fn configure_rows(&self, api: &Api, configuration: &[(usize, u32)], first: u32) -> Result<()> {
         // Validate all indices before doing any mapped writes.
         let fields = [0x10000 / 4, 0x8000 / 4, 0xa000 / 4, 0xc000 / 4];
-        if configuration.len() != 8
+        if !matches!(configuration.len(), 8 | 28)
             || configuration
                 .iter()
                 .enumerate()
-                .any(|(i, &(offset, _))| offset != fields[i % 4] + MON as usize + i / 4)
+                .any(|(i, &(offset, _))| offset != fields[i % 4] + first as usize + i / 4)
         {
             return Err("unexpected private monitor configuration".into());
         }
         for &(offset, data) in configuration {
-            // SAFETY: the plan selects only the two owned monitor
+            // SAFETY: the plan selects only the owned monitor
             // rows within this SCAL mapping. All offsets are in words.
             unsafe {
                 let reg = self.objects.add(offset);
@@ -185,10 +250,23 @@ impl Resources {
                 (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + i), 0);
             }
         }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         if self.all_counters() != [0; 8] {
             return Err("mixed counters failed to clear".into());
         }
         Ok(())
+    }
+
+    pub(super) fn clear_compute(&self, api: &Api, secondary_edma: bool) -> Result<()> {
+        if secondary_edma {
+            // SAFETY: all five rank completions for bank 1 and the full private
+            // counter snapshot have been verified after the exact CG drain.
+            unsafe { (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + 3), 0) };
+        }
+        // SAFETY: all five rank completions and the full private counter
+        // snapshot have been verified after the exact CG drain.
+        unsafe { (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + 2), 0) };
+        self.clear_pair(api)
     }
 
     // Called only after a successful DAG drain and exact counter check.
@@ -197,6 +275,7 @@ impl Resources {
             // SAFETY: discovery verified the mapped private SOB range.
             unsafe { (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + i), 0) };
         }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         if self.all_counters() != [0; 8] {
             return Err("private DAG counters did not clear".into());
         }
@@ -251,6 +330,7 @@ impl Session {
             completions: match group {
                 Group::Mme => self.mme.num_completions,
                 Group::Tpc => self.tpc.num_completions,
+                Group::Edma => return Err("eDMA requires a ranked DAG".into()),
             },
         })
     }
@@ -313,6 +393,23 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_only_nonzero_verified_words_of_the_retired_bank() {
+        for second in [false, true] {
+            for mask in 0..16 {
+                let base = usize::from(second) * 4;
+                let expected = std::array::from_fn(|i| if mask & (1 << i) == 0 { 0 } else { 5 });
+                let words = changed_words(second, expected).collect::<Vec<_>>();
+                assert_eq!(
+                    words,
+                    (base..base + 4)
+                        .filter(|&i| mask & (1 << (i - base)) != 0)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
 
     #[test]
     fn chain_capacity_requires_both_scheduler_pools() {

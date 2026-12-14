@@ -36,20 +36,25 @@ impl Inst {
             Counter(r) => (0, reg(COORD + r), 1),
             Offset(r) => (reg(COORD), reg(COORD + r), 1),
             Column(r, _) => (reg(COORD + r), reg(COORD + r), 1),
-            Load(r, _, d) => (reg(COORD + r), reg(d), 4),
-            Store(r, _, v) => (reg(COORD + r) | reg(v), 0, 0),
+            Load(r, _, d) | LoadUnpack(r, _, d, _) => (reg(COORD + r), reg(d), 4),
+            Store(r, _, v) | StorePack(r, _, v, _) => (reg(COORD + r) | reg(v), 0, 0),
             Move(d, a) => (reg(a), reg(d), 4),
             Clear(d) | Epsilon(d) => (0, reg(d), 4),
             Lookup(Table::Rsqrt12, a, d) => (reg(a), pair(d), 5),
             Lookup(_, a, d) => (reg(a), reg(d), 5),
             Alu(d, f) => {
                 let src = match f {
-                    Zero | Half | PosInf | NegInf | LaneId => 0,
-                    Widen(a) | Interval(a) => return (reg(a), pair(d), 4),
+                    Zero | Half | PosInf | NegInf | LaneId | ScaleLane(_) => 0,
+                    Widen(a) | Interval(a) | FromFp8(a) | SignedNibbles(a) | UnsignedNibbles(a) => {
+                        return (reg(a), pair(d), 4);
+                    }
                     SumAcc(a, b) => return (pair(a) | reg(b) | pair(d), pair(d), 6),
                     SquareAcc(a) => return (pair(a) | pair(d), pair(d), 6),
-                    Narrow(a) => pair(a),
+                    DotAcc16(a, b) => return (reg(a) | reg(b) | pair(d), pair(d), 6),
+                    Narrow(a) | ClipBf16(a) => pair(a),
+                    ClipF32(a) => 15 << a,
                     Copy(a)
+                    | ByteToBf16(a)
                     | And32(a, _)
                     | Shl32(a, _)
                     | Xor32(a, _)
@@ -69,6 +74,7 @@ impl Inst {
                     | AddOne16(a)
                     | Mantissa(a) => reg(a),
                     Or32(a, b)
+                    | Add16(a, b)
                     | Add(a, b)
                     | Mul(a, b)
                     | Sub(a, b)
@@ -78,13 +84,16 @@ impl Inst {
                     | Scale(a, b)
                     | Reciprocal(a, b)
                     | Mul16(a, b) => reg(a) | reg(b),
-                    Shuffle(a, b) | Underflow(a, b) | Mac(a, b) => reg(a) | reg(b) | reg(d),
+                    Shuffle(a, b) | Shuffle16(a, b) | Underflow(a, b) | Mac(a, b) => {
+                        reg(a) | reg(b) | reg(d)
+                    }
+                    MergeOdd(a, _) | ExpandGroup(a, _) => reg(a) | reg(d),
                     MeanAcc(a, _) | Mac16(a, _) | Rsqrt(a) | Exp(a) => reg(a) | reg(d),
                 };
                 let latency = match f {
-                    DualGroup(..) => 7,
+                    DualGroup(..) | MergeOdd(..) => 7,
                     Mac(..) | MeanAcc(..) | Mul(..) | Mac16(..) | Mul16(..) => 6,
-                    Group(_) | Shuffle(..) => 5,
+                    Group(_) | Shuffle(..) | Shuffle16(..) | ExpandGroup(..) => 5,
                     _ => 4,
                 };
                 (src, reg(d), latency)
@@ -129,7 +138,7 @@ impl Producer {
     }
 }
 
-pub(super) struct Schedule {
+pub(in crate::tpc::native) struct Schedule {
     pub slots: Vec<Bundle>,
     ready: [Producer; REGS],
     free: [usize; REGS],
@@ -194,12 +203,22 @@ impl Schedule {
 
     /// Keep the first coordinate and tensor load together in a packed word.
     pub fn begin(&mut self, dest: u8) {
+        self.begin_load(Inst::Load(0, 0, dest));
+    }
+
+    pub fn begin_load(&mut self, op: Inst) {
         self.push(Inst::Counter(0));
-        self.push(Inst::Load(0, 0, dest));
+        self.push(op);
         self.first = 2;
     }
 
     pub fn alu(&mut self, d: u8, f: Math) {
         self.push(Inst::Alu(d, f));
+    }
+
+    /// Close the issue window before reassigning a complete scratch bank.
+    /// The next operation cannot be moved back into this phase.
+    pub fn finish_phase(&mut self) {
+        self.first = self.slots.len() + 6;
     }
 }

@@ -8,6 +8,7 @@ mod body;
 mod child;
 pub mod graph;
 mod mailbox;
+pub mod program;
 mod typed;
 use crate::runtime::sync;
 use child::{Case, Child};

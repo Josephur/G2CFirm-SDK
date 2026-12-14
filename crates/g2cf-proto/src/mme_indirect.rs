@@ -126,6 +126,10 @@ pub const CAP_INDIRECT_V2: u32 = 1 << 7;
 
 /// Immutable run table and per-descriptor expert and height words in Mode 3.
 pub const CAP_COMPACT_BUCKETS: u32 = 1 << 8;
+/// Optional device SRAM weight banks for Compact Mode 3 only.
+pub const CAP_COMPACT_SRAM_B: u32 = 1 << 11;
+/// Optional physical row pitches and FP8 transposed B for Compact Mode 3.
+pub const CAP_COMPACT_PITCHES: u32 = 1 << 12;
 /// Required by the original V2 layout, including images without compact runs.
 pub const CAP_V2: u32 = CAP_PASSTHROUGH
     | CAP_INDIRECT_V1

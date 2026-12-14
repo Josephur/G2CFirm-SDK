@@ -25,7 +25,13 @@ fn add(
     engine: Engine,
     range: impl Fn(u32) -> (u64, u64),
 ) {
-    for rank in 0..if engine == Engine::Mme { 2 } else { 24 } {
+    let ranks = match engine {
+        Engine::Mme => 2,
+        Engine::Tpc => 24,
+        Engine::Edma => 5,
+        Engine::Pdma => unreachable!(),
+    };
+    for rank in 0..ranks {
         let (a, b) = range(rank);
         w.push(WorkerInterval {
             program: l.program,
@@ -37,6 +43,37 @@ fn add(
                 end: ZERO.wrapping_add(b),
             },
         });
+    }
+}
+
+#[test]
+fn three_group_pairing_includes_copy_overlap_and_requires_all_five_ranks() {
+    let labels = vec![loc(0, 0, 0), loc(0, 0, 1)];
+    let mut w = vec![];
+    add(&mut w, labels[0], Engine::Edma, |_| (3, 8));
+    add(&mut w, labels[0], Engine::Mme, |_| (1, 10));
+    add(&mut w, labels[0], Engine::Tpc, |_| (2, 11));
+    add(&mut w, labels[1], Engine::Edma, |_| (9, 15));
+    let c = coverage(&w);
+    assert_eq!(c.union_ticks(Engine::Edma), 11);
+    assert_eq!(c.ticks[7], 6);
+    let (rows, shared, gaps) = account(labels.clone(), &w, &c).unwrap();
+    assert!(gaps.is_empty());
+    assert_eq!(rows[0].workers, 0..31);
+    assert_eq!(rows[0].paired_ticks, 8);
+    assert_eq!(rows[0].exclusive_ticks, 8);
+    assert_eq!(rows[1].paired_ticks, 0);
+    assert_eq!(rows[1].exclusive_ticks, 4);
+    assert_eq!(shared, 2);
+    for rank in 0..5 {
+        let mut incomplete = w.clone();
+        incomplete.remove(rank);
+        assert!(account(labels.clone(), &incomplete, &coverage(&incomplete)).is_err());
+    }
+    for engine in [Engine::Pdma, Engine::Mme, Engine::Tpc] {
+        let mut changed = w.clone();
+        changed[0].interval.engine = engine;
+        assert!(account(labels.clone(), &changed, &coverage(&changed)).is_err());
     }
 }
 
@@ -154,11 +191,10 @@ fn per_tick_oracle_for_nested_ranks_simultaneous_starts_and_wraps() {
         let ids = (0..9).map(|i| loc(0, 0, 2 * i)).collect::<Vec<_>>();
         let mut oracle = [[0usize; 72]; 9];
         for (i, &label) in ids.iter().enumerate() {
-            for e in [Engine::Mme, Engine::Tpc] {
-                if i % 3 == e as usize {
+            for (e, count) in [(Engine::Mme, 2), (Engine::Tpc, 24), (Engine::Edma, 5)] {
+                if (1 + i % 7) & e.mask() == 0 {
                     continue;
                 }
-                let count = if e == Engine::Mme { 2 } else { 24 };
                 for rank in 0..count {
                     state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
                     let start = 6 * i + ((state >> 32) % 9) as usize;
@@ -189,7 +225,7 @@ fn per_tick_oracle_for_nested_ranks_simultaneous_starts_and_wraps() {
             );
             assert_eq!(
                 row.paired_ticks,
-                refdata.iter().filter(|&&v| v == 3).count() as u64
+                refdata.iter().filter(|&&v| v & 3 == 3).count() as u64
             );
             assert_eq!(
                 row.exclusive_ticks,

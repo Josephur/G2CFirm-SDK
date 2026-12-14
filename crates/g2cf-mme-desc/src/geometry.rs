@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Checked row-major BF16 views. Sizes in the descriptor are in elements,
+//! Checked row-major BF16 and FP8 views. Sizes in the descriptor are in elements,
 //! while the host owns byte ranges.
 
 use super::{BLayout, Error, Gemm, Input, K, MAX_M, N, TILE_ROWS, matrix_end};
@@ -7,6 +7,31 @@ use core::fmt;
 
 /// Longest single BF16 reduction qualified by this encoder.
 pub const MAX_BF16_K: u32 = 8192;
+/// Maximum FP8 reduction encoded by the opt-in strided planner.
+pub const MAX_FP8_K: u32 = 8192;
+
+/// Caller-owned row-major FP8-143 view. Capacity starts at the byte address.
+/// The MME applies the exponent bias directly, without a scale kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fp8Matrix {
+    pub address: u64,
+    pub bytes: u64,
+    /// Distance between adjacent physical rows in one-byte elements.
+    pub row_stride: u32,
+    /// Gaudi 2 exponent bias, one of 3, 7, 11 and 15.
+    pub bias: u8,
+}
+
+impl Fp8Matrix {
+    pub const fn new(address: u64, bytes: u64, row_stride: u32, bias: u8) -> Self {
+        Self {
+            address,
+            bytes,
+            row_stride,
+            bias,
+        }
+    }
+}
 
 /// One caller-owned row-major BF16 view with unit column stride.
 ///
@@ -31,7 +56,7 @@ impl Bf16Matrix {
     }
 }
 
-/// Invalid geometry, capacity, or address supplied to [`Gemm::bf16`].
+/// Invalid geometry, capacity, or address in a strided GEMM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutError {
     Reduction,
@@ -45,8 +70,8 @@ pub enum LayoutError {
 impl fmt::Display for LayoutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Reduction => "BF16 K must be a multiple of 64 in 64..=8192",
-            Self::Columns => "BF16 N must be positive",
+            Self::Reduction => "K must be in 1..=8192 and a multiple of 64 (BF16) or 128 (FP8-143)",
+            Self::Columns => "N must be positive",
             Self::Stride => "row stride is smaller than the active width",
             Self::Overflow => "stride or extent exceeds a signed MME field",
             Self::Capacity => "matrix exceeds the supplied byte capacity",
@@ -67,24 +92,26 @@ impl From<Error> for LayoutError {
 pub(super) struct Layout {
     pub k: u32,
     pub n: u32,
-    pub fp32: Option<BLayout>,
+    pub fp32: bool,
+    pub b_layout: BLayout,
     pub strides: [u32; 3],
 }
 
 impl Layout {
     pub const FIXED: Self = Self {
-        fp32: None,
+        fp32: false,
+        b_layout: BLayout::Kn,
         k: K,
         n: N,
         strides: [K, N, N],
     };
 
     pub const fn trans_b(self) -> bool {
-        matches!(self.fp32, Some(BLayout::Nk))
+        matches!(self.b_layout, BLayout::Nk)
     }
 
     pub const fn c_bytes(self) -> u32 {
-        if self.fp32.is_some() { 4 } else { 2 }
+        if self.fp32 { 4 } else { 2 }
     }
 
     // The existing contiguous shape keeps its original geometry at every
@@ -92,7 +119,8 @@ impl Layout {
     // needed. Bound A reuse to four N iterations within the observed range.
     pub const fn tile_shape(self, m: u32) -> (u32, u32) {
         let [a, b, c] = self.strides;
-        if self.fp32.is_none() && self.k == K && self.n == N && a == K && b == N && c == N {
+        if !self.fp32 && !self.trans_b() && self.k == K && self.n == N && a == K && b == N && c == N
+        {
             (TILE_ROWS, N)
         } else if self.k <= K && (self.k <= 1024 || m <= 32) && a == self.k {
             (64, 4 * N)
@@ -112,6 +140,11 @@ impl Gemm {
     /// C is always BF16.
     pub const fn input(&self) -> Input {
         self.input
+    }
+
+    /// Row-major storage order of the physical B operand.
+    pub const fn b_layout(&self) -> BLayout {
+        self.layout.b_layout
     }
 
     /// Leading dimensions of A, B and C, in elements.
@@ -147,7 +180,38 @@ impl Gemm {
         b: Bf16Matrix,
         c: Bf16Matrix,
     ) -> Result<Self, LayoutError> {
-        Self::checked_bf16([m, k, n], a, b, (c.address, c.bytes, c.row_stride), None)
+        Self::checked_bf16(
+            [m, k, n],
+            a,
+            b,
+            (c.address, c.bytes, c.row_stride),
+            BLayout::Kn,
+            false,
+        )
+    }
+
+    /// Plan a full-K product with FP8-143 inputs and a BF16 store.
+    /// M is 1..=2048 and K is 128..=8192 in multiples of 128. N may
+    /// end in a partial line or require multiple tiles. B has K rows of N
+    /// elements for [`BLayout::Kn`] and N rows of K for [`BLayout::Nk`].
+    /// Supply the remaining byte capacity of each view at the given address.
+    pub fn fp8_143(
+        m: u32,
+        k: u32,
+        n: u32,
+        layout: BLayout,
+        a: Fp8Matrix,
+        b: Fp8Matrix,
+        c: Bf16Matrix,
+    ) -> Result<Self, LayoutError> {
+        Self::checked_fp8(
+            [m, k, n],
+            layout,
+            a,
+            b,
+            (c.address, c.bytes, c.row_stride),
+            false,
+        )
     }
 
     /// Plan a contiguous row-major `C[m,n] = A[m,k] × B[k,n]` for either BF16
@@ -202,7 +266,8 @@ impl Gemm {
             b,
             c,
             layout: Layout {
-                fp32: None,
+                fp32: false,
+                b_layout: BLayout::Kn,
                 k,
                 n,
                 strides: [k, n, n],
@@ -217,20 +282,70 @@ impl Gemm {
         a: Bf16Matrix,
         b: Bf16Matrix,
         (c, capacity, ldc): (u64, u64, u32),
-        fp32: Option<BLayout>,
+        b_layout: BLayout,
+        fp32: bool,
+    ) -> Result<Self, LayoutError> {
+        Self::checked(
+            [m, k, n],
+            Input::Bf16,
+            b_layout,
+            fp32,
+            [
+                (a.address, a.bytes, a.row_stride),
+                (b.address, b.bytes, b.row_stride),
+                (c, capacity, ldc),
+            ],
+        )
+    }
+
+    pub(super) fn checked_fp8(
+        dims: [u32; 3],
+        b_layout: BLayout,
+        a: Fp8Matrix,
+        b: Fp8Matrix,
+        c: (u64, u64, u32),
+        fp32: bool,
+    ) -> Result<Self, LayoutError> {
+        let input = Input::Fp8_143 {
+            bias_a: a.bias,
+            bias_b: b.bias,
+        };
+        Self::checked(
+            dims,
+            input,
+            b_layout,
+            fp32,
+            [
+                (a.address, a.bytes, a.row_stride),
+                (b.address, b.bytes, b.row_stride),
+                c,
+            ],
+        )
+    }
+
+    fn checked(
+        [m, k, n]: [u32; 3],
+        input: Input,
+        b_layout: BLayout,
+        fp32: bool,
+        [(a, a_bytes, lda), (b, b_bytes, ldb), (c, c_bytes, ldc)]: [(u64, u64, u32); 3],
     ) -> Result<Self, LayoutError> {
         if !(1..=MAX_M).contains(&m) {
             return Err(Error::Rows.into());
         }
-        if !(64..=MAX_BF16_K).contains(&k) || !k.is_multiple_of(64) {
+        let (step, max_k) = match input {
+            Input::Bf16 => (64, MAX_BF16_K),
+            Input::Fp8_143 { .. } => (128, MAX_FP8_K),
+        };
+        if !(step..=max_k).contains(&k) || !k.is_multiple_of(step) {
             return Err(LayoutError::Reduction);
         }
         if n == 0 {
             return Err(LayoutError::Columns);
         }
-        let trans_b = matches!(fp32, Some(BLayout::Nk));
+        let trans_b = matches!(b_layout, BLayout::Nk);
         let b_width = if trans_b { k } else { n };
-        if a.row_stride < k || b.row_stride < b_width || ldc < n {
+        if lda < k || ldb < b_width || ldc < n {
             return Err(LayoutError::Stride);
         }
         // MmeTensorDesc::loopStride and roiSize are signed. In the short
@@ -240,27 +355,28 @@ impl Gemm {
         // A transposed B advances up to 1024 rows per loop and spans
         // at most 4096 rows per tile (at most 256 with two planes).
         let b_limit = if trans_b { max / 4096 } else { max / 2 / k };
-        if a.row_stride > max / 256 || ldc > max / 256 || b.row_stride > b_limit {
+        if lda > max / 256 || ldc > max / 256 || ldb > b_limit {
             return Err(LayoutError::Overflow);
         }
         let plan = Self {
             m,
-            input: Input::Bf16,
-            bias: 0,
-            a: a.address,
-            b: b.address,
+            input,
+            bias: input.bias()?,
+            a,
+            b,
             c,
             layout: Layout {
                 fp32,
+                b_layout,
                 k,
                 n,
-                strides: [a.row_stride, b.row_stride, ldc],
+                strides: [lda, ldb, ldc],
             },
         };
         let views = [
-            (a.bytes, 2),
-            (b.bytes, 2),
-            (capacity, plan.layout.c_bytes()),
+            (a_bytes, input.bytes()),
+            (b_bytes, input.bytes()),
+            (c_bytes, plan.layout.c_bytes()),
         ];
         for ((bytes, alignment), (address, used)) in views.into_iter().zip(plan.matrix_spans()) {
             if bytes < used {

@@ -16,6 +16,11 @@ pub use branches::Branch;
 mod compact;
 mod dispatch_map;
 pub use dispatch_map::DispatchInfo;
+mod edma;
+mod edma_issues;
+mod edma_pipeline;
+pub use edma::EdmaTransfer;
+pub use edma_issues::EdmaIssue;
 mod fast_sync;
 mod independent;
 mod mme_run;
@@ -34,12 +39,16 @@ pub(crate) use workers::WorkerSlot;
 mod tests;
 mod tpc_train;
 mod validate;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use validate::{Access, accesses, flight_accesses};
 mod wide_compact;
 mod windows;
 use fast_sync::Signals;
 use windows::{Partition, Window};
 
 pub(crate) use compact::DagCompactPlan;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use compact::share_hbm2_window;
 pub use compact::{CompactTrain, MAX_COMPACT_ROWS};
 
 const PAGE: usize = 4096;
@@ -48,15 +57,19 @@ const ECB: usize = 3328;
 const RING: usize = 65536;
 
 /// Work is always encoded from checked descriptors. No raw QMAN input.
+#[derive(Clone)]
 pub enum Operation {
     Gemm(Gemm),
     Fp32(Fp32Gemm),
     /// Two ordered MME activations with a single final store and completion.
     Reduction(PairedReduction),
     Tpc(Launch),
+    /// A checked compute eDMA transfer, striped across the five compute ranks.
+    Edma(EdmaTransfer),
     CompactMme(CompactTrain),
 }
 
+#[derive(Clone)]
 pub struct Node {
     pub op: Operation,
     /// Distinct direct predecessors, in any order. Control edges are allowed.
@@ -91,6 +104,7 @@ enum Dispatch {
     Prefixed([(Job, u32, u32); 2]),
     // MME -> TPC. The next fenced TPC list signals all readers.
     Forward([(Job, u32, u32); 2]),
+    Three([(Job, u32, u32); 3]),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,6 +112,8 @@ pub(crate) enum Fusion {
     Chains,
     Trains,
     Independent,
+    EdmaPipeline,
+    EdmaRetire,
     Planned,
     PlannedFastSync,
     WidePairs,
@@ -148,6 +164,12 @@ pub struct Dag {
     pub(crate) windows: Vec<Window>,
     configuration: Vec<(usize, u32)>,
     counters: [u32; 2],
+    edma_counter: u32,
+    edma_bank_counter: u32,
+    edma_retired: bool,
+    // Preserve the validated order, including contracted TPC/Compact pairs,
+    // when projecting a copy graph onto a subset of its root transfers.
+    pub(crate) copy_order: Box<[usize]>,
     needs_h6: bool,
     compact: Option<DagCompactPlan>,
     stock_mme_wds: u32,
@@ -276,6 +298,7 @@ impl Dag {
                     reduction_pages(gates)? + 1
                 }
                 Operation::Tpc(_) => usize::from(!node.after.is_empty()) + 2,
+                Operation::Edma(t) => t.pages(node.after.len())?,
                 Operation::CompactMme(t) => {
                     let gate_words = node.after.len().checked_mul(6).ok_or(PacketError::Length)?;
                     Train::pages(t.slots() as usize, gate_words, true)?
@@ -311,7 +334,56 @@ impl Dag {
             }
             _ => None,
         };
+        let has_edma = nodes.iter().any(|n| matches!(n.op, Operation::Edma(_)));
+        let edma_pipeline = matches!(
+            signaling,
+            Signaling::Fused {
+                policy: Fusion::EdmaPipeline | Fusion::EdmaRetire,
+                ..
+            }
+        );
+        if edma_pipeline && !has_edma {
+            return Err(PacketError::Job);
+        }
+        let background = has_edma
+            && matches!(
+                signaling,
+                Signaling::Fused {
+                    table: None,
+                    policy: Fusion::PipelinedShort,
+                    ..
+                }
+            );
+        let pair_copies = has_edma
+            && matches!(
+                signaling,
+                Signaling::Fused {
+                    policy: Fusion::Independent | Fusion::FastSync,
+                    ..
+                }
+            );
+        // Keep the requested CG depth and synchronization policy. A copy
+        // has five separate physical gates and its own completion counter.
+        // Only the two-group work matcher is replaced for a graph with copies.
         let mut partition = Partition::new(signaling);
+        let windowed = matches!(
+            signaling,
+            Signaling::CompactWindowed(..) | Signaling::Fused { table: Some(_), .. }
+        );
+        let signal_policy = signaling;
+        let signaling = if has_edma && !background && !edma_pipeline {
+            if !pair_copies
+                && !matches!(
+                    signaling,
+                    Signaling::PerNode | Signaling::Compact(_) | Signaling::CompactWindowed(..)
+                )
+            {
+                return Err(PacketError::Job);
+            }
+            compact_table.map_or(Signaling::PerNode, Signaling::Compact)
+        } else {
+            signaling
+        };
         let mut validated = validate::order(
             nodes,
             buffers,
@@ -319,10 +391,7 @@ impl Dag {
             kernels,
             verified_h6_table,
             compact_table,
-            matches!(
-                signaling,
-                Signaling::CompactWindowed(..) | Signaling::Fused { table: Some(_), .. }
-            ),
+            windowed,
         )?;
         let mut dag = Self::empty(
             commands,
@@ -339,7 +408,9 @@ impl Dag {
                     | Fusion::LongPipeline
                     | Fusion::RoutedPipeline
                     | Fusion::MixedPipeline
-                    | Fusion::ReusedContexts,
+                    | Fusion::ReusedContexts
+                    | Fusion::EdmaPipeline
+                    | Fusion::EdmaRetire,
                 ..
             }
         );
@@ -354,6 +425,47 @@ impl Dag {
             return Err(PacketError::Sync);
         }
         dag.configuration.extend_from_slice(config.configuration());
+        if has_edma {
+            let mut order = Vec::with_capacity(nodes.len());
+            for step in &validated.schedule {
+                match *step {
+                    validate::ScheduleStep::Single(id) => order.push(id),
+                    validate::ScheduleStep::FusedTpcCompact { tpc, compact } => {
+                        order.extend([tpc, compact]);
+                    }
+                }
+            }
+            dag.copy_order = order.into_boxed_slice();
+            dag.configure_edma(pool)?;
+        }
+        if edma_pipeline {
+            let mut signals = Signals::new(nodes, &validated.schedule, signal_policy);
+            let retire = matches!(
+                signal_policy,
+                Signaling::Fused {
+                    policy: Fusion::EdmaRetire,
+                    ..
+                }
+            );
+            dag.edma_pipeline(
+                nodes,
+                &validated.schedule,
+                pool,
+                &mut signals,
+                &mut partition,
+                retire,
+            )?;
+            partition.finish(&mut dag)?;
+            let expected_wds = dag
+                .compact
+                .as_ref()
+                .map_or(dag.stock_mme_wds, |plan| plan.total_mme_wds);
+            if dag.issued_mme_wds != expected_wds {
+                return Err(PacketError::Sync);
+            }
+            dag.index_linear(nodes)?;
+            return Ok(dag);
+        }
         if matches!(signaling, Signaling::Chains) {
             dag.independent_chains(nodes, buffers)?;
             for index in (0..nodes.len()).step_by(3) {
@@ -433,7 +545,7 @@ impl Dag {
         }
         // Rank after reordering. Pin each join's other input before
         // lowering its producer, including across a Compact window.
-        let mut signals = Signals::new(nodes, &validated.schedule, signaling);
+        let mut signals = Signals::new(nodes, &validated.schedule, signal_policy);
         if matches!(
             signaling,
             Signaling::Fused {
@@ -448,8 +560,53 @@ impl Dag {
             let groups = grouped.as_ref().ok_or(PacketError::Job)?;
             signals.protect_joins(groups, &validated.schedule, commands)?;
         }
+        // Pipelined background copies are terminal side work with no
+        // ordering edges. Validate the complete graph before separating
+        // the two compute lanes and the independently striped copy list.
+        let mut compute = Vec::new();
+        let mut copies = Vec::new();
         let mut schedule = validated.schedule.as_slice();
+        if background {
+            if nodes.iter().any(|node| {
+                matches!(node.op, Operation::Edma(_)) && !node.after.is_empty()
+                    || node
+                        .after
+                        .iter()
+                        .any(|&i| matches!(nodes[i].op, Operation::Edma(_)))
+            }) {
+                return Err(PacketError::Sync);
+            }
+            for &step in schedule {
+                let validate::ScheduleStep::Single(i) = step else {
+                    return Err(PacketError::Job);
+                };
+                if let Operation::Edma(t) = nodes[i].op {
+                    copies.push(t);
+                } else {
+                    compute.push(step);
+                }
+            }
+            schedule = &compute;
+        }
         while let Some((&step, rest)) = schedule.split_first() {
+            if has_edma && !background {
+                let used = dag.copy_group(nodes, schedule, pool, &mut signals, pair_copies)?;
+                if used != 0 {
+                    let mut routed = 0;
+                    for id in planning::ids(&schedule[..used]) {
+                        let op = &nodes[id].op;
+                        if let Operation::CompactMme(train) = op {
+                            routed += train.slots();
+                        } else {
+                            partition.stock(op);
+                        }
+                    }
+                    // Never split the dispatch from the signals that follow it.
+                    partition.boundary(&mut dag, routed)?;
+                    schedule = &schedule[used..];
+                    continue;
+                }
+            }
             if let Some(plan) = &grouped {
                 // Each step retains its exact order. A mixed list may
                 // contain complete train steps and their later consumers.
@@ -569,37 +726,24 @@ impl Dag {
                         partition.boundary(&mut dag, train.slots())?;
                     } else {
                         dag.emit_signal(pool, group, id, &mut signals.targets)?;
+                        partition.stock(&node.op);
+                        partition.boundary(&mut dag, 0)?;
                     }
                 }
                 validate::ScheduleStep::FusedTpcCompact { tpc, compact } => {
-                    let Operation::Tpc(tpc_launch) = &nodes[tpc].op else {
-                        return Err(PacketError::Job);
-                    };
                     let Operation::CompactMme(train) = &nodes[compact].op else {
                         return Err(PacketError::Job);
                     };
                     partition.before_tpc(&dag, &nodes[tpc].after, &signals.targets);
-                    // Emit any incoming SM2 relay for the TPC producer first.
-                    let tpc_gates = signals.gates(pool, Group::Tpc, &nodes[tpc].after, None)?;
-                    let mut tpc_program = dag.tpc_prefix(tpc_gates)?;
-                    tpc_program.extend(tpc_launch.program());
-                    let tpc_job = dag.stage_page(
-                        Group::Tpc,
-                        &tpc_program,
-                        false,
-                        Some(tpc_launch.context()),
-                    )?;
-                    // Compact MME waits on the fused TPC via VIRTUAL_SOB_INDEX_TPC,
-                    // and on any other predecessors via SM2 monitors + CP_FENCE3.
-                    let mme_gates =
-                        signals.gates(pool, Group::Mme, &nodes[compact].after, Some(tpc))?;
-                    let mme_dispatch = dag.stage_train(train, &mme_gates, true)?;
-                    dag.dispatches
-                        .push(Dispatch::Fused([(tpc_job, 1, 1), mme_dispatch]));
+                    let jobs = dag.publication(nodes, tpc, compact, pool, &mut signals)?;
+                    dag.dispatches.push(Dispatch::Fused(jobs));
                     dag.route_signals(pool, &mut signals, compact, Some(tpc), None)?;
                     partition.boundary(&mut dag, train.slots())?;
                 }
             }
+        }
+        if background {
+            dag.attach_prefetch(&validated.schedule, &copies, pool, &signals)?;
         }
         partition.finish(&mut dag)?;
         let expected_wds = dag
@@ -822,7 +966,7 @@ impl Dag {
             let next = match node.op {
                 Operation::Tpc(_) => Group::Tpc,
                 Operation::Gemm(_) | Operation::Fp32(_) | Operation::Reduction(_) => Group::Mme,
-                Operation::CompactMme(_) => return Err(PacketError::Job),
+                Operation::Edma(_) | Operation::CompactMme(_) => return Err(PacketError::Job),
             };
             if let Some(report) = &mut self.report {
                 if next == Group::Tpc {
@@ -922,6 +1066,10 @@ impl Dag {
             windows: Vec::new(),
             configuration: vec![],
             counters: [0; 2],
+            edma_counter: 0,
+            edma_bank_counter: 0,
+            edma_retired: false,
+            copy_order: Box::default(),
             needs_h6,
             compact,
             stock_mme_wds,
@@ -987,6 +1135,35 @@ impl Dag {
         self.counters
     }
 
+    /// Number of eDMA worker intervals, including lists whose physical
+    /// receipts are consumed on the device. Also used for cluster checks.
+    pub fn edma_workers(&self) -> u32 {
+        self.edma_counter
+    }
+
+    /// Expected terminal private SM2 counter at offset 2.
+    pub fn edma_counter(&self) -> u32 {
+        self.edma_counters()[0]
+    }
+
+    /// Private SM2 compute eDMA counters at pool offsets `[2, 3]`.
+    /// Offset 3 stays zero except in two-bank single-barrier eDMA pipelines.
+    pub fn edma_counters(&self) -> [u32; 2] {
+        if self.edma_retired {
+            [0, 0]
+        } else {
+            [self.edma_counter, self.edma_bank_counter]
+        }
+    }
+
+    /// Shared MME, TPC and eDMA barriers, excluding later signal dispatches.
+    pub fn three_way_dispatches(&self) -> usize {
+        self.dispatches
+            .iter()
+            .filter(|d| matches!(d, Dispatch::Three(_)))
+            .count()
+    }
+
     pub fn increments(&self) -> u32 {
         self.dispatches.len() as u32
     }
@@ -1036,6 +1213,7 @@ impl Dag {
                 Dispatch::Single(job, dyn_c, st_c) => {
                     ccb.compute_lists_dispatch(stream, cg, &[(*job, *dyn_c, *st_c)])?;
                 }
+                Dispatch::Three(jobs) => ccb.compute_lists_dispatch(stream, cg, jobs)?,
                 Dispatch::Fused(pair)
                 | Dispatch::Independent(pair)
                 | Dispatch::Pipeline(pair)
@@ -1069,6 +1247,7 @@ impl Dag {
 
     fn work(&mut self, op: &Operation, gates: [Vec<u32>; 2]) -> Result<Group> {
         let tiles = match op {
+            Operation::Edma(_) => return Err(PacketError::Job),
             Operation::Gemm(g) => g.tile_count(),
             Operation::Fp32(g) => g.tile_count(),
             Operation::Reduction(plan) => {
@@ -1126,8 +1305,11 @@ impl Dag {
             let desc = match op {
                 Operation::Gemm(g) => g.descriptor(tile, engine as u32, 0),
                 Operation::Fp32(g) => g.descriptor(tile, engine as u32, 0),
-                Operation::Tpc(_) | Operation::CompactMme(_) | Operation::Reduction(_) => {
-                    unreachable!()
+                Operation::Edma(_)
+                | Operation::Tpc(_)
+                | Operation::CompactMme(_)
+                | Operation::Reduction(_) => {
+                    return Err(PacketError::Job);
                 }
             }
             .map_err(|_| PacketError::Job)?;
@@ -1139,6 +1321,33 @@ impl Dag {
             .checked_add(1)
             .ok_or(PacketError::Length)?;
         Ok(job)
+    }
+
+    fn publication(
+        &mut self,
+        nodes: &[Node],
+        tpc: usize,
+        compact: usize,
+        pool: &SyncPool,
+        signals: &mut Signals,
+    ) -> Result<[(Job, u32, u32); 2]> {
+        let Operation::Tpc(tpc_launch) = &nodes[tpc].op else {
+            return Err(PacketError::Job);
+        };
+        let Operation::CompactMme(train) = &nodes[compact].op else {
+            return Err(PacketError::Job);
+        };
+        // Emit any incoming SM2 relay for the TPC producer first.
+        let tpc_gates = signals.gates(pool, Group::Tpc, &nodes[tpc].after, None)?;
+        let mut tpc_program = self.tpc_prefix(tpc_gates)?;
+        tpc_program.extend(tpc_launch.program());
+        let tpc_job =
+            self.stage_page(Group::Tpc, &tpc_program, false, Some(tpc_launch.context()))?;
+        // Compact MME waits on the fused TPC via VIRTUAL_SOB_INDEX_TPC,
+        // and on any other predecessors via SM2 monitors + CP_FENCE3.
+        let mme_gates = signals.gates(pool, Group::Mme, &nodes[compact].after, Some(tpc))?;
+        let mme_dispatch = self.stage_train(train, &mme_gates, true)?;
+        Ok([(tpc_job, 1, 1), mme_dispatch])
     }
 
     fn stage_train(

@@ -280,8 +280,10 @@ fn cuts_preserve_complete_publications_physical_credits_and_reduction_pairs() {
                         }
                     }
                 }
-                if let Some(w) = d.windows.get(window)
-                    && w.end == dispatch as u32 + 1
+                if let Some(w) = d
+                    .windows
+                    .get(window)
+                    .filter(|w| w.end == dispatch as u32 + 1)
                 {
                     assert!((1..depth).contains(&(w.end - last_end)));
                     assert_eq!((w.routed, w.stock), (routed, stock));

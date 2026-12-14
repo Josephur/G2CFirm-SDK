@@ -49,7 +49,7 @@ impl Profiles {
         Ok(())
     }
 
-    fn plan(&self, entries: &[(Key, &DagCompactPlan)]) -> Result<Installation> {
+    fn plan(&self, entries: &[(Key, &DagCompactPlan)], caps: u32) -> Result<Installation> {
         if !self.admitted
             || self.table.installed_mask() != 0
             || !(1..=profile::SLOTS).contains(&entries.len())
@@ -80,7 +80,9 @@ impl Profiles {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
             let slot = i as u8;
-            let cmd = next.prepare_install(slot, &desc, &runs).map_err(fault)?;
+            let cmd = next
+                .prepare_install_with_caps(slot, &desc, &runs, caps)
+                .map_err(fault)?;
             next.commit_install(slot, desc, cmd & profile::SEQ_MASK)
                 .map_err(fault)?;
             pending.push(Install {
@@ -152,7 +154,7 @@ impl Pair {
             return Ok(());
         }
         profile::validate_profile_pair(&self.boot).map_err(fault)?;
-        if self.boot[0].caps != CAP_ALL | report::CAP_REPORTS | profile::CAP_PROFILES {
+        if !matches!(self.capabilities(), PROFILE_CAPS | SRAM_B_CAPS) {
             return Err("unsupported G2P1 capability mask".into());
         }
         for i in 0..2 {
@@ -186,7 +188,7 @@ impl Pair {
         &self,
         entries: &[(Key, &DagCompactPlan)],
     ) -> Result<Installation> {
-        self.profiles.plan(entries)
+        self.profiles.plan(entries, self.capabilities())
     }
 
     fn send_profile(

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Checked independent BF16 products with FP32 output on stock Stage 5.
+//! Stock Stage 5 paired pages for independent BF16 and FP8-143 products.
 
 use super::*;
 use crate::arena::CACHE_LINE;
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Batch, Fp32Gemm, Fp32Matrix};
 
 mod fixture;
+mod fp8;
+pub use fp8::{Fp8Binding, Fp8Output, Fp8Request, fp8_gemm, fp8_preflight, fp8_sweep};
 
 /// Data placement in the session's private allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,15 +32,7 @@ impl Fp32Binding {
     /// Resolve offsets against complete live buffer ranges, including the
     /// remaining capacity from each base. Inputs may be shared across members.
     pub fn bind(&self, buffers: [Span; 3]) -> Result<Fp32Gemm> {
-        let view = |i: usize| -> Result<Span> {
-            let offset = self.offsets[i];
-            let bytes = buffers[i]
-                .bytes()
-                .checked_sub(offset)
-                .ok_or("batch offset outside buffer")?;
-            Ok(buffers[i].subspan(offset, bytes)?)
-        };
-        let (a, b, c) = (view(0)?, view(1)?, view(2)?);
+        let [a, b, c] = views(buffers, self.offsets)?;
         let [m, k, n] = self.dimensions;
         let [lda, ldb, ldc] = self.row_strides;
         Ok(Fp32Gemm::new(
@@ -53,6 +47,18 @@ impl Fp32Binding {
     }
 }
 
+fn views(buffers: [Span; 3], offsets: [u64; 3]) -> Result<[Span; 3]> {
+    let view = |i: usize| -> Result<Span> {
+        let offset = offsets[i];
+        let bytes = buffers[i]
+            .bytes()
+            .checked_sub(offset)
+            .ok_or("batch offset outside buffer")?;
+        Ok(buffers[i].subspan(offset, bytes)?)
+    };
+    Ok([view(0)?, view(1)?, view(2)?])
+}
+
 /// Host buffers contain little-endian BF16 A and B and initial FP32 C.
 /// All members share these allocations, with independent offsets and pitches.
 pub struct Fp32Request<'a> {
@@ -65,20 +71,38 @@ pub struct Fp32Request<'a> {
 
 impl Fp32Request<'_> {
     fn place(&self, hbm: Span, sram: Span, commands: Span) -> Result<[Span; 3]> {
-        if !Span::disjoint(&[hbm, sram, commands]) {
-            return Err("data pools overlap command storage".into());
-        }
-        let mut h = Arena::hbm(hbm.address(), hbm.bytes())?;
-        let mut s = Arena::sram(sram.bytes())?;
-        let mut allocate = |i: usize| {
-            let arena = match self.placement[i] {
-                Memory::Hbm => &mut h,
-                Memory::Sram => &mut s,
-            };
-            arena.persistent(self.buffers[i].len() as u64, CACHE_LINE)
-        };
-        Ok([allocate(0)?, allocate(1)?, allocate(2)?])
+        place(self.buffers, self.placement, hbm, sram, commands)
     }
+}
+
+fn place(
+    buffers: [&[u8]; 3],
+    placement: [Memory; 3],
+    hbm: Span,
+    sram: Span,
+    commands: Span,
+) -> Result<[Span; 3]> {
+    if !Span::disjoint(&[hbm, sram, commands]) {
+        return Err("data pools overlap command storage".into());
+    }
+    let mut h = Arena::hbm(hbm.address(), hbm.bytes())?;
+    let mut s = Arena::sram(sram.bytes())?;
+    let mut allocate = |i: usize| {
+        let arena = match placement[i] {
+            Memory::Hbm => &mut h,
+            Memory::Sram => &mut s,
+        };
+        arena.persistent(buffers[i].len() as u64, CACHE_LINE)
+    };
+    Ok([allocate(0)?, allocate(1)?, allocate(2)?])
+}
+
+fn pair(
+    swap: bool,
+    encode: impl Fn(u32) -> std::result::Result<g2cf_mme_desc::Descriptor, g2cf_mme_desc::Error>,
+) -> Result<[g2cf_mme_desc::Descriptor; 2]> {
+    let first = u32::from(swap);
+    Ok([encode(first)?, encode(1 - first)?])
 }
 
 /// Acquire a leased stock session, validate the entire batch before upload,
@@ -102,38 +126,51 @@ impl Session {
             .map(|b| b.bind(buffers))
             .collect::<Result<Vec<_>>>()?;
         let batch = Fp32Batch::new(&plans)?;
+        let pages = batch.members().iter().flat_map(|plan| {
+            (0..plan.tile_count()).map(move |tile| {
+                pair(request.swap_engines, |engine| {
+                    plan.descriptor(tile, engine, 0)
+                })
+            })
+        });
+        self.run_matrix_pages(buffers, request.buffers, verify_inputs, pages)
+    }
+
+    fn run_matrix_pages(
+        &mut self,
+        buffers: [Span; 3],
+        data: [&[u8]; 3],
+        verify_inputs: bool,
+        descriptors: impl Iterator<Item = Result<[g2cf_mme_desc::Descriptor; 2]>>,
+    ) -> Result<Vec<u8>> {
         let before = self.compute.state.current_value;
         let tx = self.tx.state.current_value;
         let rx = self.rx.state.current_value;
-        for (span, bytes) in buffers.into_iter().zip(request.buffers) {
+        for (span, bytes) in buffers.into_iter().zip(data) {
             self.upload(span, bytes)?;
         }
         let mut pages = 0;
-        for plan in batch.members() {
-            for tile in 0..plan.tile_count() {
-                let mut program = Vec::with_capacity(368);
-                for engine in 0..2 {
-                    let desc =
-                        plan.descriptor(tile, engine ^ u32::from(request.swap_engines), 0)?;
-                    program.extend(packets::mme_program(desc.words())?);
-                }
-                // Page zero is reusable only after the previous paired drain.
-                let job = self.put_page(
-                    0,
-                    Group::Mme,
-                    &program,
-                    &packets::mme_context(CMD_COMMIT),
-                    &packets::mme_ecb(736, true)?,
-                )?;
-                self.execute(&[job])?;
-                pages += 1;
+        for page in descriptors {
+            let mut program = Vec::with_capacity(368);
+            for desc in page? {
+                program.extend(packets::mme_program(desc.words())?);
             }
+            // Page zero is reusable only after the previous paired drain.
+            let job = self.put_page(
+                0,
+                Group::Mme,
+                &program,
+                &packets::mme_context(CMD_COMMIT),
+                &packets::mme_ecb(736, true)?,
+            )?;
+            self.execute(&[job])?;
+            pages += 1;
         }
         let output = self.download(buffers[2])?;
         if verify_inputs {
-            for (span, bytes) in buffers[..2].iter().zip(request.buffers) {
+            for (span, bytes) in buffers[..2].iter().zip(data) {
                 if self.download(*span)? != bytes {
-                    return Err("FP32 GEMM modified an input".into());
+                    return Err("MME GEMM modified an input".into());
                 }
             }
         }
@@ -144,7 +181,7 @@ impl Session {
             || self.tx.state.current_value - tx != uploads + pages
             || self.rx.state.current_value - rx != downloads + pages
         {
-            return Err("FP32 completion count mismatch".into());
+            return Err("MME completion count mismatch".into());
         }
         Ok(output)
     }

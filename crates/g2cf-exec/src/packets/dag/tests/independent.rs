@@ -225,18 +225,24 @@ fn compact_windows_drain_only_after_complete_pairs_or_fall_back() {
         d.windows,
         [
             Window {
+                edma: 0,
+                edma_bank: 0,
                 end: 2,
                 counters: [2, 0],
                 stock: 1,
                 routed: 0
             },
             Window {
+                edma: 0,
+                edma_bank: 0,
                 end: 5,
                 counters: [4, 24],
                 stock: 2,
                 routed: 0
             },
             Window {
+                edma: 0,
+                edma_bank: 0,
                 end: 7,
                 counters: [6, 24],
                 stock: 2,

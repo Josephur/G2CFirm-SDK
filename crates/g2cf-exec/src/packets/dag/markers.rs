@@ -74,6 +74,10 @@ impl Dag {
     }
 
     pub(crate) fn marked(&self, page: Span) -> Result<Self> {
+        // Endpoint-only instrumentation currently covers MME and TPC.
+        if self.edma_counter != 0 || self.edma_bank_counter != 0 {
+            return Err(PacketError::Job);
+        }
         let bytes = self.marker_pages() * PAGE;
         let base = page.address();
         if page.bytes() != bytes as u64
@@ -179,6 +183,10 @@ impl Dag {
             windows: self.windows.clone(),
             configuration: self.configuration.clone(),
             counters: self.counters,
+            edma_counter: self.edma_counter,
+            edma_bank_counter: self.edma_bank_counter,
+            edma_retired: self.edma_retired,
+            copy_order: self.copy_order.clone(),
             needs_h6: self.needs_h6,
             compact: self.compact.clone(),
             stock_mme_wds: self.stock_mme_wds,
@@ -447,6 +455,11 @@ impl Dag {
         for entry in &self.dispatches {
             match entry {
                 Dispatch::Single(j, d, s) => count(j, *d, *s)?,
+                Dispatch::Three(triple) => {
+                    for (j, d, s) in triple {
+                        count(j, *d, *s)?;
+                    }
+                }
                 Dispatch::Fused(pair)
                 | Dispatch::Pipeline(pair)
                 | Dispatch::Independent(pair)
@@ -487,6 +500,11 @@ impl Dag {
         for entry in &self.dispatches {
             match entry {
                 Dispatch::Single(j, d, s) => count(j, *d, *s)?,
+                Dispatch::Three(triple) => {
+                    for (j, d, s) in triple {
+                        count(j, *d, *s)?;
+                    }
+                }
                 Dispatch::Fused(pair)
                 | Dispatch::Pipeline(pair)
                 | Dispatch::Independent(pair)

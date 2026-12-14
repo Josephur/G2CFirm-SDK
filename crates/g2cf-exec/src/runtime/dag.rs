@@ -12,7 +12,7 @@ use crate::{
 use submit::Timing;
 use sync::Resources;
 pub mod attribution;
-mod compact;
+pub(super) mod compact;
 mod comparison;
 mod fast_sync;
 mod fixture;
@@ -24,7 +24,7 @@ mod slices;
 mod sram_placement;
 mod tpc_trains;
 pub use crate::packets::dag::MmeContextDmaStats;
-pub use crate::runtime::submit::MAX_COMPLETION_SPIN;
+pub use crate::runtime::submit::{MAX_COMPLETION_SPIN, StreamStats};
 pub use compact::{
     AlternatingConfig, capacity_sweep, compact_alternating_sweep, compact_branch_sweep,
     compact_fast_sync_sweep, compact_fusion_sweep, compact_independent_sweep,
@@ -33,7 +33,8 @@ pub use compact::{
     compact_report_mixed, compact_reused_contexts_sweep, compact_routed_pipeline_sweep,
     compact_setup_sweep, compact_short_sweep, compact_sweep, compact_sync_sweep,
     compact_train_sweep, compact_wide_sweep, grouped_sweep, queue_replay_sweep, queue_sweep,
-    reduction_sweep, relay_sweep, report_sweep, route_slice_sweep, snapshot_sweep, window_sweep,
+    reduction_sweep, relay_sweep, report_sweep, route_slice_sweep, snapshot_sweep, stream_sweep,
+    window_sweep,
 };
 pub use fusion::{
     branch_sweep, fast_sync_sweep, fusion_sweep, independent_sweep, long_pipeline_sweep,
@@ -43,10 +44,11 @@ pub use fusion::{
 pub use large::large_sweep;
 pub use resident::resident_sweep;
 pub use session::{
-    CompactSetupPolicy, DagBinder, DagConfig, DagSession, DeviceMarkers, HBM_APERTURE_BYTES,
-    MAX_HBM_BYTES, MAX_SHARED_BYTES, MIN_HBM_BYTES, MIN_SHARED_BYTES, PreparedDag,
-    PreparedQueueTrace, ProfiledRun, QueueCapture, QueueProfile, ResidentBuffer, RunProfile,
-    RunReport, SequenceProfile, StagedKernel, WorkerInterval,
+    CompactSetupPolicy, DagBinder, DagConfig, DagSession, DeviceMarkers, Flight, FlightBank,
+    FlightProfile, FlightQueue, FlightReport, HBM_APERTURE_BYTES, MAX_HBM_BYTES, MAX_SHARED_BYTES,
+    MIN_HBM_BYTES, MIN_SHARED_BYTES, PrefetchSession, PreparedDag, PreparedFlight,
+    PreparedPrefetch, PreparedQueueTrace, ProfiledRun, QueueCapture, QueueProfile, ResidentBuffer,
+    RunProfile, RunReport, SequenceProfile, StagedKernel, WeightPlacement, WorkerInterval,
 };
 pub use slices::chain_sweep;
 pub use sram_placement::{SramPlacement, sram_placement_sweep};

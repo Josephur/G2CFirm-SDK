@@ -32,6 +32,10 @@ pub struct QueueProfile {
 }
 
 impl PreparedDag {
+    pub(in crate::runtime::dag) fn worker_ranks(&self, dispatch: usize) -> Option<[u32; 3]> {
+        self.graph.worker_ranks(dispatch)
+    }
+
     /// Contiguous trailing scratch pages per occurrence in a queue trace.
     pub fn queue_trace_pages(&self) -> usize {
         self.graph.worker_pages()
@@ -44,9 +48,11 @@ impl PreparedDag {
 }
 
 impl DagSession {
-    /// Execute once with opt-in timestamps around every work-bearing MME
-    /// and TPC list on each virtual rank. Static signals and relays remain
-    /// unmarked. A train has one pair per rank for the entire train.
+    /// Execute once with opt-in timestamps around every work-bearing MME,
+    /// TPC and compute eDMA list on each virtual rank. Standalone signals
+    /// and relays remain unmarked. A train has one pair per rank for the
+    /// entire train. An eDMA pair includes dependency waits and ends with
+    /// an engine barrier immediately before the original completion signal.
     /// Includes waits and workers with no assigned data. Gaps in coverage
     /// do not establish hardware idle time. See DIRECT_SCAL_TRACE.md.
     pub fn run_sequence_queues(&mut self, programs: &[&PreparedDag]) -> Result<QueueProfile> {
@@ -114,10 +120,13 @@ impl QueueImage {
                 p.graph.worker_markers(part)?
             };
             preflight(&marked)?;
-            slots.extend(layout.into_iter().map(|mut slot| {
-                slot.offset += offset;
-                (i, slot)
-            }));
+            for mut slot in layout {
+                slot.offset = slot
+                    .offset
+                    .checked_add(offset)
+                    .ok_or("queue slot overflow")?;
+                slots.push((i, slot));
+            }
             bytes.extend_from_slice(marked.image().1);
             commands.push(marked);
         }
@@ -158,16 +167,28 @@ fn parse_workers(
     raw: &[u8],
     expected: &[u8],
 ) -> Result<Vec<WorkerInterval>> {
-    if (!last_words.is_empty() && last_words.len() != slots.len()) || raw.len() != expected.len() {
+    if slots.is_empty()
+        || (!last_words.is_empty() && last_words.len() != slots.len())
+        || raw.len() != expected.len()
+    {
         return Err("wrong queue trace size".into());
     }
     let mut workers = Vec::with_capacity(slots.len());
     let mut guard = 0;
-    let mut last = [[None; 24]; 2];
+    let mut last = [[None; 24]; 3];
     let mut prior_end = None;
     let mut latest = None;
     let mut current = 0;
     for (index, &(program, slot)) in slots.iter().enumerate() {
+        if !slot.valid_rank()
+            || !slot.offset.is_multiple_of(256)
+            || slot
+                .offset
+                .checked_add(256)
+                .is_none_or(|end| end > raw.len())
+        {
+            return Err("invalid worker rank or slot".into());
+        }
         let mut read = |offset: usize, endpoint: usize| -> Result<u64> {
             let bytes = raw.get(offset..offset + 4).ok_or("missing worker slot")?;
             if offset < guard || raw[guard..offset] != expected[guard..offset] {
@@ -215,6 +236,7 @@ fn parse_workers(
         let engine = match slot.group {
             Group::Mme => Engine::Mme,
             Group::Tpc => Engine::Tpc,
+            Group::Edma => Engine::Edma,
         };
         workers.push(WorkerInterval {
             program,
@@ -232,6 +254,48 @@ fn parse_workers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_copy_rank_five_is_out_of_bounds_and_each_rank_has_its_own_clock() {
+        let expected = vec![0; 6 * 256];
+        let mut raw = expected.clone();
+        let mut slots = Vec::new();
+        for i in 0..6 {
+            slots.push((
+                0,
+                WorkerSlot {
+                    dispatch: i / 5,
+                    group: Group::Edma,
+                    rank: (i % 5) as u32,
+                    offset: i * 256,
+                },
+            ));
+            raw[i * 256] = if i == 5 { 30 } else { 20 };
+            raw[i * 256 + 128] = if i == 5 { 40 } else { 30 };
+        }
+        let read = |slots: &[_], raw: &[u8]| {
+            parse_workers(Bracket::wrap_fixture(), &[], slots, raw, &expected)
+        };
+        let valid = read(&slots, &raw).unwrap();
+        assert_eq!(valid.len(), 6);
+        assert!(valid.iter().all(|w| w.interval.engine == Engine::Edma));
+        for rank in [5, 24, u32::MAX] {
+            let mut bad = slots.clone();
+            bad[4].1.rank = rank;
+            assert!(read(&bad, &raw).is_err());
+        }
+        for offset in [1, 256, usize::MAX - 255] {
+            let mut bad = slots.clone();
+            bad[4].1.offset = offset;
+            assert!(read(&bad, &raw).is_err());
+        }
+        raw[5 * 256] = 29;
+        assert!(read(&slots, &raw).is_err());
+        raw[5 * 256] = 30;
+        raw[4 * 256 + 132] = 1;
+        assert!(read(&slots, &raw).is_err());
+    }
+
     #[test]
     fn no_stale_word_survives_even_if_epoch_aliases() {
         use crate::scal::TimeSync;

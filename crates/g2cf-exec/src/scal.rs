@@ -41,7 +41,7 @@ pub const GAUDI2_COMPUTE_CONFIG: [u32; 16] = {
 // SCAL's C++ bool outputs use byte storage. Represent them as u8 so all
 // bit patterns remain valid when receiving data across the FFI boundary.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct StreamInfo {
     pub name: *const c_char,
     pub scheduler_handle: Handle,
@@ -57,7 +57,7 @@ pub struct StreamInfo {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct CompletionGroupInfoV2 {
     pub scheduler_handle: Handle,
     pub index_in_scheduler: u32,
@@ -87,7 +87,7 @@ pub struct CompletionGroupInfoV2 {
 /// SCAL V3 omits the legacy dcore fields. Apply its in-order signal credit
 /// to the scheduler's barrier target. The host still waits for one increment.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct CompletionGroupInfoV3 {
     pub scheduler_handle: Handle,
     pub index_in_scheduler: u32,
@@ -113,7 +113,7 @@ pub struct CompletionGroupInfoV3 {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct BufferInfo {
     pub pool: Handle,
     pub core_address: u32,
@@ -122,7 +122,7 @@ pub struct BufferInfo {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct CoreInfo {
     pub scal: Handle,
     pub name: *const c_char,
@@ -131,7 +131,7 @@ pub struct CoreInfo {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct PoolInfo {
     pub scal: Handle,
     pub name: *const c_char,
@@ -144,7 +144,7 @@ pub struct PoolInfo {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct PoolInfoV2 {
     pub scal: Handle,
     pub name: *const c_char,
@@ -158,7 +158,7 @@ pub struct PoolInfoV2 {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct SoPoolInfo {
     pub scal: Handle,
     pub sm_index: u32,
@@ -194,12 +194,39 @@ impl Default for ClusterInfo {
 
 /// Both pointers can be null. For mapped MMIO use volatile accesses only.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct SmInfo {
     pub idx: u32,
     pub objs: *mut u32,
     pub glbl: *mut u32,
 }
+
+// Raw pointers do not implement Default on Rust 1.87. Use C zero
+// initializers for the SCAL output records, including handle arrays.
+macro_rules! default_scal_output {
+    ($($record:ty),+ $(,)?) => {$(
+        impl Default for $record {
+            fn default() -> Self {
+                // SAFETY: these repr(C) records contain only fixed-width
+                // integers, thin raw pointers and arrays of those types.
+                // Null pointers are placeholders until the FFI succeeds.
+                const { unsafe { std::mem::zeroed() } }
+            }
+        }
+    )+};
+}
+
+default_scal_output!(
+    StreamInfo,
+    CompletionGroupInfoV2,
+    CompletionGroupInfoV3,
+    BufferInfo,
+    CoreInfo,
+    PoolInfo,
+    PoolInfoV2,
+    SoPoolInfo,
+    SmInfo,
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

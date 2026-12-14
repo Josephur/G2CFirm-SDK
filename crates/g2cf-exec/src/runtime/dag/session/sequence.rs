@@ -64,6 +64,13 @@ impl DagSession {
         self.profile_sequence(programs, None)
     }
 
+    /// Credit-pace each immutable program with an exact aggregate drain
+    /// before switching programs. Check both ARC records and all SOBs at
+    /// those boundaries, without an intermediate host window readback.
+    pub fn run_sequence_streamed(&mut self, programs: &[&PreparedDag]) -> Result<SequenceProfile> {
+        self.profile_sequence_with::<true>(programs, None, |_, s, d| s.encode_graph(d))
+    }
+
     /// Profile the same checked sequence with rank-zero device markers.
     /// Both lists of an independent pair are sampled at a sequence boundary.
     /// Reserves trailing shared pages for each occurrence for the duration
@@ -127,17 +134,18 @@ impl DagSession {
         programs: &[&PreparedDag],
         marked: Option<&[Dag]>,
     ) -> Result<SequenceProfile> {
-        self.profile_sequence_with(programs, marked, |_, s, d| s.encode_graph(d))
+        self.profile_sequence_with::<false>(programs, marked, |_, s, d| s.encode_graph(d))
     }
 
-    fn profile_sequence_with(
+    fn profile_sequence_with<const STREAM: bool>(
         &mut self,
         programs: &[&PreparedDag],
         marked: Option<&[Dag]>,
         mut encode: impl FnMut(usize, &Session, &Dag) -> Result<(Ccb, Vec<Ccb>)>,
     ) -> Result<SequenceProfile> {
         let start = Instant::now();
-        self.validate_for_execution(programs)?;
+        self.state.validate_sequence(programs)?;
+        self.validate_execution_capacity::<STREAM>(programs)?;
         let validation = start.elapsed();
         let mut runs = Vec::with_capacity(programs.len());
         let mut prior = self
@@ -145,10 +153,11 @@ impl DagSession {
             .take_carried_idle(self.compact_setup.carry_verified_idle_state);
         for (i, program) in programs.iter().enumerate() {
             let commands = marked.map_or(&program.graph, |m| &m[i]);
-            let (report, drained, host) =
-                self.run_validated::<true>(program, commands, prior, i > 0, |s, d| {
+            let (report, drained, host) = self
+                .publish_and_check::<true, STREAM>(program, commands, prior, i > 0, |s, d| {
                     encode(i, s, d)
-                })?;
+                })
+                .inspect_err(|_| self.taint_and_restore())?;
             runs.push(ProfiledRun {
                 report,
                 host,

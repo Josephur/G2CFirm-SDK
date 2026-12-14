@@ -4,6 +4,8 @@
 //! Gaudi 2 HL-225 two-engine GEMM, with no allocation or runtime dependencies.
 //!
 //! [Fp32Gemm] supports either B layout and a direct FP32 store.
+//! [Gemm::fp8_143] and [Fp32Gemm::fp8_143] accept strided FP8-143
+//! matrices, including transposed B and independent hardware biases.
 //! [Fp32Batch] validates independent products before submission.
 //! [`Gemm::bf16`] accepts row-major BF16 matrices with independent strides,
 //! variable K and partial N tiles. [`Gemm::new`] retains the fixed contiguous
@@ -49,7 +51,7 @@ mod geometry;
 pub use encode::PairedReduction;
 pub use fp32::{BLayout, BatchError, Fp32Batch, Fp32Gemm, Fp32Matrix};
 use geometry::Layout;
-pub use geometry::{Bf16Matrix, LayoutError, MAX_BF16_K};
+pub use geometry::{Bf16Matrix, Fp8Matrix, LayoutError, MAX_BF16_K, MAX_FP8_K};
 
 #[cfg(test)]
 mod tests;
@@ -173,6 +175,15 @@ impl Gemm {
         };
         plan.check_spans()?;
         Ok(plan)
+    }
+
+    /// Rebind only B while preserving its complete geometry and data type.
+    /// Recheck the new footprint and aliases. The caller still owns the
+    /// backing allocation and must ensure it contains the entire B view.
+    pub fn with_b_address(mut self, address: u64) -> Result<Self, Error> {
+        self.b = address;
+        self.check_spans()?;
+        Ok(self)
     }
 
     fn check_spans(&self) -> Result<(), Error> {

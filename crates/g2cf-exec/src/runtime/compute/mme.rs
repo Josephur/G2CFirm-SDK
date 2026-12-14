@@ -5,11 +5,14 @@ use crate::packets::train::{MAX_WDS, Train};
 use g2cf_mme_desc::K;
 use g2cf_proto::mme_indirect::*;
 mod fixture;
+mod sram_b;
+pub use sram_b::{compact_sram_b_check, compact_sram_b_offline};
 pub(in crate::runtime) mod pair;
 pub use fixture::mme_check;
 use pair::Pair;
 
-const CURRENT: &str = "ea2502fe92eb28deb6eb275d5452bf463209eed1b05de97644c40f94a73a2269";
+pub(in crate::runtime) const CURRENT: &str =
+    "ea2502fe92eb28deb6eb275d5452bf463209eed1b05de97644c40f94a73a2269";
 const LEGACY: &str = "c604f7051c1fbda8b978aef7b4473907ab240d7c5ebab0736779c8cdf604c70a";
 
 /// Explicit wire format. Compact never silently falls back to 32-byte slots.

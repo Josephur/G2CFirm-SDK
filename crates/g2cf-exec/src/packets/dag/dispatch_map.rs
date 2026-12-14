@@ -114,12 +114,13 @@ fn index<'a>(
     let mut map = Vec::with_capacity(dispatches.len());
     for dispatch in dispatches {
         let entry = match dispatch {
-            Dispatch::Single(job, ..) if job.context.is_none() => match (job.group, job.per_engine)
-            {
-                (Group::Mme, true) => DispatchInfo::TpcRelay,
-                (group, false) => DispatchInfo::Signal(group),
-                _ => return Err(PacketError::Job),
-            },
+            Dispatch::Single(job, ..) if job.context.is_none() && job.group != Group::Edma => {
+                match (job.group, job.per_engine) {
+                    (Group::Mme, true) => DispatchInfo::TpcRelay,
+                    (group, false) => DispatchInfo::Signal(group),
+                    _ => return Err(PacketError::Job),
+                }
+            }
             Dispatch::Fused([(a, ..), (b, ..)])
                 if a.context.is_none()
                     && b.context.is_none()
@@ -132,25 +133,41 @@ fn index<'a>(
             }
             _ => {
                 let (group, tile, ids, kind) = work.next().ok_or(PacketError::Job)?;
-                let mut engines = [false; 2];
+                let mut engines = [false; 3];
                 for &i in ids {
-                    engines[usize::from(matches!(nodes[i].op, Operation::Tpc(_)))] = true;
+                    let group = match nodes[i].op {
+                        Operation::Tpc(_) => Group::Tpc,
+                        Operation::Edma(_) => Group::Edma,
+                        _ => Group::Mme,
+                    };
+                    engines[group as usize] = true;
                 }
-                let actual = match dispatch {
-                    Dispatch::Single(j, ..) => [j.group == Group::Mme, j.group == Group::Tpc],
+                let mut actual = [false; 3];
+                let mut add = |job: &Job| {
+                    if job.context.is_none() != (job.group == Group::Edma)
+                        || std::mem::replace(&mut actual[job.group as usize], true)
+                    {
+                        return Err(PacketError::Job);
+                    }
+                    Ok(())
+                };
+                match dispatch {
+                    Dispatch::Single(j, ..) => add(j)?,
+                    Dispatch::Three(triple) => {
+                        for (j, ..) in triple {
+                            add(j)?;
+                        }
+                    }
                     Dispatch::Fused(p)
                     | Dispatch::Forward(p)
                     | Dispatch::Prefixed(p)
                     | Dispatch::Independent(p)
                     | Dispatch::Pipeline(p) => {
-                        if p[0].0.group == p[1].0.group
-                            || p.iter().any(|(j, ..)| j.context.is_none())
-                        {
-                            return Err(PacketError::Job);
+                        for (j, ..) in p {
+                            add(j)?;
                         }
-                        [true, true]
                     }
-                };
+                }
                 if actual != engines || kind.is_some_and(|k| !matches_kind(dispatch, k)) {
                     return Err(PacketError::Job);
                 }

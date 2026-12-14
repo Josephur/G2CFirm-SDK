@@ -19,6 +19,7 @@ const PINS: &str = include_str!("../../../../../tpc/bf16-controls.sha384");
 pub(super) enum Arm {
     Native(u8),
     Interleaved,
+    Phased,
     Compiler(u8),
     Keep,
     Legacy,
@@ -74,6 +75,7 @@ impl Arm {
         match self {
             Self::Native(n) | Self::Compiler(n) => n,
             Self::Interleaved => Image::InterleavedSiluMul4.plan().unroll,
+            Self::Phased => Image::PhasedSilu8.plan().unroll,
             Self::Keep | Self::Legacy => 1,
         }
     }
@@ -82,6 +84,11 @@ impl Arm {
         let image = match self {
             Self::Native(n) => Image::Standard(trial.plan(n)),
             Self::Interleaved => Image::InterleavedSiluMul4,
+            Self::Phased => match trial.op {
+                Silu => Image::PhasedSilu8,
+                SiluMul => Image::PhasedSiluMul8,
+                _ => return Err("unknown phased activation".into()),
+            },
             _ => return Ok(None),
         };
         if image.plan() != trial.plan(self.step()) {

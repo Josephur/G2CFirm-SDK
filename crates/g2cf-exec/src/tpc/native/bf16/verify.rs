@@ -2,18 +2,21 @@
 //! Inverse field decoder. Reject unknown forms, predicates, nonzero
 //! reserved bits, noncanonical immediates, hazards and uncovered vectors.
 use super::{
-    super::{self as native, decode},
     Error, Operation, Plan, Report, Result,
     isa::{
         Bundle,
         Inst::{self, *},
         Math::{self, *},
-        Table,
+        Pack, Table, Unpack,
     },
     lower::Code,
     schedule::{Producer, registers},
 };
+use crate::tpc::native::{self, decode};
 use std::collections::BTreeSet;
+
+#[cfg(test)]
+pub(in crate::tpc::native) mod mutations;
 
 fn field(x: u128, at: u32, n: u32) -> u8 {
     ((x >> at) & ((1 << n) - 1)) as u8
@@ -70,7 +73,7 @@ impl Raw {
         let mut b = [None; 4];
         let extra = self.mem.unwrap_or(0) >> 96;
         if let Some(m) = self.mem {
-            if field(m, 32, 6) != 0 || (m >> 74) & ((1 << 22) - 1) != 0 || m >> 112 != 0 {
+            if field(m, 32, 6) != 0 || (m >> 81) & 0x7fff != 0 || m >> 112 != 0 {
                 return Err(Error::Job);
             }
             let a = field(m, 2, 8);
@@ -81,7 +84,16 @@ impl Raw {
                 (4, 96, 130..=137, 8, 0) => Some(Counter(d - 130)),
                 (4, 112, 130..=137, 4, 0) => Some(Column(d - 130, 0)),
                 (4, 127, 130..=137, 4, 0) if self.imm > 0 => Some(Column(d - 130, self.imm)),
-                (17, 130..=137, 0..40, 0..=1, 0) => Some(Load(a - 130, id as u8, d)),
+                (17, 130..=137, 0..40, 0..=2, 0) => Some(Load(a - 130, id as u8, d)),
+                (17, 130..=137, 0..40, 0..=2, sw) => {
+                    let mode = match sw {
+                        16 => Unpack::Half,
+                        18 => Unpack::Byte,
+                        22 => Unpack::Nibble,
+                        _ => return Err(Error::Job),
+                    };
+                    Some(LoadUnpack(a - 130, id as u8, d, mode))
+                }
                 (5, 0..40, 0..40, 0, 0) => Some(Move(d, a)),
                 (5, 112, 0..40, 16, 0) => Some(Clear(d)),
                 (5, 64, 0..40, 32, 0) => Some(Epsilon(d)),
@@ -98,9 +110,19 @@ impl Raw {
                 field(m, 45, 8),
                 field(m, 53, 8),
                 field(m, 66, 8),
+                field(m, 74, 7),
             ) {
-                (31, 0, 0, 0) => None,
-                (11, r @ 130..=137, t @ 1..=2, v @ 0..40) => Some(Store(r - 130, t, v)),
+                (31, 0, 0, 0, 0) => None,
+                (11, r @ 130..=137, t @ 1..=3, v @ 0..40, 0) => Some(Store(r - 130, t, v)),
+                (11, r @ 130..=137, t @ 1..=3, v @ 0..40, sw) => {
+                    let mode = match sw {
+                        4 => Pack::WordToHalf,
+                        20 => Pack::HalfToByte,
+                        36 => Pack::WordToByte,
+                        _ => return Err(Error::Job),
+                    };
+                    Some(StorePack(r - 130, t, v, mode))
+                }
                 _ => return Err(Error::Job),
             };
         }
@@ -193,6 +215,19 @@ impl Raw {
             ((52, 1, 4), 0..40, _) if b == a => Exp(a),
             ((16, 8, 0), 0..40, 127) if self.imm == 0x7f => Mantissa(a),
             ((1, 1, 0), 0..40, 0..40) => Mul16(a, b),
+            ((2, 1, 0), 0..40, 0..40) => Add16(a, b),
+            ((0, 1, 4), 0..40, 0..40) if d.is_multiple_of(2) => DotAcc16(a, b),
+            ((22, 1, 16), 0..39, 13) if a.is_multiple_of(2) => ClipBf16(a),
+            ((22, 0, 16), 0..37, 13) if a.is_multiple_of(4) => ClipF32(a),
+            ((22, 13, 0), 0..40, 1) if d.is_multiple_of(2) => FromFp8(a),
+            ((22, 9, 0), 0..40, 4) if d.is_multiple_of(2) => SignedNibbles(a),
+            ((22, 10, 0), 0..40, 5) if d.is_multiple_of(2) => UnsignedNibbles(a),
+            ((46, 4, 0), 0..40, 0 | 1) => ExpandGroup(a, b),
+            ((22, 4, 0), 0..40, 65) => ByteToBf16(a),
+            ((8, 4, 0), 127, 0) if (128..=131).contains(&self.imm) => {
+                ScaleLane((self.imm - 128) as u8)
+            }
+            ((44, 1, 0), 0..40, 0..40) => Shuffle16(a, b),
             _ if !self.packed && a < 40 => {
                 let extended = match (key, b, c, e) {
                     ((0, 0, 16), _, 0, _)
@@ -205,7 +240,8 @@ impl Raw {
                     {
                         SumAcc(a, b)
                     }
-                    ((49, 0, 1), 0xb1 | 0x4e, 255, 0) => DualGroup(a, b),
+                    ((49, 0, 1), 0xb1 | 0x4e | 0 | 0x50 | 0xfa, 255, 0) => DualGroup(a, b),
+                    ((49, 0, 1), 0x50 | 0xfa, 204, 0) => MergeOdd(a, b),
                     ((48, 0, 0), _, _, 0x22) if a == b && a == c => Normalize(a),
                     ((48, 0, 0), 0..40, _, 0x62) if b == c => Restore(a, b),
                     ((37, 1, 0), 127, 0..40, _) if e == a => LowClamp(a, c),
@@ -315,6 +351,37 @@ fn coverage(plan: Plan, body: &[Bundle]) -> Result<()> {
 }
 
 pub(super) fn check(plan: Plan, code: &Code, text: &[u8]) -> Result<Report> {
+    let fixed = match plan.kernel {
+        Operation::Silu | Operation::SiluMul => (7 << 32) | (1 << 39),
+        Operation::RmsNorm => 15 << 8,
+        Operation::Sum if plan.unroll == 8 => 15 << 16,
+        Operation::Sum => 15 << 8,
+        _ if plan.unroll == 8 => 7 << 16,
+        _ => 7 << 8,
+    };
+    check_loop(
+        code,
+        text,
+        plan.args(),
+        plan.unroll,
+        fixed,
+        |setup, body| {
+            if plan.unroll == 8 && matches!(plan.kernel, Operation::Silu | Operation::SiluMul) {
+                super::phased::check(setup, body, plan.kernel == Operation::SiluMul)?;
+            }
+            coverage(plan, body)
+        },
+    )
+}
+
+pub(in crate::tpc::native) fn check_loop(
+    code: &Code,
+    text: &[u8],
+    args: u8,
+    unroll: u8,
+    fixed: u64,
+    coverage: impl FnOnce(&[Bundle], &[Bundle]) -> Result<()>,
+) -> Result<Report> {
     if !text.len().is_multiple_of(32) || !(32 * 24..=32 * 1024).contains(&text.len()) {
         return Err(Error::Length);
     }
@@ -326,7 +393,7 @@ pub(super) fn check(plan: Plan, code: &Code, text: &[u8]) -> Result<Report> {
     let (pc, word) = loops.next().ok_or(Error::Job)?;
     let a = u128::from_le_bytes(word[..16].try_into().unwrap());
     let b = u128::from_le_bytes(word[16..].try_into().unwrap());
-    let last = pc + decode::loop_offset(a, b, plan.unroll, plan.args())?;
+    let last = pc + decode::loop_offset(a, b, unroll, args)?;
     if loops.next().is_some() || last < pc + 6 || (last + 6) * 32 != text.len() {
         return Err(Error::Job);
     }
@@ -367,26 +434,28 @@ pub(super) fn check(plan: Plan, code: &Code, text: &[u8]) -> Result<Report> {
     if constants != code.constants
         || body != code.body
         || body[0] != [Some(Counter(0)), None, None, None]
-        || !matches!(body[1], [Some(Load(0, 0, _)), None, None, None])
+        || !matches!(
+            body[1],
+            [
+                Some(Load(0, 0, _) | LoadUnpack(0, 0, _, _)),
+                None,
+                None,
+                None
+            ]
+        )
     {
         return Err(Error::Job);
     }
-    let fixed = match plan.kernel {
-        Operation::Silu | Operation::SiluMul => (7 << 32) | (1 << 39),
-        Operation::RmsNorm => 15 << 8,
-        Operation::Sum if plan.unroll == 8 => 15 << 16,
-        Operation::Sum => 15 << 8,
-        _ if plan.unroll == 8 => 7 << 16,
-        _ => 7 << 8,
-    };
-    let (init, ready) = trace(constants.iter(), 0, 0)?;
+    // The matched range prologue clears I2. Constants may use it to
+    // read a single broadcast row before the first loop counter update.
+    let (init, ready) = trace(constants.iter(), 1 << 40, 0)?;
     if ready > constants.len() + 2 || init & fixed != fixed {
         return Err(Error::Job);
     }
     // One iteration in isolation proves initialization. Repeating it with no
     // delay checks the shortest possible distance across the loop back edge.
     let (used, _) = trace(body.iter().chain(&body), fixed, fixed)?;
-    coverage(plan, &body)?;
+    coverage(&constants, &body)?;
     let vrf = (used | init) & ((1 << 40) - 1);
     Ok(Report {
         text_bytes: text.len(),

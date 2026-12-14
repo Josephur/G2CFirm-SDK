@@ -227,7 +227,8 @@ impl Dispatch<'_> {
         if commands.is_empty() {
             return Err("missing scheduler command".into());
         }
-        let initial = worker.publish_ring(self.ring.address() as u32, self.generation)?;
+        let initial =
+            worker.publish_ring(self.ring.address() as u32, self.generation, abi::SLOTS)?;
         let start = std::time::Instant::now();
         let mut publications = 0;
         let mut result = Ok(());
@@ -255,7 +256,9 @@ impl Dispatch<'_> {
         let drained = worker.drain_ring(self.generation, target.unwrap_or(0), ID + 3, self.bytes);
         if let Err(error) = result {
             let c = failure.unwrap_or_else(|| io.snapshot());
-            eprintln!(
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
                 "scheduler failure {error}, private counters {:?}, child {drained:?}",
                 sync.all_counters()
             );

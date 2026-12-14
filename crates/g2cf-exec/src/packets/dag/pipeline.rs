@@ -14,7 +14,7 @@ pub(super) mod tail;
 const LIMIT: usize = (CHUNK_WORDS - 3) / 3;
 // Multi-chunk opt-in (`Fusion::LongPipeline`) extends the same 8-slot
 // context ring and checked virtual waits up to MAX_WDS (64) per engine.
-const LONG_LIMIT: usize = crate::packets::train::MAX_WDS;
+pub(super) const LONG_LIMIT: usize = crate::packets::train::MAX_WDS;
 const SLOTS: usize = tpc_train::SLOTS;
 // Tier B gaudi2_arc_eng_packets.h (tpc_virt_sob_id_t) and
 // synapse/src/platform/gaudi2/graph_compiler/sync/sync_scheme_manager_arc.cpp
@@ -22,8 +22,8 @@ const SLOTS: usize = tpc_train::SLOTS;
 // rotate across 32 SOB offsets (bits [4:0]) per threshold multiple of 32
 // (bits [14:5], non-zero; bit 15 = 0).
 const TPC_SHARED_SOB_SET_SIZE: u32 = 32;
-const M: usize = Group::Mme as usize;
-const T: usize = Group::Tpc as usize;
+pub(super) const M: usize = Group::Mme as usize;
+pub(super) const T: usize = Group::Tpc as usize;
 
 impl Dag {
     /// Like [Self::new_fast_sync], with versioned, checked launch contexts
@@ -339,25 +339,25 @@ fn batch_limit(plan: &chains::Grouped<'_>) -> usize {
 #[derive(Default)]
 pub(super) struct Lane {
     // Keep logical dependencies separate from physical descriptor counts.
-    ids: Vec<usize>,
+    pub(super) ids: Vec<usize>,
     // Cumulative signal ordinal after each logical result. A reduction
     // signals once, a train once per slot even on a null descriptor.
-    ordinals: Vec<u32>,
-    wds: usize,
+    pub(super) ordinals: Vec<u32>,
+    pub(super) wds: usize,
     // Physical WDs across all Compact trains, zero for ordinary lists.
-    routed: u32,
-    incoming: Vec<usize>,
-    contexts: Vec<u32>,
+    pub(super) routed: u32,
+    pub(super) incoming: Vec<usize>,
+    pub(super) contexts: Vec<u32>,
     // Logical prefixes, converted to signal ordinals when encoding.
-    waited: [u32; 2],
+    pub(super) waited: [u32; 2],
     // For each completed prefix, what prefix of the opposite list
     // is also known complete through an explicit virtual wait?
-    opposite: Vec<u32>,
+    pub(super) opposite: Vec<u32>,
 }
 
 #[derive(Default)]
-struct Batch {
-    lanes: [Lane; 2],
+pub(super) struct Batch {
+    pub(super) lanes: [Lane; 2],
 }
 
 // Tier B gaudi2_arc_eng_packets.h (tpc_virt_sob_id_t, mme_virt_sob_id_t) and
@@ -421,6 +421,17 @@ impl Batch {
         limit: usize,
         reduction: bool,
     ) -> Result<bool> {
+        self.try_ordinary_with_deps(nodes, id, &nodes[id].after, limit, reduction)
+    }
+
+    pub(super) fn try_ordinary_with_deps(
+        &mut self,
+        nodes: &[Node],
+        id: usize,
+        after: &[usize],
+        limit: usize,
+        reduction: bool,
+    ) -> Result<bool> {
         let node = &nodes[id];
         let (lane, count) = match &node.op {
             Operation::Reduction(_) if reduction => (M, 2),
@@ -442,7 +453,7 @@ impl Batch {
         if self.lanes[lane].wds + count > limit {
             return Ok(false);
         }
-        self.add(id, node, lane)?;
+        self.add_with_deps(id, node, after, lane)?;
         Ok(true)
     }
 
@@ -459,9 +470,19 @@ impl Batch {
     }
 
     fn add(&mut self, id: usize, node: &Node, engine: usize) -> Result<()> {
+        self.add_with_deps(id, node, &node.after, engine)
+    }
+
+    pub(super) fn add_with_deps(
+        &mut self,
+        id: usize,
+        node: &Node,
+        after: &[usize],
+        engine: usize,
+    ) -> Result<()> {
         let mut want = [0; 2];
         let mut external = Vec::new();
-        for &dep in &node.after {
+        for &dep in after {
             if let Some(i) = self.lanes[M].ids.iter().position(|&j| j == dep) {
                 want[M] = want[M].max(i as u32 + 1);
             } else if let Some(i) = self.lanes[T].ids.iter().position(|&j| j == dep) {
@@ -775,12 +796,26 @@ impl Dag {
         Ok(short && (start == pos || table.proves_passthrough(start, pos - start)))
     }
 
-    fn pipeline_job(
+    pub(super) fn pipeline_job(
         &mut self,
         nodes: &[Node],
         lane: &Lane,
         group: Group,
         gates: [Vec<u32>; 2],
+        limit: usize,
+        reuse_mme_contexts: bool,
+    ) -> Result<(Job, u32, u32)> {
+        self.pipeline_job_with_wd_gates(nodes, lane, group, gates, &[], limit, reuse_mme_contexts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pipeline_job_with_wd_gates(
+        &mut self,
+        nodes: &[Node],
+        lane: &Lane,
+        group: Group,
+        gates: [Vec<u32>; 2],
+        wd_gates: &[Option<[Vec<u32>; 2]>],
         limit: usize,
         reuse_mme_contexts: bool,
     ) -> Result<(Job, u32, u32)> {
@@ -818,17 +853,24 @@ impl Dag {
             let mut prior_mme: Option<[u32; 182]> = None;
             let mut offset = programs.len();
             programs.extend(gate);
-            let physical = lane.ids.iter().flat_map(|&id| {
+            let physical = lane.ids.iter().enumerate().flat_map(|(logical_idx, &id)| {
                 let count = match &nodes[id].op {
                     Operation::Reduction(_) => 2,
                     Operation::CompactMme(train) => train.slots() as usize,
                     _ => 1,
                 };
-                (0..count).map(move |part| (id, part))
+                (0..count).map(move |part| (logical_idx, id, part))
             });
             let mut consumed = 0;
-            for (i, (id, part)) in physical.enumerate() {
+            for (i, (logical_idx, id, part)) in physical.enumerate() {
                 consumed += 1;
+                if let Some(node_gates) = wd_gates
+                    .get(logical_idx)
+                    .filter(|_| part == 0)
+                    .and_then(Option::as_ref)
+                {
+                    programs.extend_from_slice(&node_gates[cp]);
+                }
                 match &nodes[id].op {
                     Operation::Tpc(t) if !per_engine => {
                         match previous {

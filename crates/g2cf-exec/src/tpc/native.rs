@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Offline Gaudi 2 VLIW generation. See [`bf16`] for reductions, RMSNorm
-//! and activations. [`Plan`] below takes one input and one output tensor.
+//! and activations, and [`quant`] for mixed formats, group scales and dots.
+//! [`Plan`] below takes one input and one output tensor.
 //! Each logical row is one 256-byte vector. Row counts and pitches are
 //! checked separately at binding time. No device, compiler or SDK is used.
 //!
@@ -37,6 +38,7 @@
 
 pub mod bf16;
 mod bind;
+pub mod quant;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use bind::pin;
 mod decode;

@@ -414,11 +414,11 @@ impl<'a> FdtView<'a> {
                         let ac = s.address_cells;
                         let sc = s.size_cells;
                         let ac_bytes = (ac as usize) * 4;
-                        if let (Some(base), Some(size)) = (
+                        if let (0, Some(base), Some(size)) = (
+                            s.mem_size,
                             read_cells(val, 0, ac),
                             read_cells(val, ac_bytes, sc),
-                        ) && s.mem_size == 0
-                        {
+                        ) {
                             s.mem_base = base;
                             s.mem_size = size;
                         }
@@ -460,12 +460,13 @@ impl<'a> FdtView<'a> {
                                     s.intc_reg0_base = b0;
                                     s.intc_reg0_size = sz0;
                                 }
-                                if val.len() >= stride * 2
-                                    && let (Some(b1), Some(sz1)) = (
-                                        read_cells(val, stride, ac),
-                                        read_cells(val, stride + (ac as usize) * 4, sc),
-                                    )
-                                {
+                                if let Some((b1, sz1)) = val.get(..stride * 2).and_then(|pair| {
+                                    read_cells(pair, stride, ac).zip(read_cells(
+                                        pair,
+                                        stride + (ac as usize) * 4,
+                                        sc,
+                                    ))
+                                }) {
                                     s.intc_reg1_base = b1;
                                     s.intc_reg1_size = sz1;
                                 }

@@ -787,3 +787,81 @@ fn routed_sync_removes_only_unobserved_publications_including_inside_an_overlap(
         }
     }
 }
+
+#[test]
+fn copy_and_publication_keep_three_physical_targets_across_windows() {
+    let copy = |a, b, after| Node {
+        op: Operation::Edma(
+            EdmaTransfer::linear(matrix(a), matrix(b), 8192, Element::Bf16).unwrap(),
+        ),
+        after,
+    };
+    for policy in [Fusion::Independent, Fusion::FastSync] {
+        for first in [true, false] {
+            let nodes = if first {
+                vec![
+                    copy(14, 15, vec![]),
+                    publisher(8, 0, vec![]),
+                    train(8, 0, 9, vec![1]),
+                    copy(15, 16, vec![0, 1, 2]),
+                ]
+            } else {
+                vec![
+                    publisher(8, 0, vec![]),
+                    train(8, 0, 9, vec![0]),
+                    copy(14, 15, vec![]),
+                    copy(15, 16, vec![0, 1, 2]),
+                ]
+            };
+            let dag = prepare(&nodes, policy, 4).unwrap();
+            assert_eq!(dag.three_way_dispatches(), 1);
+            assert_eq!(dag.counters(), [2, 24]);
+            assert_eq!(dag.edma_counter(), 10);
+            assert_eq!(dag.windows.len(), 2);
+            assert_eq!(
+                dag.windows[0],
+                Window {
+                    end: 3,
+                    edma: 5,
+                    edma_bank: 0,
+                    stock: 0,
+                    routed: 8,
+                    counters: [2, 24]
+                }
+            );
+            assert_eq!(
+                dag.windows[1],
+                Window {
+                    end: 4,
+                    edma: 10,
+                    edma_bank: 0,
+                    stock: 0,
+                    routed: 8,
+                    counters: [2, 24]
+                }
+            );
+            assert!(matches!(
+                prepare(&nodes, policy, 3),
+                Err(PacketError::Completion)
+            ));
+        }
+        let chain = [
+            copy(14, 15, vec![]),
+            publisher(8, 0, vec![0]),
+            train(8, 0, 9, vec![1]),
+            copy(15, 16, vec![2]),
+        ];
+        let dag = prepare(&chain, policy, 5).unwrap();
+        assert_eq!(dag.three_way_dispatches(), 0);
+        assert_eq!(
+            dag.windows.iter().map(|w| w.edma).collect::<Vec<_>>(),
+            [5, 5, 10]
+        );
+        // Both release CPs must first wait for all five copy completions.
+        let Dispatch::Single(relay, ..) = dag.dispatches[1] else {
+            panic!("missing TPC relay")
+        };
+        let plan = pool().monitor_plan(2, 0, 5, Group::Mme, None).unwrap();
+        assert_eq!(view(&dag, relay.program, 4), pool().arm_message(&plan, 0));
+    }
+}

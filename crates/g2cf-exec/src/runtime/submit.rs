@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Each call either fails before publishing the PI or waits for its target.
-//! No second producer and at most one outstanding CCB per context.
+//! A port has a single producer. Ordinary submissions drain exactly once.
+//! The opt-in compute queue retains byte and completion credits until observed.
+mod credits;
+pub(super) use credits::Credits;
+pub use credits::StreamStats;
 
 use super::*;
 use crate::packets::{Ccb, Completion, Direction, Job, Transfer};
@@ -21,6 +24,26 @@ fn validate_spin_limit(limit: Duration) -> Result<Duration> {
     Ok(limit)
 }
 
+// Only progress and timer values can change while the port owns the CG.
+// A later value from a different binding cannot retire these mappings.
+fn same_binding(a: &CompletionGroupInfoV3, b: &CompletionGroupInfoV3) -> bool {
+    a.scheduler_handle == b.scheduler_handle
+        && a.index_in_scheduler == b.index_in_scheduler
+        && a.sm == b.sm
+        && a.sm_base_addr == b.sm_base_addr
+        && a.sos_base == b.sos_base
+        && a.sos_num == b.sos_num
+        && a.long_so_index == b.long_so_index
+        && a.long_so_sm == b.long_so_sm
+        && a.long_so_sm_base_addr == b.long_so_sm_base_addr
+        && a.force_order == b.force_order
+        && a.force_order_inc_value == b.force_order_inc_value
+        && a.tdr_enabled == b.tdr_enabled
+        && (a.tdr_enabled == 0 || a.tdr_sos == b.tdr_sos)
+        && a.is_direct_mode == b.is_direct_mode
+        && a.num_slave_schedulers == b.num_slave_schedulers
+}
+
 // Tier B provenance:
 // - Intel_Gaudi3_Software (6de1f66a) `scal/src/common/scal.cpp:933-953` and
 //   `scal/src/common/scal_rt.cpp:106-127`
@@ -37,7 +60,7 @@ fn validate_spin_limit(limit: Duration) -> Result<Duration> {
 // `SCAL_TIMED_OUT` (-2) when `timeout == 0`, with zero ioctl or syscall.
 fn wait_for_target(
     spin_limit: Duration,
-    target: u64,
+    (target, binding): (u64, &CompletionGroupInfoV3),
     mut poll_zero: impl FnMut() -> i32,
     mut wait_blocking: impl FnMut() -> i32,
     mut get_info: impl FnMut(&mut CompletionGroupInfoV3) -> i32,
@@ -45,12 +68,18 @@ fn wait_for_target(
     mut sleep_late: impl FnMut(),
 ) -> (CompletionGroupInfoV3, Option<i32>) {
     let mut current = CompletionGroupInfoV3::default();
+    let mut late = None;
     if !spin_limit.is_zero() {
         let spin_start = Instant::now();
         loop {
             let wait = poll_zero();
             if wait == scal::SCAL_SUCCESS {
                 let read = get_info(&mut current);
+                if read == scal::SCAL_SUCCESS && !same_binding(binding, &current) {
+                    late = Some(wait);
+                    on_late(wait, read, &current);
+                    break;
+                }
                 if read == scal::SCAL_SUCCESS && current.current_value >= target {
                     return (current, None);
                 }
@@ -64,11 +93,13 @@ fn wait_for_target(
             std::hint::spin_loop();
         }
     }
-    let mut late = None;
     loop {
         let wait = wait_blocking();
         let read = get_info(&mut current);
-        if read == scal::SCAL_SUCCESS && current.current_value >= target {
+        if read == scal::SCAL_SUCCESS
+            && same_binding(binding, &current)
+            && current.current_value >= target
+        {
             if wait != scal::SCAL_SUCCESS {
                 late = Some(wait);
             }
@@ -91,7 +122,7 @@ pub(super) struct Timing {
     pub drained: Duration,
 }
 
-// TODO(rusty-bends-overhaul): Leave a fetch quantum free and wrap only at the ring boundary.
+// Leave a fetch quantum free and wrap only at the ring boundary.
 fn ring_parts(pi: u32, bytes: usize, quantum: u32) -> Result<(usize, usize, u32)> {
     if bytes == 0
         || !quantum.is_power_of_two()
@@ -130,20 +161,36 @@ impl Port {
 
     pub(super) fn submit(&mut self, dev: &Device, ccb: Ccb, increments: u32) -> Result<Timing> {
         let words = ccb.finish()?;
-        let bytes = std::mem::size_of_val(words.as_slice());
-        let align = self.info.submission_alignment;
-        let (offset, first, next) = ring_parts(self.info.current_pi, bytes, align)?;
         let target = self
             .state
             .current_value
             .checked_add(increments.into())
             .ok_or("CG wrap")?;
-        if increments == 0 || self.ring.bytes != CCB {
+        if increments == 0 {
             return Err("invalid submission".into());
         }
+        let (submitted, doorbell) = self.publish(dev, &words)?;
+        let completed = self.wait_through(dev, target, target)?;
+        Ok(Timing {
+            submitted,
+            completed,
+            doorbell,
+            drained: completed.duration_since(submitted),
+        })
+    }
+
+    // Call only when the ring is idle, or after reserving the complete
+    // padded byte range and all its force-ordered CG slots in Credits.
+    fn publish(&mut self, dev: &Device, words: &[u32]) -> Result<(Instant, Duration)> {
+        let bytes = std::mem::size_of_val(words);
+        let align = self.info.submission_alignment;
+        let (offset, first, next) = ring_parts(self.info.current_pi, bytes, align)?;
+        if self.ring.bytes != CCB {
+            return Err("invalid ring size".into());
+        }
         // SAFETY: Linux x86_64 is little endian. The bound host allocation is
-        // at least CCB bytes. No earlier PI is outstanding and neither source
-        // slice aliases the pinned destination.
+        // at least CCB bytes. The caller reserved these free bytes and
+        // neither source slice aliases the pinned destination.
         let ring = self.ring.info.host_address.cast::<u8>();
         let src = words.as_ptr().cast::<u8>();
         unsafe {
@@ -158,11 +205,17 @@ impl Port {
         let doorbell = start.elapsed();
         check("scal_stream_submit", status)?;
         self.info.current_pi = next;
+        Ok((start, doorbell))
+    }
+
+    fn wait_through(&mut self, dev: &Device, target: u64, published: u64) -> Result<Instant> {
+        let api = &dev.api;
+        let next = self.info.current_pi;
         // Never destroy DMA mappings on a timeout. Keep the lease and all
         // backing allocations until the same CG actually reaches the target.
         let (current, late) = wait_for_target(
             self.spin_limit,
-            target,
+            (target, &self.state),
             // SAFETY: the CG remains live. Timeout 0 performs a pure
             // user-space check of the host-mapped completion counter.
             || unsafe { (api.scal_completion_group_wait)(self.cg, target, 0) },
@@ -172,31 +225,31 @@ impl Port {
             // SAFETY: the CG remains live and the output is full sized.
             |info| unsafe { (api.scal_completion_group_get_infoV3)(self.cg, info) },
             |wait, read, info| {
-                eprintln!(
-                    "SCAL drain pending stream={} PI={next} wait={wait} info={read} counter={} target={target} tdr={}. Retaining mappings and lease.",
-                    self.info.index, info.current_value, info.tdr_value
+                // Keep waiting even if the diagnostic pipe has closed.
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "SCAL drain pending stream={} PI={next} wait={wait} info={read} counter={} target={target} tdr={} binding_match={}. Retaining mappings and lease.",
+                    self.info.index,
+                    info.current_value,
+                    info.tdr_value,
+                    same_binding(&self.state, info)
                 );
                 let _ = std::process::Command::new("hl-smi").status();
             },
             || std::thread::sleep(Duration::from_millis(100)),
         );
         let completed = Instant::now();
-        let drained = completed.duration_since(start);
         fence(Ordering::SeqCst);
         self.state = current;
-        if current.current_value != target || late.is_some() {
+        if current.current_value > published || late.is_some() {
             return Err(format!(
-                "late or unexpected CG completion at {}, requested {target}, wait {late:?}",
+                "late or unexpected CG completion at {}, requested {target} through {published}, wait {late:?}",
                 current.current_value
             )
             .into());
         }
-        Ok(Timing {
-            submitted: start,
-            completed,
-            doorbell,
-            drained,
-        })
+        Ok(completed)
     }
 
     fn copy(&mut self, dev: &Device, dir: Direction, transfer: Transfer) -> Result<Timing> {
@@ -319,7 +372,7 @@ impl Session {
     }
 
     pub(super) fn execute_batch(&mut self, jobs: &[Job], repeats: u32) -> Result<Timing> {
-        // TODO(rusty-bends-overhaul): Only publish our own checked command pages,
+        // Only publish our own checked command pages,
         // never consume the complete CG credit window in a single submission.
         if !(1..=8).contains(&repeats)
             || repeats >= self.compute.state.sos_num
@@ -333,6 +386,7 @@ impl Session {
             let (engines, count) = match job.group {
                 crate::packets::Group::Mme => (true, self.mme.num_completions),
                 crate::packets::Group::Tpc => (false, self.tpc.num_completions),
+                crate::packets::Group::Edma => return Err("eDMA requires a ranked DAG".into()),
             };
             let offset = job
                 .program
@@ -424,13 +478,80 @@ mod tests {
     }
 
     #[test]
+    fn wait_through_drift_pins_the_original_cg_and_reports_recovery_as_late() {
+        let original = CompletionGroupInfoV3 {
+            sos_num: 128,
+            tdr_enabled: 1,
+            ..Default::default()
+        };
+        for spin in [Duration::ZERO, Duration::from_secs(1)] {
+            let mut observations = [
+                CompletionGroupInfoV3 {
+                    current_value: 99,
+                    sm: 1,
+                    ..original
+                },
+                CompletionGroupInfoV3 {
+                    current_value: 99,
+                    sos_num: 256,
+                    ..original
+                },
+                CompletionGroupInfoV3 {
+                    current_value: 99,
+                    tdr_sos: 5,
+                    ..original
+                },
+                CompletionGroupInfoV3 {
+                    current_value: 99,
+                    force_order: 1,
+                    ..original
+                },
+                CompletionGroupInfoV3 {
+                    current_value: 99,
+                    long_so_index: 2,
+                    ..original
+                },
+                CompletionGroupInfoV3 {
+                    current_value: 41,
+                    ..original
+                },
+                CompletionGroupInfoV3 {
+                    current_value: 42,
+                    ..original
+                },
+            ]
+            .into_iter();
+            let mut diagnostics = 0;
+            let mut retained = 0;
+            let (info, late) = wait_for_target(
+                spin,
+                (42, &original),
+                || scal::SCAL_SUCCESS,
+                || scal::SCAL_SUCCESS,
+                |out| {
+                    *out = observations.next().unwrap();
+                    scal::SCAL_SUCCESS
+                },
+                |_, _, _| diagnostics += 1,
+                || retained += 1,
+            );
+            assert_eq!(diagnostics, 1);
+            assert_eq!(retained, if spin.is_zero() { 6 } else { 5 });
+            assert!(observations.next().is_none());
+            assert!(late.is_some());
+            assert!(same_binding(&info, &original));
+            assert_eq!(info.current_value, 42);
+        }
+    }
+
+    #[test]
     fn wait_for_target_zero_spin_skips_poll_and_uses_blocking_wait() {
         let mut polls = 0usize;
         let mut blocks = 0usize;
         let mut lates = 0usize;
         let (info, late) = wait_for_target(
             Duration::ZERO,
-            42,
+            (42, &CompletionGroupInfoV3::default()),
             || {
                 polls += 1;
                 scal::SCAL_SUCCESS
@@ -459,7 +580,7 @@ mod tests {
         let mut blocks = 0usize;
         let (info, late) = wait_for_target(
             Duration::from_millis(20),
-            10,
+            (10, &CompletionGroupInfoV3::default()),
             || {
                 polls += 1;
                 if polls >= 3 {
@@ -487,7 +608,7 @@ mod tests {
         // Overshoot still surfaces through info.current_value != target in Port::submit.
         let (over, late) = wait_for_target(
             Duration::from_millis(20),
-            10,
+            (10, &CompletionGroupInfoV3::default()),
             || scal::SCAL_SUCCESS,
             || panic!("unexpected blocking wait"),
             |out| {
@@ -510,7 +631,7 @@ mod tests {
         let mut sleeps = 0usize;
         let (info, late) = wait_for_target(
             Duration::from_micros(50),
-            7,
+            (7, &CompletionGroupInfoV3::default()),
             || {
                 polls += 1;
                 scal::SCAL_TIMED_OUT
@@ -548,7 +669,7 @@ mod tests {
         let mut blocks = 0usize;
         let (info, late) = wait_for_target(
             Duration::from_millis(50),
-            9,
+            (9, &CompletionGroupInfoV3::default()),
             || {
                 polls += 1;
                 -5
@@ -575,7 +696,7 @@ mod tests {
         let mut info_calls = 0usize;
         let (info, late) = wait_for_target(
             Duration::from_millis(50),
-            12,
+            (12, &CompletionGroupInfoV3::default()),
             || scal::SCAL_SUCCESS,
             || {
                 blocks += 1;

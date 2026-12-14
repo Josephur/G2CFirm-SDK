@@ -70,6 +70,7 @@ fn compiled_list_bytes(
             assert!(matches!(list_bytes, 256 | 512 | 768 | 1024));
             let mut words = read(&d, base, list_bytes as usize / 4);
             let (letter, stride) = match j.group {
+                Group::Edma => panic!("unexpected eDMA work in two-group fixture"),
                 Group::Mme => ('m', 9),
                 Group::Tpc => ('t', 22),
             };
@@ -77,6 +78,7 @@ fn compiled_list_bytes(
             let contexts = read(&d, j.context.unwrap(), count * stride);
             for wd in contexts.chunks_exact(stride) {
                 match j.group {
+                    Group::Edma => panic!("unexpected eDMA work in two-group fixture"),
                     Group::Mme => {
                         assert_eq!(wd[0], 0x3ff);
                         assert_eq!(wd[3..], [0; 6]);

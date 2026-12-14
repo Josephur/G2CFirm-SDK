@@ -4,10 +4,12 @@
 //! complete contents before dispatch and retain both until all engines drain.
 
 mod list;
+mod program;
 mod typed;
 use crate::{ProtoError, mme_indirect::is_valid_user_hbm_va, write_u32_le};
 use core::mem::{offset_of, size_of};
 pub use list::*;
+pub use program::*;
 pub use typed::*;
 
 /// Byte offset in each TPC ARC's DCCM.
@@ -122,7 +124,7 @@ const _: () = {
 impl Ctrl {
     /// Check page and pool geometry. The caller must verify ownership and
     /// disjointness against the actual SCAL allocations.
-    // TODO(rusty-bends-overhaul): The full page and pool fit their respective address spaces.
+    // The full page and pool fit their respective address spaces.
     pub fn validate_config(&self) -> Result<(), ProtoError> {
         if self.page & 0xfff != 0 || self.pool_lo & (ALIGNMENT - 1) != 0 {
             return Err(ProtoError::InvalidAlignment);
@@ -164,7 +166,7 @@ impl Patch {
         Ok(patch)
     }
 
-    // TODO(rusty-bends-overhaul): Matching generations cover two disjoint, complete tensor spans.
+    // Matching generations cover two disjoint, complete tensor spans.
     pub fn validate(&self) -> Result<(), ProtoError> {
         if self.magic != PATCH_MAGIC {
             return Err(ProtoError::InvalidMagic {
@@ -178,7 +180,7 @@ impl Patch {
         if (self.src_off | self.dst_off) & (ALIGNMENT - 1) != 0 {
             return Err(ProtoError::InvalidAlignment);
         }
-        // TODO(rusty-bends-overhaul): Passthrough telemetry must describe the unpatched copy.
+        // Passthrough telemetry must describe the unpatched copy.
         if self.mode == MODE_PASSTHROUGH
             && (self.src_off, self.dst_off, self.rows_per_tpc)
                 != (PASSTHROUGH_SRC_OFF, PASSTHROUGH_DST_OFF, MAX_ROWS)

@@ -3,12 +3,13 @@
 //! schedules can be authenticated. No table data is included.
 
 mod bind;
-mod isa;
-mod lower;
-mod schedule;
+pub(super) mod isa;
+pub(super) mod lower;
+pub(super) mod phased;
+pub(super) mod schedule;
 #[cfg(test)]
 mod tests;
-mod verify;
+pub(super) mod verify;
 
 use super::{Error, Report, Result};
 use crate::{kernel::Kernel, tpc::Authenticated};
@@ -144,6 +145,10 @@ pub enum Image {
     Standard(Plan),
     /// One interleaved group of four 128-lane gated SiLU rows.
     InterleavedSiluMul4,
+    /// Eight SiLU rows with separate input, arithmetic and store phases.
+    PhasedSilu8,
+    /// Eight gated SiLU rows. All eight gates remain live until final use.
+    PhasedSiluMul8,
 }
 
 impl Image {
@@ -156,6 +161,22 @@ impl Image {
                 lanes: 128,
                 unroll: 4,
             },
+            Self::PhasedSilu8 | Self::PhasedSiluMul8 => Plan {
+                kernel: if self == Self::PhasedSilu8 {
+                    Operation::Silu
+                } else {
+                    Operation::SiluMul
+                },
+                lanes: 128,
+                unroll: 8,
+            },
+        }
+    }
+
+    fn check(self) -> Result<()> {
+        match self {
+            Self::PhasedSilu8 | Self::PhasedSiluMul8 => Ok(()),
+            _ => self.plan().check(),
         }
     }
 
@@ -165,6 +186,14 @@ impl Image {
             Self::InterleavedSiluMul4 => super::bind::pin(
                 include_str!("interleaved.sha384"),
                 "silu-mul-128-4-interleaved.bin",
+            ),
+            Self::PhasedSilu8 | Self::PhasedSiluMul8 => super::bind::pin(
+                include_str!("phased.sha384"),
+                if self == Self::PhasedSilu8 {
+                    "silu-128-8-phased.bin"
+                } else {
+                    "silu-mul-128-8-phased.bin"
+                },
             ),
         }
     }

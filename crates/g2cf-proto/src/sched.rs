@@ -69,7 +69,7 @@ const _: () = {
 
 /// The SCAL owner must separately verify the two live allocations.
 /// Tier B gaudi2_arc_common_packets.h regions 9 (PCIe) and 5 (HBM1).
-// TODO(rusty-bends-overhaul): Reject aliases, partial pages and ring wrap outside the CCB.
+// Reject aliases, partial pages and ring wrap outside the CCB.
 pub const fn valid_buffers(host: u32, size: u32, flag: u32) -> bool {
     host & 0xf000_ffff == 0x9000_0000 && size == CCB_BYTES && flag & 0xf000_0fff == 0x5000_0000
 }
@@ -88,7 +88,7 @@ pub struct Command {
 
 impl Command {
     /// Encode one ARC command as little-endian words for the SCAL owner.
-    // TODO(rusty-bends-overhaul): A generation can traverse the ring at most once.
+    // A generation can traverse the ring at most once.
     pub fn encode(self, seq: u32) -> Result<[u32; COMMAND_WORDS], ProtoError> {
         if seq == 0
             || !(1..=SLOTS).contains(&self.limit)

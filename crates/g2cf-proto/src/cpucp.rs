@@ -6,8 +6,14 @@ use core::mem::{offset_of, size_of};
 
 use crate::{ProtoError, struct_as_bytes};
 
-pub const HL_EQ_LENGTH: usize = 64; // Must be power of 2
+/// Tier B, common/habanalabs.h, HL_QUEUE_LENGTH and HL_EQ_LENGTH (entries).
+pub const HL_QUEUE_LENGTH: usize = 4096;
+pub const HL_EQ_LENGTH: usize = 64;
+/// Gaudi2's driver-programmed shared DMA pool size, common/habanalabs.h.
+pub const HL_CPU_ACCESSIBLE_MEM_SIZE: u32 = 2 * 1024 * 1024;
 pub const CPUCP_PACKET_FENCE_VAL: u32 = 0xFE8C_E7A5;
+/// Tier B, common/firmware_if.c, hl_fw_send_cpu_message. A wrapped PI can be zero.
+pub const CPUCP_PACKET_PENDING: u32 = u32::MAX;
 
 pub const CPUCP_PKT_CTL_RC_SHIFT: u32 = 12;
 pub const CPUCP_PKT_CTL_RC_MASK: u32 = 0x0000_F000;
@@ -277,6 +283,44 @@ pub enum PllIndex {
 
 pub const PLL_MAX: usize = 24;
 
+/// Tier B, cpucp_if.h, cpucp_pcie_throughput_attributes. Encoded as a full u32.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcieDirection {
+    Tx = 0,
+    Rx = 1,
+}
+
+/// Supported mapped hwmon GETs. Each channel number is relative to its own sensor class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensorKind {
+    Temperature,
+    Voltage,
+    Current,
+    Fan,
+    Pwm,
+    Power,
+}
+
+/// A decoded, read-only CPUCP scalar request. This enum is never sent over the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readback {
+    Sensor {
+        kind: SensorKind,
+        channel: u16,
+        attr: u16,
+    },
+    Frequency(u32),
+    CurrentFrequency(u32),
+    PllOutputs(u16),
+    MaxPower,
+    PcieThroughput(PcieDirection),
+    PcieReplayCount,
+    TotalEnergy,
+    IdleMask,
+    HbmPendingRows,
+}
+
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EqEventId {
@@ -327,7 +371,7 @@ impl CpucpPacket {
         Self {
             value_or_addr,
             ctl: ((opcode as u32) << CPUCP_PKT_CTL_OPCODE_SHIFT) & CPUCP_PKT_CTL_OPCODE_MASK,
-            fence: 0,
+            fence: CPUCP_PACKET_PENDING,
             arg0,
             arg1,
         }
@@ -359,6 +403,81 @@ impl CpucpPacket {
     #[inline]
     pub fn sensor_attr(&self) -> u16 {
         (self.arg0 >> 16) as u16
+    }
+
+    /// Decode the mapped GET subset sent by common/{hwmon,firmware_if}.c (Tier B).
+    /// The board still checks channel presence, attribute support and PLL numbering.
+    /// Unmapped Linux attributes and reset-history operations are intentionally absent.
+    pub fn readback(&self) -> Result<Readback, CpucpPacketRc> {
+        use CpucpPacketId as Id;
+        use CpucpPacketRc::{InvalidParams, InvalidPkt};
+        use SensorKind as Kind;
+
+        let op = self.opcode().map_err(|_| InvalidPkt)?;
+        let channel = self.sensor_index();
+        let attr = self.sensor_attr();
+        let selector = self.arg0;
+        let request = match op {
+            Id::TemperatureGet
+            | Id::VoltageGet
+            | Id::CurrentGet
+            | Id::FanSpeedGet
+            | Id::PwmGet
+            | Id::PowerGet => {
+                if usize::from(channel) >= CPUCP_MAX_SENSORS {
+                    return Err(InvalidParams);
+                }
+                // common/hwmon.c, hl_read with CPU_BOOT_DEV_STS0_MAP_HWMON_EN.
+                let kind = match (op, attr) {
+                    (Id::TemperatureGet, 0 | 6..=9 | 19 | 22) => Kind::Temperature,
+                    (Id::VoltageGet, 0..=2 | 7) => Kind::Voltage,
+                    (Id::CurrentGet, 0..=2 | 7) => Kind::Current,
+                    (Id::FanSpeedGet, 0 | 2 | 3) => Kind::Fan,
+                    (Id::PwmGet, 0 | 1) => Kind::Pwm,
+                    (Id::PowerGet, 8 | 9) => Kind::Power,
+                    _ => return Err(InvalidParams),
+                };
+                Readback::Sensor {
+                    kind,
+                    channel,
+                    attr,
+                }
+            }
+            Id::FrequencyGet if selector < PLL_MAP_MAX_BITS as u32 => Readback::Frequency(selector),
+            Id::FrequencyCurrGet if selector < PLL_MAP_MAX_BITS as u32 => {
+                Readback::CurrentFrequency(selector)
+            }
+            // pll_type occupies only the low half. The deprecated pll_reg must be zero.
+            Id::PllInfoGet if selector < PLL_MAP_MAX_BITS as u32 => Readback::PllOutputs(channel),
+            Id::FrequencyGet | Id::FrequencyCurrGet | Id::PllInfoGet => return Err(InvalidParams),
+            Id::PcieThroughputGet => Readback::PcieThroughput(match selector {
+                0 => PcieDirection::Tx,
+                1 => PcieDirection::Rx,
+                _ => return Err(InvalidParams),
+            }),
+            Id::MaxPowerGet => Readback::MaxPower,
+            Id::PcieReplayCntGet => Readback::PcieReplayCount,
+            Id::TotalEnergyGet => Readback::TotalEnergy,
+            Id::IsIdleCheck => Readback::IdleMask,
+            Id::HbmPendingRowsStatus => Readback::HbmPendingRows,
+            _ => return Err(InvalidPkt),
+        };
+        if self.ctl & !CPUCP_PKT_CTL_OPCODE_MASK != 0
+            || self.value_or_addr != 0
+            || self.arg1 != 0
+            || (selector != 0
+                && matches!(
+                    request,
+                    Readback::MaxPower
+                        | Readback::PcieReplayCount
+                        | Readback::TotalEnergy
+                        | Readback::IdleMask
+                        | Readback::HbmPendingRows
+                ))
+        {
+            return Err(InvalidParams);
+        }
+        Ok(request)
     }
 
     #[inline]
@@ -393,13 +512,24 @@ pub struct HlAggEqHeader {
 }
 
 impl HlEqHeader {
-    pub fn new(event_id: u16, mode: u8, eq_idx: u16, payload_size: u16, critical: bool, ready: bool) -> Self {
+    pub fn new(
+        event_id: u16,
+        mode: u8,
+        eq_idx: u16,
+        payload_size: u16,
+        critical: bool,
+        ready: bool,
+    ) -> Self {
         let ctl = (if ready { EQ_CTL_READY_MASK } else { 0 })
             | (((mode as u32) << EQ_CTL_EVENT_MODE_SHIFT) & EQ_CTL_EVENT_MODE_MASK)
             | (((event_id as u32) << EQ_CTL_EVENT_TYPE_SHIFT) & EQ_CTL_EVENT_TYPE_MASK)
             | (eq_idx as u32 & EQ_CTL_INDEX_MASK);
         Self {
-            flags: if critical { EQ_FLAGS_CRITICAL_EVENT_MASK } else { 0 },
+            flags: if critical {
+                EQ_FLAGS_CRITICAL_EVENT_MASK
+            } else {
+                0
+            },
             size: payload_size,
             ctl,
         }
@@ -528,8 +658,14 @@ impl Default for CpucpNicInfo {
 
 const _: () = {
     assert!(size_of::<HlBd>() == 16);
+    assert!(offset_of!(HlBd, ctl) == 12);
     assert!(size_of::<CpucpPacket>() == 24);
+    assert!(offset_of!(CpucpPacket, ctl) == 8);
+    assert!(offset_of!(CpucpPacket, fence) == 12);
+    assert!(offset_of!(CpucpPacket, arg0) == 16);
+    assert!(offset_of!(CpucpPacket, arg1) == 20);
     assert!(size_of::<HlEqHeader>() == 8);
+    assert!(offset_of!(HlEqHeader, ctl) == 4);
     assert!(size_of::<HlAggEqHeader>() == 8);
     assert!(size_of::<HlEqEntry>() == 64);
     assert!(size_of::<CpucpSensor>() == 8);
@@ -543,6 +679,120 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_readbacks_use_exact_selectors_and_pending_fence() {
+        use CpucpPacketId as Id;
+        use CpucpPacketRc::{InvalidParams, InvalidPkt};
+        use Readback::*;
+        for (op, number, selector, request) in [
+            (Id::MaxPowerGet, 20, 0, MaxPower),
+            (
+                Id::PcieThroughputGet,
+                27,
+                0,
+                PcieThroughput(PcieDirection::Tx),
+            ),
+            (
+                Id::PcieThroughputGet,
+                27,
+                1,
+                PcieThroughput(PcieDirection::Rx),
+            ),
+            (Id::PcieReplayCntGet, 28, 0, PcieReplayCount),
+            (Id::TotalEnergyGet, 29, 0, TotalEnergy),
+            (Id::HbmPendingRowsStatus, 44, 0, HbmPendingRows),
+            (Id::FrequencyGet, 10, 5, Frequency(5)),
+            (Id::FrequencyCurrGet, 19, 6, CurrentFrequency(6)),
+            (Id::PllInfoGet, 30, 7, PllOutputs(7)),
+            (Id::IsIdleCheck, 42, 0, IdleMask),
+        ] {
+            let pkt = CpucpPacket::build(op, 0, selector, 0);
+            assert_eq!((pkt.ctl, pkt.fence), (number << 16, u32::MAX));
+            assert_eq!(pkt.readback(), Ok(request));
+            for bad in [
+                CpucpPacket {
+                    ctl: pkt.ctl | 1,
+                    ..pkt
+                },
+                CpucpPacket {
+                    ctl: pkt.ctl | (1 << 31),
+                    ..pkt
+                },
+                CpucpPacket {
+                    ctl: pkt.ctl | (1 << 12),
+                    ..pkt
+                },
+                CpucpPacket {
+                    arg0: 0x1_0000,
+                    ..pkt
+                },
+                CpucpPacket { arg1: 1, ..pkt },
+                CpucpPacket {
+                    value_or_addr: 1,
+                    ..pkt
+                },
+            ] {
+                assert_eq!(bad.readback(), Err(InvalidParams));
+            }
+        }
+        for op in [Id::FrequencyGet, Id::FrequencyCurrGet, Id::PllInfoGet] {
+            assert_eq!(
+                CpucpPacket::build(op, 0, 128, 0).readback(),
+                Err(InvalidParams)
+            );
+        }
+        assert_eq!(
+            CpucpPacket::build(Id::PcieThroughputGet, 0, 2, 0).readback(),
+            Err(InvalidParams)
+        );
+        for op in [
+            Id::MaxPowerSet,
+            Id::PowerSet,
+            Id::PwmSet,
+            Id::TemperatureSet,
+            Id::FrequencySet,
+        ] {
+            assert_eq!(CpucpPacket::build(op, 0, 0, 0).readback(), Err(InvalidPkt));
+        }
+    }
+
+    #[test]
+    fn mapped_hwmon_accepts_only_the_driver_read_paths() {
+        use CpucpPacketId as Id;
+        use SensorKind::*;
+        for (op, number, kind, attrs) in [
+            (
+                Id::TemperatureGet,
+                3,
+                Temperature,
+                &[0, 6, 7, 8, 9, 19, 22][..],
+            ),
+            (Id::VoltageGet, 4, Voltage, &[0, 1, 2, 7]),
+            (Id::CurrentGet, 5, Current, &[0, 1, 2, 7]),
+            (Id::FanSpeedGet, 6, Fan, &[0, 2, 3]),
+            (Id::PwmGet, 7, Pwm, &[0, 1]),
+            (Id::PowerGet, 32, Power, &[8, 9]),
+        ] {
+            for attr in (0..=26).chain([u16::MAX]) {
+                let selector = (u32::from(attr) << 16) | 127;
+                let mut pkt = CpucpPacket::build(op, 0, selector, 0);
+                assert_eq!(pkt.ctl, number << 16);
+                let expected = if attrs.contains(&attr) {
+                    Ok(Readback::Sensor {
+                        kind,
+                        channel: 127,
+                        attr,
+                    })
+                } else {
+                    Err(CpucpPacketRc::InvalidParams)
+                };
+                assert_eq!(pkt.readback(), expected);
+                pkt.arg0 += 1;
+                assert_eq!(pkt.readback(), Err(CpucpPacketRc::InvalidParams));
+            }
+        }
+    }
 
     #[test]
     fn cpucp_packet_roundtrip() {

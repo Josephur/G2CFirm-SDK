@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{collections::BTreeMap, io::Write, ops::Range};
 
-/// Membership of one marked list, or a pair of lists sharing a dispatch.
+/// Membership of the marked lists sharing one dispatch.
 /// A program number refers to an occurrence, even for a repeated handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Location<'p> {
@@ -25,16 +25,17 @@ pub struct Location<'p> {
 #[derive(Clone, Debug)]
 pub struct DispatchTime<'p> {
     pub location: Location<'p>,
-    /// Contiguous slice in `capture.queues.workers`. Paired lists include both groups.
+    /// Contiguous slice in `capture.queues.workers` across all included groups.
     pub workers: Range<usize>,
     /// Earliest start through latest end relative to the coverage origin.
     /// There can be holes even inside this range.
     pub span: Range<u64>,
     /// Union across all contributing ranks. May overlap another dispatch.
     pub covered_ticks: u64,
-    /// Subset of covered time with no other marked dispatch, across both engines.
+    /// Subset of covered time with no other marked dispatch, across all engines.
     pub exclusive_ticks: u64,
-    /// Subset of covered time with MME and TPC queues in this same dispatch.
+    /// Subset with MME and TPC queues in this same dispatch, including
+    /// overlap with compute eDMA in a three-group dispatch.
     pub paired_ticks: u64,
 }
 
@@ -72,21 +73,16 @@ pub struct AttributedQueues<'p> {
 }
 
 impl<'p> AttributedQueues<'p> {
-    pub(super) fn from_capture(
-        programs: &[&'p PreparedDag],
-        capture: QueueCapture,
-    ) -> Result<Self> {
-        let q = &capture.queues;
-        if programs.len() != q.profile.runs.len() {
-            return Err("queue occurrence count".into());
-        }
+    pub(super) fn locations(programs: &[&'p PreparedDag]) -> Result<Vec<Location<'p>>> {
         let mut locations = Vec::new();
         for (program, &p) in programs.iter().enumerate() {
             let map = p.dispatch_map().ok_or("missing original dispatch map")?;
             let windows = p.window_increments();
-            let mut start = 0;
+            let mut start = 0usize;
             for (window, count) in windows.into_iter().enumerate() {
-                let end = start + count as usize;
+                let end = start
+                    .checked_add(count as usize)
+                    .ok_or("window end overflow")?;
                 for (i, entry) in map
                     .get(start..end)
                     .ok_or("window outside dispatch map")?
@@ -114,7 +110,30 @@ impl<'p> AttributedQueues<'p> {
                 return Err("incomplete queue windows".into());
             }
         }
+        Ok(locations)
+    }
+
+    pub(super) fn from_capture(
+        programs: &[&'p PreparedDag],
+        locations: Vec<Location<'p>>,
+        capture: QueueCapture,
+    ) -> Result<Self> {
+        let q = &capture.queues;
+        if programs.len() != q.profile.runs.len() {
+            return Err("queue occurrence count".into());
+        }
         let (dispatches, shared_ticks, gaps) = account(locations, &q.workers, &q.coverage)?;
+        for d in &dispatches {
+            let mut seen = [0; 3];
+            for worker in &q.workers[d.workers.clone()] {
+                // account() has already excluded PDMA and duplicate ranks.
+                seen[worker.interval.engine as usize] += 1;
+            }
+            let l = d.location;
+            if programs[l.program].worker_ranks(l.dispatch) != Some(seen) {
+                return Err("worker groups differ from original dispatch".into());
+            }
+        }
         Ok(Self {
             capture,
             dispatches,
@@ -176,9 +195,9 @@ fn account<'p>(
     let mut events = Vec::with_capacity(locations.len() * 2);
     let mut dispatches = Vec::with_capacity(locations.len());
     let mut cursor = 0;
-    let mut runs = Vec::<(usize, u64, u64)>::with_capacity(26);
+    let mut runs = Vec::<(usize, u64, u64)>::with_capacity(31);
     for (index, location) in locations.into_iter().enumerate() {
-        let mut seen = [0u32; 2];
+        let mut seen = [0u32; 3];
         let mut span = coverage.span_ticks..0;
         let first = cursor;
         runs.clear();
@@ -192,7 +211,8 @@ fn account<'p>(
             let ranks = match t.engine {
                 Engine::Mme => 2,
                 Engine::Tpc => 24,
-                _ => return Err("unexpected queue engine".into()),
+                Engine::Edma => 5,
+                Engine::Pdma => return Err("unexpected queue engine".into()),
             };
             let count = &mut seen[t.engine as usize];
             if start >= end || end > coverage.span_ticks || w.rank >= ranks || w.rank != *count {
@@ -204,7 +224,7 @@ fn account<'p>(
             runs.push((t.engine.mask(), start, end));
             cursor += 1;
         }
-        if !matches!(seen, [2, 0] | [0, 24] | [2, 24]) {
+        if seen == [0; 3] || !matches!(seen, [0 | 2, 0 | 24, 0 | 5]) {
             return Err("incomplete worker group".into());
         }
         runs.sort_unstable();
@@ -254,7 +274,7 @@ fn sweep(
     coverage: &Coverage,
 ) -> Result<(u64, Vec<QueueGap>)> {
     // Workers of a dispatch have already been unioned by engine. A mask
-    // counts both queues in the same dispatch as one owner of a tick.
+    // counts all queues in the same dispatch as one owner of a tick.
     let mut active = BTreeMap::<usize, usize>::new();
     let mut gaps = Vec::with_capacity(coverage.gaps.len());
     let mut shared = 0;
@@ -274,7 +294,8 @@ fn sweep(
                 let d = &mut records[index];
                 mask |= m;
                 d.covered_ticks += delta;
-                if m == 3 {
+                let pair = Engine::Mme.mask() | Engine::Tpc.mask();
+                if m & pair == pair {
                     d.paired_ticks += delta;
                 }
                 if active.len() == 1 {

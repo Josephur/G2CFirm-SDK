@@ -192,8 +192,11 @@ impl DagSession {
         &mut self,
         plan: &mut PreparedQueueTrace<'p>,
     ) -> Result<AttributedQueues<'p>> {
+        plan.validate(&self.state)?;
+        let locations = AttributedQueues::locations(&plan.programs)?;
         let capture = self.run_prepared_queues(plan)?;
-        AttributedQueues::from_capture(&plan.programs, capture)
+        AttributedQueues::from_capture(&plan.programs, locations, capture)
+            .inspect_err(|_| self.taint_and_restore())
     }
 
     /// Compile, upload and read back the same worker markers as
@@ -244,14 +247,15 @@ impl DagSession {
         plan.validate(&self.state)?;
         // Registration and command capacity may have changed since binding.
         // A refusal here has not touched the device or dirtied marker pages.
-        self.validate_execution_capacity(&plan.programs)?;
+        self.validate_execution_capacity::<false>(&plan.programs)?;
         let image = &plan.image;
         let before = read_clock(&self.session)?;
         let result = (|| {
-            let profile =
-                self.profile_sequence_with(&plan.programs, Some(&image.commands), |i, s, g| {
-                    plan.templates[i].replay(s, g)
-                })?;
+            let profile = self.profile_sequence_with::<false>(
+                &plan.programs,
+                Some(&image.commands),
+                |i, s, g| plan.templates[i].replay(s, g),
+            )?;
             let after = read_clock(&self.session)?;
             let clock = Bracket::new(&before, &after)?;
             let workers = image.read_workers(&mut self.session, clock, &plan.last_words)?;
@@ -379,6 +383,10 @@ mod tests {
         });
         let p = prepare_offline(&mut state, &nodes).unwrap();
         let programs = vec![&p, &p];
+        let locations = AttributedQueues::locations(&programs).unwrap();
+        assert_eq!(locations.len(), 4);
+        assert_eq!(locations[2].program, 1);
+        assert_eq!(locations[2].nodes, &[0]);
         assert_eq!(page_count(&programs, false).unwrap(), 4);
         let pages = page_count(&programs, true).unwrap();
         assert_eq!(pages, 4);

@@ -71,6 +71,36 @@ fn check_activation(output: &[u8], op: Operation, pattern: u32) -> Result<()> {
     Ok(())
 }
 
+// A whole-block digest on its own cannot distinguish a bad row dependency
+// from an input-dependent numerical difference. Keep the independent oracle
+// and locate mismatches against a preceding verified arm when available.
+fn compare_activation(output: &[u8], reference: &[u8], op: Operation, pattern: u32) -> Result<()> {
+    if reference.len() != output.len() {
+        return Err("inconsistent activation lengths".into());
+    }
+    let mut counts = [0usize; 8];
+    let mut first = None;
+    for (i, (actual, expected)) in output
+        .chunks_exact(2)
+        .zip(reference.chunks_exact(2))
+        .enumerate()
+    {
+        if actual != expected {
+            let row = i / 128;
+            counts[row % 8] += 1;
+            first.get_or_insert((row, i % 128, actual, expected));
+        }
+    }
+    if let Some((row, lane, actual, expected)) = first {
+        let actual = u16::from_le_bytes([actual[0], actual[1]]);
+        let expected = u16::from_le_bytes([expected[0], expected[1]]);
+        return Err(format!(
+            "{op:?} pattern {pattern} row {row} lane {lane} got {actual:04x} expected {expected:04x}, mismatches by row modulo 8 {counts:?}"
+        ).into());
+    }
+    Ok(())
+}
+
 struct View {
     start: usize,
     pitch: usize,
@@ -177,6 +207,7 @@ impl Layout {
         initial: &[u8],
         mut got: Vec<u8>,
         pattern: u32,
+        reference: Option<&[u8]>,
     ) -> Result<(Vec<u8>, u16)> {
         if initial.len() != self.whole.bytes() as usize || got.len() != initial.len() {
             return Err("wrong readback length".into());
@@ -192,7 +223,13 @@ impl Layout {
             return Err(format!("input or guard changed at byte {i}").into());
         }
         if matches!(self.trial.op, Silu | SiluMul) {
-            check_activation(&output, self.trial.op, pattern)?;
+            if let Err(error) = check_activation(&output, self.trial.op, pattern) {
+                if let Some(other) = reference {
+                    compare_activation(&output, other, self.trial.op, pattern)
+                        .map_err(|details| format!("{error}, {details}"))?;
+                }
+                return Err(error);
+            }
             return Ok((output, 0));
         }
         let mut max_ulp = 0;
@@ -266,7 +303,7 @@ mod tests {
                     lane.copy_from_slice(&sum.to_le_bytes());
                 }
             }
-            assert!(l.check(&initial, expected.clone(), 0).is_ok());
+            assert!(l.check(&initial, expected.clone(), 0, None).is_ok());
             for i in [
                 0,
                 x.row(0).start,
@@ -277,7 +314,7 @@ mod tests {
             ] {
                 let mut bad = expected.clone();
                 bad[i] ^= 1;
-                assert!(l.check(&initial, bad, 0).is_err());
+                assert!(l.check(&initial, bad, 0, None).is_err());
             }
         }
     }
@@ -310,12 +347,12 @@ mod tests {
         for word in [0x3f80u16, 0x3f82, 0x3f83, 0x7f80, 0xffff] {
             expected[at..at + 2].copy_from_slice(&word.to_le_bytes());
             assert_eq!(
-                l.check(&initial, expected.clone(), 1).is_ok(),
+                l.check(&initial, expected.clone(), 1, None).is_ok(),
                 word <= 0x3f82
             );
         }
         expected.copy_within(y.row(1), at);
-        assert!(l.check(&initial, expected, 1).is_err());
+        assert!(l.check(&initial, expected, 1, None).is_err());
     }
 
     #[test]
@@ -336,5 +373,19 @@ mod tests {
         }
         assert!(check_activation(&[], Silu, 0).is_err());
         assert!(check_activation(&vec![0; 131072], SiluMul, 4).is_err());
+    }
+
+    #[test]
+    fn activation_mismatch_identifies_the_first_lane_and_every_row_class() {
+        let reference = vec![0; 131072];
+        let mut actual = reference.clone();
+        for (row, lane) in [(3, 9), (11, 0), (511, 127)] {
+            actual[2 * (128 * row + lane) + 1] = 0x3f;
+        }
+        let err = compare_activation(&actual, &reference, SiluMul, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("row 3 lane 9 got 3f00 expected 0000"));
+        assert!(err.contains("[0, 0, 0, 2, 0, 0, 0, 1]"));
     }
 }

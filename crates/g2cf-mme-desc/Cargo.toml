@@ -3,8 +3,9 @@ name = "g2cf-mme-desc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
-description = "Allocation-free Gaudi 2 MME descriptors for strided BF16 and contiguous FP8 GEMM"
+description = "Allocation-free Gaudi 2 MME descriptors for strided BF16 and FP8-143 GEMM"
 
 [dependencies]
 g2cf-proto = { path = "../g2cf-proto" }

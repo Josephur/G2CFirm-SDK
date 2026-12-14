@@ -4,7 +4,7 @@
 use super::super::encode::Issue;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Table {
+pub(in crate::tpc::native) enum Table {
     Exp,
     Recip,
     Rsqrt0,
@@ -12,7 +12,7 @@ pub(super) enum Table {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Math {
+pub(in crate::tpc::native) enum Math {
     Zero,
     Copy(u8),
     LaneId,
@@ -59,17 +59,47 @@ pub(super) enum Math {
     Reciprocal(u8, u8),
     Underflow(u8, u8),
     Mul16(u8, u8),
+    Add16(u8, u8),
+    DotAcc16(u8, u8),
+    ClipBf16(u8),
+    ClipF32(u8),
+    FromFp8(u8),
+    SignedNibbles(u8),
+    UnsignedNibbles(u8),
+    ExpandGroup(u8, u8),
+    MergeOdd(u8, u8),
+    ByteToBf16(u8),
+    ScaleLane(u8),
+    Shuffle16(u8, u8),
+}
+
+// Tensor-slot permutation modes, used in combination with CONVERT.
+// These permute bytes in a full vector without changing its footprint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tpc::native) enum Unpack {
+    Half = 0x10,
+    Byte = 0x12,
+    Nibble = 0x16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tpc::native) enum Pack {
+    WordToHalf = 0x04,
+    HalfToByte = 0x14,
+    WordToByte = 0x24,
 }
 
 /// I2 + r holds a coordinate. The only scalar value read from the
 /// caller is the RMSNorm epsilon. All lookup IDs are immediate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Inst {
+pub(in crate::tpc::native) enum Inst {
     Counter(u8),
     Offset(u8),
     Column(u8, u32),
     Load(u8, u8, u8),  // index, tensor, destination
     Store(u8, u8, u8), // index, tensor, source
+    LoadUnpack(u8, u8, u8, Unpack),
+    StorePack(u8, u8, u8, Pack),
     Epsilon(u8),
     Move(u8, u8),
     Clear(u8),
@@ -88,7 +118,8 @@ impl Math {
         match self {
             HighBit(_) => 0x80,
             MeanAcc(_, bits) => bits,
-            DualGroup(..) | Group(_) => u32::MAX,
+            DualGroup(..) | MergeOdd(..) | Group(_) => u32::MAX,
+            ScaleLane(i) => 0x80 + u32::from(i),
             AddOne(_) => 1f32.to_bits(),
             Half => 0x3f00,
             PosInf => 0x7f80,
@@ -154,6 +185,18 @@ impl Math {
             Reciprocal(a, _) => [48, a, a, BF16, 0],
             Underflow(a, _) => [38, a, LONG, U16, 0],
             Mul16(a, b) => [1, a, b, BF16, 0],
+            Add16(a, b) => [2, a, b, BF16, 0],
+            DotAcc16(a, b) => [0, a, b, BF16, 4],
+            ClipBf16(a) => [22, a, 13, BF16, 16],
+            ClipF32(a) => [22, a, 13, 0, 16],
+            FromFp8(a) => [22, a, BF16, 13, 0],
+            SignedNibbles(a) => [22, a, 4, 9, 0],
+            UnsignedNibbles(a) => [22, a, 5, 10, 0],
+            ExpandGroup(a, group) => [46, a, group, 4, 0],
+            MergeOdd(a, perm) => [49, a, perm, 0, 1],
+            ByteToBf16(a) => [22, a, 0x40 | BF16, 4, 0],
+            ScaleLane(_) => [8, LONG, 0, 4, 0],
+            Shuffle16(a, b) => [44, a, b, BF16, 0],
         }
     }
 
@@ -163,6 +206,7 @@ impl Math {
             SquareAcc(a) => [0, a + 1],
             SumAcc(_, b) => [0, b],
             DualGroup(..) => [0xff, 0],
+            MergeOdd(..) => [0xcc, 0],
             Normalize(a) => [a, 0x22],
             Restore(_, b) => [b, 0x62],
             LowClamp(a, b) | HighClamp(a, b) => [b, a],
@@ -183,14 +227,14 @@ impl Table {
     }
 }
 
-pub(super) type Bundle = [Option<Inst>; 4];
+pub(in crate::tpc::native) type Bundle = [Option<Inst>; 4];
 
 impl Inst {
     pub(super) fn slot(self) -> usize {
         match self {
             Self::Offset(_) => 1,
             Self::Alu(..) => 2,
-            Self::Store(..) => 3,
+            Self::Store(..) | Self::StorePack(..) => 3,
             _ => 0,
         }
     }
@@ -236,11 +280,17 @@ impl From<Bundle> for Issue {
                 }
                 Column(r, x) => memory = load(4, if x == 0 { 0x70 } else { LONG }, 0x82 + r, 4, 0),
                 Load(r, t, d) => memory = load(17, 0x82 + r, d, u32::from(t), 0),
-                Store(r, t, v) => {
+                LoadUnpack(r, t, d, mode) => {
+                    memory = load(17, 0x82 + r, d, u32::from(t), mode as u8);
+                }
+                Store(r, t, v) | StorePack(r, t, v, _) => {
                     store = (u128::from(0x82 + r) << 45)
                         | (u128::from(t) << 53)
                         | (11 << 61)
                         | (u128::from(v) << 66);
+                    if let StorePack(_, _, _, mode) = inst {
+                        store |= (mode as u128) << 74;
+                    }
                 }
                 Move(d, a) => memory = load(5, a, d, 0, 0),
                 Clear(d) => memory = load(5, 0x70, d, 0x10, 0),

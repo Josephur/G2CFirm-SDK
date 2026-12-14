@@ -2,6 +2,7 @@
 use super::*;
 
 mod fp32;
+mod fp8;
 mod geometry;
 
 const FP8: Input = Input::Fp8_143 {

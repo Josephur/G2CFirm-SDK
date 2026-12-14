@@ -282,6 +282,7 @@ pub enum Cache {
 
 /// Fully validated TPC work. The stock ARC supplies TID ranges and the
 /// completion address using its allocated SO set. No raw SOB is accepted.
+#[derive(Clone)]
 pub struct Launch {
     pub(crate) code: Span,
     pub(crate) digest: [u8; 48],
@@ -294,6 +295,7 @@ pub struct Launch {
     context: [u32; 22],
 }
 
+#[derive(Clone)]
 pub(crate) struct View {
     pub(crate) span: Span,
     pub(crate) operand: Operand,

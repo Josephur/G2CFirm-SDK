@@ -120,6 +120,145 @@ fn interleaved_checks_reject_overlapping_io_and_early_gate_before_pinning() {
 }
 
 #[test]
+fn phased_images_have_unique_pins_and_an_explicit_eight_row_contract() {
+    let mut pins = std::collections::BTreeSet::new();
+    for p in Plan::supported() {
+        assert!(pins.insert(p.pin().unwrap()));
+    }
+    assert!(pins.insert(Image::InterleavedSiluMul4.pin().unwrap()));
+    for (image, op, bytes, paired, issues, idle, regs) in [
+        (Image::PhasedSilu8, Silu, 5536, 75, 204, 26, 32),
+        (Image::PhasedSiluMul8, SiluMul, 5856, 86, 225, 32, 40),
+    ] {
+        let plan = image.plan();
+        assert_eq!(
+            plan,
+            Plan {
+                kernel: op,
+                lanes: 128,
+                unroll: 8
+            }
+        );
+        let text = image.emit().unwrap();
+        let info = image.verify(&text).unwrap();
+        assert_eq!((info.text_bytes, info.paired_words), (bytes, paired));
+        assert_eq!((info.loop_bundles, info.loop_nops), (issues, idle));
+        assert_eq!(info.vector_registers, regs);
+        assert!(op.identify(&text).is_err());
+        assert!(plan.emit().is_err());
+        assert!(plan.verify(&text).is_err());
+        let auth = image.authenticate(Kernel::binary(&text).unwrap()).unwrap();
+        assert!(auth.needs_h6() && auth.small_vlm());
+        assert!(pins.insert(auth.digest()));
+        assert!(!super::super::excluded(&text, &auth.digest()));
+        let mut damaged = text;
+        damaged[256] ^= 0x10;
+        assert!(image.verify(&damaged).is_err());
+    }
+    assert_eq!(pins.len(), 44);
+    assert_eq!(include_str!("phased.sha384").lines().count(), 2);
+}
+
+#[test]
+#[ignore = "exhaustive offline qualification, run in release mode"]
+fn single_bit_pre_pin_phased() {
+    let mut attempts = 0;
+    for image in [Image::PhasedSilu8, Image::PhasedSiluMul8] {
+        attempts += verify::mutations::sweep(
+            &format!("{image:?}"),
+            lower::build(image).unwrap(),
+            image.emit().unwrap(),
+            |code, text| verify::check(image.plan(), code, text),
+        );
+    }
+    assert_eq!(attempts, 80_128);
+}
+
+#[test]
+fn phased_reads_require_one_initialized_coordinate_and_input_per_row() {
+    for (image, gated) in [(Image::PhasedSilu8, false), (Image::PhasedSiluMul8, true)] {
+        let reject = |old, new, swap| {
+            let mut code = lower::build(image).unwrap();
+            let mut changed = 0;
+            for op in code.body.iter_mut().flatten() {
+                if *op == Some(old) {
+                    *op = new;
+                    changed += 1;
+                } else if swap && *op == new {
+                    *op = Some(old);
+                    changed += 1;
+                }
+            }
+            assert_eq!(changed, 1 + usize::from(swap));
+            assert!(phased::check(&code.constants, &code.body, gated).is_err());
+            let text = code.encode(image.plan()).unwrap();
+            assert!(verify::check(image.plan(), &code, &text).is_err());
+        };
+        reject(Load(7, 0, 7), None, false);
+        reject(Load(7, 0, 7), Some(Load(0, 0, 0)), false);
+        reject(Offset(7), Some(Offset(1)), false);
+        reject(Load(0, 0, 0), Some(Counter(0)), false);
+        // Keep every expected load, but read row seven before its offset.
+        reject(Load(0, 0, 0), Some(Load(7, 0, 7)), true);
+        if gated {
+            reject(Load(7, 1, 15), None, false);
+            reject(Load(7, 1, 15), Some(Load(0, 1, 8)), false);
+            reject(Load(7, 1, 15), Some(Load(7, 0, 7)), false);
+        }
+    }
+}
+
+#[test]
+fn phased_proof_rejects_wrong_rows_and_short_phase_boundaries_before_pinning() {
+    let image = Image::PhasedSiluMul8;
+    let reject = |modify: fn(&mut lower::Code)| {
+        let mut code = lower::build(image).unwrap();
+        modify(&mut code);
+        assert!(phased::check(&code.constants, &code.body, true).is_err());
+        let text = code.encode(image.plan()).unwrap();
+        assert!(verify::check(image.plan(), &code, &text).is_err());
+    };
+    // A ready, initialized reciprocal from the wrong row is hazard-free.
+    // A register-readiness check alone would miss this corruption.
+    reject(|code| {
+        let mul = code
+            .body
+            .iter_mut()
+            .flatten()
+            .find(|op| **op == Some(Alu(3, Mul16(3, 23))))
+            .unwrap();
+        *mul = Some(Alu(3, Mul16(3, 20)));
+    });
+    reject(|code| {
+        let gate = code
+            .body
+            .iter_mut()
+            .flatten()
+            .find(|op| **op == Some(Alu(4, Mul16(4, 12))))
+            .unwrap();
+        *gate = Some(Alu(4, Mul16(4, 8)));
+    });
+    reject(|code| {
+        let store = code
+            .body
+            .iter_mut()
+            .flatten()
+            .find(|op| **op == Some(Store(7, 2, 7)))
+            .unwrap();
+        *store = Some(Store(7, 2, 3));
+    });
+    reject(|code| {
+        let gap = code
+            .body
+            .iter()
+            .rposition(|slot| matches!(slot[0], Some(Load(..))))
+            .unwrap()
+            + 1;
+        assert_eq!(code.body.remove(gap), [None; 4]);
+    });
+}
+
+#[test]
 fn pins_are_unique_and_lookup_classification_matches_every_plan() {
     let mut pins = std::collections::BTreeSet::new();
     for p in Plan::supported() {
@@ -281,6 +420,8 @@ fn validates_shapes_aliases_tails_and_epsilon_before_launch() {
         Image::Standard(NORM),
         Image::Standard(GATED),
         Image::InterleavedSiluMul4,
+        Image::PhasedSilu8,
+        Image::PhasedSiluMul8,
         Image::Standard(Plan {
             kernel: Silu,
             ..GATED
@@ -349,6 +490,17 @@ fn validates_shapes_aliases_tails_and_epsilon_before_launch() {
             let mut short = t.clone();
             short.iter_mut().for_each(|v| v.size[1] = 55);
             assert!(bind(&short, args, bad).is_err());
+            if plan.unroll == 8 {
+                // A valid four-row box and tail would strand half an
+                // iteration under either eight-row activation image.
+                bad = space;
+                bad.box_size[1] = 20;
+                assert!(bind(&t, args, bad).is_err());
+                bad = space;
+                bad.grid[1] = 52;
+                short.iter_mut().for_each(|v| v.size[1] = 52);
+                assert!(bind(&short, args, bad).is_err());
+            }
         }
         for i in 0..len {
             let mut bad = t.clone();
@@ -382,6 +534,7 @@ fn retired_activations_stay_out_of_native_and_custom_pins() {
         assert!(super::super::excluded(&[], &hash));
         assert!(!include_str!("manifest.sha384").contains(digest));
         assert!(!include_str!("interleaved.sha384").contains(digest));
+        assert!(!include_str!("phased.sha384").contains(digest));
     }
     for op in [Silu, SiluMul] {
         let wide = Plan {

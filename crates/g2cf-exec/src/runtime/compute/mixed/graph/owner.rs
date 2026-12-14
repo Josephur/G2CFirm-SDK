@@ -195,10 +195,10 @@ impl<'a> Owner<'a> {
 
     fn verify(&mut self) -> Result<()> {
         self.checked(|s| {
-            if let Some(p) = &s.program
-                && (s.io.get(pages(p)?)? != p.pages
-                    || s.io.get(s.layout.code)? != p.code
-                    || s.io.get(s.layout.trigger)? != trigger()?)
+            let Some(p) = &s.program else { return Ok(()) };
+            if s.io.get(pages(p)?)? != p.pages
+                || s.io.get(s.layout.code)? != p.code
+                || s.io.get(s.layout.trigger)? != trigger()?
             {
                 return Err("changed resident MME, code or trigger image".into());
             }

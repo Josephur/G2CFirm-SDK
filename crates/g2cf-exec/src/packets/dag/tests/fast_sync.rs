@@ -279,6 +279,7 @@ fn verify_work_order(d: &Dag, nodes: &[Node]) {
     };
     for dispatch in &d.dispatches {
         let jobs = match dispatch {
+            Dispatch::Three(_) => panic!("unexpected eDMA work in two-group fixture"),
             Dispatch::Single(job, ..) => vec![*job],
             Dispatch::Independent([(m, ..), (t, ..)]) => vec![*m, *t],
             Dispatch::Fused(_)
@@ -292,6 +293,7 @@ fn verify_work_order(d: &Dag, nodes: &[Node]) {
             let page = words(d, (job.program - BASE) as usize / PAGE);
             let size = job.program_bytes as usize / 4;
             match (job.group, job.context) {
+                (Group::Edma, _) => panic!("unexpected eDMA work in two-group fixture"),
                 (Group::Mme, wd) => {
                     let width = if wd.is_some() {
                         let offset = (job.ecb - BASE as u32) as usize;

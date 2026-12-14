@@ -7,6 +7,8 @@ use super::*;
 pub(crate) struct Window {
     pub(crate) end: u32,
     pub(crate) counters: [u32; 2],
+    pub(crate) edma: u32,
+    pub(crate) edma_bank: u32,
     pub(crate) stock: u32,
     pub(crate) routed: u32,
 }
@@ -105,6 +107,8 @@ impl Partition {
         }
         self.progress.end = end;
         self.progress.counters = dag.counters();
+        self.progress.edma = dag.edma_counter();
+        self.progress.edma_bank = dag.edma_counters()[1];
         self.progress.routed += routed;
         if end - start < self.depth && !self.windows.is_empty() {
             self.windows.pop();
@@ -122,6 +126,8 @@ impl Partition {
             != (Window {
                 end: dag.increments(),
                 counters: dag.counters(),
+                edma: dag.edma_counter(),
+                edma_bank: dag.edma_counters()[1],
                 stock: plan.passthrough_wds,
                 routed: plan.compact_wds,
             })
@@ -130,7 +136,19 @@ impl Partition {
         }
         if self.windows.len() > 1 {
             if plan.resets_wd_seq {
-                return Err(PacketError::Sync);
+                if self.progress.edma == 0 {
+                    return Err(PacketError::Sync);
+                }
+                // A copy-only prefix or suffix can split even a one-train
+                // graph into multiple windows. Static MME relays must not
+                // reset the cumulative cursor at those boundaries.
+                use g2cf_proto::mme_indirect::{
+                    CTRL_FLAG_RESET_ON_DISPATCH_ECB, validate_ctrl_config,
+                };
+                let plan = dag.compact.as_mut().ok_or(PacketError::Sync)?;
+                plan.cfg.flags &= !CTRL_FLAG_RESET_ON_DISPATCH_ECB;
+                plan.resets_wd_seq = false;
+                validate_ctrl_config(&plan.cfg).map_err(|_| PacketError::Sync)?;
             }
             dag.windows = self.windows;
         }
@@ -165,6 +183,45 @@ fn pair_static_lists(dag: &mut Dag, i: usize) -> bool {
 }
 
 impl Dag {
+    // A dispatch includes its ALLOC/DISPATCH_BARRIER pair and all jobs.
+    // No device command or dependency is changed by a doorbell boundary.
+    // At most one third of the CG per doorbell leaves two earlier portions
+    // eligible to execute while the oldest credits are reclaimed.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub(crate) fn stream_batches(
+        &self,
+        first: Ccb,
+        stream: u32,
+        cg: Completion,
+        counts: [u32; 2],
+        depth: u32,
+    ) -> Result<Vec<(Vec<u32>, u32)>> {
+        if !first.words.is_empty()
+            || first.requires_drain
+            || self.dispatches.is_empty()
+            || depth < 2
+        {
+            return Err(PacketError::Sync);
+        }
+        let mut pi = first.start;
+        let mut batches = Vec::new();
+        let step = ((depth - 1) / 3).clamp(1, 127) as usize;
+        for lists in self.dispatches.chunks(step) {
+            let words = Self::encode(
+                lists,
+                Ccb::new(pi, 256, first.quantum)?,
+                stream,
+                cg,
+                counts,
+                depth,
+            )?
+            .finish()?;
+            pi = pi.wrapping_add((words.len() * 4) as u32);
+            batches.push((words, lists.len() as u32));
+        }
+        Ok(batches)
+    }
+
     /// Pre-encode all windows at the exact fetch offsets they will use.
     /// A fresh builder is required after every synchronous drain.
     #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]

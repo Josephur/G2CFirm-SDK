@@ -2,11 +2,15 @@
 use super::*;
 
 // Decode rank-selected static descriptors independently. The flattened
-// QMAN stream must be exactly start, the original bytes, and the EB end.
-// A merged start moves no yield past any original command.
+// QMAN stream must preserve every original byte. The EB end precedes the
+// inline eDMA signal. A merged start moves no yield past any original command.
 fn check_worker_stream(original: &Dag, marked: &Dag, slot: WorkerSlot) {
     let read = |dag: &Dag| {
         let (job, d, s) = match dag.dispatches[slot.dispatch] {
+            Dispatch::Three(triple) => triple
+                .into_iter()
+                .find(|(j, _, _)| j.group == slot.group)
+                .unwrap(),
             Dispatch::Single(j, d, s) => (j, d, s),
             Dispatch::Independent(pair)
             | Dispatch::Pipeline(pair)
@@ -71,9 +75,16 @@ fn check_worker_stream(original: &Dag, marked: &Dag, slot: WorkerSlot) {
     let end = engine::qman_timestamp(dest + 128, true)
         .unwrap()
         .map(u32::to_le_bytes);
+    let (work, signal) = if slot.group == Group::Edma {
+        assert_eq!(&q[q.len() - 16..q.len() - 12], 0x8000_0001u32.to_le_bytes());
+        assert_eq!(&q[q.len() - 12..q.len() - 8], 0xa300_0000u32.to_le_bytes());
+        q.split_at(q.len() - 16)
+    } else {
+        q.split_at(q.len())
+    };
     assert_eq!(
         new_q,
-        [start.as_flattened(), q.as_slice(), end.as_flattened()].concat()
+        [start.as_flattened(), work, end.as_flattened(), signal].concat()
     );
     assert_eq!(new_y, y.into_iter().map(|p| p + 16).collect::<Vec<_>>());
 }
@@ -88,6 +99,7 @@ pub(super) fn check_streams(original: &Dag, expected: usize) {
         assert_eq!(slots.len(), expected);
         assert_eq!(marked.windows, original.windows);
         assert_eq!(marked.counters(), original.counters());
+        assert_eq!(marked.edma_counter(), original.edma_counter());
         assert_eq!(marked.increments(), original.increments());
         if let Some(map) = original.dispatch_map() {
             let report = original.schedule_report();
@@ -115,7 +127,7 @@ pub(super) fn check_streams(original: &Dag, expected: usize) {
                                 .is_some_and(|nodes| !nodes.is_empty())
                         );
                         let Some(report) = report else {
-                            assert!(matches!(ranks, 2 | 24 | 26));
+                            assert!(matches!(ranks, 2 | 5 | 7 | 24 | 26 | 29 | 31));
                             continue;
                         };
                         assert_eq!(
@@ -149,6 +161,96 @@ pub(super) fn check_streams(original: &Dag, expected: usize) {
             next = slot.offset + 256;
             check_worker_stream(original, &marked, slot);
         }
+    }
+}
+
+#[test]
+fn ranked_copies_include_waits_and_inactive_workers_and_preserve_every_signal() {
+    let k = kernel(&[0; 32]);
+    let copy = |src, dst, lines: u32, after| Node {
+        op: Operation::Edma(
+            EdmaTransfer::linear(matrix(src), matrix(dst), lines * 128, Element::Bf16).unwrap(),
+        ),
+        after,
+    };
+    let nodes = [
+        copy(5, 6, 1, vec![]),
+        product(0, 1, 2, vec![]),
+        Node {
+            op: add_from(&k, 3, 4, Cache::Prefetch),
+            after: vec![],
+        },
+        copy(2, 7, 64, vec![0, 1, 2]),
+        product(7, 1, 8, vec![3]),
+    ];
+    for n in 1..=nodes.len() {
+        let d = Dag::new_independent(&nodes[..n], &[data()], commands(), &[(code(), &k)], &pool())
+            .unwrap();
+        assert_eq!(d.edma_counter(), if n < 4 { 5 } else { 10 });
+        check_streams(&d, [5, 7, 31, 36, 38][n - 1]);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            assert_eq!(
+                d.worker_ranks(0),
+                Some([if n > 1 { 2 } else { 0 }, if n > 2 { 24 } else { 0 }, 5])
+            );
+            assert_eq!(d.worker_ranks(d.increments() as usize), None);
+        }
+        for packed in [true, false] {
+            let bytes = (d.worker_layout_pages(packed) * PAGE) as u64;
+            let (marked, _) = d.worker_layout(span(8 << 20, bytes), packed).unwrap();
+            let ccb = marked
+                .enqueue(Ccb::new(0, 256, 4).unwrap(), 1, CG, [4, 24], 128)
+                .unwrap()
+                .finish()
+                .unwrap();
+            assert!(!ccb.is_empty());
+            assert!(d.worker_layout(span(8 << 20, bytes - 1), packed).is_err());
+        }
+    }
+}
+
+#[test]
+fn pitched_copy_marker_bounds_and_bad_ranked_images() {
+    for rows in [1, 6, 1279, 1280] {
+        let op = EdmaTransfer::pitched(
+            span(16 << 20, 1 << 20),
+            span(20 << 20, 1 << 20),
+            rows,
+            128,
+            [256, 384],
+            Element::U8,
+        )
+        .unwrap();
+        let mut d = build(&[Node {
+            op: Operation::Edma(op),
+            after: vec![],
+        }])
+        .unwrap();
+        check_streams(&d, 5);
+        let bytes = (d.worker_pages() * PAGE) as u64;
+        let scratch = span(8 << 20, bytes);
+        let Dispatch::Single(job, ..) = d.dispatches[0] else {
+            unreachable!()
+        };
+        for offset in [
+            job.program_bytes as usize - 16,
+            5 * job.program_bytes as usize - 12,
+            (job.ecb - BASE as u32) as usize + 5 * 256 + 8,
+        ] {
+            d.image[offset] ^= 1;
+            assert!(d.worker_markers(scratch).is_err());
+            d.image[offset] ^= 1;
+        }
+        d.edma_counter -= 1;
+        assert!(d.worker_markers(scratch).is_err());
+        d.edma_counter += 1;
+        d.dispatches[0] = Dispatch::Single(job, 1, 2);
+        assert!(d.worker_markers(scratch).is_err());
+        d.dispatches[0] = Dispatch::Single(job, 1, 1);
+        d.image
+            .truncate((job.ecb - BASE as u32) as usize + 6 * 256 - 1);
+        assert!(d.worker_markers(scratch).is_err());
     }
 }
 

@@ -238,11 +238,23 @@ pub(super) const fn validate_bucket_window(
 
 // Every addressed byte retains the user HBM prefix.
 pub(super) fn span_ok(base: u64, elements: u64, element_bytes: u64) -> bool {
-    let bytes = elements * element_bytes; // Bounded by the validated dimensions or bank count and stride.
-    bytes <= u64::from(u32::MAX)
+    operand_span_ok(base, elements, element_bytes, false)
+}
+
+// Ordinary V2 stays HBM-only. A Compact caller can separately authorize
+// the device fabric aperture. Check the entire half-open range in one space.
+pub(super) fn operand_span_ok(base: u64, elements: u64, element_bytes: u64, sram: bool) -> bool {
+    use crate::mem_map::{SRAM_BASE_ADDR, SRAM_SIZE};
+    let Some(bytes) = elements.checked_mul(element_bytes) else {
+        return false;
+    };
+    let Some(end) = base.checked_add(bytes) else {
+        return false;
+    };
+    (1..=u64::from(u32::MAX)).contains(&bytes)
         && base & (element_bytes - 1) == 0
-        && is_valid_user_hbm_va(base)
-        && is_valid_user_hbm_va(base + bytes - 1)
+        && ((is_valid_user_hbm_va(base) && is_valid_user_hbm_va(end - 1))
+            || (sram && base >= SRAM_BASE_ADDR && end <= SRAM_BASE_ADDR + SRAM_SIZE))
 }
 
 /// Validate both engines, including the final byte of all three dense matrices.
@@ -311,7 +323,7 @@ pub fn validate_slot_v2(
         .ok_or(FAULT_TABLE_OOB)?;
     // Preserve the firmware's refusal order when several fields are invalid.
     validate_dimensions(expert)?;
-    // TODO(rusty-bends-overhaul): Both half-open row ranges fit even for untrusted offsets.
+    // Both half-open row ranges fit even for untrusted offsets.
     if slot.m_rows > G2CF_MME_MAX_ROWS_V2
         || slot.m_rows > static_m
         || slot.m_rows > expert.capacity
@@ -369,7 +381,7 @@ pub fn plan_buckets_v2(
         *cursors.get_mut(id as usize).ok_or(FAULT_TABLE_OOB)? += 1;
     }
 
-    // TODO(rusty-bends-overhaul): Prefix sums partition all routes into disjoint bounded runs.
+    // Prefix sums partition all routes into disjoint bounded runs.
     let mut active = 0;
     for (id, (&count, e)) in cursors.iter().zip(experts).enumerate() {
         if count == 0 {

@@ -218,6 +218,7 @@ fn thirty_one_edges_two_rows_and_one_sealed_ccb() {
         }
     }
     let first_job = match d.dispatches[0] {
+        Dispatch::Three(_) => panic!("unexpected eDMA work in two-group fixture"),
         Dispatch::Single(job, _, _) => job,
         Dispatch::Fused([(job, _, _), _])
         | Dispatch::Independent([(job, _, _), _])
@@ -1675,6 +1676,7 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
         d.dispatches
             .iter()
             .flat_map(|dispatch| match *dispatch {
+                Dispatch::Three(_) => panic!("unexpected eDMA work in two-group fixture"),
                 Dispatch::Single(job, _, _) => vec![job.ecb],
                 Dispatch::Fused(pair)
                 | Dispatch::Independent(pair)
@@ -1834,6 +1836,7 @@ fn check_worker_lists(original: &Dag) {
         let base = slot.offset - slot.rank as usize * 256;
         let programs = base + workers * 256;
         let job = match marked.dispatches[slot.dispatch] {
+            Dispatch::Three(_) => panic!("unexpected eDMA work in two-group fixture"),
             Dispatch::Single(j, ..) => j,
             Dispatch::Fused(pair)
             | Dispatch::Independent(pair)
@@ -2230,18 +2233,24 @@ fn compact_windows_never_split_a_chain_or_consume_its_route_positions() {
         fused.windows,
         [
             Window {
+                edma: 0,
+                edma_bank: 0,
                 end: 2,
                 stock: 2,
                 routed: 0,
                 counters: [2, 0]
             },
             Window {
+                edma: 0,
+                edma_bank: 0,
                 end: 4,
                 stock: 2,
                 routed: 8,
                 counters: [4, 0]
             },
             Window {
+                edma: 0,
+                edma_bank: 0,
                 end: 6,
                 stock: 4,
                 routed: 8,
@@ -2292,3 +2301,6 @@ mod routed_pipeline;
 mod short_programs;
 mod wide;
 mod wide_compact;
+
+mod edma;
+mod edma_pipeline;

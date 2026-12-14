@@ -31,6 +31,7 @@ fn read_words(d: &Dag, addr: u64, len: usize) -> Vec<u32> {
 
 fn jobs(d: &Dag, i: usize) -> Vec<(Job, u32, u32)> {
     match d.dispatches[i] {
+        Dispatch::Three(_) => panic!("unexpected eDMA work in two-group fixture"),
         Dispatch::Single(j, dc, sc) => vec![(j, dc, sc)],
         Dispatch::Pipeline(pair)
         | Dispatch::Fused(pair)
@@ -536,6 +537,7 @@ fn audit_reduction_pipeline(d: &Dag, nodes: &[Node]) -> [u64; 2] {
 
         for &id in ids {
             match &nodes[id].op {
+                Operation::Edma(_) => panic!("unexpected eDMA work in two-group fixture"),
                 Operation::Tpc(_) => {
                     let wd = &dyn_contexts[1][tpc_wd_cursor];
                     tpc_wd_cursor += 1;

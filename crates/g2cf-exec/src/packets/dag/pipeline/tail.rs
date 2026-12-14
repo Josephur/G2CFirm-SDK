@@ -15,6 +15,16 @@ impl Batch {
         nodes: &[Node],
         next: Option<ScheduleStep>,
     ) -> Result<Option<ScheduleStep>> {
+        self.try_train_with_deps(dag, nodes, next, None)
+    }
+
+    pub(in super::super) fn try_train_with_deps(
+        &mut self,
+        dag: &Dag,
+        nodes: &[Node],
+        next: Option<ScheduleStep>,
+        mme_after: Option<&[usize]>,
+    ) -> Result<Option<ScheduleStep>> {
         let Some(step) = next else {
             return Ok(None);
         };
@@ -61,7 +71,7 @@ impl Batch {
 
         let before = self.lanes[M].waited[T];
         let base = self.lanes[M].contexts.len();
-        self.add(id, &nodes[id], M)?;
+        self.add_with_deps(id, &nodes[id], mme_after.unwrap_or(&nodes[id].after), M)?;
         let tpc_count = self.lanes[T].ids.len() as u32;
         let mme = &mut self.lanes[M];
         if writer.is_some() {

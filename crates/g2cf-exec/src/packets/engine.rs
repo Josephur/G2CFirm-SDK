@@ -186,7 +186,7 @@ pub const fn mme_context(commit: u32) -> [u32; 9] {
 }
 
 pub(super) fn check_program_length(bytes: u32) -> Result<()> {
-    // TODO(rusty-bends-overhaul): STATIC_DESC length fits 13 bits and a whole number of qwords.
+    // STATIC_DESC length fits 13 bits and a whole number of qwords.
     if bytes == 0 || bytes >= 1 << 13 || !bytes.is_multiple_of(8) {
         return Err(PacketError::Length);
     }
@@ -200,8 +200,18 @@ pub(super) fn finish_chunk(words: &mut Vec<u32>) {
 }
 
 pub(super) fn lists(program_bytes: u32, wd: Option<Group>, per_engine: bool) -> Result<Vec<u32>> {
+    ranked_lists(program_bytes, wd, if per_engine { 2 } else { 1 })
+}
+
+pub(super) fn ranked_lists(
+    program_bytes: u32,
+    wd: Option<Group>,
+    count: usize,
+) -> Result<Vec<u32>> {
     check_program_length(program_bytes)?;
-    let count = if per_engine { 2 } else { 1 };
+    if !matches!(count, 1 | 2 | 5) || (count == 5 && wd.is_some()) || wd == Some(Group::Edma) {
+        return Err(PacketError::Job);
+    }
     let mut out = Vec::with_capacity((1 + count) * CHUNK_WORDS);
     // Begin on dynamic and hand off to the static program before the WD.
     // LIST_SIZE includes all padding. Set topology_start on both independent lists.

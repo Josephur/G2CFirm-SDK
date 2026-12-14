@@ -15,10 +15,10 @@ pub use windows::{
     compact_mixed_pipeline_sweep, compact_pipeline_sweep, compact_profiles_sweep,
     compact_reused_contexts_sweep, compact_routed_pipeline_sweep, compact_setup_sweep,
     compact_short_sweep, compact_sync_sweep, compact_wide_sweep, queue_replay_sweep, queue_sweep,
-    report_sweep, snapshot_sweep, window_sweep,
+    report_sweep, snapshot_sweep, stream_sweep, window_sweep,
 };
 
-const SLICE: U32Slice = U32Slice {
+pub(in crate::runtime) const SLICE: U32Slice = U32Slice {
     output: 1,
     offset_scalar: 0,
     words: 16,
@@ -29,7 +29,7 @@ const POINT: IndexSpace = IndexSpace {
     box_size: [1; 5],
     first_tpc: 0,
 };
-const SPEC: KernelSpec<'static> = KernelSpec {
+pub(in crate::runtime) const SPEC: KernelSpec<'static> = KernelSpec {
     text_sha384: [
         0x39, 0xa, 0x77, 0x60, 0xa1, 0x3e, 0xf5, 0x2b, 0x6e, 0x40, 0xf, 0xf0, 0x40, 0x94, 0xb5,
         0xb4, 0xf3, 0x29, 0x68, 0x8a, 0x1d, 0x90, 0x93, 0xc5, 0xaf, 0x53, 0xbb, 0x27, 0x22, 0xbb,

@@ -33,7 +33,7 @@ unsafe extern "C" {
     fn munmap(addr: *mut c_void, length: usize) -> c_int;
 }
 
-// TODO(rusty-bends-overhaul): Exactly the 24 HL-225 TPC DCCM bases are accepted.
+// Exactly the 24 HL-225 TPC DCCM bases are accepted.
 fn tpc_dccm(address: u64) -> bool {
     // Linux gaudi2_arc_dccm_bases, CFG_BASE + mmDCORE{0..3}_TPC{0..5}_QM_DCCM_BASE.
     (0..24).any(|rank| {
@@ -41,7 +41,7 @@ fn tpc_dccm(address: u64) -> bool {
     })
 }
 
-// TODO(rusty-bends-overhaul): Only compute eDMA blocks in this SCAL configuration.
+// Only compute eDMA blocks in this SCAL configuration.
 // Tier B gaudi2_blocks.h mmDCORE{0..2}_EDMA{0..1}_QM_DCCM_BASE.
 fn compute_edma_dccm(index: u32) -> Option<u64> {
     let i = u64::from(index);
@@ -57,7 +57,7 @@ const _: () = {
     assert!(offset_of!(e::Ctrl, pool_bytes) == offset_of!(Ctrl, pool_bytes));
 };
 
-// TODO(rusty-bends-overhaul): A word fits Ctrl and only the host publication fields are writable.
+// A word fits Ctrl and only the host publication fields are writable.
 fn permitted(offset: u32, write: bool) -> bool {
     offset.is_multiple_of(4)
         && (CTRL_OFFSET..CTRL_OFFSET + size_of::<Ctrl>() as u32).contains(&offset)
@@ -163,6 +163,10 @@ impl Mapping {
             "invalid ARC control write"
         );
         if offset == SEQ {
+            // The pinned host CCB is coherent write-back memory. Also order
+            // any non-temporal stores chosen by memcpy before the UC doorbell.
+            // SAFETY: SSE2 is part of the x86-64 runtime target.
+            unsafe { std::arch::x86_64::_mm_sfence() };
             fence(Ordering::SeqCst);
         }
         // SAFETY: only aligned host-owned configuration words are permitted.

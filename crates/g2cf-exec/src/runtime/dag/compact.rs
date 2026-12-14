@@ -17,7 +17,7 @@
 //!   mode-0 restoration + post-restore stock canary.
 
 pub(super) mod reduction;
-mod route_slice;
+pub(in crate::runtime) mod route_slice;
 mod transitions;
 use super::*;
 use crate::{
@@ -36,7 +36,7 @@ pub use route_slice::{
     compact_reused_contexts_sweep, compact_routed_pipeline_sweep, compact_setup_sweep,
     compact_short_sweep, compact_sync_sweep, compact_train_sweep, compact_wide_sweep,
     grouped_sweep, queue_replay_sweep, queue_sweep, relay_sweep, report_sweep, route_slice_sweep,
-    snapshot_sweep, window_sweep,
+    snapshot_sweep, stream_sweep, window_sweep,
 };
 use std::time::{Duration, Instant};
 

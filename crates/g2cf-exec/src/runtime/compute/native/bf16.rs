@@ -3,6 +3,7 @@
 //! controls are only read when an explicit directory is supplied.
 mod controls;
 mod data;
+pub mod phased;
 
 use crate::{
     arena::{Arena, Span},
@@ -141,7 +142,12 @@ impl Trial {
                 } else {
                     job.run()?;
                 }
-                let (output, ulp) = layout.check(&initial, job.download(layout.whole)?, pattern)?;
+                let (output, ulp) = layout.check(
+                    &initial,
+                    job.download(layout.whole)?,
+                    pattern,
+                    reference.get(i).map(Vec::as_slice),
+                )?;
                 max_ulp = max_ulp.max(ulp);
                 if let Some(other) = reference.get(i) {
                     if other != &output {
@@ -246,7 +252,7 @@ pub fn audit(files: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn coefficients<'a>(path: &Path, bytes: &'a mut Vec<u8>) -> Result<Coefficients<'a>> {
+pub(super) fn coefficients<'a>(path: &Path, bytes: &'a mut Vec<u8>) -> Result<Coefficients<'a>> {
     fs::File::open(path)?
         .take(H6_BYTES + 1)
         .read_to_end(bytes)?;

@@ -9,6 +9,7 @@ use super::*;
 
 /// Extra capability bit in G2M1 `ctrl.caps` on **both** MME ARCs (31 and 32).
 pub const CAP_PROFILES: u32 = 1 << 10;
+const PROFILE_CAPS: u32 = CAP_ALL | report::CAP_REPORTS | CAP_PROFILES;
 /// Profile port magic (`"G2P1"` in little-endian).
 pub const MAGIC: u32 = 0x3150_3247;
 /// Profile port ABI version.
@@ -536,7 +537,21 @@ impl ProfileTable {
         desc: &ProfileSlot,
         runs: &[G2cfMmeCompactRun],
     ) -> Result<(), u32> {
-        if usize::from(slot) >= SLOTS || (self.installed_mask & (1u16 << slot)) != 0 {
+        self.validate_install_with_caps(slot, desc, runs, PROFILE_CAPS)
+    }
+
+    /// Check an install with the common capabilities of both live MME ARCs.
+    pub fn validate_install_with_caps(
+        &self,
+        slot: u8,
+        desc: &ProfileSlot,
+        runs: &[G2cfMmeCompactRun],
+        caps: u32,
+    ) -> Result<(), u32> {
+        if caps & PROFILE_CAPS != PROFILE_CAPS
+            || usize::from(slot) >= SLOTS
+            || (self.installed_mask & (1u16 << slot)) != 0
+        {
             return Err(FAULT_BAD_MODE);
         }
         if (desc.flags & CTRL_FLAG_COMPACT_BUCKETS) == 0
@@ -554,7 +569,7 @@ impl ProfileTable {
         // Reuse the frozen G2M1 Compact Mode 3 window/alignment/non-alias/SOB checks.
         let ctrl = desc.to_ctrl_v1(0, 0);
         validate_ctrl_config(&ctrl)?;
-        validate_compact_runs(runs, desc.router_entries)?;
+        validate_compact_runs_with_caps(runs, desc.router_entries, caps)?;
         Ok(())
     }
 
@@ -584,7 +599,18 @@ impl ProfileTable {
         desc: &ProfileSlot,
         runs: &[G2cfMmeCompactRun],
     ) -> Result<u32, u32> {
-        self.validate_install(slot, desc, runs)?;
+        self.prepare_install_with_caps(slot, desc, runs, PROFILE_CAPS)
+    }
+
+    /// Prepare a profile install using the live pair's common capabilities.
+    pub fn prepare_install_with_caps(
+        &self,
+        slot: u8,
+        desc: &ProfileSlot,
+        runs: &[G2cfMmeCompactRun],
+        caps: u32,
+    ) -> Result<u32, u32> {
+        self.validate_install_with_caps(slot, desc, runs, caps)?;
         let seq = self.last_seq.checked_add(1).ok_or(FAULT_BAD_MODE)?;
         encode_cmd(OP_INSTALL, u32::from(slot), seq)
     }
@@ -742,6 +768,35 @@ mod tests {
             engine_index: i as u32,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn retained_sram_install_requires_reports_profiles_and_both_extensions() {
+        let caps = PROFILE_CAPS | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES;
+        let table = ProfileTable::new();
+        let run = G2cfMmeCompactRun {
+            b: [crate::mem_map::SRAM_BASE_ADDR; 2],
+            flags: COMPACT_PITCHED,
+            reserved: [66, 131, 140, 0],
+            ..sample_run(1)
+        };
+        let slot = sample_slot(0, 1, 0x0300_0000, 1);
+        let prepare = |mask| table.prepare_install_with_caps(0, &slot, &[run], mask);
+        assert_eq!(caps, 0x1fff);
+        assert_eq!(validate_profile_pair(&cores_with_caps(caps)), Ok(()));
+        assert_eq!(prepare(caps), encode_cmd(OP_INSTALL, 0, 1));
+        assert!(table.prepare_install(0, &slot, &[run]).is_err());
+        for bit in [
+            CAP_COMPACT_SRAM_B,
+            CAP_COMPACT_PITCHES,
+            CAP_PROFILES,
+            report::CAP_REPORTS,
+        ] {
+            let mut pair = cores_with_caps(caps);
+            pair[1].caps &= !bit;
+            assert_eq!(validate_profile_pair(&pair), Err(FAULT_BAD_MODE));
+            assert!(prepare(caps & !bit).is_err());
+        }
     }
 
     #[test]
