@@ -133,6 +133,10 @@ fn split_unified_and_pinned_fanout() {
                     let req = g.stage(&words).unwrap();
                     assert_eq!(req.iter().map(|t| t.record.bytes).sum::<u32>(), 11 * 128);
                     assert_eq!(req[0].record.queue, queue + u32::from(profile != 1));
+                    for part in req {
+                        assert_eq!(part.record.context, 3);
+                        assert_eq!(part.record.program[1], 0x8900_0000);
+                    }
                     let mut pool: Vec<_> = (0..16384).map(|i| (i * 43 + i / 256) as u8).collect();
                     pool[8192..].fill(55);
                     let mut expect = pool.clone();
@@ -200,6 +204,9 @@ fn complete_one(mut g: Group) {
     assert_eq!(arms.len(), 3);
     assert!(g.check_staged(&v).is_err());
     for (i, a) in arms.iter().enumerate() {
+        assert_eq!(v[i].record.context, 3);
+        assert_eq!(v[i].record.program[1], 0x8900_0000);
+        assert_eq!(a.program[7], 0x8900_0001);
         assert_eq!(a.program[2], PROOF + 4 * i as u32);
         assert_eq!(a.arc, 38 + i as u32);
         assert_eq!(a.generation, 1);

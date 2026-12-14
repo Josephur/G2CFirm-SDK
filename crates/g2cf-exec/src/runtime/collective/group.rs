@@ -84,7 +84,7 @@ impl Copy {
             owner.pool() + dst as u64,
             bytes as u32,
             owner.sob_lbw,
-            3,
+            0, // No application tag is needed for a hardware qualification.
         ))?);
         Ok(Self {
             frame,
@@ -287,6 +287,8 @@ mod tests {
                 );
                 for part in parts {
                     let off = u64::from(part.record.offset);
+                    assert_eq!(part.record.context, 0);
+                    assert_eq!(part.record.program[1], 0x8900_0000);
                     assert_eq!(part.record.program[2], (BASE + t.src as u64 + off) as u32);
                     assert_eq!(part.record.program[4], (BASE + t.dst as u64 + off) as u32);
                 }

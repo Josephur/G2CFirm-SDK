@@ -2,24 +2,28 @@
 //! Explicitly leased qualification of the PCIe transfer workers. Never
 //! submit a stock scheduler stream to the experimental queue format.
 pub mod capture;
+mod carry;
 pub mod queue;
+mod repeat;
 use super::{
     Device, Images, Result, check_images, check_libraries, control::RoleMapping,
     validate_environment,
 };
 use crate::pdma::{OVERRIDE_BOTH_JSON, OVERRIDE_RX_JSON, OVERRIDE_TX_JSON};
+pub use carry::carry_sweep;
 use g2cf_proto::{
     pdma::{self as p, Ctrl, Role},
     topology::ArcCore,
 };
+pub use repeat::repeat_sweep;
 
 pub(super) const RX: super::ImagePin = (
     "eng_g2cf_pdma_rx.bin",
-    &["cf5766e702bbd3a45772673e506bfd329936cc5acb2399d6c3cd1e132216bdeb"],
+    &["79f42fc4d95b1d230125e741509e5d403d0cb5595e4e5fb1f4059ec8e08def64"],
 );
 pub(super) const TX: super::ImagePin = (
     "eng_g2cf_pdma_tx.bin",
-    &["72560b06bbe83490d6a0d3f96a5d9ee8cad9efb177738deed562ef2169e57c36"],
+    &["bf5cf1efafa065be1bdafa95faa97817f7f50b699f537d263f2977835c5b86a5"],
 );
 
 /// One image at a time for boot diagnosis, both images for a round trip.
@@ -172,8 +176,9 @@ struct Pending<'a> {
     done: bool,
 }
 
-// The live owner only issues ungated single-pass jobs with one receipt
-// per descriptor. A refusal here is safe only before the first issue.
+// Worker::submit_checked issues ungated single-pass jobs with one receipt
+// per descriptor and a zero initial value. Repeated or gated submissions
+// use repeat::flight, which also verifies the physically retired prefix.
 fn retired(status: &Retirement, seen: [u32; 8], expected: [u32; 8]) -> bool {
     match status {
         Retirement::RetiredClean { completed_ops, .. } => {
@@ -199,8 +204,11 @@ impl Pending<'_> {
             // generation. A DCCM ACK alone cannot release a DMA buffer.
             let counters = self.sync.all_counters();
             let b = Ctrl::from_words(self.map.read(p::CTRL_OFFSET));
-            let status = self.flight.confirm(&a, &b);
-            if retired(&status, counters, self.expected) {
+            let receipt = self.flight.confirm_receipt(&a, RECEIPT, counters[SLOT], &b);
+            if let Some(status) = receipt
+                .map(|r| r.status)
+                .filter(|s| retired(s, counters, self.expected))
+            {
                 self.done = true;
                 fence(Ordering::SeqCst);
                 if late || matches!(status, Retirement::RefusedNoInflight { .. }) {
@@ -210,6 +218,7 @@ impl Pending<'_> {
             }
             if start.elapsed() >= WAIT {
                 if !late {
+                    let status = self.flight.confirm(&a, &b);
                     let _ = writeln!(
                         std::io::stderr(),
                         "PDMA retirement unproven. Keeping all buffers mapped. {status:x?} SM2 {counters:?} {b:x?}"
@@ -254,6 +263,18 @@ impl Storage {
             .checked_sub(pool.device_base_address)
             .ok_or("command below host pool")?;
         let lo = p::sob_id_to_lbw_lo(RECEIPT).ok_or("bad receipt")?;
+        // Device::allocate has already checked the full host ranges
+        // and their mapping offsets. Check the caller's device subrange
+        // separately, including both pools reserved for ARC images/data.
+        let memory = crate::arena::Arena::hbm(hbm, u64::from(bytes))?.backing();
+        for name in [c"hbm_binary", c"hbm_shared"] {
+            let (_, meta) = dev.pool_info(name)?;
+            if memory.overlaps(
+                crate::arena::Arena::hbm(meta.device_base_address, meta.total_size)?.backing(),
+            ) {
+                return Err("PDMA data intersects an image or shared pool".into());
+            }
+        }
         if !p::host_span_valid(a, PAGE)
             || !p::host_span_valid(b, bytes)
             || !p::hbm_span_valid(hbm, bytes)
@@ -262,6 +283,14 @@ impl Storage {
             || pool.core_base_address.checked_add(u32::try_from(offset)?)
                 != Some(page.info.core_address)
             || !p::ring_core_addr_valid(page.info.core_address)
+            || page.info.host_address.is_null()
+            || bounce.info.host_address.is_null()
+            || (page.info.host_address as usize)
+                .checked_add(PAGE as usize)
+                .is_none()
+            || (bounce.info.host_address as usize)
+                .checked_add(bytes as usize)
+                .is_none()
             || !page.info.host_address.cast::<u32>().is_aligned()
             || !bounce.info.host_address.cast::<u32>().is_aligned()
             || sync.pool.sob_address(SLOT as u32)?
@@ -316,24 +345,31 @@ impl Storage {
         Ok(())
     }
     fn command(&self, ring: &Ring, stage: bool) -> Result<()> {
-        let mut page = [0u32; PAGE as usize / 4];
-        page[..p::RING_WORDS].copy_from_slice(&ring.to_words());
-        let ptr = self.page.info.host_address.cast::<u32>();
-        if stage {
-            for (i, &v) in page.iter().enumerate() {
-                // SAFETY: aligned DCCM source page is host-owned until publication.
-                unsafe { ptr.add(i).write_volatile(v) }
-            }
-            fence(Ordering::SeqCst);
-        }
-        for (i, &v) in page.iter().enumerate() {
-            // SAFETY: read only before publication or after proven retirement.
-            if unsafe { ptr.add(i).read_volatile() } != v {
-                return Err("PDMA command page mutated".into());
-            }
-        }
-        Ok(())
+        command_page(&self.page, ring, stage)
     }
+}
+
+fn command_page(slot: &Allocation, ring: &Ring, stage: bool) -> Result<()> {
+    if slot.bytes != u64::from(PAGE) {
+        return Err("PDMA command page length".into());
+    }
+    let mut page = [0u32; PAGE as usize / 4];
+    page[..p::RING_WORDS].copy_from_slice(&ring.to_words());
+    let ptr = slot.info.host_address.cast::<u32>();
+    if stage {
+        for (i, &v) in page.iter().enumerate() {
+            // SAFETY: aligned DCCM source page is host-owned until publication.
+            unsafe { ptr.add(i).write_volatile(v) }
+        }
+        fence(Ordering::SeqCst);
+    }
+    for (i, &v) in page.iter().enumerate() {
+        // SAFETY: read only before publication or after proven retirement.
+        if unsafe { ptr.add(i).read_volatile() } != v {
+            return Err("PDMA command page mutated".into());
+        }
+    }
+    Ok(())
 }
 
 fn build(
@@ -350,8 +386,8 @@ fn build(
         .host_window(host, bytes, 128)
         .chunk_bytes(chunk);
     for &job in jobs {
-        if job.sob != RECEIPT || job.delta != 1 {
-            return Err("PDMA requires one receipt per descriptor".into());
+        if job.sob != RECEIPT || job.delta != 1 || job.context_id() != 0 {
+            return Err("PDMA requires one receipt and a zero context per descriptor".into());
         }
         builder = builder.push(job).map_err(|e| format!("PDMA push {e:?}"))?;
     }
@@ -767,6 +803,10 @@ mod tests {
                     Desc { delta: 0, ..j },
                     Desc {
                         src: j.src + 1,
+                        ..j
+                    },
+                    Desc {
+                        flags: j.flags | (2 << p::DESC_CTX_SHIFT),
                         ..j
                     },
                 ] {

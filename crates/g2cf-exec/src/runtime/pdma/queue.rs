@@ -12,16 +12,16 @@ use std::{env, fs, path::Path};
 
 const RX_Q0: super::super::ImagePin = (
     "eng_g2cf_pdma_rx.bin",
-    &["cd334487f4701270c96361c4efb6f2bf3e3967dab6918439fc6c26f949b4f92f"],
+    &["afc30e490892dae50fbb095f3c077d45e614aa3cb9a7790340a7e89dbd9f9abb"],
 );
 const TX_Q0: super::super::ImagePin = (
     "eng_g2cf_pdma_tx.bin",
-    &["299c28dba240bbe2d5a40e3d263113057a841adbd67b582cd2e7ea05b5c756a1"],
+    &["bbb38b6709c76fe9da9106e4dd6663df71289326c9f98dfc2dd2cd67569a2614"],
 );
 
 const RX_DEVICE: super::super::ImagePin = (
     "eng_g2cf_pdma_rx.bin",
-    &["9fd55064c429699000ba486ff16bb9ba821971850740730deec3a965b70b238e"],
+    &["5cf63db07ca454c43d53ff069dd4a99e89cd0cdc5f5d65a62bc42d0882f9f5f3"],
 );
 
 pub(super) fn images(device: bool) -> Result<()> {

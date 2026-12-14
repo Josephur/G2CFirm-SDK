@@ -550,6 +550,8 @@ impl Desc {
             && self.delta == 0
     }
 
+    /// `context_id` is opaque ring metadata. Keep it zero for compatibility
+    /// with older PDMA images which forwarded it to the hardware control word.
     pub const fn make_flags(dir: Direction, memset: bool, no_frag: bool, context_id: u16) -> u32 {
         (dir as u32)
             | if memset { DESC_FLAG_MEMSET } else { 0 }
@@ -569,6 +571,7 @@ impl Desc {
         (self.flags & DESC_FLAG_NO_FRAG) != 0
     }
 
+    /// Caller-supplied ring tag, independent of DMA register state.
     pub const fn context_id(self) -> u16 {
         ((self.flags & DESC_CTX_MASK) >> DESC_CTX_SHIFT) as u16
     }
@@ -1384,21 +1387,27 @@ impl Ctrl {
     }
 }
 
-/// Construct the 12-word (48-byte) QMAN `WREG_32`x3 + `LIN_DMA` packet when `wrcomp` is enabled,
-/// or 6-word (24-byte) `LIN_DMA` packet when `wrcomp` is disabled.
+// Tier B. The Gaudi 2 hardware packet definition assigns bit 8 to
+// context_id_inc, bit 9 to add_offset_0 and reserves bits 10..23.
+// A kernel header defines a conflicting 16-bit context mask. Keep all
+// these bits clear for both packet lengths, including on memset.
+const fn lin_dma_control(memset: bool) -> u32 {
+    QMAN_PKT_LIN_DMA_MB | ((memset as u32) << 4)
+}
+
+/// Construct three `WREG_32` writes and a final `LIN_DMA` with `WRCOMP`.
+/// The historical tag argument is retained for source compatibility and
+/// never changes the command. Keep the tag in the descriptor.
 pub const fn encode_lin_dma_wrcomp(
     src: u64,
     dst: u64,
     bytes: u32,
     memset: bool,
-    context_id: u16,
+    _context_id: u16,
     wr_comp_lbw_lo: u32,
     wr_comp_wdata: u32,
 ) -> [u32; 12] {
-    let ctl = QMAN_PKT_LIN_DMA_MB
-        | ((context_id as u32) << 8)
-        | if memset { 1u32 << 4 } else { 0 }
-        | 1u32;
+    let ctl = lin_dma_control(memset) | 1;
     [
         G2_LBW_HI32,
         QMAN_PKT_WREG32_MB | ((DMA_CTX_REG_WR_COMP_ADDR_HI as u32) << 8),
@@ -1416,14 +1425,15 @@ pub const fn encode_lin_dma_wrcomp(
 }
 
 /// Construct the 6-word (24-byte) QMAN `LIN_DMA` packet without `WRCOMP` (intermediate chunk).
+/// As for [`encode_lin_dma_wrcomp`], the tag has no hardware effect.
 pub const fn encode_lin_dma_chunk(
     src: u64,
     dst: u64,
     bytes: u32,
     memset: bool,
-    context_id: u16,
+    _context_id: u16,
 ) -> [u32; 6] {
-    let ctl = QMAN_PKT_LIN_DMA_MB | ((context_id as u32) << 8) | if memset { 1u32 << 4 } else { 0 };
+    let ctl = lin_dma_control(memset);
     [
         bytes,
         ctl,
@@ -1472,6 +1482,55 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_tags_never_change_dma_control_or_addresses() {
+        let src = 0x1234_5678_ffff_f000;
+        let dst = 0x1001_6001_2000_0080;
+        for tag in 0..=u16::MAX {
+            for (fill, ctl) in [(false, 0x8900_0000), (true, 0x8900_0010)] {
+                let desc = Desc {
+                    src,
+                    dst,
+                    bytes: 4096,
+                    flags: Desc::make_flags(Direction::Dev2Dev, fill, false, tag),
+                    sob: 519,
+                    delta: 3,
+                };
+                let wire = desc.words();
+                assert_eq!(wire[5] >> 8 & 0xffff, u32::from(tag));
+                assert_eq!(Desc::from_words(wire).context_id(), tag);
+                assert_eq!(
+                    encode_lin_dma_chunk(src, dst, 4096, fill, tag),
+                    [
+                        4096,
+                        ctl,
+                        0xffff_f000,
+                        0x1234_5678,
+                        0x2000_0080,
+                        0x1001_6001
+                    ],
+                );
+                assert_eq!(
+                    encode_lin_dma_wrcomp(src, dst, 4096, fill, tag, 0xfc50_081c, 0x8000_0003),
+                    [
+                        0x1000_007f,
+                        0x81b8_bc00,
+                        0xfc50_081c,
+                        0x81b8_c000,
+                        0x8000_0003,
+                        0x81b8_c400,
+                        4096,
+                        ctl | 1,
+                        0xffff_f000,
+                        0x1234_5678,
+                        0x2000_0080,
+                        0x1001_6001
+                    ],
+                );
+            }
+        }
+    }
 
     #[test]
     fn host_msix_hole_and_apertures() {

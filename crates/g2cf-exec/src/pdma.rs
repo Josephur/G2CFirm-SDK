@@ -16,10 +16,10 @@ use g2cf_proto::arc_engine::{ArcContainerHeader, ArcImageKind};
 use g2cf_proto::pdma::{
     self, ABI, CTRL_OFFSET, Ctrl, Desc, Direction, FAULT_BAD_ADDR, FAULT_BAD_CTRL,
     FAULT_BAD_DIRECTION, FAULT_BAD_RING, FAULT_BAD_SOB_INIT, FAULT_BAD_WATCHDOG,
-    FAULT_GATE_TIMEOUT, FAULT_NONE, GROUP_RX, GROUP_SCALEOUT_RECV, GROUP_SCALEOUT_SEND,
-    GROUP_TX_CMD, GROUP_TX_DATA, MAGIC, MODE_RING, MODE_STOCK_QUEUE, PDMA0_DCCM_ADDR,
-    PDMA1_DCCM_ADDR, PdmaWindow, QueueBatch, QueueTransfer, RING_BYTES, RING_ENTRIES, RING_MAGIC,
-    Role, STATE_FAULT, STATE_READY, ValidationError, chunk_bytes_valid, ring_core_addr_valid,
+    FAULT_GATE_TIMEOUT, GROUP_RX, GROUP_SCALEOUT_RECV, GROUP_SCALEOUT_SEND, GROUP_TX_CMD,
+    GROUP_TX_DATA, MAGIC, MODE_RING, MODE_STOCK_QUEUE, PDMA0_DCCM_ADDR, PDMA1_DCCM_ADDR,
+    PdmaWindow, QueueBatch, QueueTransfer, RING_BYTES, RING_ENTRIES, RING_MAGIC, Role, STATE_FAULT,
+    ValidationError, chunk_bytes_valid, ring_core_addr_valid,
 };
 
 /// Embedded SCAL 1.24.2 JSON Patch overrides for opt-in Stage-5 PDMA images.
@@ -328,23 +328,22 @@ impl RingBuilder {
     }
 }
 
-/// Host conservative retirement outcome for a published ring sequence.
-///
-/// Mirrors `runtime/edma.rs`: a caller must NEVER free, unmap, or reuse pinned
-/// host or device memory unless `Retirement::RetiredClean` or
-/// `Retirement::RefusedNoInflight` is returned!
+/// Control-block outcome for a published ring sequence. Use
+/// [`RingFlight::confirm_receipt`] to also check physical completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retirement {
-    /// Sequence completed with exact expected transfers and zero faults/traps.
-    /// Host and device buffers may be safely reused or unmapped.
+    /// Sequence acknowledged without a fault or trap. Cancellation can
+    /// produce a shorter prefix, including zero completed operations.
     RetiredClean {
         completed_ops: u32,
         issued_chunks: u32,
     },
     /// Firmware rejected the sequence during preflight or initial SOB check BEFORE
     /// issuing any QMAN DMA transfer, or exited cleanly at a gate boundary after
-    /// all prior transfers physically retired. Safe to release buffers, but the
-    /// engine is now in `STATE_FAULT` and requires reset/re-init for new work.
+    /// all prior transfers physically retired. A gate fault can leave a
+    /// completed prefix in the destination. Check the operation and chunk
+    /// deltas against the physical receipt before releasing any buffers.
+    /// The engine is now in `STATE_FAULT` and requires reset/re-init for new work.
     RefusedNoInflight { fault: u32, detail: u32, aux: u32 },
     /// Sequence has not finished yet (engine still READY and ack < seq).
     InProgress,
@@ -357,6 +356,17 @@ pub enum Retirement {
         detail: u32,
         aux: u32,
     },
+}
+
+/// A terminal PDMA generation and the exact prefix reflected in its
+/// physical completion counter. All counts are relative to the start
+/// of this generation. A fault can leave a nonempty prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingReceipt {
+    pub status: Retirement,
+    pub repeats: u32,
+    pub completed_ops: u32,
+    pub issued_chunks: u32,
 }
 
 /// Captures the complete expected retirement boundary of one ring.
@@ -372,8 +382,11 @@ pub struct RingFlight {
     batch: u32,
     fragments: u32,
     max_ops: u32,
+    max_chunks: u32,
     gated: bool,
     completion: u32,
+    initial: u32,
+    increment: u32,
     last_bytes: u32,
     last_source: u32,
 }
@@ -437,9 +450,12 @@ impl RingFlight {
             .completed_ops
             .checked_add(max_ops)
             .ok_or(ValidationError::BadCtrl)?;
-        fragments
+        let max_chunks = fragments
             .checked_mul(ring.repeat)
-            .and_then(|n| before.issued_chunks.checked_add(n))
+            .ok_or(ValidationError::BadRing)?;
+        before
+            .issued_chunks
+            .checked_add(max_chunks)
             .ok_or(ValidationError::BadCtrl)?;
         let last = ring.entry[ring.count as usize - 1];
         Ok(Self {
@@ -451,8 +467,15 @@ impl RingFlight {
             batch: ring.count,
             fragments,
             max_ops,
+            max_chunks,
             gated: ring.gate != 0,
             completion: last.sob,
+            initial: ring.initial,
+            // Validation bounds even the repeated sum to 15 bits.
+            increment: ring.entry[..ring.count as usize]
+                .iter()
+                .map(|d| d.delta)
+                .sum(),
             last_bytes: last.bytes,
             last_source: ((ring.count - 1) << 16)
                 | ((last.flags & pdma::DESC_DIR_MASK) << 8)
@@ -487,6 +510,58 @@ impl RingFlight {
         status
     }
 
+    /// Expected full counter value after a whole number of iterations.
+    /// Returns `None` beyond the published repeat limit.
+    pub fn expected_receipt(&self, repeats: u32) -> Option<u32> {
+        if repeats > self.max_ops / self.batch {
+            return None;
+        }
+        self.initial
+            .checked_add(repeats.checked_mul(self.increment)?)
+    }
+
+    /// Read `first`, the raw physical completion SOB, then `second` in
+    /// that order while retaining exclusive ownership. `sob` is the
+    /// absolute SM0..3 index from the ring, not a local pool offset.
+    ///
+    /// `None` means retirement is unproven. Keep all mappings pinned.
+    /// On success inspect `status` and `repeats` before consuming output,
+    /// and verify any other resources shared with the flight separately.
+    /// This check cannot prove that another worker has stopped.
+    pub fn confirm_receipt(
+        &self,
+        first: &Ctrl,
+        sob: u32,
+        raw: u32,
+        second: &Ctrl,
+    ) -> Option<RingReceipt> {
+        let status = self.confirm(first, second);
+        if sob != self.completion
+            || !matches!(
+                status,
+                Retirement::RetiredClean { .. } | Retirement::RefusedNoInflight { .. }
+            )
+        {
+            return None;
+        }
+        // evaluate() checks whole batches, fragment counts, bounds and
+        // the low eight bits of a gate fault's index. Use the full counters
+        // here, since the fault index alone wraps after iteration 255.
+        let completed_ops = second
+            .completed_ops
+            .checked_sub(self.before.completed_ops)?;
+        let issued_chunks = second
+            .issued_chunks
+            .checked_sub(self.before.issued_chunks)?;
+        let repeats = completed_ops / self.batch;
+        (self.expected_receipt(repeats)? == raw).then_some(RingReceipt {
+            status,
+            repeats,
+            completed_ops,
+            issued_chunks,
+        })
+    }
+
     fn evaluate(&self, c: &Ctrl) -> Retirement {
         let b = &self.before;
         if c.magic != MAGIC
@@ -507,17 +582,19 @@ impl RingFlight {
         {
             return Self::pinned(c);
         }
-        if c.state == STATE_READY && c.fault == FAULT_NONE && c.ack == b.ack {
-            return Retirement::InProgress;
-        }
         let Some(ops) = c.completed_ops.checked_sub(b.completed_ops) else {
             return Self::pinned(c);
         };
         let Some(chunks) = c.issued_chunks.checked_sub(b.issued_chunks) else {
             return Self::pinned(c);
         };
-        if ops > self.max_ops
-            || ops % self.batch != 0
+        if ops > self.max_ops || chunks > self.max_chunks {
+            return Self::pinned(c);
+        }
+        if c.ack == b.ack && c.is_ready_for(self.role) {
+            return Retirement::InProgress;
+        }
+        if ops % self.batch != 0
             || (ops / self.batch).checked_mul(self.fragments) != Some(chunks)
             || if ops > 0 {
                 c.last_bytes != self.last_bytes || c.last_source != self.last_source
@@ -553,7 +630,18 @@ impl RingFlight {
         let gate_boundary = self.gated
             && ops < self.max_ops
             && stage == pdma::STAGE_RING_EXEC
-            && matches!(c.fault, FAULT_GATE_TIMEOUT | pdma::FAULT_BAD_GATE)
+            && match c.fault {
+                // The timeout path also reports a concurrent sequence
+                // change. Such a sample cannot retire this generation.
+                FAULT_GATE_TIMEOUT => c.fault_aux == self.seq,
+                pdma::FAULT_BAD_GATE => {
+                    let step = ops / self.batch;
+                    c.fault_aux != step
+                        && c.fault_aux != step + 1
+                        && c.fault_aux != pdma::GATE_CANCEL_TICKET
+                }
+                _ => false,
+            }
             && (c.fault_detail >> 16) & 255 == (ops / self.batch) & 255
             && c.last_sob == self.completion;
         if (ops == 0 && pre_issue && c.last_sob == b.last_sob) || gate_boundary {
@@ -763,13 +851,143 @@ mod tests {
     }
 
     #[test]
+    fn gated_receipt_requires_the_whole_prefix_even_when_fault_index_wraps() {
+        let role = Role::Tx;
+        let sob = 2 * 8192 + 519;
+        let before = Ctrl {
+            magic: MAGIC,
+            abi: ABI,
+            caps: role.caps(),
+            state: pdma::STATE_READY,
+            arc: role.arc_id(),
+            role: role as u32,
+            queue_count: role.max_queues(),
+            mode: MODE_RING,
+            seq: 4,
+            ack: 4,
+            ring_addr: 0x9000_1000,
+            ring_bytes: RING_BYTES as u32,
+            issued_chunks: 11,
+            completed_ops: 7,
+            last_sob: sob - 2,
+            last_bytes: 128,
+            last_source: 0x101,
+            ..Ctrl::default()
+        };
+        let first = Desc {
+            src: 0xfff0_8000_0000_0000,
+            dst: 0x1001_6000_0000_0000,
+            bytes: 8192,
+            flags: Desc::make_flags(Direction::Host2Dev, false, false, 0),
+            sob,
+            delta: 1,
+        };
+        let ring = RingBuilder::new(role, 5)
+            .host_window(first.src, 0x10000, 128)
+            .hbm_window(first.dst, 0x10000, 128)
+            .chunk_bytes(4096)
+            .initial_sob(9)
+            .gate_sob(sob - 1)
+            .repeat(1024)
+            .push(first)
+            .unwrap()
+            .push(Desc {
+                src: first.src + 8192,
+                dst: first.dst + 8192,
+                delta: 2,
+                flags: Desc::make_flags(Direction::Host2Dev, false, true, 0),
+                ..first
+            })
+            .unwrap()
+            .build()
+            .unwrap();
+        let flight = RingFlight::from_submission(role, &before, &ring, before.ring_addr).unwrap();
+        let running = Ctrl { seq: 5, ..before };
+        assert_eq!(flight.expected_receipt(1025), None);
+        assert_eq!(flight.confirm_receipt(&running, sob, 9, &running), None);
+        let refused = Ctrl {
+            state: STATE_FAULT,
+            fault: FAULT_BAD_RING,
+            fault_detail: (pdma::STAGE_RING_PREFLIGHT << 24) | FAULT_BAD_RING,
+            ..running
+        };
+        assert_eq!(
+            flight
+                .confirm_receipt(&refused, sob, 9, &refused)
+                .unwrap()
+                .repeats,
+            0
+        );
+        assert_eq!(flight.confirm_receipt(&refused, sob, 0, &refused), None);
+        for k in [0, 1, 255, 256, 257, 1023, 1024] {
+            let clean = Ctrl {
+                ack: 5,
+                completed_ops: before.completed_ops + 2 * k,
+                issued_chunks: before.issued_chunks + 3 * k,
+                last_sob: sob,
+                last_source: if k == 0 { before.last_source } else { 0x1_0101 },
+                last_bytes: if k == 0 { before.last_bytes } else { 8192 },
+                ..running
+            };
+            let raw = 9 + 3 * k;
+            let stopped = Ctrl {
+                state: STATE_FAULT,
+                ack: 4,
+                fault: FAULT_GATE_TIMEOUT,
+                fault_aux: 5,
+                fault_detail: (pdma::STAGE_RING_EXEC << 24)
+                    | ((k & 255) << 16)
+                    | FAULT_GATE_TIMEOUT,
+                ..clean
+            };
+            for terminal in [clean, stopped] {
+                let second = Ctrl {
+                    heartbeat: 71,
+                    ..terminal
+                };
+                let proof = flight.confirm_receipt(&terminal, sob, raw, &second);
+                if k == 1024 && terminal == stopped {
+                    assert!(proof.is_none());
+                    continue;
+                }
+                let receipt = proof.unwrap();
+                assert_eq!(
+                    (
+                        receipt.repeats,
+                        receipt.completed_ops,
+                        receipt.issued_chunks
+                    ),
+                    (k, 2 * k, 3 * k)
+                );
+                assert_eq!(
+                    matches!(receipt.status, Retirement::RefusedNoInflight { .. }),
+                    terminal == stopped
+                );
+                for wrong in [raw - 1, raw + 1, raw | 0x8000_0000, raw + 3 * 256] {
+                    assert_eq!(flight.confirm_receipt(&terminal, sob, wrong, &second), None);
+                }
+                assert_eq!(
+                    flight.confirm_receipt(&terminal, sob - 1, raw, &second),
+                    None
+                );
+                let torn = Ctrl {
+                    issued_chunks: second.issued_chunks + 1,
+                    ..second
+                };
+                assert_eq!(flight.confirm_receipt(&terminal, sob, raw, &torn), None);
+                assert_eq!(flight.confirm_receipt(&torn, sob, raw, &torn), None);
+            }
+        }
+    }
+
+    #[test]
     fn conservative_flight_tracker_refuses_unsafe_states() {
         let ready = Ctrl {
             magic: MAGIC,
             abi: ABI,
             caps: Role::Tx.caps(),
-            state: STATE_READY,
-            fault: FAULT_NONE,
+            state: pdma::STATE_READY,
+            fault: pdma::FAULT_NONE,
             arc: Role::Tx.arc_id(),
             role: Role::Tx as u32,
             queue_count: 3,
@@ -802,6 +1020,29 @@ mod tests {
             ..ready
         };
         assert_eq!(flight.evaluate(&running), Retirement::InProgress);
+        for bad in [
+            Ctrl {
+                fault_detail: 1,
+                ..running
+            },
+            Ctrl {
+                fault_aux: 1,
+                ..running
+            },
+            Ctrl {
+                completed_ops: 2,
+                ..running
+            },
+            Ctrl {
+                issued_chunks: 3,
+                ..running
+            },
+        ] {
+            assert!(matches!(
+                flight.confirm(&bad, &bad),
+                Retirement::UnsafeKeepPinned { .. }
+            ));
+        }
 
         // Clean retirement after 2 chunks / 1 op.
         let clean = Ctrl {

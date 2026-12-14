@@ -143,6 +143,33 @@ fn owners_spans_and_queue_holes_fail_before_stage() {
 }
 
 #[test]
+fn v3_context_survives_staging_without_changing_the_dma_program() {
+    let init = context();
+    for rank in 0..3 {
+        let mut s = session(3, rank);
+        let r = s.stage(1, 2, init.words()).unwrap();
+        s.release(&r, init.words()).unwrap();
+        let mut expected = None;
+        for tag in 0..128 {
+            let cmd = linear(BASE, BASE + 2048, 896, SOB, tag).unwrap();
+            let copy = s.preview(2, 1, &cmd).unwrap();
+            let f = fill(BASE + 2048, 896, 0xa5a5_a5a5, 7, 4, tag).unwrap();
+            let fill = s.preview(2, 2, &f).unwrap();
+            assert_eq!(
+                (copy.context, fill.context),
+                (u32::from(tag), u32::from(tag))
+            );
+            assert_eq!(
+                (copy.program[1], fill.program[1]),
+                (0x8900_0000, 0x8900_0010)
+            );
+            let programs = (copy.program, fill.program);
+            assert_eq!(programs, *expected.get_or_insert(programs));
+        }
+    }
+}
+
+#[test]
 fn private_physical_proofs_are_disjoint_and_never_faked_by_ci() {
     for (n, rank) in [(1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (3, 2)] {
         let mut s = session(n, rank);
@@ -175,7 +202,7 @@ fn private_physical_proofs_are_disjoint_and_never_faked_by_ci() {
             &p[..8],
             &[
                 0x1000007f, 0x81b8bc00, proof, 0x81b8c000, 0x80000001, 0x81b8c400, r.bytes,
-                0x89004701
+                0x89000001
             ]
         );
         assert_eq!(&p[8..], &r.program[2..]);

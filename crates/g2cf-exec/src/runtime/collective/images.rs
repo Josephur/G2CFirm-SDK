@@ -110,30 +110,30 @@ const SCHEDULERS: [ImagePin; 5] = [
 const STAGING: [ImagePin; 3] = [
     (
         "eng_g2cf_edma_nic_pm.bin",
-        &["50fb9dfee627aa9348f98375e1b5b80c6234fa187f4823aa7da0fca8dd3d5703"],
+        &["8bcf38c2223422bbf4b974defe84c50cb3cea5982fa4a85de3950f838d2bd070"],
     ),
     (
         "eng_g2cf_edma_nic_slave.bin",
-        &["3b75868eef3b8daa88cde9bc29838a41c8e31440389b74917ae4668a6500f4f3"],
+        &["4472d02f45ba322df0d1cc098861ee95e892a5108061a04f61072ea267f94867"],
     ),
     (
         "eng_g2cf_edma_nic_sm.bin",
-        &["301aedaa70bd5bfc3a102044392628f73e88736b0c362c4ead592ddbe588be5c"],
+        &["90911429e358614f56bbb29f7f5865eecf714004c5dd9f476bf051feec53a7d0"],
     ),
 ];
 
 const COPY: [ImagePin; 3] = [
     (
         "eng_g2cf_edma_nic_pm.bin",
-        &["971a08abefbd6fccaf2018589bdfdb5575cefe96fd59135191647decb271c793"],
+        &["5d66ddae3801c97850a24f7613575e968f2f641511dae84eb929224df3a406bc"],
     ),
     (
         "eng_g2cf_edma_nic_slave.bin",
-        &["aaa319eee3e96bd5fde7f50fbc56f77fbf8fd66cf2c4cf2c3f3dff7088c14a7e"],
+        &["114fdadb4f6eb20640d44776c59e5ac68e653ebbabf5f0f7e2e0c2cd6bc5b7fc"],
     ),
     (
         "eng_g2cf_edma_nic_sm.bin",
-        &["8156532a3b9de571c12801f4769eb9ea150ec508da66935c8a0642b665345b9e"],
+        &["dc165d15c63387af5750598831ec36c959aa5be8e134bbb68f2fdc4b4e372905"],
     ),
 ];
 

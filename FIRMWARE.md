@@ -78,6 +78,21 @@ Neither establishes distributed traffic, end-to-end collective compatibility
 or permission to use a network endpoint. External mixtures need independent
 qualification. Extra verification, staging and any requalification are opt-in.
 
+### DMA image compatibility
+
+Upgrade the host catalog and matching PDMA and network eDMA images
+together. This affects the direct RX/TX pair, the GPQ1 and GPQ2
+workers, and the staging and NCP2 versions of the three network eDMA
+roles. A matching filename and capability mask alone cannot identify
+the corrected images. Recreate combined deployments with the current
+catalog and verify the selected SHA-256 digests before opening SCAL.
+
+External authors should keep descriptor `context_id` and queue `api_id`
+in software. Gaudi 2 `LIN_DMA` control bits 8 and 9 select context
+increment and address offsets. Bits 10–23 are reserved. The supplied
+encoders leave all 16 bits clear, including on fill and completion
+packets. The compute graph and both stock NIC images are unchanged.
+
 ## Precedence and paired changes
 
 `Overrides::new(base)` starts a site policy. Call `site.layer()` to freeze

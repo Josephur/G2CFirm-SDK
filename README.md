@@ -52,6 +52,20 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### DMA control correction and receipt checks
+
+Upgrade the [affected images](FIRMWARE.md#dma-image-compatibility)
+alongside this SDK before using replacement PDMA or network eDMA.
+Earlier workers could treat a software tag as a DMA address control.
+The encoders now leave those bits clear. The descriptor layouts and
+Rust call signatures are unchanged. The new
+[PDMA checks](crates/g2cf-exec/README.md#pdma-descriptor-rings)
+cover strided transfers, early cancellation and address carry.
+
+Stock firmware, the compute eDMA graph, MME, V5, ROT and the decoder
+keep their existing image selections. External role overrides still
+require an explicit ABI and digest.
+
 ### Whole-image rotation and external JPEG tests
 
 [ImagePlan and Queue::rotate](crates/g2cf-exec/README.md#whole-image-rotation)
@@ -206,7 +220,7 @@ own image capability checks.
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`a53bb33007a8401eb36b2cf651de7c7e4542f608`. The SDK ships their Rust
+`50016b5163e48d0254d7b9a469f40977df1f4ec0`. The SDK ships their Rust
 implementation, tests and local C11 loader fixtures. Checks against matching firmware C headers
 and ARC executables run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.

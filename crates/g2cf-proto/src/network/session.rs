@@ -228,7 +228,9 @@ impl Session {
         r.program_words = 6;
         r.program = [
             r.bytes,
-            0x8900_0000 | r.context << 8 | u32::from(fill) << 4,
+            // The V3 context stays in the record. Gaudi 2 LIN_DMA bits
+            // 8..23 are controls and reserved fields, never a V3 tag.
+            0x8900_0000 | u32::from(fill) << 4,
             source as u32,
             (source >> 32) as u32,
             r.addr_lo,

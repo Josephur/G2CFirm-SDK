@@ -126,15 +126,15 @@ fn preview_bases_require_the_right_pins_and_do_not_fall_back() {
     for (r, staging_pin) in [
         (
             Role::EdmaNicPm,
-            "50fb9dfee627aa9348f98375e1b5b80c6234fa187f4823aa7da0fca8dd3d5703",
+            "8bcf38c2223422bbf4b974defe84c50cb3cea5982fa4a85de3950f838d2bd070",
         ),
         (
             Role::EdmaNicSm,
-            "301aedaa70bd5bfc3a102044392628f73e88736b0c362c4ead592ddbe588be5c",
+            "90911429e358614f56bbb29f7f5865eecf714004c5dd9f476bf051feec53a7d0",
         ),
         (
             Role::EdmaNicSlave,
-            "3b75868eef3b8daa88cde9bc29838a41c8e31440389b74917ae4668a6500f4f3",
+            "4472d02f45ba322df0d1cc098861ee95e892a5108061a04f61072ea267f94867",
         ),
     ] {
         let stock = local.image(r).unwrap();

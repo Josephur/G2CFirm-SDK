@@ -364,6 +364,34 @@ the complete image hashes. The offline `g2cf-rot verify CAPTURE_DIR`
 distinguishes the direct and Queue 0 digests and checks both ranks.
 The Queue 0 image requires a fresh, exclusive completion group.
 
+### PDMA descriptor rings
+
+Use the direct pair and `pdma.json`. Run `g2cf-pdma --preflight pair`
+to check the configuration, libraries and image digests without opening
+the accelerator. Only inside an exclusive lease, use `--single` for
+a round trip and `--sweep` for guarded copies and fills. Two further
+qualification modes require the same pair.
+
+* `--repeat-sweep` checks 28 cases including strided copies, gates
+  driven by the other worker and cancellation before issuing any work
+  or after two iterations. It needs eight private SM2 counters.
+* `--carry-sweep` reserves 12 GiB plus 64 KiB of contiguous HBM.
+  It checks 20 source, destination and fill cases across a 4 GiB
+  boundary between fragments. The two adjacent address windows serve
+  as guards.
+
+When implementing a ring owner, read the full physical completion
+counter between two control snapshots and call
+[`RingFlight::confirm_receipt`](src/pdma.rs). Pass the global SOB ID.
+A gate fault may leave a completed prefix. Inspect the returned status
+and repeat count before consuming data. Keep mappings alive if the
+result is `None`. Check any other worker and shared resources separately.
+
+Refresh the [DMA images](../../FIRMWARE.md#dma-image-compatibility)
+even when their filenames and capabilities are the same. In particular,
+the direct ring is reachable before a GPQ binding. Only the digests
+listed below are accepted by the corresponding live clients.
+
 ### Whole-image rotation
 
 Use [`ImagePlan`](src/rot/image.rs) to specify width, height, bytes per
@@ -437,19 +465,19 @@ binary and shared memory in the same extension slot.
 |---|---|---|
 | ROT direct | `eng_g2cf_rot.bin` | `8df0b4fe5b0c35c19947d2f417e0ca9b9baf51aad0affabb1c9c2b8d32206897` |
 | ROT Queue 0 | `eng_g2cf_rot.bin` | `32a593b1df5b8c3c5ad14ee93c47186241d9216b4a59b226eabf64be503440fb` |
-| PDMA direct | `eng_g2cf_pdma_rx.bin` | `cf5766e702bbd3a45772673e506bfd329936cc5acb2399d6c3cd1e132216bdeb` |
-| PDMA direct | `eng_g2cf_pdma_tx.bin` | `72560b06bbe83490d6a0d3f96a5d9ee8cad9efb177738deed562ef2169e57c36` |
-| PDMA GPQ1 | `eng_g2cf_pdma_rx.bin` | `cd334487f4701270c96361c4efb6f2bf3e3967dab6918439fc6c26f949b4f92f` |
-| PDMA GPQ1 | `eng_g2cf_pdma_tx.bin` | `299c28dba240bbe2d5a40e3d263113057a841adbd67b582cd2e7ea05b5c756a1` |
-| PDMA GPQ2 RX | `eng_g2cf_pdma_rx.bin` | `9fd55064c429699000ba486ff16bb9ba821971850740730deec3a965b70b238e` |
+| PDMA direct | `eng_g2cf_pdma_rx.bin` | `79f42fc4d95b1d230125e741509e5d403d0cb5595e4e5fb1f4059ec8e08def64` |
+| PDMA direct | `eng_g2cf_pdma_tx.bin` | `bf5cf1efafa065be1bdafa95faa97817f7f50b699f537d263f2977835c5b86a5` |
+| PDMA GPQ1 | `eng_g2cf_pdma_rx.bin` | `afc30e490892dae50fbb095f3c077d45e614aa3cb9a7790340a7e89dbd9f9abb` |
+| PDMA GPQ1 | `eng_g2cf_pdma_tx.bin` | `bbb38b6709c76fe9da9106e4dd6663df71289326c9f98dfc2dd2cd67569a2614` |
+| PDMA GPQ2 RX | `eng_g2cf_pdma_rx.bin` | `5cf63db07ca454c43d53ff069dd4a99e89cd0cdc5f5d65a62bc42d0882f9f5f3` |
 | Collective schedulers | `sched_g2cf_garbage_reduction.bin` | `8292b2ecf7c5cf88612305aa1bb8b44a8b9c114de084fad2b786d733da943b85` |
 | Collective schedulers | `sched_g2cf_scaleup_recv.bin` | `6a3c1aa4f84d6ddff3e0886c9c48b500c2bb901eaf65994acd4b19a23787a931` |
 | Collective schedulers | `sched_g2cf_scaleup_send.bin` | `2168a7ad8dfef83cd401391ca1c138f3312274239a4df42dc19340217c9f8c90` |
 | Collective schedulers | `sched_g2cf_scaleout_recv.bin` | `8b61fbed51b43a21c1f9583e19f0f14df402ff9d65c91bdc83909e31110d7081` |
 | Collective schedulers | `sched_g2cf_scaleout_send.bin` | `3c1009f934d8f897a56952057e47f4fdc011aaf90efbc9b9bec40da03235bc8e` |
-| Network eDMA, NCP2 | `eng_g2cf_edma_nic_pm.bin` | `971a08abefbd6fccaf2018589bdfdb5575cefe96fd59135191647decb271c793` |
-| Network eDMA, NCP2 | `eng_g2cf_edma_nic_sm.bin` | `8156532a3b9de571c12801f4769eb9ea150ec508da66935c8a0642b665345b9e` |
-| Network eDMA, NCP2 | `eng_g2cf_edma_nic_slave.bin` | `aaa319eee3e96bd5fde7f50fbc56f77fbf8fd66cf2c4cf2c3f3dff7088c14a7e` |
-| Network eDMA, staging | `eng_g2cf_edma_nic_pm.bin` | `50fb9dfee627aa9348f98375e1b5b80c6234fa187f4823aa7da0fca8dd3d5703` |
-| Network eDMA, staging | `eng_g2cf_edma_nic_sm.bin` | `301aedaa70bd5bfc3a102044392628f73e88736b0c362c4ead592ddbe588be5c` |
-| Network eDMA, staging | `eng_g2cf_edma_nic_slave.bin` | `3b75868eef3b8daa88cde9bc29838a41c8e31440389b74917ae4668a6500f4f3` |
+| Network eDMA, NCP2 | `eng_g2cf_edma_nic_pm.bin` | `5d66ddae3801c97850a24f7613575e968f2f641511dae84eb929224df3a406bc` |
+| Network eDMA, NCP2 | `eng_g2cf_edma_nic_sm.bin` | `dc165d15c63387af5750598831ec36c959aa5be8e134bbb68f2fdc4b4e372905` |
+| Network eDMA, NCP2 | `eng_g2cf_edma_nic_slave.bin` | `114fdadb4f6eb20640d44776c59e5ac68e653ebbabf5f0f7e2e0c2cd6bc5b7fc` |
+| Network eDMA, staging | `eng_g2cf_edma_nic_pm.bin` | `8bcf38c2223422bbf4b974defe84c50cb3cea5982fa4a85de3950f838d2bd070` |
+| Network eDMA, staging | `eng_g2cf_edma_nic_sm.bin` | `90911429e358614f56bbb29f7f5865eecf714004c5dd9f476bf051feec53a7d0` |
+| Network eDMA, staging | `eng_g2cf_edma_nic_slave.bin` | `4472d02f45ba322df0d1cc098861ee95e892a5108061a04f61072ea267f94867` |

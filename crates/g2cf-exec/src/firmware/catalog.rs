@@ -241,23 +241,23 @@ impl Role {
             ),
             Self::EdmaNicPm => (
                 "eng_g2cf_edma_nic_pm.bin",
-                "971a08abefbd6fccaf2018589bdfdb5575cefe96fd59135191647decb271c793",
+                "5d66ddae3801c97850a24f7613575e968f2f641511dae84eb929224df3a406bc",
             ),
             Self::EdmaNicSm => (
                 "eng_g2cf_edma_nic_sm.bin",
-                "8156532a3b9de571c12801f4769eb9ea150ec508da66935c8a0642b665345b9e",
+                "dc165d15c63387af5750598831ec36c959aa5be8e134bbb68f2fdc4b4e372905",
             ),
             Self::EdmaNicSlave => (
                 "eng_g2cf_edma_nic_slave.bin",
-                "aaa319eee3e96bd5fde7f50fbc56f77fbf8fd66cf2c4cf2c3f3dff7088c14a7e",
+                "114fdadb4f6eb20640d44776c59e5ac68e653ebbabf5f0f7e2e0c2cd6bc5b7fc",
             ),
             Self::PdmaRx => (
                 "eng_g2cf_pdma_rx.bin",
-                "cf5766e702bbd3a45772673e506bfd329936cc5acb2399d6c3cd1e132216bdeb",
+                "79f42fc4d95b1d230125e741509e5d403d0cb5595e4e5fb1f4059ec8e08def64",
             ),
             Self::PdmaTx => (
                 "eng_g2cf_pdma_tx.bin",
-                "72560b06bbe83490d6a0d3f96a5d9ee8cad9efb177738deed562ef2169e57c36",
+                "bf5cf1efafa065be1bdafa95faa97817f7f50b699f537d263f2977835c5b86a5",
             ),
             Self::Rot => (
                 "eng_g2cf_rot.bin",

@@ -2,7 +2,7 @@
 //! Explicit direct-ring PDMA qualification, no scheduler traffic.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use g2cf_exec::runtime::pdma::{Workers, round_trip};
+    use g2cf_exec::runtime::pdma::{Workers, carry_sweep, repeat_sweep, round_trip};
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let argv = args.iter().map(String::as_str).collect::<Vec<_>>();
     match argv.as_slice() {
@@ -23,9 +23,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         ["--single"] => round_trip(false),
         ["--sweep"] => round_trip(true),
-        _ => {
-            Err("usage: g2cf-pdma {--preflight|--boot} {rx|tx|pair} or --single or --sweep".into())
-        }
+        ["--carry-sweep"] => carry_sweep(),
+        ["--repeat-sweep"] => repeat_sweep(),
+        _ => Err(concat!(
+            "usage: g2cf-pdma {--preflight|--boot} {rx|tx|pair} ",
+            "or {--single|--sweep|--carry-sweep|--repeat-sweep}"
+        )
+        .into()),
     }
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
