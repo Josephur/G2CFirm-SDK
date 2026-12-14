@@ -11,6 +11,7 @@
 pub mod capture;
 pub mod device;
 pub mod queue;
+pub mod reduce_receipt;
 
 use g2cf_proto::arc_engine::{ArcContainerHeader, ArcImageKind};
 use g2cf_proto::pdma::{
@@ -311,6 +312,13 @@ impl RingBuilder {
         self
     }
 
+    /// Encode the exclusive clear-receipt SOB ID (`1 + clear_sob`) in `reserved[0]`.
+    /// Accepted ONLY by [`Self::build_tx_reduce_receipt`] for reduction rings.
+    pub fn clear_sob(mut self, clear_sob: u32) -> Self {
+        self.ring.reserved[0] = clear_sob.saturating_add(1);
+        self
+    }
+
     pub fn push(mut self, desc: Desc) -> Result<Self, ValidationError> {
         let idx = self.ring.count as usize;
         if idx >= RING_ENTRIES {
@@ -324,6 +332,17 @@ impl RingBuilder {
     /// Preflight-validate the complete ring before returning it for host/HBM staging.
     pub fn build(self) -> Result<pdma::Ring, ValidationError> {
         self.ring.validate(self.role, self.ring.seq)?;
+        Ok(self.ring)
+    }
+
+    /// Opt-in preflight validation for the receipt-ordered one-descriptor,
+    /// single-fragment TX H2D HBM-only FP32 ADD image (`caps == 0x11FE`).
+    pub fn build_tx_reduce_receipt(self) -> Result<pdma::Ring, ValidationError> {
+        if self.role != Role::Tx {
+            return Err(ValidationError::BadDirection);
+        }
+        self.ring
+            .validate_tx_reduce_receipt(self.role, self.ring.seq)?;
         Ok(self.ring)
     }
 }
@@ -375,6 +394,7 @@ pub struct RingReceipt {
 #[derive(Debug, PartialEq, Eq)]
 pub struct RingFlight {
     role: Role,
+    clear_sob: Option<u32>,
     seq: u32,
     ring_addr: u32,
     default_chunk: u32,
@@ -414,8 +434,34 @@ impl RingFlight {
         ring: &pdma::Ring,
         command: ControlPublication,
     ) -> Result<Self, ValidationError> {
+        Self::from_publication_caps(role, false, before, ring, command)
+    }
+
+    /// Opt-in retirement tracker for the receipt-ordered TX H2D FP32 ADD image
+    /// (`caps == TX_REDUCE_RECEIPT_CAPS`, `0x11FE`). Ordinary TX, stock queue
+    /// and RX images require their own retirement protocols.
+    pub fn from_tx_reduce_receipt_publication(
+        before: &Ctrl,
+        ring: &pdma::Ring,
+        command: ControlPublication,
+    ) -> Result<Self, ValidationError> {
+        Self::from_publication_caps(Role::Tx, true, before, ring, command)
+    }
+
+    fn from_publication_caps(
+        role: Role,
+        allow_reduce: bool,
+        before: &Ctrl,
+        ring: &pdma::Ring,
+        command: ControlPublication,
+    ) -> Result<Self, ValidationError> {
         let ring_addr = command.ring_addr;
-        if !before.is_ready_for(role)
+        let ready = if allow_reduce {
+            role == Role::Tx && before.is_ready_for_tx_reduce_receipt()
+        } else {
+            before.is_ready_for(role)
+        };
+        if !ready
             || before.seq != before.ack
             || before.ack.checked_add(1) != Some(ring.seq)
             || command
@@ -440,7 +486,11 @@ impl RingFlight {
         {
             return Err(ValidationError::BadCtrl);
         }
-        ring.validate(role, ring.seq)?;
+        if allow_reduce {
+            ring.validate_tx_reduce_receipt(role, ring.seq)?;
+        } else {
+            ring.validate(role, ring.seq)?;
+        }
         let fragments = ring.chunks_per_repeat()?;
         let max_ops = ring
             .count
@@ -458,8 +508,22 @@ impl RingFlight {
             .checked_add(max_chunks)
             .ok_or(ValidationError::BadCtrl)?;
         let last = ring.entry[ring.count as usize - 1];
+        let is_reduce = allow_reduce && last.is_reduce_fp32_add();
+        let clear_sob = if is_reduce {
+            Some(ring.reduce_clear_sob().ok_or(ValidationError::BadRing)?)
+        } else {
+            None
+        };
+        let op_kind = if is_reduce {
+            pdma::OP_KIND_REDUCE_FP32_ADD
+        } else if last.is_memset() {
+            pdma::OP_KIND_MEMSET
+        } else {
+            pdma::OP_KIND_COPY
+        };
         Ok(Self {
             role,
+            clear_sob,
             seq: ring.seq,
             ring_addr,
             default_chunk: command.default_chunk,
@@ -479,7 +543,7 @@ impl RingFlight {
             last_bytes: last.bytes,
             last_source: ((ring.count - 1) << 16)
                 | ((last.flags & pdma::DESC_DIR_MASK) << 8)
-                | if last.is_memset() { 2 } else { 1 },
+                | op_kind,
         })
     }
 
@@ -535,6 +599,11 @@ impl RingFlight {
         raw: u32,
         second: &Ctrl,
     ) -> Option<RingReceipt> {
+        // Reduction flights require BOTH DMA_CORE WRCOMP and causally subsequent
+        // clear_sob confirmation via confirm_reduce_receipt().
+        if self.clear_sob.is_some() {
+            return None;
+        }
         let status = self.confirm(first, second);
         if sob != self.completion
             || !matches!(
@@ -562,11 +631,68 @@ impl RingFlight {
         })
     }
 
+    /// Two-SOB physical retirement check for a receipt-ordered reduction flight:
+    /// requires `comp_sob == 1` (`DMA_CORE WRCOMP=1`) AND `clear_sob == 1`
+    /// (`WREG_32(0xB810, 0, MB|EB) + MSG_LONG(MB|EB)`) for clean retirement,
+    /// or BOTH `0` for pre-issue refusal. Never retires on missing clear receipt,
+    /// overshoot, or dirty initial SOBs.
+    pub fn confirm_reduce_receipt(
+        &self,
+        first: &Ctrl,
+        comp_sob: u32,
+        comp_raw: u32,
+        clear_sob: u32,
+        clear_raw: u32,
+        second: &Ctrl,
+    ) -> Option<RingReceipt> {
+        let want_clear = self.clear_sob?;
+        let status = self.confirm(first, second);
+        if comp_sob != self.completion || clear_sob != want_clear {
+            return None;
+        }
+        let completed_ops = second
+            .completed_ops
+            .checked_sub(self.before.completed_ops)?;
+        let issued_chunks = second
+            .issued_chunks
+            .checked_sub(self.before.issued_chunks)?;
+        match status {
+            Retirement::RetiredClean { .. } => {
+                (completed_ops == 1 && issued_chunks == 1 && comp_raw == 1 && clear_raw == 1)
+                    .then_some(RingReceipt {
+                        status,
+                        repeats: 1,
+                        completed_ops,
+                        issued_chunks,
+                    })
+            }
+            Retirement::RefusedNoInflight { .. } => {
+                (completed_ops == 0 && issued_chunks == 0 && comp_raw == 0 && clear_raw == 0)
+                    .then_some(RingReceipt {
+                        status,
+                        repeats: 0,
+                        completed_ops,
+                        issued_chunks,
+                    })
+            }
+            Retirement::InProgress | Retirement::UnsafeKeepPinned { .. } => None,
+        }
+    }
+
+    pub const fn clear_sob(&self) -> Option<u32> {
+        self.clear_sob
+    }
+
     fn evaluate(&self, c: &Ctrl) -> Retirement {
         let b = &self.before;
+        let ready_ok = if b.caps == pdma::TX_REDUCE_RECEIPT_CAPS {
+            c.is_ready_for_tx_reduce_receipt()
+        } else {
+            c.is_ready_for(self.role)
+        };
         if c.magic != MAGIC
             || c.abi != ABI
-            || c.caps != self.role.caps()
+            || c.caps != b.caps
             || c.arc != self.role.arc_id()
             || c.role != self.role as u32
             || c.seq != self.seq
@@ -591,7 +717,7 @@ impl RingFlight {
         if ops > self.max_ops || chunks > self.max_chunks {
             return Self::pinned(c);
         }
-        if c.ack == b.ack && c.is_ready_for(self.role) {
+        if c.ack == b.ack && ready_ok {
             return Retirement::InProgress;
         }
         if ops % self.batch != 0
@@ -605,7 +731,7 @@ impl RingFlight {
             return Self::pinned(c);
         }
         if c.ack == self.seq
-            && c.is_ready_for(self.role)
+            && ready_ok
             && (self.gated || ops == self.max_ops)
             && c.last_sob == self.completion
         {
@@ -626,7 +752,9 @@ impl RingFlight {
                     FAULT_BAD_RING | FAULT_BAD_DIRECTION | FAULT_BAD_ADDR | FAULT_BAD_WATCHDOG
                 )
                 | (pdma::STAGE_RING_EXEC, FAULT_BAD_SOB_INIT)
-        );
+        ) || (self.clear_sob.is_some()
+            && stage == pdma::STAGE_RING_PREFLIGHT
+            && c.fault == pdma::FAULT_UNSUPPORTED_REDUCT);
         let gate_boundary = self.gated
             && ops < self.max_ops
             && stage == pdma::STAGE_RING_EXEC
@@ -684,6 +812,12 @@ pub fn audit_stock_queue_image(bin: &[u8], role: Role) -> Result<PackedImageAudi
 /// Require the separate GPQ2 RX tag. Digest selection is the owner's job.
 pub fn audit_device_queue_image(bin: &[u8]) -> Result<PackedImageAudit, String> {
     audit_profile(bin, Role::Rx, pdma::DEVICE_RX_CAPS)
+}
+
+/// Inspect the opt-in receipt-ordered TX H2D FP32 ADD image (`caps = 0x11FE`).
+/// Requires the complete capability mask of the separate TX image.
+pub fn audit_tx_reduce_receipt_image(bin: &[u8]) -> Result<PackedImageAudit, String> {
+    audit_profile(bin, Role::Tx, pdma::TX_REDUCE_RECEIPT_CAPS)
 }
 
 fn audit_profile(
@@ -1139,6 +1273,17 @@ mod tests {
                 aux: 0,
             }
         );
+
+        // Only the separate TX arithmetic image reports this ring fault.
+        let wrong_image = Ctrl {
+            fault: pdma::FAULT_UNSUPPORTED_REDUCT,
+            fault_detail: (pdma::STAGE_RING_PREFLIGHT << 24) | pdma::FAULT_UNSUPPORTED_REDUCT,
+            ..refused
+        };
+        assert!(matches!(
+            flight.evaluate(&wrong_image),
+            Retirement::UnsafeKeepPinned { .. }
+        ));
 
         // Fault after 1 chunk was already issued -> MUST keep pinned!
         let mid_fault = Ctrl {

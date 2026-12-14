@@ -41,7 +41,7 @@ struct EncodingKey {
     force_order: u32,
 }
 
-struct Template {
+pub(super) struct Template {
     key: EncodingKey,
     last: Ccb,
     prefix: Vec<Ccb>,
@@ -65,7 +65,7 @@ impl EncodingKey {
 }
 
 impl Template {
-    fn new(s: &Session, graph: &Dag) -> Result<Self> {
+    pub(super) fn new(s: &Session, graph: &Dag) -> Result<Self> {
         let (last, prefix) = s.encode_graph(graph)?;
         Ok(Self {
             key: EncodingKey::from_session(s),
@@ -74,7 +74,25 @@ impl Template {
         })
     }
 
-    fn replay(&mut self, s: &Session, graph: &Dag) -> Result<(Ccb, Vec<Ccb>)> {
+    #[cfg(test)]
+    pub(super) fn from_test_ccb(last: Ccb) -> Self {
+        Self {
+            key: EncodingKey {
+                fetch_offset: 0,
+                stream: 1,
+                alignment: [256, 4],
+                completions: [4, 24],
+                depth: 128,
+                index: 1,
+                tdr: true,
+                force_order: 1,
+            },
+            last,
+            prefix: Vec::new(),
+        }
+    }
+
+    pub(super) fn replay(&mut self, s: &Session, graph: &Dag) -> Result<(Ccb, Vec<Ccb>)> {
         self.select(
             EncodingKey::from_session(s),
             s.compute.state.current_value,
@@ -140,7 +158,7 @@ impl PreparedQueueTrace<'_> {
 impl ResidentState {
     // Place the image just above the highest live page so every recipe
     // offset is positive. Leave the remaining tail free for one-shot use.
-    fn queue_space(&self, count: usize) -> Result<(usize, Span)> {
+    pub(super) fn queue_space(&self, count: usize) -> Result<(usize, Span)> {
         let owners = &self.shared.page_owner;
         let first = owners.iter().rposition(|&id| id != 0).map_or(0, |i| i + 1);
         if count == 0 || count > owners.len() - first {
@@ -158,20 +176,40 @@ impl ResidentState {
 // Preserve the diagnostic on the error path only. In particular, distinguish
 // a surviving slot from an entire capture outside its PSOC bracket. Neither
 // is usable, even if the queue endpoints were internally monotonic.
-fn checked_coverage(before: u64, after: u64, workers: &[WorkerInterval]) -> Result<Coverage> {
-    trace::analyze_bounded(before, after, workers.iter().map(|w| w.interval)).map_err(|error| {
+pub(super) fn checked_intervals<T>(
+    before: u64,
+    after: u64,
+    items: &[T],
+    info: impl Fn(&T) -> (usize, usize, u32, Interval),
+) -> Result<Coverage> {
+    trace::analyze_bounded(before, after, items.iter().map(|w| info(w).3)).map_err(|error| {
         let span = after.wrapping_sub(before);
-        let mut invalid = workers.iter().filter(|w| !w.interval.inside_bracket(before, span));
-        let Some(first) = invalid.next() else { return error.into() };
+        let mut invalid = items
+            .iter()
+            .map(&info)
+            .filter(|(_, _, _, iv)| !iv.inside_bracket(before, span));
+        let Some((program, dispatch, rank, iv)) = invalid.next() else {
+            return error.into();
+        };
         let count = 1 + invalid.count();
-        format!("{error}, device ticks {before}..{after}, {count}/{} intervals outside, first program {} dispatch {} {:?} rank {} ticks {}..{}",
-            workers.len(), first.program, first.dispatch, first.interval.engine, first.rank,
-            first.interval.start, first.interval.end
-        ).into()
+        format!(
+            "{error}, device ticks {before}..{after}, {count}/{} intervals outside, first program {program} dispatch {dispatch} {:?} rank {rank} ticks {}..{}",
+            items.len(),
+            iv.engine,
+            iv.start,
+            iv.end
+        )
+        .into()
     })
 }
 
-fn advance(previous: Option<u64>, coverage: &Coverage) -> Result<u64> {
+fn checked_coverage(before: u64, after: u64, workers: &[WorkerInterval]) -> Result<Coverage> {
+    checked_intervals(before, after, workers, |w| {
+        (w.program, w.dispatch, w.rank, w.interval)
+    })
+}
+
+pub(super) fn advance(previous: Option<u64>, coverage: &Coverage) -> Result<u64> {
     // This test depends only on the two QMAN captures. Even if the PSOC
     // bracket were skewed, no sample can survive from the previous call.
     if let Some(end) = previous {

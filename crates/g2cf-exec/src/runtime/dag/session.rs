@@ -35,10 +35,11 @@ mod flights;
 pub use flights::{Flight, FlightBank, FlightProfile, FlightQueue, FlightReport, PreparedFlight};
 mod prefetch;
 mod profiles;
-pub use prefetch::{PrefetchSession, PreparedPrefetch, WeightPlacement};
+pub use prefetch::{PrefetchSession, PreparedPrefetch, WeightPlacement, WeightStaging};
 mod sequence;
 pub use sequence::{
-    DeviceMarkers, PreparedQueueTrace, ProfiledRun, QueueCapture, QueueProfile, SequenceProfile,
+    DeviceMarkers, PreparedQueueTrace, PreparedSplitQueueTrace, ProfiledRun, QueueCapture,
+    QueueProfile, SequenceProfile, SplitQueueCapture, SplitQueueProfile, SplitWorkerInterval,
     WorkerInterval,
 };
 

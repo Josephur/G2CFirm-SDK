@@ -2282,6 +2282,7 @@ fn compact_windows_never_split_a_chain_or_consume_its_route_positions() {
     assert!(plan(7).unwrap().windows.is_empty());
 }
 
+mod split_worker_trace;
 mod tpc_trains;
 mod worker_trace;
 

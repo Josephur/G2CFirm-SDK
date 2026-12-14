@@ -4,13 +4,30 @@
 //! images. Both reserve the entire data pool and verify both ranks.
 
 mod queue;
-pub use queue::{Queue, Rotation, queue_preflight, run_queue, with_queue};
+pub use queue::{
+    Queue, Rotation, axes_preflight, queue_preflight, run_queue, with_axes_queue, with_queue,
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum QueueProfile {
+    QuarterTurns,
+    Axes,
+}
+
+impl QueueProfile {
+    fn caps(self) -> u32 {
+        match self {
+            Self::QuarterTurns => CAPS_STOCK,
+            Self::Axes => CAPS_AXES,
+        }
+    }
+}
 
 use super::control::RoleMapping;
 use super::sync::{self, Resources};
 use super::{Device, Images, Result, Session, check, check_libraries, scal, validate_environment};
 use crate::arena::{Arena, Span};
-use crate::rot::{Boot, Counters, Path, Plan, Plane, Turn};
+use crate::rot::{Boot, Counters, OrientedPlane, Path, Plan, Plane, Turn};
 use g2cf_proto::rot::*;
 use g2cf_proto::topology::ArcCore;
 use std::io::Write;
@@ -142,15 +159,16 @@ fn cores(dev: &Device) -> Result<[RoleMapping; 2]> {
     ])
 }
 
-fn boot_record(c: Ctrl, words: [u32; BOOT_WORDS], stock: bool) -> Result<Boot> {
-    Ok(if stock {
-        Boot::decode_stock(c, words)?
-    } else {
-        Boot::decode(c, words)?
+fn boot_record(c: Ctrl, words: [u32; BOOT_WORDS], caps: u32) -> Result<Boot> {
+    Ok(match caps {
+        CAPS => Boot::decode(c, words)?,
+        CAPS_STOCK => Boot::decode_stock(c, words)?,
+        CAPS_AXES => Boot::decode_axes(c, words)?,
+        _ => return Err("unrecognized ROT profile".into()),
     })
 }
 
-fn ready(map: &RoleMapping, rank: u32, stock: bool) -> Result<Boot> {
+fn ready(map: &RoleMapping, rank: u32, caps: u32) -> Result<Boot> {
     let start = Instant::now();
     let mut c = control(map);
     while c.magic == 0 && c.fault == 0 && start.elapsed() < WAIT {
@@ -158,7 +176,7 @@ fn ready(map: &RoleMapping, rank: u32, stock: bool) -> Result<Boot> {
         c = control(map);
     }
     let record = map.read(BOOT_OFFSET);
-    let boot = boot_record(c, record, stock).map_err(|e| {
+    let boot = boot_record(c, record, caps).map_err(|e| {
         let cfg = BootRecord::from_words(record).config;
         format!(
             "ROT rank {rank} boot {e}, ctrl={c:#x?} cfg[0,1,8,9,17,19,20,21,23]={:x?}",
@@ -194,10 +212,10 @@ struct Owner {
 }
 
 impl Owner {
-    fn discover(session: &Session, queue: Option<Span>) -> Result<Self> {
+    fn discover(session: &Session, queue: Option<(Span, QueueProfile)>) -> Result<Self> {
         let workers = cores(&session.dev)?;
-        let stock = queue.is_some();
-        let boots = [ready(&workers[0], 0, stock)?, ready(&workers[1], 1, stock)?];
+        let caps = queue.map_or(CAPS, |(_, profile)| profile.caps());
+        let boots = [ready(&workers[0], 0, caps)?, ready(&workers[1], 1, caps)?];
         check_placement(&session.dev, &boots)?;
         let resources = Resources::discover(&session.dev)?;
         let counters = resources.all_counters();
@@ -217,13 +235,17 @@ impl Owner {
             first: sync::SOB,
             count: 8,
         };
-        let plan = if let Some(table) = queue {
+        let plan = if let Some((table, profile)) = queue {
             if !shared.contains(table) {
                 return Err("ROT queue table outside the shared allocation".into());
             }
             let cg = &session.compute.state;
             let base = queue::cg_base(&session.compute.info, cg, 0)?;
-            Plan::stock_queue(data, grant, table, base, cg.sos_num, POLL_BUDGET)?
+            let make = match profile {
+                QueueProfile::QuarterTurns => Plan::stock_queue,
+                QueueProfile::Axes => Plan::axes_queue,
+            };
+            make(data, grant, table, base, cg.sos_num, POLL_BUDGET)?
         } else {
             Plan::new(data, grant, Path::Direct, POLL_BUDGET)?
         };
@@ -292,7 +314,7 @@ impl Owner {
             let snapshot = boot_record(
                 self.boots[i].ready,
                 map.read(BOOT_OFFSET),
-                self.boots[i].ready.caps == CAPS_STOCK,
+                self.boots[i].ready.caps,
             )?;
             if snapshot != self.boots[i]
                 || map.read::<16>(BIND_OFFSET) != self.grants[i]
@@ -364,12 +386,25 @@ fn retirement(
 }
 
 struct Job {
-    planes: [Plane; 2],
+    planes: [OrientedPlane; 2],
     requests: [[u32; 16]; 2],
     packets: [[u32; 122]; 2],
     before: Vec<u8>,
     expected: [Vec<u8>; 2],
     pixels: u64,
+}
+
+fn write_complement(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let mut d = dst.chunks_exact_mut(8);
+    let mut s = src.chunks_exact(8);
+    for (xd, xs) in (&mut d).zip(&mut s) {
+        let w = !u64::from_ne_bytes(std::array::from_fn(|i| xs[i]));
+        xd.copy_from_slice(&w.to_ne_bytes());
+    }
+    for (b, &v) in d.into_remainder().iter_mut().zip(s.remainder()) {
+        *b = !v;
+    }
 }
 
 impl Job {
@@ -386,10 +421,21 @@ impl Job {
         n: u32,
         planes: [Plane; 2],
         inputs: Option<[&[u8]; 2]>,
-        mut before: Vec<u8>,
+        before: Vec<u8>,
     ) -> Result<Self> {
+        Self::prepare_reusing(plan, n, planes, inputs, before, [Vec::new(), Vec::new()])
+    }
+
+    fn prepare_reusing(
+        plan: &Plan,
+        n: u32,
+        planes: [impl Into<OrientedPlane>; 2],
+        inputs: Option<[&[u8]; 2]>,
+        mut before: Vec<u8>,
+        mut reference: [Vec<u8>; 2],
+    ) -> Result<Self> {
+        let planes = planes.map(Into::into);
         before.resize(DATA, 0);
-        let mut reference = [Vec::new(), Vec::new()];
         let mut requests = [[0; 16]; 2];
         let mut packets = [[0; 122]; 2];
         let mut pixels = 0;
@@ -398,10 +444,8 @@ impl Job {
             if plan.binding(rank)?.lane_bytes as usize != LANE {
                 return Err("wrong ROT qualification lane size".into());
             }
-            requests[i] = plan.request(rank, n, p)?.words();
-            packets[i] = plan.packet(rank, n, p)?;
-            let lane = &mut before[i * LANE..(i + 1) * LANE];
-            lane.fill((0x7bu8 ^ (0x55 * i as u8)).wrapping_add(n as u8));
+            requests[i] = plan.oriented_request(rank, n, p)?.words();
+            packets[i] = plan.oriented_packet(rank, n, p)?;
             let generated;
             let input = if let Some(rows) = inputs {
                 rows[i]
@@ -417,27 +461,48 @@ impl Job {
                     .collect::<Vec<_>>();
                 &generated
             };
-            let expected = plan.reference(rank, p, input)?;
+            plan.reference_into(rank, p, input, &mut reference[i])?;
+            let expected = reference[i].as_slice();
             if (inputs.is_none()
                 && (expected == input || expected.iter().eq(expected.iter().rev())))
-                || plan.model_packet(rank, p, input, &packets[i])? != expected
+                || plan
+                    .verify_packet_model(rank, p, input, &packets[i], expected)
+                    .is_err()
             {
                 return Err(
                     "ROT qualification needs distinct, independently verified pixels".into(),
                 );
             }
-            for (y, row) in input.chunks_exact(p.width as usize).enumerate() {
-                let at = p.src as usize + y * p.src_stride as usize;
-                lane[at..at + row.len()].copy_from_slice(row);
-            }
-            for (y, row) in expected.chunks_exact(p.height as usize).enumerate() {
-                let at = p.dst as usize + y * p.dst_stride as usize;
-                for (j, &b) in row.iter().enumerate() {
-                    lane[at + j] = !b;
+            let lane = &mut before[i * LANE..(i + 1) * LANE];
+            let fill = (0x7bu8 ^ (0x55 * i as u8)).wrapping_add(n as u8);
+            if p.src_stride == p.width && p.dst_stride == p.output_width() {
+                let len = input.len();
+                let src_start = p.src as usize;
+                let src_end = src_start + len;
+                let dst_start = p.dst as usize;
+                let dst_end = dst_start + len;
+                let (lo_start, lo_end, hi_start, hi_end) = if src_start < dst_start {
+                    (src_start, src_end, dst_start, dst_end)
+                } else {
+                    (dst_start, dst_end, src_start, src_end)
+                };
+                lane[..lo_start].fill(fill);
+                lane[lo_end..hi_start].fill(fill);
+                lane[hi_end..].fill(fill);
+                lane[src_start..src_end].copy_from_slice(input);
+                write_complement(&mut lane[dst_start..dst_end], expected);
+            } else {
+                lane.fill(fill);
+                for (y, row) in input.chunks_exact(p.width as usize).enumerate() {
+                    let at = p.src as usize + y * p.src_stride as usize;
+                    lane[at..at + row.len()].copy_from_slice(row);
+                }
+                for (y, row) in expected.chunks_exact(p.output_width() as usize).enumerate() {
+                    let at = p.dst as usize + y * p.dst_stride as usize;
+                    write_complement(&mut lane[at..at + row.len()], row);
                 }
             }
             pixels += input.len() as u64;
-            reference[i] = expected;
         }
         Ok(Self {
             planes,
@@ -584,7 +649,7 @@ pub(super) fn verify(dev: &Device) -> Result<()> {
     let workers = cores(dev)?;
     check_placement(
         dev,
-        &[ready(&workers[0], 0, false)?, ready(&workers[1], 1, false)?],
+        &[ready(&workers[0], 0, CAPS)?, ready(&workers[1], 1, CAPS)?],
     )
 }
 

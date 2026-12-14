@@ -6,6 +6,9 @@
 //! before allowing the scheduler to push any words. This is an offline
 //! planning and evidence API. Its snapshots must come from an exclusive
 //! transport. Accepting a NIC plan proves no remote delivery or RDMA.
+mod exchange;
+pub use exchange::{ExchangeError, LocalExchange};
+
 use g2cf_proto::{
     collective::{Frame, Operation, Owner, Role},
     network::{self as net, CopyCtrl, CopyGuard, CopyLease, Fault, Kind, Record, Session},

@@ -154,14 +154,14 @@ fn paired_commands_cover_last_ordinal_and_odd_filler() {
     let out = img
         .apply(&input, n, |planes, buffers| -> Result<_> {
             n += 1;
-            hw.table(n, planes)?;
+            hw.oriented_table(n, planes)?;
             if n == MAX_JOBS {
                 assert_eq!((planes[1].width, planes[1].height), (8, 8));
                 assert_eq!(buffers[1], &[0; 64]);
             }
             Ok([
-                hw.reference(0, planes[0], buffers[0])?,
-                hw.reference(1, planes[1], buffers[1])?,
+                hw.oriented_reference(0, planes[0], buffers[0])?,
+                hw.oriented_reference(1, planes[1], buffers[1])?,
             ])
         })
         .unwrap();
@@ -180,8 +180,8 @@ fn partial_image_never_escapes_on_late_failure_or_wrong_readback_size() {
             let result = img.apply(&input, 0, |planes, s| -> Result<_> {
                 issued += 1;
                 let mut out = [
-                    hw.reference(0, planes[0], s[0])?,
-                    hw.reference(1, planes[1], s[1])?,
+                    hw.oriented_reference(0, planes[0], s[0])?,
+                    hw.oriented_reference(1, planes[1], s[1])?,
                 ];
                 if issued == failure {
                     match mode {
@@ -205,4 +205,81 @@ fn partial_image_never_escapes_on_late_failure_or_wrong_readback_size() {
             assert_eq!(issued, failure);
         }
     }
+}
+
+#[test]
+fn multi_byte_split_tile_boundaries_and_borrowed_placement_failures() {
+    let hw = plan(queue());
+    // Cover bpp = 1, 2, 3, 4, 5, 7, 13, 269 across multi-tile boundaries where
+    // 256-byte cuts split pixels at every remainder and include padded rows.
+    for (w, h, bpp, pad) in [
+        (257, 121, 1, 3),
+        (129, 121, 2, 5),
+        (255, 119, 2, 1),
+        (86, 121, 3, 7),
+        (171, 121, 3, 2),
+        (257, 17, 3, 11),
+        (65, 121, 4, 9),
+        (131, 19, 4, 3),
+        (103, 25, 5, 4),
+        (75, 19, 7, 6),
+        (41, 13, 13, 2),
+        (3, 9, 269, 17),
+    ] {
+        let stride = w * bpp + pad;
+        let input = pattern(stride * (h - 1) + w * bpp);
+        for angle in ANGLES {
+            let img = ImagePlan::new(w, h, bpp, stride, angle).unwrap();
+            let want = expected(&img, &input, stride, bpp, angle);
+            assert_eq!(img.model(&hw, &input).unwrap(), want);
+            // Short input rejects before any job executes.
+            assert_eq!(
+                img.apply_borrowed(&input[..input.len() - 1], 0, |_, _, _| {
+                    panic!("short input must fail closed before submit")
+                }),
+                Err(Error::Request)
+            );
+        }
+    }
+
+    // Adversarial apply_borrowed callbacks: omitted placement, duplicate
+    // placement, wrong slice length on filler or live tile, and mid-image errors.
+    let img = ImagePlan::new(171, 121, 3, 171 * 3 + 5, Angle::HalfTurn).unwrap();
+    let input = pattern(img.input_bytes());
+    let mut calls = 0u32;
+    assert_eq!(
+        img.apply_borrowed(&input, 0, |_, _, _| -> Result<()> {
+            calls += 1;
+            Ok(())
+        }),
+        Err(Error::Readback)
+    );
+    assert_eq!(calls, 1);
+
+    let mut calls = 0u32;
+    assert_eq!(
+        img.apply_borrowed(&input, 0, |planes, bufs, place| -> Result<()> {
+            calls += 1;
+            let a = hw.oriented_reference(0, planes[0], bufs[0])?;
+            let b = hw.oriented_reference(1, planes[1], bufs[1])?;
+            place([&a, &b])?;
+            place([&a, &b])
+        }),
+        Err(Error::Readback)
+    );
+    assert_eq!(calls, 1);
+
+    // Odd-tail filler size mismatch must still fail closed.
+    let odd = ImagePlan::new(257, 1, 1, 257, Angle::Cw90).unwrap();
+    assert_eq!(odd.jobs(), 1);
+    let odd_in = pattern(odd.input_bytes());
+    assert_eq!(
+        odd.apply_borrowed(&odd_in, 0, |planes, bufs, place| -> Result<()> {
+            let a = hw.oriented_reference(0, planes[0], bufs[0])?;
+            let mut b = hw.oriented_reference(1, planes[1], bufs[1])?;
+            b.pop();
+            place([&a, &b])
+        }),
+        Err(Error::Readback)
+    );
 }

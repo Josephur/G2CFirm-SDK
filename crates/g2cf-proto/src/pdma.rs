@@ -40,6 +40,7 @@ pub const CAP_MEMSET: u32 = 32;
 pub const CAP_STRIDED_GATE: u32 = 64;
 pub const CAP_WATCHDOG_SOB: u32 = 128;
 pub const CAP_QUEUE_LEASE: u32 = 256;
+pub const CAP_TX_REDUCE_FP32_ADD_RECEIPT: u32 = 4096;
 pub const LEASE_OFFSET: u32 = 0x3400;
 pub const LEASE_MAGIC: u32 = 0x314c_5047;
 mod lease;
@@ -58,6 +59,7 @@ pub const COMMON_CAPS: u32 = CAP_QUEUE_BATCH
     | CAP_QUEUE_LEASE;
 pub const RX_CAPS: u32 = CAP_ROLE_RX | COMMON_CAPS; // 0x1FD
 pub const TX_CAPS: u32 = CAP_ROLE_TX | COMMON_CAPS; // 0x1FE
+pub const TX_REDUCE_RECEIPT_CAPS: u32 = TX_CAPS | CAP_TX_REDUCE_FP32_ADD_RECEIPT; // 0x11FE
 
 // ---- Lifecycle states ----
 
@@ -136,9 +138,18 @@ pub const MAX_WINDOW_ALIGN: u32 = 4096;
 pub const DESC_DIR_MASK: u32 = 0x0000_0003;
 pub const DESC_FLAG_MEMSET: u32 = 0x0000_0004;
 pub const DESC_FLAG_NO_FRAG: u32 = 0x0000_0008;
+pub const DESC_FLAG_REDUCE_FP32_ADD: u32 = 0x0000_0010;
 pub const DESC_CTX_SHIFT: u32 = 8;
 pub const DESC_CTX_MASK: u32 = 0x00FF_FF00;
 pub const DESC_VALID_MASK: u32 = 0x00FF_FF0F;
+pub const DESC_REDUCE_VALID_MASK: u32 = DESC_VALID_MASK | DESC_FLAG_REDUCE_FP32_ADD;
+
+// ---- last_source op_kind tags (ctrl.last_source[7:0]) ----
+
+pub const OP_KIND_COPY: u32 = 1;
+pub const OP_KIND_MEMSET: u32 = 2;
+pub const OP_KIND_EMPTY_SYNC: u32 = 3;
+pub const OP_KIND_REDUCE_FP32_ADD: u32 = 4;
 
 // ---- Window kinds ----
 
@@ -191,10 +202,16 @@ pub const STAGE_QUEUE_EXEC: u32 = 6;
 // ---- QMAN register/packet constants (Tier B) ----
 
 pub const G2_LBW_HI32: u32 = 0x1000_007F;
+pub const DMA_CTX_REG_AXUSER_HB_WR_REDUCTION: u16 = 0xB810;
 pub const DMA_CTX_REG_WR_COMP_ADDR_HI: u16 = 0xB8BC;
 pub const DMA_CTX_REG_WR_COMP_ADDR_LO: u16 = 0xB8C0;
 pub const DMA_CTX_REG_WR_COMP_WDATA: u16 = 0xB8C4;
+/// Tier B (`axuser_regs.h:95`, `dma_descriptor_generator.cpp:12-61`):
+/// `IND=1 | DTYPE=7(FP32)<<4 | OP=0(ADD)<<8 | ROUND=0(RNE)<<12 | MAX=0<<16`.
+pub const REDUCE_FP32_ADD_VAL: u32 = 0x0000_0071;
+pub const REDUCE_DISABLE_VAL: u32 = 0x0000_0000;
 pub const QMAN_PKT_WREG32_MB: u32 = 0x8100_0000;
+pub const QMAN_PKT_WREG32_MB_EB: u32 = 0xA100_0000;
 pub const QMAN_PKT_MSG_LONG_MB_EB: u32 = 0xA300_0000;
 pub const QMAN_PKT_LIN_DMA_MB: u32 = 0x8900_0000;
 
@@ -571,6 +588,18 @@ impl Desc {
         (self.flags & DESC_FLAG_NO_FRAG) != 0
     }
 
+    /// Opt-in bounded TX H2D same-width FP32 ADD reduction descriptor flag.
+    pub const fn make_reduce_fp32_add_flags(no_frag: bool, context_id: u16) -> u32 {
+        (Direction::Host2Dev as u32)
+            | DESC_FLAG_REDUCE_FP32_ADD
+            | if no_frag { DESC_FLAG_NO_FRAG } else { 0 }
+            | ((context_id as u32) << DESC_CTX_SHIFT)
+    }
+
+    pub const fn is_reduce_fp32_add(self) -> bool {
+        (self.flags & DESC_FLAG_REDUCE_FP32_ADD) != 0
+    }
+
     /// Caller-supplied ring tag, independent of DMA register state.
     pub const fn context_id(self) -> u16 {
         ((self.flags & DESC_CTX_MASK) >> DESC_CTX_SHIFT) as u16
@@ -893,6 +922,112 @@ impl Ring {
             .is_none_or(|end| end > SOB_VAL_MAX)
         {
             return Err(ValidationError::BadRing);
+        }
+
+        Ok(())
+    }
+
+    /// Extract the exclusive clear-receipt SOB ID from `reserved[0]` (`1 + clear_sob`)
+    /// for a validated receipt-ordered reduction ring.
+    pub const fn reduce_clear_sob(&self) -> Option<u32> {
+        let enc = self.reserved[0];
+        if enc == 0 || enc > SOB_MAX {
+            None
+        } else {
+            Some(enc - 1)
+        }
+    }
+
+    /// Opt-in preflight validation for the receipt-ordered one-descriptor,
+    /// single-fragment TX H2D HBM-only FP32 ADD image (`caps == 0x11FE`),
+    /// matching `pdma_validate_ring_reduce_receipt` in `validate.h` bit-for-bit.
+    pub fn validate_tx_reduce_receipt(
+        &self,
+        expected_role: Role,
+        expected_seq: u32,
+    ) -> Result<(), ValidationError> {
+        if expected_seq == 0
+            || self.magic != RING_MAGIC
+            || self.seq != expected_seq
+            || self.end_seq != expected_seq
+            || self.role != expected_role as u32
+            || self.count == 0
+            || self.count as usize > RING_ENTRIES
+            || self.repeat == 0
+            || self.repeat > RING_MAX_REPEAT
+            || self.initial > SOB_VAL_MAX
+            || self.gate > SOB_MAX
+            || !chunk_bytes_valid(self.chunk_bytes)
+        {
+            return Err(ValidationError::BadRing);
+        }
+        if self.watchdog_cg > CG_COUNT {
+            return Err(ValidationError::BadWatchdog);
+        }
+        for &r in &self.reserved[1..] {
+            if r != 0 {
+                return Err(ValidationError::BadRing);
+            }
+        }
+        let has_reduce = self.entry[..self.count as usize]
+            .iter()
+            .any(|d| d.is_reduce_fp32_add());
+        if !has_reduce {
+            if self.reserved[0] != 0 {
+                return Err(ValidationError::BadRing);
+            }
+            return self.validate(expected_role, expected_seq);
+        }
+
+        if expected_role != Role::Tx
+            || self.count != 1
+            || self.repeat != 1
+            || self.gate != 0
+            || self.chunk_bytes != 0
+            || self.src_stride != 0
+            || self.dst_stride != 0
+            || self.watchdog_cg != 0
+        {
+            return Err(ValidationError::UnsupportedReduction);
+        }
+        if !self.hbm.valid(WIN_HBM) || !self.sram.is_empty() || !self.host.valid(WIN_HOST) {
+            return Err(ValidationError::BadAddr);
+        }
+        for &t in &self.entry[1..] {
+            if !t.is_zero() {
+                return Err(ValidationError::BadRing);
+            }
+        }
+
+        let Some(clear_sob) = self.reduce_clear_sob() else {
+            return Err(ValidationError::BadRing);
+        };
+
+        let d = self.entry[0];
+        if d.bytes == 0
+            || (d.flags & !DESC_REDUCE_VALID_MASK) != 0
+            || d.sob >= SOB_MAX
+            || clear_sob == d.sob
+            || self.initial != 0
+            || d.delta != 1
+            || self.chunks_per_repeat().is_err()
+        {
+            return Err(ValidationError::BadRing);
+        }
+        let Ok(dir) = d.direction() else {
+            return Err(ValidationError::BadDirection);
+        };
+        if dir != Direction::Host2Dev {
+            return Err(ValidationError::BadDirection);
+        }
+        if d.is_memset() {
+            return Err(ValidationError::UnsupportedReduction);
+        }
+        if (((d.src as u32) | (d.dst as u32) | d.bytes) & 3) != 0
+            || !self.host.contains(d.src, d.bytes)
+            || !self.hbm.contains(d.dst, d.bytes)
+        {
+            return Err(ValidationError::BadAddr);
         }
 
         Ok(())
@@ -1367,6 +1502,11 @@ impl Ctrl {
         self.is_ready_with_caps(role, role.stock_caps())
     }
 
+    /// Strong identity check for the opt-in receipt-ordered TX FP32 ADD image (`caps = 0x11FE`).
+    pub const fn is_ready_for_tx_reduce_receipt(self) -> bool {
+        self.is_ready_with_caps(Role::Tx, TX_REDUCE_RECEIPT_CAPS)
+    }
+
     const fn is_ready_with_caps(self, role: Role, caps: u32) -> bool {
         self.magic == MAGIC
             && self.abi == ABI
@@ -1447,6 +1587,52 @@ pub const fn encode_lin_dma_chunk(
 /// Construct the 4-word (16-byte) QMAN `MSG_LONG` packet (`MB=1 | EB=1`) for empty PDMA sync fences.
 pub const fn encode_msg_long_barrier(lbw_lo: u32, value: u32) -> [u32; 4] {
     [value, QMAN_PKT_MSG_LONG_MB_EB, lbw_lo, G2_LBW_HI32]
+}
+
+/// Construct the 2-word (8-byte) `WREG_32(AXUSER_HB_WR_REDUCTION = 0, MB=1 | EB=1)` clear packet.
+pub const fn encode_reduce_clear() -> [u32; 2] {
+    [
+        REDUCE_DISABLE_VAL,
+        QMAN_PKT_WREG32_MB_EB | ((DMA_CTX_REG_AXUSER_HB_WR_REDUCTION as u32) << 8),
+    ]
+}
+
+/// Construct the 14-word (56-byte) Stage-1 QMAN packet for single-fragment TX H2D FP32 ADD:
+/// `WREG_32(0xB810, 0x71, MB|EB) + 3 x WREG_32(WR_COMP_{HI,LO,WDATA}) + LIN_DMA(WRCOMP=1, MB)`.
+pub const fn encode_reduce_fp32_add_wrcomp(
+    src: u64,
+    dst: u64,
+    bytes: u32,
+    comp_lbw_lo: u32,
+    comp_wdata: u32,
+) -> [u32; 14] {
+    let arm_ctl = QMAN_PKT_WREG32_MB_EB | ((DMA_CTX_REG_AXUSER_HB_WR_REDUCTION as u32) << 8);
+    let d = encode_lin_dma_wrcomp(src, dst, bytes, false, 0, comp_lbw_lo, comp_wdata);
+    [
+        REDUCE_FP32_ADD_VAL,
+        arm_ctl,
+        d[0],
+        d[1],
+        d[2],
+        d[3],
+        d[4],
+        d[5],
+        d[6],
+        d[7],
+        d[8],
+        d[9],
+        d[10],
+        d[11],
+    ]
+}
+
+/// Construct the 6-word (24-byte) Stage-2 QMAN packet emitted strictly AFTER ARC observes
+/// `DMA_CORE` `WRCOMP=1` completion:
+/// `WREG_32(0xB810, 0, MB|EB) + MSG_LONG(clear_lbw_lo, clear_wdata, MB|EB)`.
+pub const fn encode_reduce_clear_receipt(clear_lbw_lo: u32, clear_wdata: u32) -> [u32; 6] {
+    let c = encode_reduce_clear();
+    let m = encode_msg_long_barrier(clear_lbw_lo, clear_wdata);
+    [c[0], c[1], m[0], m[1], m[2], m[3]]
 }
 
 // Compile-time ABI layout checks matching upstream pdma_abi.h and crt0.S.
@@ -1702,5 +1888,162 @@ mod tests {
         let mut bad_pay = q;
         bad_pay.hdr.pay_addr = 0xFC0C_A000;
         assert_eq!(bad_pay.validate(Role::Tx, 0), Err(ValidationError::BadAddr));
+    }
+
+    #[test]
+    fn tx_reduce_receipt_abi_validation_and_packets() {
+        assert_eq!(TX_REDUCE_RECEIPT_CAPS, 0x11FE);
+        assert_ne!(TX_REDUCE_RECEIPT_CAPS, TX_CAPS);
+        assert_ne!(TX_REDUCE_RECEIPT_CAPS, RX_CAPS);
+        assert_ne!(TX_REDUCE_RECEIPT_CAPS, Role::Tx.stock_caps());
+        assert_ne!(TX_REDUCE_RECEIPT_CAPS, DEVICE_RX_CAPS);
+        assert_ne!(TX_REDUCE_RECEIPT_CAPS, 0x9FE);
+
+        let comp_sob = 2 * 8192 + 519;
+        let clear_sob = 2 * 8192 + 518;
+        let hbm = PdmaWindow {
+            base: HBM_USER_BASE + 0x10000,
+            bytes: 0x10000,
+            alignment: 128,
+        };
+        let host = PdmaWindow {
+            base: HOST_VA_BASE + 0x20000,
+            bytes: 0x10000,
+            alignment: 128,
+        };
+        let mut r = Ring {
+            magic: RING_MAGIC,
+            seq: 1,
+            end_seq: 1,
+            role: ROLE_TX,
+            count: 1,
+            repeat: 1,
+            initial: 0,
+            chunk_bytes: 0,
+            hbm,
+            host,
+            reserved: [clear_sob + 1, 0, 0, 0, 0, 0, 0, 0],
+            ..Ring::default()
+        };
+        r.entry[0] = Desc {
+            src: host.base,
+            dst: hbm.base,
+            bytes: 4096,
+            flags: Desc::make_reduce_fp32_add_flags(false, 0),
+            sob: comp_sob,
+            delta: 1,
+        };
+        // Default non-reduction validator MUST reject both bit 4 and reserved[0].
+        assert_eq!(r.validate(Role::Tx, 1), Err(ValidationError::BadRing));
+        // Opt-in receipt-ordered TX reduce validator accepts one-descriptor single-fragment H2D FP32 ADD.
+        assert_eq!(r.validate_tx_reduce_receipt(Role::Tx, 1), Ok(()));
+        assert_eq!(r.reduce_clear_sob(), Some(clear_sob));
+
+        // Missing or aliased clear_sob, non-zero initial, delta != 1 rejected as BadRing.
+        for bad in [
+            Ring {
+                reserved: [0; 8],
+                ..r
+            },
+            Ring {
+                reserved: [comp_sob + 1, 0, 0, 0, 0, 0, 0, 0],
+                ..r
+            },
+            Ring {
+                reserved: [SOB_MAX + 1, 0, 0, 0, 0, 0, 0, 0],
+                ..r
+            },
+            Ring { initial: 1, ..r },
+            {
+                let mut x = r;
+                x.entry[0].delta = 2;
+                x
+            },
+        ] {
+            assert_eq!(
+                bad.validate_tx_reduce_receipt(Role::Tx, 1),
+                Err(ValidationError::BadRing)
+            );
+        }
+
+        // Plain ring with non-zero reserved[0] MUST be rejected!
+        let mut plain_bad_rsvd = r;
+        plain_bad_rsvd.entry[0].flags = Desc::make_flags(Direction::Host2Dev, false, false, 0);
+        assert_eq!(
+            plain_bad_rsvd.validate_tx_reduce_receipt(Role::Tx, 1),
+            Err(ValidationError::BadRing)
+        );
+
+        // Fragmented chunk_bytes != 0, count > 1, repeat > 1, gate != 0, watchdog != 0, memset, RX rejected.
+        let mut rx = r;
+        rx.role = ROLE_RX;
+        assert_eq!(
+            rx.validate_tx_reduce_receipt(Role::Rx, 1),
+            Err(ValidationError::UnsupportedReduction)
+        );
+        for bad in [
+            Ring {
+                chunk_bytes: 4096,
+                ..r
+            },
+            Ring { repeat: 2, ..r },
+            Ring {
+                gate: comp_sob + 2,
+                ..r
+            },
+            Ring {
+                watchdog_cg: 1,
+                ..r
+            },
+            {
+                let mut x = r;
+                x.count = 2;
+                x.entry[1] = r.entry[0];
+                x
+            },
+            {
+                let mut x = r;
+                x.entry[0].flags |= DESC_FLAG_MEMSET;
+                x
+            },
+        ] {
+            assert_eq!(
+                bad.validate_tx_reduce_receipt(Role::Tx, 1),
+                Err(ValidationError::UnsupportedReduction)
+            );
+        }
+
+        // Exact Stage-1 (56 B) and Stage-2 (24 B) QMAN packet words.
+        assert_eq!(encode_reduce_clear(), [0x0000_0000, 0xA1B8_1000]);
+        let s1 =
+            encode_reduce_fp32_add_wrcomp(host.base, hbm.base, 4096, 0xFC50_081C, SOB_ADD_FLAG | 1);
+        assert_eq!(s1[0], 0x0000_0071);
+        assert_eq!(s1[1], 0xA1B8_1000);
+        assert_eq!(
+            &s1[2..],
+            &encode_lin_dma_wrcomp(
+                host.base,
+                hbm.base,
+                4096,
+                false,
+                0,
+                0xFC50_081C,
+                SOB_ADD_FLAG | 1
+            )
+        );
+        assert_eq!(s1[9], 0x8900_0001); // LIN_DMA WRCOMP=1, MEMSET=0, MB=1
+
+        let s2 = encode_reduce_clear_receipt(0xFC50_0818, SOB_ADD_FLAG | 1);
+        assert_eq!(
+            s2,
+            [
+                0x0000_0000,
+                0xA1B8_1000,
+                SOB_ADD_FLAG | 1,
+                0xA300_0000,
+                0xFC50_0818,
+                G2_LBW_HI32,
+            ]
+        );
     }
 }

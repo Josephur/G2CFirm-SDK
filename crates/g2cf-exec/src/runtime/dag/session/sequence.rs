@@ -3,7 +3,10 @@
 use super::*;
 use crate::runtime::clock::{Bracket, read_clock};
 mod queues;
-pub use queues::{PreparedQueueTrace, QueueCapture, QueueProfile, WorkerInterval};
+pub use queues::{
+    PreparedQueueTrace, PreparedSplitQueueTrace, QueueCapture, QueueProfile, SplitQueueCapture,
+    SplitQueueProfile, SplitWorkerInterval, WorkerInterval,
+};
 
 /// Rank-zero QMAN boundaries in 50 MHz ticks on the PSOC time base. An independent pair
 /// uses its earlier start or later end at a boundary. The end marker uses

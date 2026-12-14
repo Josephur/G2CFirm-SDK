@@ -36,6 +36,10 @@ pub use markers::MmeContextDmaStats;
 mod workers;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) use workers::WorkerSlot;
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+mod split_workers;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use split_workers::{SPLIT_CANARY, SplitWorkerSlot};
 #[cfg(test)]
 mod tests;
 mod tpc_train;

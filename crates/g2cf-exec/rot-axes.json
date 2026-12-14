@@ -1,0 +1,37 @@
+[
+  {"op":"test","path":"/gaudi2/cores/schedulers/0/name","value":"compute_media_scheduler"},
+  {"op":"test","path":"/gaudi2/cores/schedulers/0/binary_name","value":"sched_cmpt_media"},
+  {"op":"test","path":"/gaudi2/cores/engine_clusters/8","value":{
+    "name":"rotator","binary_name":"eng_rot","is_compute":1,"memory_group":"all_cores",
+    "engines":["ROT_0","ROT_1"],"queues":[{"index":0,"scheduler":{
+      "name":"compute_media_scheduler","dup_trigger":"DUP_TRIGGER_ROT_0","group":"RTR_COMPUTE_GROUP"
+    }}]
+  }},
+  {"op":"test","path":"/gaudi2/memory/tpc_barrier_in_sram","value":true},
+  {"op":"test","path":"/gaudi2/memory/control_cores_memory_pools/2/name","value":"hbm_shared"},
+  {"op":"test","path":"/gaudi2/memory/control_cores_memory_pools/2/region_base","value":5},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/2/dcore","value":2},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/2/map_to_userspace","value":true},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/2/sos_pools","value":[
+    {"name":"completion_group_credits_sos","base_index":0,"size":54},
+    {"name":"distributed_completion_group_credits_sos","base_index":54,"size":8},
+    {"name":"compute_completion_queues_sfg_sos","base_index":62,"size":256},
+    {"name":"host_fence_counters_sos","base_index":318,"size":16}
+  ]},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/3/dcore","value":3},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/3/sos_pools/0","value":{"name":"compute_completion_queues_sos","base_index":1024,"size":384}},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/3/sos_pools/10","value":{"name":"compute_sos_set_sos","base_index":2048,"size":2048}},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/3/completion_queues/0/name_prefix","value":"compute_completion_queue"},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/3/completion_queues/0/number_of_instances","value":3},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/3/completion_queues/0/sos_depth","value":128},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/3/completion_queues/0/sos_pool","value":"compute_completion_queues_sos"},
+  {"op":"test","path":"/gaudi2/sync/sync_managers/2/monitors_pools","value":[
+    {"name":"completion_group_credits_monitors","base_index":0,"size":162},
+    {"name":"distributed_completion_group_credits_monitors","base_index":162,"size":24},
+    {"name":"compute_completion_queue_sfg_monitors","base_index":186,"size":384},
+    {"name":"host_fence_counters_monitors","base_index":570,"size":48}
+  ]},
+  {"op":"add","path":"/gaudi2/sync/sync_managers/2/sos_pools/-","value":{"name":"g2cf_sos","base_index":512,"size":8}},
+  {"op":"add","path":"/gaudi2/sync/sync_managers/2/monitors_pools/-","value":{"name":"g2cf_monitors","base_index":640,"size":24}},
+  {"op":"replace","path":"/gaudi2/cores/engine_clusters/8/binary_name","value":"eng_g2cf_rot_axes"}
+]

@@ -264,6 +264,56 @@ at the end of the pool per occurrence, including repeats. The reported
 ticks on the tested HL-225. They include scheduling and waits. They do
 not measure per-engine utilization.
 
+### Queue entry waits
+
+For a resident graph, `split_queue_trace_pages` checks eligibility and
+counts the command space needed per occurrence. Prepare the trace once
+and call `run_prepared_split_queues` for each measured replay.
+
+```rust
+use g2cf_exec::runtime::dag::{DagSession, PreparedDag};
+
+pub fn trace_entry(session: &mut DagSession, graph: &PreparedDag)
+    -> Result<(), Box<dyn std::error::Error>>
+{
+    let pages = graph.split_queue_trace_pages()?;
+    let mut plan = session.prepare_split_queue_trace(&[graph])?;
+    assert_eq!(plan.command_pages(), pages);
+    let result = session.run_prepared_split_queues(&mut plan);
+    session.release_split_queue_trace(plan)?;
+    for worker in result?.queues.workers {
+        println!("{:?} rank {} entry {} ticks, remaining {} ticks",
+            worker.envelope.engine, worker.rank, worker.wait_ticks,
+            worker.post_fence_ticks);
+    }
+    Ok(())
+}
+```
+
+Each active queue has an outer interval. A rank with a static dependency
+also records an interior timestamp after its own entry fence and any
+counter adjustment. In `SplitQueueProfile`, `envelope_coverage` includes
+the entry wait and `post_fence_coverage` excludes it. Both include queue
+overhead. Physical engine activity and idle time remain unknown.
+
+This opt-in diagnostic adds timing overhead. It requires one ordinary
+work descriptor per list, full TPC grids and at most one compute eDMA
+stage with all five ranks active on every row. Compact, virtual waits,
+later gates and idle ranks fail before trace staging. Use the two-marker
+`prepare_queue_trace` for broader graphs. For offline preflight with the
+authenticated BF16 add fixture use `g2cf-queue-trace --entry ADD.bin --verify-offline`.
+For the three live serial controls, use stock workers, the full SRAM
+configuration and an exclusive lease. Replace `--verify-offline` with
+`--single`, `--forward` or `--reverse`. The checker compares the marked
+work lists. It leaves static synchronization relays outside the intervals.
+
+For a dispatch without dependencies, use `--independent` and
+`--independent-reverse`. An HL-225 recorded three-way queue overlap
+in all 180 scored marked captures across three processes. In the two
+runs with complete call timing the split path added a median 34–35 µs
+per call, including the marker download. The 50 MHz clock has a
+20 ns unit, with observed marker steps of 80 ns in these captures.
+
 ## Checked TPC special functions
 
 `KernelSpec::authenticate` scans full and paired compressed Gaudi 2 bundles.
@@ -342,6 +392,8 @@ the same filename.
 |---|---|---|---|
 | ROT direct | [rot.json](rot.json) | `g2cf-rot --preflight` | Two U8 planes, 90° in either direction |
 | ROT Queue 0 | [rot.json](rot.json) | `g2cf-rot --queue-preflight` | Paired U8 planes or tiled interleaved images with the stock compute scheduler |
+| ROT axes | [rot-axes.json](rot-axes.json) | `g2cf-rot --axes-preflight` | All eight orientations on Queue 0, including tiled interleaved images |
+| PDMA TX FP32 ADD | [pdma_tx_receipt.json](pdma_tx_receipt.json) | `g2cf-pdma --preflight-fp32-add` | One H2D FP32 addition followed by an ordinary transfer |
 | PDMA direct | [pdma.json](pdma.json) | `g2cf-pdma --preflight pair` | Descriptor ring transfers and fill |
 | PDMA GPQ1 | [pdma.json](pdma.json) | `g2cf-pdma-capture --q0-preflight` | Stock scheduler host uploads and downloads |
 | PDMA GPQ2 RX with GPQ1 TX | [pdma.json](pdma.json) | `g2cf-pdma-capture --device-preflight` | Additional HBM copies and byte fill |
@@ -361,8 +413,72 @@ Use `g2cf-pdma-check --device --rx RX.bin` for the GPQ2 image and
 `g2cf-pdma-check --stock --tx TX.bin` for its GPQ1 peer. These offline
 commands check the wrapper and capabilities. Preflight also checks
 the complete image hashes. The offline `g2cf-rot verify CAPTURE_DIR`
-distinguishes the direct and Queue 0 digests and checks both ranks.
+distinguishes direct, Queue 0 and axes images and checks both ranks.
 The Queue 0 image requires a fresh, exclusive completion group.
+
+### Local byte exchanges
+
+[LocalExchange](src/collective/exchange.rs) packs
+byte slices for broadcast, gather, scatter, all-gather and all-to-all
+on **one device**. Use `model` without hardware or run the same plan
+through [Profile::with_exchange](src/runtime/collective/group/exchange.rs)
+with the eight-role or 15-role copy profile. Each participant owns a
+slice in one HBM allocation. No NIC port, peer or network route is opened.
+
+```rust
+use g2cf_exec::collective::LocalExchange;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The size matrix is sender-major. A zero skips a transfer.
+    let plan = LocalExchange::all_to_all(2, &[2, 1, 0, 1])?;
+    let data: [&[u8]; 2] = [b"abc", b"d"];
+    let wanted = vec![b"ab".to_vec(), b"cd".to_vec()];
+    assert_eq!(plan.model(&data)?, wanted);
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if std::env::var_os("G2CF_RUN_LOCAL_EXCHANGE").is_some() {
+        use g2cf_exec::runtime::collective::Profile;
+        let profile = Profile::Collective { copy: true };
+        let got = profile.with_exchange(plan.arena_bytes(), |queue| {
+            queue.run(&plan, &data)
+        })?;
+        assert_eq!(got, wanted);
+    }
+    Ok(())
+}
+```
+
+The example uses the eight-role configuration. Set
+`G2CF_RUN_LOCAL_EXCHANGE` only inside an exclusive lease after preflight.
+Choose `Profile::StockNic { copy: true }` for the combined configuration.
+One callback can run multiple plans. Reserve the largest `arena_bytes()`
+and check `remaining_copies()` before each call. A session admits up to
+32,767 three-worker copies. That limit is tested offline. The largest
+live session below used 555. The plan also limits the logical size matrix
+to 32,767 cells and the page-rounded arena to 8 MiB.
+
+* Each nonempty piece uses at least three 128-byte blocks, split
+  across the three workers. Sources and destinations have separate
+  storage with at least 128 bytes of guard space between them.
+* Broadcast and all-gather forward the previous destination after all
+  ranks retire. The packet addresses and completion order establish
+  forwarding. A read directly from the origin would produce identical
+  output bytes. All-to-all sends the nonempty cells directly. Gather
+  and all-gather concatenate in sender order. The host packs the input
+  and unpacks the output. It does no intermediate forwarding.
+* The owner checks the complete arena twice with different staging
+  fill patterns before the first copy and again after the last.
+  It derives expected bytes from the original input, including padding,
+  guards and unused space. Each aligned guard word depends on its
+  position so a copy extending one block into the next guard is visible.
+  Invalid input lengths consume no receipt.
+  A transfer or verification failure closes admission for that session.
+
+Run `g2cf-collective exchange-audit` offline. After the profile's
+preflight, use `--exchange-sweep --copy` or `--exchange-sweep --all --copy`
+under an exclusive lease. Each sweep checked 555 copies and 619,048
+output bytes. Use `--exchange-limit` in place of `--exchange-sweep` to
+check the maximum arena with 4,194,048 output bytes.
 
 ### PDMA descriptor rings
 
@@ -391,6 +507,89 @@ Refresh the [DMA images](../../FIRMWARE.md#dma-image-compatibility)
 even when their filenames and capabilities are the same. In particular,
 the direct ring is reachable before a GPQ binding. Only the digests
 listed below are accepted by the corresponding live clients.
+
+### Host-to-HBM FP32 addition
+
+The trial uses the [dedicated patch](pdma_tx_receipt.json), ordinary
+direct RX and a separate TX image. Run
+`g2cf-pdma-check --tx-reduce-receipt --tx TX.bin` to check the TX
+container offline. Run `g2cf-pdma --preflight-fp32-add` to check the
+runtime and both image hashes before opening a device.
+
+**Interruption risk.** Limit this trial to a supervised exclusive lease.
+A stall or forced teardown can leave the write-reduction setting enabled.
+Ordinary workers do not clear it on startup. Only clean completion has been
+qualified. If the owner is lost mid-trial, suspend reuse until the hardware
+owner verifies recovery and ordinary copy behavior.
+
+With an exclusive lease, `g2cf-pdma --fp32-add` checks one case.
+`--fp32-add-sweep` checks multiple sizes. The owner verifies the
+data receipt, the separate clear receipt and an ordinary copy after
+the addition. Both receipts must settle before reuse. The
+[wire contract](src/pdma/reduce_receipt.rs) admits one aligned,
+unfragmented FP32 H2D operation into HBM. Queue reductions, casting,
+strides, gates and other destinations are outside this trial.
+Existing direct and stock-queue commands keep their original profiles.
+
+### Measured weight staging
+
+If a graph uses a weight once, start with direct HBM. Reusing a large
+operand in several products can repay the cost of a fresh eDMA copy.
+Measure the same graph with your input sizes and wait policy. Include
+the copies and completion checks in the timed interval. Allocate SRAM
+scratch through the same session.
+
+1. Build ordinary MME and TPC nodes in execution order with any required
+   control dependencies. For direct HBM, call `b.stage_weights(nodes, &[])`
+   in `prepare_long_pipeline`. For each staging candidate, call
+   `b.stage_weights(nodes, pairs)` in `prepare_edma_pipeline`.
+2. Warm and time the alternatives in alternating orders. Check outputs
+   and guard regions, then release the calibration plans. Exclude
+   unstable results before selecting the production plan.
+3. Use `prepare_weight_staging` with the original nodes. It infers data
+   edges, checks the bindings of every candidate and builds only the
+   winner. A tie favors direct HBM, then the first candidate. Every
+   run of a staged plan recopies the selected inputs. For residency
+   across separate calls, see `WeightPlacement`.
+
+```rust
+use g2cf_exec::{
+    arena::Span,
+    packets::dag::Node,
+    runtime::dag::{DagSession, PreparedDag, WeightStaging},
+};
+use std::{error::Error, time::Duration};
+
+fn prepare_measured(
+    session: &mut DagSession,
+    nodes: Vec<Node>,
+    source: Span,
+    scratch: Span,
+    direct: Duration,
+    staged: Duration,
+) -> Result<PreparedDag, Box<dyn Error>> {
+    let pair = [[source, scratch]];
+    let choices = [WeightStaging { bindings: &pair, elapsed: staged }];
+    session.prepare_weight_staging(direct, &choices, |_| Ok(nodes))
+}
+```
+
+Each candidate supplies one or two independent `[HBM B, SRAM scratch]`
+pairs. Use the exact read-only B span and an unused span of equal size.
+Matching B inputs move together. For a pitched matrix, end both spans at
+the last logical element and match all row views. The copy skips row
+padding. Row bytes and pitch must be multiples of 128, and at most 1,280
+pitched rows are supported. Only ordinary supported pipelines qualify.
+
+The [example](src/bin/edma/staging.rs) uses a median and at least 20
+paired wins over HBM in 30 rounds. On one HL-225, for two 8 MiB BF16
+weights and 24-row products, direct HBM won at one use of the second
+weight. At 19 uses, staging only that weight saved 10.71–11.75% of
+graph wall time across four runs. No reuse threshold is built in.
+With the stock compute scheduler, the full SRAM configuration and an
+exclusive device lease, run `g2cf-dag-edma --staging ADD.bin 19` using
+the BF16 add kernel. Repeat with `--reverse` and with `--spin` before
+the optional `--reverse`.
 
 ### Whole-image rotation
 
@@ -424,6 +623,52 @@ reference checks, uploads, hardware execution and guarded readback.
 qualification returned 22,405,659 exact image bytes, including padded
 RGB and 1080p inputs. Session setup and the required lease are the
 same as for the paired Queue 0 tests.
+
+The default sends each phase's image lanes and table page in one PDMA
+batch. The 21-image sweep took 1,789.17 ms at the median on an HL-225,
+down from 2,052.99 ms before the host and transfer changes. The new
+host code with separate transfers took 1,811.09 ms. Each arm ran once
+in each of the six possible orders after warmup. All arms checked both
+128 KiB lanes and the full 4 KiB page before and after every job.
+Use `queue.set_transfer_batching(false)` before checking the remaining
+budget, or run `g2cf-rot --queue-images --separate-transfers`.
+
+### Eight image orientations
+
+Use this profile when the `rot-axes` worker is available. Give the
+caller the orientation value and already decoded pixels. The
+[orientation enum](src/rot/axes.rs) accepts EXIF values 1 through 8.
+For descriptor tables, convert with `wire_code` and `from_wire`.
+The descriptor field has a different numbering convention.
+
+```rust
+use g2cf_exec::rot::{ImagePlan, Orientation};
+use g2cf_exec::runtime::rot::with_axes_queue;
+
+pub fn orient(rgb: &[u8], tag: u8) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let plan = ImagePlan::oriented(641, 479, 3, 1928, Orientation::try_from(tag)?)?;
+    assert_eq!(plan.jobs(), 16);
+    with_axes_queue(|queue| queue.rotate(&plan, rgb))
+}
+```
+
+Use `g2cf-rot axes-audit` offline. For hardware, use the axes
+patch and image, the stock compute scheduler and `--axes-preflight`.
+`--axes-images` checked all eight transforms on seven shapes on an
+HL-225, including 1080p RGB. All 59,748,424 bytes matched. An
+independent plane sweep with `--axes-sweep` checked 7,680 paired
+jobs with both dense and padded pitches. For caller-defined plane
+placement, use `OrientedPlane` and `Queue::submit_oriented`.
+Some orientations require an extra source guard row or host channel
+reordering. One-pass half turns are the default on the axes profile.
+
+On the 21-image rotation workload, `--axes-rotations` took 1,337.42 ms
+at the median. The same worker with `--axes-rotations --two-pass`
+took 1,790.73 ms. The original Queue 0 worker with `--queue-images`
+took 1,790.49 ms. Each ran 12 times after warmup. All 22,405,659 bytes
+matched every time. The one-pass half turns reduced the total number of
+paired jobs from 537 to 402. Both directions of quarter turn already
+use one pass.
 
 ### Grayscale JPEG pilot
 
@@ -465,6 +710,8 @@ binary and shared memory in the same extension slot.
 |---|---|---|
 | ROT direct | `eng_g2cf_rot.bin` | `8df0b4fe5b0c35c19947d2f417e0ca9b9baf51aad0affabb1c9c2b8d32206897` |
 | ROT Queue 0 | `eng_g2cf_rot.bin` | `32a593b1df5b8c3c5ad14ee93c47186241d9216b4a59b226eabf64be503440fb` |
+| ROT axes | `eng_g2cf_rot_axes.bin` | `3b310ac5c72b943b5c5a31b43d2b2e60ceaf0771395a9f6272109c4fae4970d2` |
+| PDMA TX FP32 ADD | `eng_g2cf_pdma_tx_reduce_fp32_add_receipt.bin` | `b97c20142f7254419d3f60b6bd779510999c6356748bedd01941b8f926f80e85` |
 | PDMA direct | `eng_g2cf_pdma_rx.bin` | `79f42fc4d95b1d230125e741509e5d403d0cb5595e4e5fb1f4059ec8e08def64` |
 | PDMA direct | `eng_g2cf_pdma_tx.bin` | `bf5cf1efafa065be1bdafa95faa97817f7f50b699f537d263f2977835c5b86a5` |
 | PDMA GPQ1 | `eng_g2cf_pdma_rx.bin` | `afc30e490892dae50fbb095f3c077d45e614aa3cb9a7790340a7e89dbd9f9abb` |

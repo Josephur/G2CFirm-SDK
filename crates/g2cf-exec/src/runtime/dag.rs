@@ -47,8 +47,10 @@ pub use session::{
     CompactSetupPolicy, DagBinder, DagConfig, DagSession, DeviceMarkers, Flight, FlightBank,
     FlightProfile, FlightQueue, FlightReport, HBM_APERTURE_BYTES, MAX_HBM_BYTES, MAX_SHARED_BYTES,
     MIN_HBM_BYTES, MIN_SHARED_BYTES, PrefetchSession, PreparedDag, PreparedFlight,
-    PreparedPrefetch, PreparedQueueTrace, ProfiledRun, QueueCapture, QueueProfile, ResidentBuffer,
-    RunProfile, RunReport, SequenceProfile, StagedKernel, WeightPlacement, WorkerInterval,
+    PreparedPrefetch, PreparedQueueTrace, PreparedSplitQueueTrace, ProfiledRun, QueueCapture,
+    QueueProfile, ResidentBuffer, RunProfile, RunReport, SequenceProfile, SplitQueueCapture,
+    SplitQueueProfile, SplitWorkerInterval, StagedKernel, WeightPlacement, WeightStaging,
+    WorkerInterval,
 };
 pub use slices::chain_sweep;
 pub use sram_placement::{SramPlacement, sram_placement_sweep};

@@ -18,6 +18,9 @@ pub const CAPS: u32 = CAP_QUEUE | CAP_DIRECT | CAP_CW90 | CAP_CCW90 | CAP_PITCH 
 /// Queue 0 uses the serialized stock compute scheduler wire profile.
 pub const CAP_STOCK: u32 = 64;
 pub const CAPS_STOCK: u32 = CAPS | CAP_STOCK;
+/// The six additional transforms are admitted only under stock Queue 0.
+pub const CAP_AXES: u32 = 128;
+pub const CAPS_AXES: u32 = CAPS_STOCK | CAP_AXES;
 pub const CTRL_OFFSET: u32 = 0x3000;
 pub const BIND_OFFSET: u32 = 0x3100;
 pub const REQUEST_OFFSET: u32 = 0x3140;
@@ -30,6 +33,12 @@ pub const MODE_QUEUE: u32 = 0;
 pub const MODE_DIRECT: u32 = 1;
 pub const CW90: u32 = 1;
 pub const CCW90: u32 = 2;
+pub const TRANSPOSE: u32 = 3;
+pub const TRANSVERSE: u32 = 4;
+pub const IDENTITY: u32 = 5;
+pub const MIRROR_X: u32 = 6;
+pub const MIRROR_Y: u32 = 7;
+pub const HALF: u32 = 8;
 pub const STATE_BOOT: u32 = 1;
 pub const STATE_READY: u32 = 2;
 pub const STATE_FAULT: u32 = 3;
@@ -296,6 +305,27 @@ impl Request {
     /// Check both disjoint guarded spans, including the extra IRT input row.
     #[must_use]
     pub fn valid(&self, binding: &Binding, seq: u32) -> bool {
+        self.validate(binding, seq, false)
+    }
+
+    /// Validate against a worker with verified `CAPS_AXES`. The older
+    /// `valid` path continues to reject all additional turn codes.
+    #[must_use]
+    pub fn valid_axes(&self, binding: &Binding, seq: u32) -> bool {
+        self.validate(binding, seq, true)
+    }
+
+    fn validate(&self, binding: &Binding, seq: u32, axes: bool) -> bool {
+        let (cols, rows) = match self.turn {
+            CW90 | CCW90 => (self.height, self.width),
+            TRANSPOSE | TRANSVERSE if axes && binding.mode == MODE_QUEUE => {
+                (self.height, self.width)
+            }
+            IDENTITY | MIRROR_X | MIRROR_Y | HALF if axes && binding.mode == MODE_QUEUE => {
+                (self.width, self.height)
+            }
+            _ => return false,
+        };
         let pitch = |bytes: u32, row: u32| {
             bytes == row || (row < bytes && bytes <= MAX_STRIDE && bytes.is_multiple_of(ALIGNMENT))
         };
@@ -304,26 +334,35 @@ impl Request {
             || self.seq != seq
             || self.end_seq != seq
             || self.reserved != [0; 6]
-            || !matches!(self.turn, CW90 | CCW90)
             || !(BLOCK..=MAX_WIDTH).contains(&self.width)
             || !(BLOCK..=MAX_HEIGHT).contains(&self.height)
             || !(self.width | self.height).is_multiple_of(BLOCK)
             || !pitch(self.src_stride, self.width)
-            || !pitch(self.dst_stride, self.height)
+            || !pitch(self.dst_stride, cols)
             || !(self.src | self.dst).is_multiple_of(ALIGNMENT)
             || self.src < GUARD
             || self.dst < GUARD
         {
             return false;
         }
+        // Reserve one additional row below the base for vertically
+        // reversed input. The pitch check above limits this addition.
+        let prefix = if matches!(self.turn, MIRROR_Y | HALF) {
+            self.src_stride + GUARD
+        } else {
+            GUARD
+        };
+        if self.src < prefix {
+            return false;
+        }
         let src_end = u64::from(self.src)
             + u64::from(self.src_stride) * u64::from(self.height)
             + u64::from(self.width + GUARD);
         let dst_end = u64::from(self.dst)
-            + u64::from(self.dst_stride) * u64::from(self.width - 1)
-            + u64::from(self.height + GUARD);
+            + u64::from(self.dst_stride) * u64::from(rows - 1)
+            + u64::from(cols + GUARD);
         src_end.max(dst_end) <= u64::from(binding.lane_bytes)
-            && (src_end <= u64::from(self.dst - GUARD) || dst_end <= u64::from(self.src - GUARD))
+            && (src_end <= u64::from(self.dst - GUARD) || dst_end <= u64::from(self.src - prefix))
     }
 }
 

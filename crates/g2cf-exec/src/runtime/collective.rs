@@ -9,6 +9,7 @@ use std::fmt::Debug;
 use std::time::{Duration, Instant};
 mod engine;
 mod group;
+pub use group::ExchangeQueue;
 mod images;
 mod post;
 mod probe;

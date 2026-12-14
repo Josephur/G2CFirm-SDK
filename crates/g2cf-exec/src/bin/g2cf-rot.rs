@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Offline ROT checks by default. Live commands require a private, pinned
-//! override and an exclusive lease. The two preflight choices open no device.
+//! override and an exclusive lease. The preflight choices open no device.
 use g2cf_exec::arena::Arena;
 use g2cf_exec::rot::{Counters, Path, Plan, Plane, Turn};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -9,6 +9,8 @@ use g2cf_proto::rot::{BLOCK, MAX_HEIGHT, MAX_WIDTH};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 
+#[path = "rot/axes.rs"]
+mod axes;
 #[path = "rot/capture.rs"]
 mod capture;
 #[path = "rot/images.rs"]
@@ -104,13 +106,45 @@ fn audit(mut output: Option<&mut dyn Write>) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [op] if op == "image-sweep" => images::model(),
+        [op] if op == "image-sweep" => images::model(images::Suite::TwoPass),
+        [op] if op == "axes-audit" => {
+            axes::audit(None)?;
+            images::model(images::Suite::Rotations)?;
+            images::model(images::Suite::All)
+        }
+        [op, file] if op == "axes-vectors" => {
+            axes::audit(Some(&mut BufWriter::new(File::create_new(file)?)))
+        }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        [op] if op == "--queue-images" => images::live(),
+        [op] if op == "--axes-preflight" => {
+            rot::axes_preflight()?;
+            println!(
+                "ROT axes preflight PASS  worker, stock scheduler and libraries, no device opened"
+            );
+            Ok(())
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        [op] if op == "--axes-single" || op == "--axes-sweep" => axes::live(op == "--axes-single"),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        [op] if op == "--axes-images" => images::live(true, images::Suite::All, true),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        [op] if op == "--axes-rotations" => images::live(true, images::Suite::Rotations, true),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        [op, flag] if op == "--axes-rotations" && flag == "--two-pass" => {
+            images::live(true, images::Suite::TwoPass, true)
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        [op] if op == "--queue-images" => images::live(true, images::Suite::TwoPass, false),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        [op, flag] if op == "--queue-images" && flag == "--separate-transfers" => {
+            images::live(false, images::Suite::TwoPass, false)
+        }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         [op] if op == "--queue-preflight" => {
             rot::queue_preflight()?;
-            println!("ROT Queue 0 preflight PASS  pinned scheduler, worker and libraries, no device opened");
+            println!(
+                "ROT Queue 0 preflight PASS  pinned scheduler, worker and libraries, no device opened"
+            );
             Ok(())
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -130,12 +164,14 @@ fn main() -> Result<()> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         [op] if op == "--sweep" => rot::run(Trial::Sweep),
         [op] if op == "audit" => audit(None),
-        [op, file] if op == "image" || op == "queue-image" => {
+        [op, file] if matches!(op.as_str(), "image" | "queue-image" | "axes-image") => {
             let mut bytes = Vec::new();
             File::open(file)?
                 .take(g2cf_exec::rot::IMAGE_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)?;
-            if op == "queue-image" {
+            if op == "axes-image" {
+                g2cf_exec::rot::check_axes_image(&bytes)?;
+            } else if op == "queue-image" {
                 g2cf_exec::rot::check_queue_image(&bytes)?;
             } else {
                 g2cf_exec::rot::check_image(&bytes)?;
@@ -146,7 +182,14 @@ fn main() -> Result<()> {
         [op, file] if op == "vectors" => audit(Some(&mut BufWriter::new(File::create_new(file)?))),
         [op, dir] if op == "verify" => capture::verify(std::path::Path::new(dir)),
         _ => {
-            Err("usage: g2cf-rot audit | image BIN | queue-image BIN | vectors NEW_FILE | verify CAPTURE_DIR | image-sweep | --preflight | --boot | --single | --sweep | --queue-preflight | --queue-single | --queue-sweep | --queue-images".into())
+            const OFFLINE: &str = "usage: g2cf-rot audit | image BIN | queue-image BIN | vectors NEW_FILE | verify CAPTURE_DIR | image-sweep | axes-audit | axes-image BIN | axes-vectors NEW_FILE";
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let usage = format!(
+                "{OFFLINE} | --preflight | --boot | --single | --sweep | --queue-preflight | --queue-single | --queue-sweep | --queue-images [--separate-transfers] | --axes-preflight | --axes-single | --axes-sweep | --axes-images | --axes-rotations [--two-pass]"
+            );
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            let usage = OFFLINE;
+            Err(usage.into())
         }
     }
 }

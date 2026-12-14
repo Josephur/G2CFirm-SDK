@@ -4,7 +4,8 @@
 
 use g2cf_exec::pdma::{
     COMPUTE_STREAM_ROUTING, OVERRIDE_BOTH_JSON, OVERRIDE_RX_JSON, OVERRIDE_TX_JSON,
-    audit_device_queue_image, audit_packed_image, audit_stock_queue_image, placement,
+    audit_device_queue_image, audit_packed_image, audit_stock_queue_image,
+    audit_tx_reduce_receipt_image, placement,
 };
 use g2cf_proto::pdma::Role;
 use std::path::PathBuf;
@@ -15,6 +16,15 @@ enum Profile {
     Direct,
     Stock,
     Device,
+    TxReduceReceipt,
+}
+
+fn binary_name(role: Role, profile: Profile) -> &'static str {
+    if profile == Profile::TxReduceReceipt && role == Role::Tx {
+        "eng_g2cf_pdma_tx_reduce_fp32_add_receipt"
+    } else {
+        placement(role).g2cf_binary
+    }
 }
 
 fn audit_file(path: &PathBuf, role: Role, profile: Profile) -> Result<(), String> {
@@ -28,12 +38,16 @@ fn audit_file(path: &PathBuf, role: Role, profile: Profile) -> Result<(), String
         Profile::Direct => audit_packed_image(&bytes, role)?,
         Profile::Device if role == Role::Rx => audit_device_queue_image(&bytes)?,
         Profile::Device => return Err("GPQ2 is RX-only".into()),
+        Profile::TxReduceReceipt if role == Role::Tx => audit_tx_reduce_receipt_image(&bytes)?,
+        Profile::TxReduceReceipt => {
+            return Err("TX FP32 ADD receipt-ordered reduction is TX-only".into());
+        }
     };
     let p = placement(role);
     println!(
         "PASS {:?} ({} / ARC {}): {} bytes, magic={:#010x}, abi={}, caps={:#x}, ctrl={:#x}, reset={:#x}, trap={:#x}",
         role,
-        p.g2cf_binary,
+        binary_name(role, profile),
         p.arc_cpu_id,
         info.total_bytes,
         info.magic,
@@ -56,6 +70,9 @@ fn main() -> ExitCode {
         match arg.as_str() {
             "--stock" if profile == Profile::Direct => profile = Profile::Stock,
             "--device" if profile == Profile::Direct => profile = Profile::Device,
+            "--tx-reduce-receipt" if profile == Profile::Direct => {
+                profile = Profile::TxReduceReceipt
+            }
             "--rx" | "--tx" => {
                 let Some(path) = args.next().filter(|p| !p.starts_with("--")) else {
                     eprintln!("missing image path for {arg}");
@@ -73,7 +90,7 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: g2cf-pdma-check [--stock] [--rx RX.bin] [--tx TX.bin]\n       g2cf-pdma-check --device --rx RX.bin"
+                    "usage: g2cf-pdma-check [--stock] [--rx RX.bin] [--tx TX.bin]\n       g2cf-pdma-check --device --rx RX.bin\n       g2cf-pdma-check --tx-reduce-receipt --tx TX_REDUCE_RECEIPT.bin"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -93,7 +110,7 @@ fn main() -> ExitCode {
             p.cluster_name,
             p.cluster_index_1_24_2,
             p.stock_binary,
-            p.g2cf_binary,
+            binary_name(role, profile),
             p.arc_cpu_id,
             p.eng_type,
             p.dccm_addr,
@@ -115,6 +132,12 @@ fn main() -> ExitCode {
     }
     if profile == Profile::Device && (rx_path.is_none() || tx_path.is_some()) {
         eprintln!("--device requires only --rx for GPQ2. Check its GPQ1 peer with --stock --tx");
+        return ExitCode::from(2);
+    }
+    if profile == Profile::TxReduceReceipt && (tx_path.is_none() || rx_path.is_some()) {
+        eprintln!(
+            "--tx-reduce-receipt requires only --tx for the opt-in receipt-ordered TX FP32 ADD image"
+        );
         return ExitCode::from(2);
     }
     for (role, path) in [(Role::Rx, rx_path), (Role::Tx, tx_path)] {

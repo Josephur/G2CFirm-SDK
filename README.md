@@ -34,6 +34,8 @@ cargo doc --workspace --no-deps --locked --offline
 cargo run --locked --offline -p g2cf-exec --example fp8_pipeline
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- audit
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- image-sweep
+cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- axes-audit
+cargo run --locked --offline -p g2cf-exec --bin g2cf-collective -- exchange-audit
 cargo run --locked --offline -p g2cf-exec --bin g2cf-dec -- sim-pilot
 ```
 
@@ -51,6 +53,32 @@ use a C11 compiler (`cc` or `CC`) to build temporary test libraries.
 They need no vendor installation or hardware.
 
 ## Snapshots
+
+### Weight placement, queue timing, local exchanges and oriented images
+
+All existing profiles keep the worker images and checksums from
+[`91bcb70b`](https://github.com/Josephur/G2CFirm-SDK/commit/91bcb70b98a91bed6a5724dd97af148c33bdad87).
+[Measured weight staging](crates/g2cf-exec/README.md#measured-weight-staging)
+lets a graph choose between direct HBM and fresh copies into one or
+two SRAM banks. Existing graphs keep their placement. The
+[rotation queue](crates/g2cf-exec/README.md#whole-image-rotation)
+now batches the table and image transfers by default. All before and
+after checks remain enabled. Use `queue.set_transfer_batching(false)`
+to send the ranges separately. The new [entry wait diagnostic](crates/g2cf-exec/README.md#queue-entry-waits)
+separates leading dependencies from the remaining queue interval.
+
+Two new profiles need their own separately supplied workers. Use
+[oriented images](crates/g2cf-exec/README.md#eight-image-orientations)
+for one-pass half turns and reflections. The [TX addition trial](crates/g2cf-exec/README.md#host-to-hbm-fp32-addition)
+checks an FP32 sum and a following ordinary transfer under the same
+owner. The TX trial is isolated because recovery after interruption is
+unverified. Stock NIC images remain in place in both profiles.
+
+[Local byte exchanges](crates/g2cf-exec/README.md#local-byte-exchanges)
+use the existing collective and combined copy profiles. Run
+`g2cf-collective exchange-audit` offline. These operations copy between
+local HBM buffers on a single device. Remote transport remains outside
+the profile.
 
 ### DMA control correction and receipt checks
 
@@ -220,7 +248,7 @@ own image capability checks.
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`50016b5163e48d0254d7b9a469f40977df1f4ec0`. The SDK ships their Rust
+`8dde532bfd06d2d2a0084d9ea192c2879e145b8e`. The SDK ships their Rust
 implementation, tests and local C11 loader fixtures. Checks against matching firmware C headers
 and ARC executables run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.

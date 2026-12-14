@@ -318,12 +318,16 @@ impl Session {
     }
 
     pub(super) fn download(&mut self, src: Span) -> Result<Vec<u8>> {
+        self.download_poisoned(src, 0xd3)
+    }
+
+    pub(super) fn download_poisoned(&mut self, src: Span, poison: u8) -> Result<Vec<u8>> {
         self.owned(src)?;
         let len = usize::try_from(src.bytes()).map_err(|_| "download size overflow")?;
         let mut result = vec![0; len];
         for (i, part) in result.chunks_mut(STAGING as usize).enumerate() {
             let source = src.subspan(i as u64 * STAGING, part.len() as u64)?;
-            part.copy_from_slice(self.rx_chunk(source)?);
+            part.copy_from_slice(self.rx_chunk(source, poison)?);
         }
         Ok(result)
     }
@@ -340,11 +344,11 @@ impl Session {
             return consume(&self.download(src)?);
         }
         self.owned(src)?;
-        consume(self.rx_chunk(src)?)
+        consume(self.rx_chunk(src, 0xd3)?)
     }
 
     // Only called after checking ownership of the whole source allocation.
-    fn rx_chunk(&mut self, source: Span) -> Result<&[u8]> {
+    fn rx_chunk(&mut self, source: Span, poison: u8) -> Result<&[u8]> {
         if source.bytes() > STAGING || source.bytes() > self.staging.bytes {
             return Err("download exceeds pinned staging allocation".into());
         }
@@ -352,7 +356,7 @@ impl Session {
         let host = self.staging.info.host_address.cast::<u8>();
         // SAFETY: the previous transfer has drained. Poison the checked
         // mapped range so a missing D2H cannot pass after H2D.
-        unsafe { ptr::write_bytes(host, 0xd3, len) };
+        unsafe { ptr::write_bytes(host, poison, len) };
         self.rx.copy(
             &self.dev,
             Direction::DeviceToHost,

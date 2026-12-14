@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Host tiling over the existing two-worker, one-byte ROT descriptor.
-use super::{Error, Plan, Plane, Result, Turn};
+use super::{Error, Orientation, OrientedPlane, Plan, Result};
 use g2cf_proto::rot::{
-    ALIGNMENT, BLOCK, CAPS_STOCK, GUARD, MAX_HEIGHT, MAX_JOBS, MAX_WIDTH, MODE_QUEUE,
-    PROGRAM_BYTES, PROGRAM_SLOT,
+    ALIGNMENT, BLOCK, GUARD, MAX_HEIGHT, MAX_JOBS, MAX_WIDTH, MODE_QUEUE, PROGRAM_BYTES,
+    PROGRAM_SLOT,
 };
 
 const W: usize = MAX_WIDTH as usize;
@@ -21,8 +21,9 @@ pub enum Angle {
 /// U8 plane per job. Large images are split into byte rectangles and cropped
 /// after rotation. Host pitch and padding never appear in the descriptors.
 ///
-/// Output is dense. A half turn uses two clockwise passes and a full-size
-/// intermediate image. The plan owns no device addresses.
+/// Output is dense. [ImagePlan::new] preserves the two-pass half turn
+/// for quarter-turn workers. [ImagePlan::oriented] uses a single pass
+/// on an eight-orientation worker. The plan owns no device addresses.
 ///
 /// ```
 /// use g2cf_exec::rot::{Angle, ImagePlan};
@@ -47,7 +48,7 @@ struct Pass {
     height: usize,
     pixel_bytes: usize,
     stride: usize,
-    turn: Turn,
+    turn: Orientation,
 }
 
 impl ImagePlan {
@@ -60,6 +61,41 @@ impl ImagePlan {
         pixel_bytes: usize,
         stride: usize,
         angle: Angle,
+    ) -> Result<Self> {
+        let turn = match angle {
+            Angle::Cw90 | Angle::HalfTurn => Orientation::Cw90,
+            Angle::Ccw90 => Orientation::Ccw90,
+        };
+        Self::build(
+            width,
+            height,
+            pixel_bytes,
+            stride,
+            turn,
+            angle == Angle::HalfTurn,
+        )
+    }
+
+    /// Apply a single orientation to an interleaved image. The byte order
+    /// within a pixel is preserved, including pixels split across tiles.
+    /// Except for quarter turns, this requires a [Plan::axes_queue] worker.
+    pub fn oriented(
+        width: usize,
+        height: usize,
+        pixel_bytes: usize,
+        stride: usize,
+        turn: Orientation,
+    ) -> Result<Self> {
+        Self::build(width, height, pixel_bytes, stride, turn, false)
+    }
+
+    fn build(
+        width: usize,
+        height: usize,
+        pixel_bytes: usize,
+        stride: usize,
+        turn: Orientation,
+        twice: bool,
     ) -> Result<Self> {
         let row_bytes = width.checked_mul(pixel_bytes).ok_or(Error::Request)?;
         if row_bytes == 0 || height == 0 || stride < row_bytes {
@@ -77,13 +113,9 @@ impl ImagePlan {
             height,
             pixel_bytes,
             stride,
-            turn: if angle == Angle::Ccw90 {
-                Turn::CounterClockwise
-            } else {
-                Turn::Clockwise
-            },
+            turn,
         };
-        let second = (angle == Angle::HalfTurn).then(|| Pass {
+        let second = twice.then(|| Pass {
             row_bytes: height * pixel_bytes,
             height: width,
             stride: height * pixel_bytes,
@@ -111,7 +143,12 @@ impl ImagePlan {
     #[must_use]
     pub fn output_size(&self) -> [usize; 2] {
         let last = self.second.unwrap_or(self.first);
-        [last.height, last.row_bytes / last.pixel_bytes]
+        let width = last.row_bytes / last.pixel_bytes;
+        if last.turn.swaps_axes() {
+            [last.height, width]
+        } else {
+            [width, last.height]
+        }
     }
 
     /// Exact length of the returned image.
@@ -120,7 +157,7 @@ impl ImagePlan {
         self.first.row_bytes * self.first.height
     }
 
-    /// Paired queue submissions, including both passes for a half turn.
+    /// Paired queue submissions, including any second pass.
     /// Each odd final tile shares its submission with a checked 8 × 8 filler.
     #[must_use]
     pub fn jobs(&self) -> u32 {
@@ -139,18 +176,22 @@ impl ImagePlan {
     pub fn model_after(&self, plan: &Plan, completed: u32, input: &[u8]) -> Result<Vec<u8>> {
         let binding = plan.binding(0)?;
         let mut ordinal = completed;
-        self.apply(input, completed, |planes, inputs| {
+        let mut modeled = [Vec::new(), Vec::new()];
+        for buf in &mut modeled {
+            buf.try_reserve_exact(W * H).map_err(|_| Error::Request)?;
+        }
+        self.apply_borrowed(input, completed, |planes, inputs, place| {
             ordinal += 1;
             let table = (binding.mode == MODE_QUEUE)
-                .then(|| plan.table(ordinal, planes))
+                .then(|| plan.oriented_table(ordinal, planes))
                 .transpose()?;
-            if plan.caps == CAPS_STOCK {
+            if plan.stock() {
                 plan.stock_cg(ordinal)?;
             }
-            let run = |index: usize| {
+            for (index, out) in modeled.iter_mut().enumerate() {
                 let plane = planes[index];
                 let rank = index as u32;
-                let words = plan.packet(rank, ordinal, plane)?;
+                let words = plan.oriented_packet(rank, ordinal, plane)?;
                 if let Some(table) = &table {
                     let offset = index * (PROGRAM_SLOT as usize / 4);
                     let last = PROGRAM_BYTES as usize / 4 - 1;
@@ -162,17 +203,34 @@ impl ImagePlan {
                         return Err(Error::Program);
                     }
                 }
-                plan.model_packet(rank, plane, inputs[index], &words)
-            };
-            Ok([run(0)?, run(1)?])
+                plan.model_packet_into(rank, plane, inputs[index], &words, out)?;
+            }
+            place([&modeled[0], &modeled[1]])
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn apply<E: From<Error>>(
         &self,
         input: &[u8],
         completed: u32,
-        mut submit: impl FnMut([Plane; 2], [&[u8]; 2]) -> std::result::Result<[Vec<u8>; 2], E>,
+        mut submit: impl FnMut([OrientedPlane; 2], [&[u8]; 2]) -> std::result::Result<[Vec<u8>; 2], E>,
+    ) -> std::result::Result<Vec<u8>, E> {
+        self.apply_borrowed(input, completed, |planes, inputs, place| {
+            let rotated = submit(planes, inputs)?;
+            place([&rotated[0], &rotated[1]]).map_err(E::from)
+        })
+    }
+
+    pub(crate) fn apply_borrowed<E: From<Error>>(
+        &self,
+        input: &[u8],
+        completed: u32,
+        mut submit: impl FnMut(
+            [OrientedPlane; 2],
+            [&[u8]; 2],
+            &mut dyn FnMut([&[u8]; 2]) -> Result<()>,
+        ) -> std::result::Result<(), E>,
     ) -> std::result::Result<Vec<u8>, E> {
         if input.len() < self.input_bytes || completed > MAX_JOBS - self.jobs {
             return Err(Error::Request.into());
@@ -195,11 +253,11 @@ impl ImagePlan {
         if let Some(second) = self.second {
             let mut intermediate = allocate()?;
             self.first
-                .run(input, &mut intermediate, &mut scratch, &mut submit)?;
-            second.run(&intermediate, &mut output, &mut scratch, &mut submit)?;
+                .run_borrowed(input, &mut intermediate, &mut scratch, &mut submit)?;
+            second.run_borrowed(&intermediate, &mut output, &mut scratch, &mut submit)?;
         } else {
             self.first
-                .run(input, &mut output, &mut scratch, &mut submit)?;
+                .run_borrowed(input, &mut output, &mut scratch, &mut submit)?;
         }
         Ok(output)
     }
@@ -211,7 +269,7 @@ struct Tile {
     row: usize,
     width: usize,
     height: usize,
-    plane: Plane,
+    plane: OrientedPlane,
 }
 
 impl Pass {
@@ -233,38 +291,81 @@ impl Pass {
         let (w, h) = (pad(width), pad(height));
         // The input includes the IRT's extra read row. Keep the full
         // trailing input guard and leading output guard between the planes.
-        let src = GUARD.next_multiple_of(ALIGNMENT);
+        let extra = if matches!(self.turn, Orientation::MirrorY | Orientation::HalfTurn) {
+            w
+        } else {
+            0
+        };
+        let src = (GUARD + extra).next_multiple_of(ALIGNMENT);
         let dst = (src + w * (h + 1) + 2 * GUARD).next_multiple_of(ALIGNMENT);
         Tile {
             col,
             row,
             width,
             height,
-            plane: Plane::dense(w, h, src, dst, self.turn),
+            plane: OrientedPlane::oriented(w, h, src, dst, self.turn),
         }
     }
 
-    fn run<E: From<Error>>(
+    fn run_borrowed<E: From<Error>>(
         self,
         input: &[u8],
         output: &mut [u8],
         scratch: &mut [Vec<u8>; 2],
-        submit: &mut impl FnMut([Plane; 2], [&[u8]; 2]) -> std::result::Result<[Vec<u8>; 2], E>,
+        submit: &mut impl FnMut(
+            [OrientedPlane; 2],
+            [&[u8]; 2],
+            &mut dyn FnMut([&[u8]; 2]) -> Result<()>,
+        ) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         for job in 0..self.jobs() {
             let pair = [self.tile(2 * job), self.tile(2 * job + 1)];
             for (t, buf) in pair.into_iter().zip(scratch.iter_mut()) {
-                buf.clear();
-                buf.resize((t.plane.width * t.plane.height) as usize, 0);
-                for y in 0..t.height {
-                    let src = (t.row + y) * self.stride + t.col;
-                    let dst = y * t.plane.width as usize;
-                    buf[dst..dst + t.width].copy_from_slice(&input[src..src + t.width]);
+                let w = t.plane.width as usize;
+                let h = t.plane.height as usize;
+                let len = w * h;
+                if t.width == w && t.height == h {
+                    buf.resize(len, 0);
+                    for y in 0..h {
+                        let src = (t.row + y) * self.stride + t.col;
+                        let dst = y * w;
+                        buf[dst..dst + w].copy_from_slice(&input[src..src + w]);
+                    }
+                } else {
+                    buf.clear();
+                    buf.resize(len, 0);
+                    for y in 0..t.height {
+                        let src = (t.row + y) * self.stride + t.col;
+                        let dst = y * w;
+                        buf[dst..dst + t.width].copy_from_slice(&input[src..src + t.width]);
+                    }
                 }
             }
-            let rotated = submit(pair.map(|t| t.plane), [&scratch[0], &scratch[1]])?;
-            for (t, bytes) in pair.into_iter().zip(rotated) {
-                self.place(t, &bytes, output)?;
+            let mut placed = false;
+            submit(
+                pair.map(|t| t.plane),
+                [&scratch[0], &scratch[1]],
+                &mut |rotated| {
+                    if placed {
+                        return Err(Error::Readback);
+                    }
+                    self.place(pair[0], rotated[0], output)?;
+                    self.place(pair[1], rotated[1], output)?;
+                    placed = true;
+                    Ok(())
+                },
+            )?;
+            if !placed {
+                return Err(Error::Readback.into());
+            }
+        }
+        // A horizontal byte reversal also reverses the channels in every
+        // pixel. Restore them after all tiles have arrived so even a pixel
+        // wider than one tile is complete. No temporary image is needed.
+        if self.pixel_bytes > 1 && matches!(self.turn, Orientation::MirrorX | Orientation::HalfTurn)
+        {
+            for pixel in output.chunks_exact_mut(self.pixel_bytes) {
+                pixel.reverse();
             }
         }
         Ok(())
@@ -272,36 +373,160 @@ impl Pass {
 
     fn place(self, tile: Tile, bytes: &[u8], output: &mut [u8]) -> Result<()> {
         let pitch = tile.plane.height as usize;
-        if bytes.len() != pitch * tile.plane.width as usize {
+        let w_pad = tile.plane.width as usize;
+        if bytes.len() != pitch * w_pad {
             return Err(Error::Readback);
         }
+        if tile.width == 0 || tile.height == 0 {
+            return Ok(());
+        }
+        use Orientation::*;
+        let flip_x = matches!(self.turn, MirrorX | HalfTurn | Transverse | Ccw90);
+        let flip_y = matches!(self.turn, MirrorY | HalfTurn | Transverse | Cw90);
+        if !self.turn.swaps_axes() {
+            let x = if flip_x {
+                self.row_bytes - tile.col - tile.width
+            } else {
+                tile.col
+            };
+            let y = if flip_y {
+                self.height - tile.row - tile.height
+            } else {
+                tile.row
+            };
+            let left = if flip_x { w_pad - tile.width } else { 0 };
+            let top = if flip_y { pitch - tile.height } else { 0 };
+            for row in 0..tile.height {
+                let start = (top + row) * w_pad + left;
+                let out = (y + row) * self.row_bytes + x;
+                output[out..out + tile.width].copy_from_slice(&bytes[start..start + tile.width]);
+            }
+            return Ok(());
+        }
+        let bpp = self.pixel_bytes;
+        let out_rows = self.row_bytes / bpp;
+        let col_dst = if flip_y {
+            self.height - tile.row - tile.height
+        } else {
+            tile.row
+        };
+        let src_off = if flip_y { pitch - tile.height } else { 0 };
+        let line_at = |x: usize| -> &[u8] {
+            let src_row = if flip_x { w_pad - 1 - x } else { x };
+            let start = src_row * pitch + src_off;
+            &bytes[start..start + tile.height]
+        };
+        let row_dst_of =
+            |pixel: usize| -> usize { if flip_x { out_rows - 1 - pixel } else { pixel } };
+        let place_channel = |x: usize, pixel: usize, channel: usize, output: &mut [u8]| {
+            let line = line_at(x);
+            let dst = (row_dst_of(pixel) * self.height + col_dst) * bpp + channel;
+            for (i, &b) in line.iter().enumerate() {
+                output[dst + i * bpp] = b;
+            }
+        };
+
         // A hardware output row carries one byte of each output pixel.
         // Recover that byte's index using the *global* input column because
         // a tile boundary may split even a single RGB pixel.
-        for x in 0..tile.width {
-            let byte = tile.col + x;
-            let channel = byte % self.pixel_bytes;
-            let pixel = byte / self.pixel_bytes;
-            let (src, row, col) = match self.turn {
-                Turn::Clockwise => (
-                    x * pitch + pitch - tile.height,
-                    pixel,
-                    self.height - tile.row - tile.height,
-                ),
-                Turn::CounterClockwise => (
-                    (tile.plane.width as usize - 1 - x) * pitch,
-                    self.row_bytes / self.pixel_bytes - 1 - pixel,
-                    tile.row,
-                ),
-            };
-            let line = &bytes[src..src + tile.height];
-            let dst = (row * self.height + col) * self.pixel_bytes + channel;
-            if self.pixel_bytes == 1 {
+        let mut pixel = tile.col / bpp;
+        let mut channel = tile.col % bpp;
+        let mut x = 0;
+
+        if bpp == 1 {
+            while x < tile.width {
+                let line = line_at(x);
+                let dst = row_dst_of(pixel) * self.height + col_dst;
                 output[dst..dst + line.len()].copy_from_slice(line);
-            } else {
-                for (i, &b) in line.iter().enumerate() {
-                    output[dst + i * self.pixel_bytes] = b;
+                x += 1;
+                pixel += 1;
+            }
+            return Ok(());
+        }
+
+        if matches!(bpp, 2..=4) {
+            // Leading partial pixel split across the left tile boundary.
+            while x < tile.width && channel != 0 {
+                place_channel(x, pixel, channel, output);
+                x += 1;
+                channel += 1;
+                if channel == bpp {
+                    channel = 0;
+                    pixel += 1;
                 }
+            }
+            // Complete interleaved pixels: write contiguous output spans.
+            match bpp {
+                2 => {
+                    while x + 2 <= tile.width {
+                        let l0 = line_at(x);
+                        let l1 = line_at(x + 1);
+                        let dst = (row_dst_of(pixel) * self.height + col_dst) * 2;
+                        let out = &mut output[dst..dst + tile.height * 2];
+                        for ((px, &c0), &c1) in out.chunks_exact_mut(2).zip(l0).zip(l1) {
+                            px[0] = c0;
+                            px[1] = c1;
+                        }
+                        x += 2;
+                        pixel += 1;
+                    }
+                }
+                3 => {
+                    while x + 3 <= tile.width {
+                        let l0 = line_at(x);
+                        let l1 = line_at(x + 1);
+                        let l2 = line_at(x + 2);
+                        let dst = (row_dst_of(pixel) * self.height + col_dst) * 3;
+                        let out = &mut output[dst..dst + tile.height * 3];
+                        for (((px, &c0), &c1), &c2) in
+                            out.chunks_exact_mut(3).zip(l0).zip(l1).zip(l2)
+                        {
+                            px[0] = c0;
+                            px[1] = c1;
+                            px[2] = c2;
+                        }
+                        x += 3;
+                        pixel += 1;
+                    }
+                }
+                4 => {
+                    while x + 4 <= tile.width {
+                        let l0 = line_at(x);
+                        let l1 = line_at(x + 1);
+                        let l2 = line_at(x + 2);
+                        let l3 = line_at(x + 3);
+                        let dst = (row_dst_of(pixel) * self.height + col_dst) * 4;
+                        let out = &mut output[dst..dst + tile.height * 4];
+                        for ((((px, &c0), &c1), &c2), &c3) in
+                            out.chunks_exact_mut(4).zip(l0).zip(l1).zip(l2).zip(l3)
+                        {
+                            px[0] = c0;
+                            px[1] = c1;
+                            px[2] = c2;
+                            px[3] = c3;
+                        }
+                        x += 4;
+                        pixel += 1;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            // Trailing partial pixel split across the right tile boundary.
+            while x < tile.width {
+                place_channel(x, pixel, channel, output);
+                x += 1;
+                channel += 1;
+            }
+            return Ok(());
+        }
+
+        while x < tile.width {
+            place_channel(x, pixel, channel, output);
+            x += 1;
+            channel += 1;
+            if channel == bpp {
+                channel = 0;
+                pixel += 1;
             }
         }
         Ok(())

@@ -8,20 +8,24 @@ use crate::scal::{CompletionGroupInfoV3, StreamInfo};
 use std::{env, fs, path};
 
 const PAGE: usize = 4096;
-// The retirement checks below expect one stock dispatch per transfer.
-const _: () =
-    assert!(DATA as u64 <= STAGING && PAGE as u64 <= STAGING && PAGE >= TABLE_BYTES as usize);
+mod dma;
+const _: () = assert!(PAGE >= TABLE_BYTES as usize);
 const TABLE_OFFSET: usize = (PAGE - TABLE_BYTES as usize) / 2;
 const SCHEDULER: [u8; 32] = [
     0xab, 0xad, 0x56, 0x2f, 0x2a, 0x0a, 0xb9, 0xe8, 0xbd, 0x91, 0x31, 0x0d, 0xd6, 0x8a, 0xe0, 0x79,
     0x9e, 0xf1, 0xbe, 0x18, 0x19, 0x44, 0x49, 0x17, 0x49, 0x14, 0xce, 0x41, 0x71, 0x7a, 0x25, 0xd3,
 ];
 
-fn images() -> Result<()> {
-    validate_environment(Images::RotQueue)?;
+fn images(profile: QueueProfile) -> Result<()> {
+    validate_environment(Images::RotQueue(profile))?;
     let dir = env::var_os("HABANA_SCAL_BIN_PATH").ok_or("missing ROT image directory")?;
     let dir = path::Path::new(&dir);
-    check_queue_image(&fs::read(dir.join("eng_g2cf_rot.bin"))?)?;
+    match profile {
+        QueueProfile::QuarterTurns => check_queue_image(&fs::read(dir.join("eng_g2cf_rot.bin"))?)?,
+        QueueProfile::Axes => {
+            crate::rot::check_axes_image(&fs::read(dir.join("eng_g2cf_rot_axes.bin"))?)?
+        }
+    }
     let sched = dir.join("sched_cmpt_media.bin");
     // Tier C. The stock scheduler-to-worker dialect is part of this pin.
     if fs::read_link(&sched)? != path::Path::new("/opt/habanalabs/engines_fw/sched_cmpt_media.bin")
@@ -35,7 +39,13 @@ fn images() -> Result<()> {
 /// Verify both image identities, the unchanged stock symlinks, the SCAL
 /// patch and shared library pins without opening an accelerator.
 pub fn queue_preflight() -> Result<()> {
-    images()?;
+    images(QueueProfile::QuarterTurns)?;
+    check_libraries()
+}
+
+/// Verify the eight-orientation worker and the stock scheduler offline.
+pub fn axes_preflight() -> Result<()> {
+    images(QueueProfile::Axes)?;
     check_libraries()
 }
 
@@ -111,9 +121,11 @@ pub(super) fn cg_base(info: &StreamInfo, cg: &CompletionGroupInfoV3, n: u32) -> 
     Ok(cg.sm * 8192 + cg.sos_base)
 }
 
-fn page(plan: &Plan, n: u32, planes: [Plane; 2]) -> Result<[u8; PAGE]> {
+fn page(plan: &Plan, n: u32, planes: [impl Into<OrientedPlane>; 2]) -> Result<[u8; PAGE]> {
     let mut bytes = [0x97 ^ n as u8; PAGE];
-    let table = plan.table(n, planes)?.map(u32::to_le_bytes);
+    let table = plan
+        .oriented_table(n, planes.map(Into::into))?
+        .map(u32::to_le_bytes);
     bytes[TABLE_OFFSET..TABLE_OFFSET + TABLE_BYTES as usize].copy_from_slice(table.as_flattened());
     Ok(bytes)
 }
@@ -130,21 +142,46 @@ pub struct Rotation {
 }
 
 impl Job {
-    fn result(&self, plan: &Plan, n: u32, after: &[u8]) -> Result<Rotation> {
-        self.verify(plan, n, after)?;
-        let outputs = std::array::from_fn(|i| {
+    fn extract_outputs(&self, after: &[u8]) -> [Vec<u8>; 2] {
+        std::array::from_fn(|i| {
             let p = self.planes[i];
-            let mut output = Vec::with_capacity((p.width * p.height) as usize);
-            for y in 0..p.width {
+            let len = (p.width * p.height) as usize;
+            if p.dst_stride == p.output_width() {
+                let start = i * LANE + p.dst as usize;
+                return after[start..start + len].to_vec();
+            }
+            let mut output = Vec::with_capacity(len);
+            for y in 0..p.output_height() {
                 let j = i * LANE + (p.dst + y * p.dst_stride) as usize;
-                output.extend_from_slice(&after[j..j + p.height as usize]);
+                output.extend_from_slice(&after[j..j + p.output_width() as usize]);
             }
             output
-        });
+        })
+    }
+
+    fn dense_outputs<'a>(&self, after: &'a [u8]) -> Option<[&'a [u8]; 2]> {
+        if after.len() != DATA {
+            return None;
+        }
+        let p0 = self.planes[0];
+        let p1 = self.planes[1];
+        if p0.dst_stride != p0.output_width() || p1.dst_stride != p1.output_width() {
+            return None;
+        }
+        let s0 = p0.dst as usize;
+        let l0 = (p0.width * p0.height) as usize;
+        let s1 = LANE + p1.dst as usize;
+        let l1 = (p1.width * p1.height) as usize;
+        Some([&after[s0..s0 + l0], &after[s1..s1 + l1]])
+    }
+
+    #[cfg(test)]
+    fn result(&self, plan: &Plan, n: u32, after: &[u8]) -> Result<Rotation> {
+        self.verify(plan, n, after)?;
         Ok(Rotation {
             ordinal: n,
             cg_sob: plan.stock_cg(n)?,
-            outputs,
+            outputs: self.extract_outputs(after),
         })
     }
 }
@@ -201,24 +238,26 @@ pub struct Queue<'a> {
     owner: Owner,
     session: &'a mut Session,
     credits: Credits,
-    shared: Span,
     completed: u32,
     failed: bool,
     lanes: Vec<u8>,
+    expected: [Vec<u8>; 2],
+    batch_transfers: bool,
 }
 
-fn pair_budget(failed: bool, completed: u32, tx: u64, rx: u64) -> u32 {
+fn pair_budget(failed: bool, completed: u32, tx: u64, rx: u64, batched: bool) -> u32 {
     if failed {
         return 0;
     }
-    // Each pair uploads two spans and reads both before and after execution.
+    // Each of one upload and two downloads needs one or two completions.
+    let submissions = if batched { 1 } else { 2 };
     u64::from(MAX_JOBS.saturating_sub(completed))
-        .min((u64::MAX - tx) / 2)
-        .min((u64::MAX - rx) / 4) as u32
+        .min((u64::MAX - tx) / submissions)
+        .min((u64::MAX - rx) / (2 * submissions)) as u32
 }
 
 impl<'a> Queue<'a> {
-    fn bind(session: &'a mut Session) -> Result<Self> {
+    fn bind(session: &'a mut Session, profile: QueueProfile) -> Result<Self> {
         session.dev.check_chain_pools()?;
         let credits = Credits::new(session.compute.state)?;
         let shared = session.shared_span()?;
@@ -228,7 +267,7 @@ impl<'a> Queue<'a> {
             return Err("unexpected ROT table allocation".into());
         }
         let table = shared.subspan(TABLE_OFFSET as u64, TABLE_BYTES.into())?;
-        let owner = Owner::discover(session, Some(table))?;
+        let owner = Owner::discover(session, Some((table, profile)))?;
         for boot in &owner.boots {
             let cfg = u64::from(boot.aux[3]) << 32 | u64::from(boot.aux[5]);
             if shared.overlaps(Arena::hbm(cfg, 252)?.backing()) {
@@ -240,10 +279,11 @@ impl<'a> Queue<'a> {
             owner,
             session,
             credits,
-            shared,
             completed: 0,
             failed: false,
             lanes: Vec::new(),
+            expected: [Vec::new(), Vec::new()],
+            batch_transfers: true,
         })
     }
 
@@ -253,15 +293,57 @@ impl<'a> Queue<'a> {
     /// are compared after completion. A malformed pair is rejected before
     /// submission. A failed execution cannot be retried in this session.
     pub fn submit(&mut self, planes: [Plane; 2], inputs: [&[u8]; 2]) -> Result<Rotation> {
+        self.submit_oriented(planes.map(Into::into), inputs)
+    }
+
+    /// Submit two oriented byte planes. They may have different transforms
+    /// and strides. Extension codes require the axes worker on both ranks.
+    pub fn submit_oriented(
+        &mut self,
+        planes: [OrientedPlane; 2],
+        inputs: [&[u8]; 2],
+    ) -> Result<Rotation> {
+        let job = self.prepare(planes, Some(inputs))?;
+        self.run(job)
+    }
+
+    fn prepare(&mut self, planes: [OrientedPlane; 2], inputs: Option<[&[u8]; 2]>) -> Result<Job> {
         self.admit(1)?;
-        let job = Job::prepare(
+        Job::prepare_reusing(
             &self.owner.plan,
             self.completed + 1,
             planes,
-            Some(inputs),
+            inputs,
             std::mem::take(&mut self.lanes),
-        )?;
-        self.run(job)
+            std::mem::take(&mut self.expected),
+        )
+    }
+
+    fn submit_borrowed(
+        &mut self,
+        planes: [OrientedPlane; 2],
+        inputs: [&[u8]; 2],
+        mut place: impl FnMut([&[u8]; 2]) -> std::result::Result<(), crate::rot::Error>,
+    ) -> Result<()> {
+        let job = self.prepare(planes, Some(inputs))?;
+        self.run_with(job, |job, plan, n, after| {
+            let _ = plan.stock_cg(n)?;
+            if let Some(slices) = job.dense_outputs(after) {
+                place(slices)?;
+            } else {
+                let outputs = job.extract_outputs(after);
+                place([&outputs[0], &outputs[1]])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Send the complete lanes and their table in one PDMA batch per phase
+    /// (the default). Disable for separate submissions and completions as a
+    /// diagnostic control. Both modes verify all bytes before and after
+    /// execution. A change affects subsequent jobs and [Self::remaining_jobs].
+    pub fn set_transfer_batching(&mut self, enabled: bool) {
+        self.batch_transfers = enabled;
     }
 
     /// Remaining paired submissions in this session. Returns zero if an
@@ -273,6 +355,7 @@ impl<'a> Queue<'a> {
             self.completed,
             self.session.tx.state.current_value,
             self.session.rx.state.current_value,
+            self.batch_transfers,
         )
     }
 
@@ -287,16 +370,17 @@ impl<'a> Queue<'a> {
     }
 
     /// Rotate an interleaved image using the existing paired U8 workers.
-    /// Each pair goes through [Self::submit], including full readback and
-    /// guard checks. The result has dense rows with unchanged channel order.
+    /// Each pair executes through the full Queue 0 submission, readback and
+    /// guard verification path. The result has dense rows with unchanged
+    /// channel order.
     ///
     /// The complete image must fit the remaining queue budget. A bad input
     /// length or insufficient budget rejects the call before the first pair.
     /// A device error discards the partial image and ends admission.
     pub fn rotate(&mut self, plan: &ImagePlan, input: &[u8]) -> Result<Vec<u8>> {
         self.admit(plan.jobs())?;
-        plan.apply(input, self.completed, |planes, inputs| {
-            Ok(self.submit(planes, inputs)?.outputs)
+        plan.apply_borrowed(input, self.completed, |planes, inputs, place| {
+            self.submit_borrowed(planes, inputs, place)
         })
     }
 
@@ -312,45 +396,21 @@ impl<'a> Queue<'a> {
         self.owner.boundary(n)
     }
 
-    // Each <=256 KiB transfer uses a single stock PDMA dispatch. A failed
-    // submission must never free or overwrite that port's staging buffer.
-    fn upload(&mut self, span: Span, bytes: &[u8], n: u32) -> Result<()> {
-        let target = self
-            .session
-            .tx
-            .state
-            .current_value
-            .checked_add(1)
-            .ok_or("TX wrap")?;
-        let pending = Retention::arm("upload", n);
-        let result = self.session.upload(span, bytes);
-        if self.session.tx.state.current_value == target {
-            pending.proved();
-        }
-        result
-    }
-
-    fn inspect<T>(
-        session: &mut Session,
-        span: Span,
-        n: u32,
-        inspect: impl FnOnce(&[u8]) -> Result<T>,
-    ) -> Result<T> {
-        let target = session
-            .rx
-            .state
-            .current_value
-            .checked_add(1)
-            .ok_or("RX wrap")?;
-        let pending = Retention::arm("download", n);
-        let result = session.consume_download(span, inspect);
-        if session.rx.state.current_value == target {
-            pending.proved();
-        }
-        result
-    }
-
     fn run(&mut self, job: Job) -> Result<Rotation> {
+        self.run_with(job, |job, plan, n, after| {
+            Ok(Rotation {
+                ordinal: n,
+                cg_sob: plan.stock_cg(n)?,
+                outputs: job.extract_outputs(after),
+            })
+        })
+    }
+
+    fn run_with<T>(
+        &mut self,
+        job: Job,
+        extract: impl FnOnce(&Job, &Plan, u32, &[u8]) -> Result<T>,
+    ) -> Result<T> {
         self.admit(1)?;
         let n = self.completed + 1;
         let page = page(&self.owner.plan, n, job.planes)?;
@@ -361,12 +421,9 @@ impl<'a> Queue<'a> {
             .finish()?;
         self.failed = true;
         self.boundary(n - 1)?;
-        let data = self.session.hbm;
-        self.upload(data, &job.before, n)?;
-        self.upload(self.shared, &page, n)?;
-        if !Self::inspect(self.session, data, n, |b| Ok(b == job.before))?
-            || !Self::inspect(self.session, self.shared, n, |b| Ok(b == page))?
-        {
+        dma::upload(self.session, n, &job.before, &page, self.batch_transfers)?;
+        let (input, table) = dma::download(self.session, n, self.batch_transfers)?;
+        if input != job.before || table != page {
             return Err("ROT input, table, poison or guard staging mismatch".into());
         }
         self.boundary(n - 1)?;
@@ -381,12 +438,14 @@ impl<'a> Queue<'a> {
             );
             return Err(e);
         }
-        // The worker signals CG before it publishes the terminal counters
-        // and poisons the consumed Q0 words. Require both independently.
-        let late = self.owner.drain_queue(n);
+        // Wait for the host-mapped compute CG first to avoid polling PCIe BAR
+        // MMIO while the workers are still running. Because the worker signals
+        // CG before publishing terminal counters and consuming the final Q0
+        // word, independently drain both workers before proving retirement.
         let waited = self
             .credits
             .wait(&mut self.session.compute, &self.session.dev, n.into());
+        let late = self.owner.drain_queue(n);
         self.boundary(n)?;
         self.owner.packets(&job)?;
         self.boundary(n)?;
@@ -396,17 +455,18 @@ impl<'a> Queue<'a> {
         if late {
             return Err("ROT worker completion was late".into());
         }
-        // Validate each transfer in the borrowed staging slice before the next
-        // transfer reuses it. Only the dense worker output leaves this scope.
-        let result = Self::inspect(self.session, data, n, |after| {
-            job.result(&self.owner.plan, n, after)
-        })?;
-        if !Self::inspect(self.session, self.shared, n, |b| Ok(b == page))? {
+        // Validate both the guarded table page and full two-rank lanes in the
+        // borrowed staging slices before extracting any output bytes.
+        let (after, table) = dma::download(self.session, n, self.batch_transfers)?;
+        if table != page {
             return Err("ROT table or its guards changed after completion".into());
         }
+        job.verify(&self.owner.plan, n, after)?;
+        let result = extract(&job, &self.owner.plan, n, after)?;
         self.owner.packets(&job)?;
         self.boundary(n)?;
         self.lanes = job.before;
+        self.expected = job.expected;
         self.failed = false;
         Ok(result)
     }
@@ -428,10 +488,24 @@ impl<'a> Queue<'a> {
 /// retains the lease and mappings, including during Rust unwinding.
 /// Use [queue_preflight] for a software-only check.
 pub fn with_queue<T>(f: impl FnOnce(&mut Queue<'_>) -> Result<T>) -> Result<T> {
-    images()?;
-    let mut session = Session::acquire_sized(Images::RotQueue, DATA as u64, PAGE as u64)?;
+    with_profile(QueueProfile::QuarterTurns, f)
+}
+
+/// Open the worker with all eight orientations, including single-pass
+/// half turns. Requires its own opt-in worker and override. This uses the
+/// same exclusive queue and retirement checks as [with_queue].
+pub fn with_axes_queue<T>(f: impl FnOnce(&mut Queue<'_>) -> Result<T>) -> Result<T> {
+    with_profile(QueueProfile::Axes, f)
+}
+
+fn with_profile<T>(
+    profile: QueueProfile,
+    f: impl FnOnce(&mut Queue<'_>) -> Result<T>,
+) -> Result<T> {
+    images(profile)?;
+    let mut session = Session::acquire_sized(Images::RotQueue(profile), DATA as u64, PAGE as u64)?;
     let result = (|| {
-        let mut queue = Queue::bind(&mut session)?;
+        let mut queue = Queue::bind(&mut session, profile)?;
         let result = f(&mut queue);
         Device::combine(result, queue.finish())
     })();
@@ -449,7 +523,7 @@ pub fn run_queue(trial: Trial) -> Result<()> {
         let mut pixels = 0;
         for planes in jobs {
             let n = queue.completed + 1;
-            let job = Job::new(&queue.owner.plan, n, planes)?;
+            let job = queue.prepare(planes.map(Into::into), None)?;
             pixels += job.pixels;
             let receipt = queue.run(job)?;
             if n == 1 || n as usize == count || n.is_multiple_of(256) {

@@ -3,6 +3,9 @@
 //! submit a stock scheduler stream to the experimental queue format.
 pub mod capture;
 mod carry;
+mod receipt;
+pub(super) use receipt::check_receipt_images;
+pub use receipt::{fp32_add_trial, preflight_fp32_add};
 pub mod queue;
 mod repeat;
 use super::{
@@ -91,6 +94,18 @@ impl Worker {
     }
 
     fn discover_profile(dev: &Device, role: Role, profile: Workers) -> Result<Self> {
+        Self::discover_checked(dev, role, |c| match (profile, role) {
+            (Workers::DeviceQueue, Role::Rx) => c.is_ready_for_device(),
+            (Workers::StockQueue | Workers::DeviceQueue, _) => c.is_ready_for_stock(role),
+            _ => c.is_ready_for(role),
+        })
+    }
+
+    fn discover_checked(
+        dev: &Device,
+        role: Role,
+        ready: impl FnOnce(Ctrl) -> bool,
+    ) -> Result<Self> {
         let core = ArcCore::new(role.arc_id()).map_err(|_| "invalid PDMA core")?;
         let cluster = if role == Role::Rx {
             c"pdma_rx"
@@ -111,12 +126,7 @@ impl Worker {
         while d.heartbeat == c.heartbeat && d.fault == 0 && start.elapsed() < WAIT {
             d = Ctrl::from_words(map.read(p::CTRL_OFFSET));
         }
-        let ready = match (profile, role) {
-            (Workers::DeviceQueue, Role::Rx) => c.is_ready_for_device(),
-            (Workers::StockQueue | Workers::DeviceQueue, _) => c.is_ready_for_stock(role),
-            _ => c.is_ready_for(role),
-        };
-        if !ready
+        if !ready(c)
             || !stable(c, d)
             || c.heartbeat == d.heartbeat
             || c.seq
@@ -194,6 +204,23 @@ fn prior(mut expected: [u32; 8]) -> [u32; 8] {
     expected
 }
 
+// Check all eight words from between the same two generation snapshots.
+// A reduction has two independent terminal conditions and starts with
+// every SOB at zero. No other job may borrow its clear slot.
+fn settlement(
+    flight: &RingFlight,
+    a: &Ctrl,
+    counters: [u32; 8],
+    b: &Ctrl,
+    expected: [u32; 8],
+) -> Option<Retirement> {
+    if flight.clear_sob().is_some() {
+        return receipt::settlement(flight, a, counters, b, expected);
+    }
+    let r = flight.confirm_receipt(a, RECEIPT, counters[SLOT], b)?;
+    retired(&r.status, counters, expected).then_some(r.status)
+}
+
 impl Pending<'_> {
     fn finish(&mut self) -> Result<Ctrl> {
         let start = Instant::now();
@@ -204,11 +231,7 @@ impl Pending<'_> {
             // generation. A DCCM ACK alone cannot release a DMA buffer.
             let counters = self.sync.all_counters();
             let b = Ctrl::from_words(self.map.read(p::CTRL_OFFSET));
-            let receipt = self.flight.confirm_receipt(&a, RECEIPT, counters[SLOT], &b);
-            if let Some(status) = receipt
-                .map(|r| r.status)
-                .filter(|s| retired(s, counters, self.expected))
-            {
+            if let Some(status) = settlement(&self.flight, &a, counters, &b, self.expected) {
                 self.done = true;
                 fence(Ordering::SeqCst);
                 if late || matches!(status, Retirement::RefusedNoInflight { .. }) {
@@ -409,10 +432,7 @@ impl Worker {
         jobs: &[Desc],
         idle: [u32; 8],
     ) -> Result<()> {
-        let before = Ctrl::from_words(self.map.read(p::CTRL_OFFSET));
-        if !stable(before, self.last) || s.sync.all_counters() != idle || idle[SLOT] != 0 {
-            return Err("unexpected PDMA activity before launch".into());
-        }
+        let before = self.quiescent(s, idle)?;
         let seq = before
             .ack
             .checked_add(1)
@@ -431,10 +451,40 @@ impl Worker {
             .map_err(|e| format!("PDMA publication {e:?}"))?;
         let flight = RingFlight::from_publication(self.role, &before, &ring, cmd)
             .map_err(|e| format!("PDMA retirement budget {e:?}"))?;
-        s.command(&ring, true)?;
+        self.publish(dev, s, &ring, cmd, flight, idle)
+    }
+
+    fn quiescent(&self, s: &Storage, idle: [u32; 8]) -> Result<Ctrl> {
+        let before = Ctrl::from_words(self.map.read(p::CTRL_OFFSET));
+        if !stable(before, self.last) || s.sync.all_counters() != idle || idle[SLOT] != 0 {
+            return Err("unexpected PDMA activity before launch".into());
+        }
+        Ok(before)
+    }
+
+    fn publish(
+        &mut self,
+        dev: &Device,
+        s: &Storage,
+        ring: &Ring,
+        cmd: ControlPublication,
+        flight: RingFlight,
+        idle: [u32; 8],
+    ) -> Result<()> {
+        let mut counters = idle;
+        let clear = match flight.clear_sob() {
+            Some(receipt::CLEAR_SOB) if idle == [0; 8] && ring.count == 1 => {
+                counters[receipt::CLEAR_SLOT] = 1;
+                1
+            }
+            Some(_) => return Err("unexpected PDMA clear receipt".into()),
+            None => 0,
+        };
+        counters[SLOT] = ring.count;
+        s.command(ring, true)?;
         let mode = [cmd.mode, cmd.ring_addr, cmd.ring_bytes, cmd.default_chunk];
         self.map.write(MODE, &mode);
-        let mut expected = before;
+        let mut expected = self.last;
         expected.mode = cmd.mode;
         expected.ring_addr = cmd.ring_addr;
         expected.ring_bytes = cmd.ring_bytes;
@@ -444,8 +494,6 @@ impl Worker {
         {
             return Err("PDMA control staging changed".into());
         }
-        let mut counters = idle;
-        counters[SLOT] = ring.count;
         let mut pending = Pending {
             map: &self.map,
             sync: &s.sync,
@@ -453,14 +501,14 @@ impl Worker {
             flight,
             done: false,
         };
-        self.map.publish(SEQ, seq);
+        self.map.publish(SEQ, ring.seq);
         let settled = pending.finish()?;
-        s.command(&ring, false)?;
+        s.command(ring, false)?;
         if s.sync.all_counters() != counters {
             return Err("PDMA private counters changed after retirement".into());
         }
         s.sync
-            .clear_changed(&dev.api, true, [0, 0, 0, ring.count])?;
+            .clear_changed(&dev.api, true, [0, 0, clear, ring.count])?;
         if s.sync.all_counters() != idle {
             return Err("PDMA receipt did not clear or unrelated counter changed".into());
         }
@@ -604,6 +652,21 @@ impl Transfers {
         );
         port.tx.submit_checked(&session.dev, m, 0, &[desc], idle)?;
         m.verify_host(src)
+    }
+
+    // An exchange accepts arbitrary bytes, including the staging poison.
+    // The direct path already performs a second independently poisoned DMA.
+    pub(super) fn read_twice(&mut self, session: &mut Session, idle: [u32; 8]) -> Result<Vec<u8>> {
+        let data = self.download(session, idle)?;
+        if matches!(self, Self::Stock) {
+            let again = guarded_stock(session, Role::Rx, session.hbm.bytes(), |s| {
+                s.download_poisoned(s.hbm, !0xd3)
+            })?;
+            if data != again {
+                return Err("stock PDMA readbacks differ".into());
+            }
+        }
+        Ok(data)
     }
 
     pub(super) fn download(&mut self, session: &mut Session, idle: [u32; 8]) -> Result<Vec<u8>> {

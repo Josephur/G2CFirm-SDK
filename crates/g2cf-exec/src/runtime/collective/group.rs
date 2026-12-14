@@ -59,11 +59,6 @@ struct Copy {
 
 impl Copy {
     fn new(owner: &n::Owner, role: Role, seq: u32) -> Result<Self> {
-        let opcode = match role {
-            Role::GarbageReduction => 6,
-            Role::UpSend | Role::OutRecv => 10,
-            _ => return Err("producer has no network eDMA".into()),
-        };
         // Rotate source/destination and vary the last rank's share. Leave
         // a full guard page at each end and between the two halves.
         let blocks = [11, 3, 4, 5, 8, 31, 127, 512, 959];
@@ -77,6 +72,27 @@ impl Copy {
         if !i.is_multiple_of(2) {
             std::mem::swap(&mut src, &mut dst);
         }
+        Self::at(owner, role, src, dst, bytes, 0)
+    }
+
+    fn at(
+        owner: &n::Owner,
+        role: Role,
+        src: usize,
+        dst: usize,
+        bytes: usize,
+        context: u8,
+    ) -> Result<Self> {
+        checked(owner.validate())?;
+        let pool = owner.pool_bytes as usize;
+        if bytes < 3 * 128 || bytes > pool || src > pool - bytes || dst > pool - bytes {
+            return Err("network eDMA range outside the local arena".into());
+        }
+        let opcode = match role {
+            Role::GarbageReduction => 6,
+            Role::UpSend | Role::OutRecv => 10,
+            _ => return Err("producer has no network eDMA".into()),
+        };
         let mut frame = [0; 8];
         frame[0] = (32 << 16) | (2 << 5) | opcode;
         frame[1..].copy_from_slice(&checked(n::command::copy(
@@ -84,7 +100,7 @@ impl Copy {
             owner.pool() + dst as u64,
             bytes as u32,
             owner.sob_lbw,
-            0, // No application tag is needed for a hardware qualification.
+            context,
         ))?);
         Ok(Self {
             frame,
@@ -146,7 +162,7 @@ impl Cluster {
         Ok(())
     }
 
-    pub(super) fn run(&mut self, s: &mut Session, io: &mut Transfers, trial: Trial) -> Result<()> {
+    fn bind(mut self, s: &mut Session) -> Result<Bound> {
         let sync = Resources::discover(&s.dev)?;
         verify(&sync, [0; 8])?;
         let cookie = (std::time::SystemTime::now()
@@ -156,7 +172,7 @@ impl Cluster {
         let sob = sync.pool.sob_address(0)? as u32;
         let grant = owners(s.hbm.address(), s.hbm.bytes().try_into()?, sob, cookie);
         let cfg = scheduler::binding(PRODUCERS[0], cookie, sob);
-        let mut group = checked(if self.physical {
+        let group = checked(if self.physical {
             Group::with_local_ack(cfg, &grant, sync.pool.sob_address(2)? as u32)
         } else {
             Group::new(cfg, &grant, None)
@@ -185,73 +201,140 @@ impl Cluster {
         drop(probes);
         verify(&sync, [0; 8])?;
         self.audit(s, &sync, sob, cookie)?;
+        Ok(Bound {
+            cluster: self,
+            sync,
+            group,
+            owner: grant[0],
+            generation: 0,
+            pulses: 0,
+        })
+    }
+
+    pub(super) fn run(self, s: &mut Session, io: &mut Transfers, trial: Trial) -> Result<()> {
+        let mut bound = self.bind(s)?;
         let count = match trial {
             Trial::Audit => 0,
             Trial::Single => 1,
             // 76 x 28 bytes per physical queue exceeds its 2048-byte capacity.
             Trial::Sweep => 3 * 76,
         };
-        let mut pulses = 0;
         for seq in 1..=count {
-            let role = PRODUCERS[(seq as usize - 1) % 3];
-            for sch in &self.schedulers {
-                sch.verify()?;
-            }
-            let scheduler = &mut self.schedulers[(role.arc() - 1) as usize];
-            checked(group.select_scheduler(scheduler.owner))?;
-            let copy = Copy::new(&grant[0], role, seq)?;
-            let requests = checked(group.stage(&copy.frame))?;
-            if requests.len() != 3
-                || requests
-                    .iter()
-                    .any(|r| r.record.seq != seq || r.record.kind != n::COPY)
-            {
-                return Err("network eDMA did not plan a three-rank copy".into());
-            }
+            let copy = Copy::new(&bound.owner, bound.producer(), seq)?;
             let mut data = copy.input(s.hbm.bytes() as usize, seq);
-            verify(&sync, counters(pulses))?;
-            io.upload(s, counters(pulses), &data)?;
-            if io.download(s, counters(pulses))? != data {
-                return Err("network eDMA input or poison changed".into());
-            }
-            verify(&sync, counters(pulses))?;
-            scheduler.issue(&copy.frame, &sync, counters(pulses))?;
-            let prepared = self.snapshots(&sync, seq, false)?;
-            let arms = checked(group.check_staged(&prepared))?;
-            verify(&sync, counters(pulses))?;
-            if self.physical {
-                retire::execute(&self.engines, &sync, &prepared, &arms, seq)?;
+            bound.load(s, io, &data)?;
+            bound.issue(&copy)?;
+            if bound.cluster.physical {
                 data.copy_within(copy.src..copy.src + copy.bytes, copy.dst);
-                pulses += 1;
-            } else if !arms.is_empty() {
-                return Err("planning-only image requested a DMA".into());
             }
-            let release = checked(group.check_release(&self.snapshots(&sync, seq, false)?))?;
-            verify(&sync, counters(pulses))?;
-            if release != seq {
-                return Err("release generation changed".into());
-            }
-            for e in &self.engines {
-                e.release(release);
-            }
-            checked(group.finish(&self.snapshots(&sync, seq, true)?))?;
-            verify(&sync, counters(pulses))?;
-            let got = io.download(s, counters(pulses))?;
+            let got = bound.read(s, io)?;
             if got != data {
                 let byte = data.iter().zip(&got).position(|(a, b)| a != b);
                 return Err(format!("network eDMA generation {seq} mismatch at {byte:?}").into());
             }
         }
-        for sch in &self.schedulers {
-            sch.verify()?;
-        }
-        sync.clear_mixed(&s.dev.api, counters(pulses))?;
+        let pulses = bound.pulses;
+        bound.close(s)?;
         println!(
             "Network eDMA checked {count} local requests, {pulses} copies per rank, exact HBM including guards"
         );
         Ok(())
     }
 }
+
+// Keep qualification and arbitrary byte exchanges on the same publication,
+// all-rank retirement and scheduler handoff path.
+struct Bound {
+    cluster: Cluster,
+    sync: Resources,
+    group: Group,
+    owner: n::Owner,
+    generation: u32,
+    pulses: u32,
+}
+
+impl Bound {
+    fn producer(&self) -> Role {
+        PRODUCERS[self.generation as usize % PRODUCERS.len()]
+    }
+
+    fn load(&self, s: &mut Session, io: &mut Transfers, data: &[u8]) -> Result<()> {
+        verify(&self.sync, counters(self.pulses))?;
+        io.upload(s, counters(self.pulses), data)?;
+        if self.read(s, io)? != data {
+            return Err("network eDMA input or poison changed".into());
+        }
+        Ok(())
+    }
+
+    fn read(&self, s: &mut Session, io: &mut Transfers) -> Result<Vec<u8>> {
+        verify(&self.sync, counters(self.pulses))?;
+        let got = io.read_twice(s, counters(self.pulses))?;
+        verify(&self.sync, counters(self.pulses))?;
+        Ok(got)
+    }
+
+    fn issue(&mut self, copy: &Copy) -> Result<()> {
+        let role = self.producer();
+        let seq = self
+            .generation
+            .checked_add(1)
+            .ok_or("network generation overflow")?;
+        let cluster = &mut self.cluster;
+        let sync = &self.sync;
+        for sch in &cluster.schedulers {
+            sch.verify()?;
+        }
+        let scheduler = &mut cluster.schedulers[(role.arc() - 1) as usize];
+        checked(self.group.select_scheduler(scheduler.owner))?;
+        let requests = checked(self.group.stage(&copy.frame))?;
+        if requests.len() != 3
+            || requests
+                .iter()
+                .any(|r| r.record.seq != seq || r.record.kind != n::COPY)
+        {
+            return Err("network eDMA did not plan a three-rank copy".into());
+        }
+        verify(sync, counters(self.pulses))?;
+        scheduler.issue(&copy.frame, sync, counters(self.pulses))?;
+        let prepared = cluster.snapshots(sync, seq, false)?;
+        let arms = checked(self.group.check_staged(&prepared))?;
+        verify(sync, counters(self.pulses))?;
+        if cluster.physical {
+            retire::execute(&cluster.engines, sync, &prepared, &arms, seq)?;
+            self.pulses += 1;
+        } else if !arms.is_empty() {
+            return Err("planning-only image requested a DMA".into());
+        }
+        let release = checked(
+            self.group
+                .check_release(&cluster.snapshots(sync, seq, false)?),
+        )?;
+        verify(sync, counters(self.pulses))?;
+        if release != seq {
+            return Err("release generation changed".into());
+        }
+        for e in &cluster.engines {
+            e.release(release);
+        }
+        checked(self.group.finish(&cluster.snapshots(sync, seq, true)?))?;
+        verify(sync, counters(self.pulses))?;
+        self.generation = seq;
+        Ok(())
+    }
+
+    fn close(self, s: &Session) -> Result<()> {
+        for sch in &self.cluster.schedulers {
+            sch.verify()?;
+        }
+        self.sync.clear_mixed(&s.dev.api, counters(self.pulses))
+    }
+}
+
+mod exchange;
+#[cfg(test)]
+mod packets;
+pub use exchange::ExchangeQueue;
 
 #[cfg(test)]
 mod tests {

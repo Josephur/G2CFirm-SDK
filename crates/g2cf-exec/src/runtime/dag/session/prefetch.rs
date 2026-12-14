@@ -5,6 +5,9 @@
 use super::*;
 use crate::{packets::dag::EdmaTransfer, tpc::Element};
 
+mod staging;
+pub use staging::WeightStaging;
+
 /// Checked full and resident command images. A banked plan additionally
 /// holds an image for each individual root HBM → SRAM transfer.
 pub struct PreparedPrefetch {
@@ -132,13 +135,20 @@ impl Roots {
     }
 }
 
-// Rebind the entire physical B footprint, including inter-row padding.
-// The first use reads the unmodified HBM matrix while eDMA reads it too.
-// There is no SRAM reader until the five rank completions have drained.
+// A prefetch for a future dispatch preserves the entire physical image.
+// A same-dispatch copy must match the exact consumer view so dataflow
+// validation can prove which bytes are produced before the matrix read.
+#[derive(Clone, Copy)]
+enum CopyScope {
+    Footprint,
+    Consumer,
+}
+
 fn weight_copies(
     nodes: &mut Vec<Node>,
     pairs: &[[Span; 2]],
     sram: Span,
+    scope: CopyScope,
 ) -> Result<Vec<(usize, Operation)>> {
     if pairs.is_empty()
         || pairs.len() > nodes.len()
@@ -163,11 +173,23 @@ fn weight_copies(
         {
             return Err("invalid or duplicate prefetch binding".into());
         }
-        let mut element = None;
+        let mut view = None;
         for (index, node) in nodes.iter().enumerate() {
-            let (range, input) = match node.op {
-                Operation::Gemm(g) => (g.matrix_spans()[1], g.input()),
-                Operation::Fp32(g) => (g.matrix_spans()[1], g.input()),
+            let (range, input, [_, k, n], layout, pitch) = match node.op {
+                Operation::Gemm(g) => (
+                    g.matrix_spans()[1],
+                    g.input(),
+                    g.dimensions(),
+                    g.b_layout(),
+                    g.row_strides()[1],
+                ),
+                Operation::Fp32(g) => (
+                    g.matrix_spans()[1],
+                    g.input(),
+                    g.dimensions(),
+                    g.b_layout(),
+                    g.row_strides()[1],
+                ),
                 _ => continue,
             };
             if range != (src.address(), src.bytes()) {
@@ -177,7 +199,24 @@ fn weight_copies(
                 Input::Bf16 => Element::Bf16,
                 Input::Fp8_143 { .. } => Element::Fp8_143,
             };
-            if element.replace(kind).is_some_and(|k| k != kind) {
+            let (rows, cols) = match layout {
+                g2cf_mme_desc::BLayout::Kn => (k, n),
+                g2cf_mme_desc::BLayout::Nk => (n, k),
+            };
+            let pitched = if matches!(scope, CopyScope::Consumer) && rows > 1 && cols != pitch {
+                let bytes = |x: u32| {
+                    x.checked_mul(input.bytes())
+                        .ok_or("B row exceeds eDMA limits")
+                };
+                Some((rows, bytes(cols)?, bytes(pitch)?))
+            } else {
+                None
+            };
+            let current = (kind, pitched);
+            if view
+                .replace(current)
+                .is_some_and(|previous| previous != current)
+            {
                 return Err("incompatible B aliases".into());
             }
             let op = match node.op {
@@ -187,8 +226,13 @@ fn weight_copies(
             };
             replacements.push((index, op));
         }
-        let kind = element.ok_or("prefetch source must match a complete B footprint")?;
-        let t = EdmaTransfer::linear(src, dst, src.bytes().try_into()?, kind)?;
+        let (kind, pitched) = view.ok_or("prefetch source must match a complete B footprint")?;
+        let t = match pitched {
+            Some((rows, width, pitch)) => {
+                EdmaTransfer::pitched(src, dst, rows, width, [pitch; 2], kind)?
+            }
+            None => EdmaTransfer::linear(src, dst, src.bytes().try_into()?, kind)?,
+        };
         copies.push(Node {
             op: Operation::Edma(t),
             after: Vec::new(),
@@ -237,7 +281,12 @@ impl DagSession {
         self.state.clear_carried_idle();
         let mut nodes = bind(&DagBinder { state: &self.state })?;
         let count = nodes.len();
-        let replacements = weight_copies(&mut nodes, pairs, self.state.sram_backing)?;
+        let replacements = weight_copies(
+            &mut nodes,
+            pairs,
+            self.state.sram_backing,
+            CopyScope::Footprint,
+        )?;
         let signal = Signaling::Fused {
             table: None,
             depth: self.session.compute.state.sos_num,

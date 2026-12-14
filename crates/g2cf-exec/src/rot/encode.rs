@@ -12,7 +12,7 @@ fn wreg(reg: u32) -> u32 {
 fn static_program(b: Binding, r: Request) -> [u32; PROGRAM] {
     let lane = b.pool_lo + b.lane_bytes * r.rank;
     let (w, h) = (r.width, r.height);
-    let cw = r.turn == CW90;
+    let cw = matches!(r.turn, CW90 | TRANSVERSE);
     let mut regs = [0; 65];
     regs[1..5].copy_from_slice(&[lane + r.src, b.pool_hi, lane + r.dst, b.pool_hi]);
     regs[5] = 4 | u32::from(cw);
@@ -42,6 +42,25 @@ fn static_program(b: Binding, r: Request) -> [u32; PROGRAM] {
     regs[61] = 13;
     regs[63] = 8 | (8 << 8);
     regs[64] = 1;
+    match r.turn {
+        TRANSPOSE | TRANSVERSE => regs[5] |= 2,
+        IDENTITY | MIRROR_X | HALF | MIRROR_Y => {
+            let flip_x = matches!(r.turn, MIRROR_X | HALF);
+            let flip_y = matches!(r.turn, MIRROR_Y | HALF);
+            regs[5] = 1 | (u32::from(flip_x) << 1) | (u32::from(flip_y) << 4);
+            regs[7] = 0;
+            regs[8] = 1 << 21;
+            regs[11] = w + 2;
+            regs[12] = 0;
+            regs[13] = (w << 16) | h;
+            regs[15] = w;
+            regs[25] = (w + 1) << 17;
+            let mode = if w + 2 > 256 { 4 } else { 3 };
+            regs[36] = (8 << 24) | (1 << 20) | (mode << 16) | 2;
+            regs[63] = (8 << 8) | (1 << mode);
+        }
+        _ => {}
+    }
     let mut q = [0; PROGRAM];
     for (pair, i) in q
         .chunks_exact_mut(2)
@@ -63,8 +82,18 @@ impl Plan {
         ordinal: u32,
         plane: Plane,
     ) -> Result<[u32; PACKET_BYTES as usize / 4]> {
+        self.oriented_packet(rank, ordinal, plane.into())
+    }
+
+    /// Expected final worker packet, including both address and completion checks.
+    pub fn oriented_packet(
+        &self,
+        rank: u32,
+        ordinal: u32,
+        plane: OrientedPlane,
+    ) -> Result<[u32; PACKET_BYTES as usize / 4]> {
         let b = self.binding(rank)?;
-        let r = self.request(rank, ordinal, plane)?;
+        let r = self.oriented_request(rank, ordinal, plane)?;
         let mut q = [0; PACKET_BYTES as usize / 4];
         q[..PROGRAM].copy_from_slice(&static_program(b, r));
         q[PROGRAM - 1] &= !(1 << 30);
@@ -87,6 +116,15 @@ impl Plan {
         ordinal: u32,
         planes: [Plane; 2],
     ) -> Result<[u32; TABLE_BYTES as usize / 4]> {
+        self.oriented_table(ordinal, planes.map(Into::into))
+    }
+
+    /// Build both static programs and the one shared context for Queue 0.
+    pub fn oriented_table(
+        &self,
+        ordinal: u32,
+        planes: [OrientedPlane; 2],
+    ) -> Result<[u32; TABLE_BYTES as usize / 4]> {
         if self.owners[0].mode != MODE_QUEUE {
             return Err(Error::Binding);
         }
@@ -105,7 +143,7 @@ impl Plan {
             1 | (58 << 9),
         ]);
         for (i, plane) in planes.into_iter().enumerate() {
-            let r = self.request(i as u32, ordinal, plane)?;
+            let r = self.oriented_request(i as u32, ordinal, plane)?;
             let slot = i * PROGRAM_SLOT as usize / 4;
             words[slot..slot + PROGRAM].copy_from_slice(&static_program(self.owners[i], r));
             let st = dyn_offset + (1 + i) * 64;
@@ -138,7 +176,7 @@ impl Plan {
             || b.cg_base != 3 * 8192 + 1024 + stream * b.cg_count
             || num_completions != RANKS
             || cg.force_order_inc > 1
-            || (self.caps == CAPS_STOCK && (!cg.tdr || cg.force_order_inc != 1))
+            || (self.stock() && (!cg.tdr || cg.force_order_inc != 1))
         {
             return Err(Error::Completion);
         }
@@ -163,7 +201,7 @@ impl Plan {
             GROUP,
             5 | (47 << 5),
         ]);
-        if self.caps == CAPS_STOCK {
+        if self.stock() {
             w[8] |= 1 << 25;
         }
         Ok(w)

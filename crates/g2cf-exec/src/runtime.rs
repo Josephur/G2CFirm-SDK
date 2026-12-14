@@ -93,8 +93,9 @@ enum Images<'a> {
     Stock,
     StockSram,
     Rot,
-    RotQueue,
+    RotQueue(rot::QueueProfile),
     Pdma(pdma::Workers),
+    PdmaTxReceipt,
     Collective(collective::Profile),
     Mme(MmeLayout),
     DagCompactMme,
@@ -158,6 +159,11 @@ const ROT_QUEUE_PIN: ImagePin = (
     &["32a593b1df5b8c3c5ad14ee93c47186241d9216b4a59b226eabf64be503440fb"],
 );
 
+const ROT_AXES_PIN: ImagePin = (
+    "eng_g2cf_rot_axes.bin",
+    &["3b310ac5c72b943b5c5a31b43d2b2e60ceaf0771395a9f6272109c4fae4970d2"],
+);
+
 fn check_images(expected: &[u8], pins: &[ImagePin]) -> Result<()> {
     let value = env::var_os("HABANA_SCAL_BIN_PATH").ok_or("no private image directory")?;
     let dir = Path::new(&value);
@@ -185,7 +191,7 @@ fn check_images(expected: &[u8], pins: &[ImagePin]) -> Result<()> {
 fn expected_sram_bytes(images: Images) -> u64 {
     if matches!(
         images,
-        Images::Mme(_) | Images::StockSram | Images::Rot | Images::RotQueue
+        Images::Mme(_) | Images::StockSram | Images::Rot | Images::RotQueue(_)
     ) || matches!(images, Images::Collective(profile) if !profile.local())
     {
         SRAM_BYTES - crate::arena::SCAL_BARRIER_BYTES
@@ -224,9 +230,15 @@ fn validate_environment(images: Images) -> Result<()> {
         }
         Images::Stock | Images::StockSram => None,
         Images::Pdma(workers) => return workers.check(),
+        Images::PdmaTxReceipt => return pdma::check_receipt_images(),
         Images::Collective(profile) => return profile.check(),
         Images::Rot => Some((include_bytes!("../rot.json"), ROT_PIN.0, ROT_PIN.1)),
-        Images::RotQueue => Some((
+        Images::RotQueue(rot::QueueProfile::Axes) => Some((
+            include_bytes!("../rot-axes.json"),
+            ROT_AXES_PIN.0,
+            ROT_AXES_PIN.1,
+        )),
+        Images::RotQueue(rot::QueueProfile::QuarterTurns) => Some((
             include_bytes!("../rot.json"),
             ROT_QUEUE_PIN.0,
             ROT_QUEUE_PIN.1,
@@ -807,7 +819,7 @@ impl Session {
         let rx = Port::bind(&mut dev, c"pdma_rx0", c"pdma_rx_completion_queue0", 3)?;
         let staging = dev.allocate(c"host_shared", STAGING, 4096)?;
         let shared = dev.allocate(c"hbm_shared", shared_bytes, 4096)?;
-        let hbm = if matches!(images, Images::Rot | Images::RotQueue)
+        let hbm = if matches!(images, Images::Rot | Images::RotQueue(_))
             || matches!(images, Images::Collective(profile) if profile.local())
         {
             rot::isolated_data(&mut dev, hbm_bytes)?

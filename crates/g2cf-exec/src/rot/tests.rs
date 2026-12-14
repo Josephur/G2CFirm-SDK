@@ -2,6 +2,7 @@
 use super::*;
 use crate::arena::Arena;
 
+mod axes;
 mod images;
 
 const POOL: u64 = 0x1001_6001_1000_0000;
@@ -749,5 +750,143 @@ fn stock_wire_rejects_cross_job_ids_and_wraps_only_the_cg_ring() {
             q[7] ^= 512;
             assert!(p.check_stock_words(job, &q).is_err());
         }
+    }
+}
+
+#[test]
+fn blocked_reference_and_zero_alloc_packet_verify_match_naive_oracle_and_reject_corruptions() {
+    let p = plan(Path::Direct);
+    let mut reused = Vec::new();
+    for (w, h) in [(8, 8), (8, 120), (256, 8), (136, 72), (256, 120)] {
+        let len = (w * h) as usize;
+        let input: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(131) ^ (i >> 3) ^ 0x5a) as u8)
+            .collect();
+        for rank in 0..2 {
+            for turn in [Turn::Clockwise, Turn::CounterClockwise] {
+                let plane = Plane::dense(w, h, 128, 32768, turn);
+                let mut naive = vec![0u8; len];
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        let dst = match turn {
+                            Turn::Clockwise => x * h as usize + (h as usize - 1 - y),
+                            Turn::CounterClockwise => (w as usize - 1 - x) * h as usize + y,
+                        };
+                        naive[dst] = input[y * w as usize + x];
+                    }
+                }
+                p.reference_into(rank, plane.into(), &input, &mut reused)
+                    .unwrap();
+                assert_eq!(reused, naive);
+                let words = p.packet(rank, 1, plane).unwrap();
+                p.verify_packet_model(rank, plane.into(), &input, &words, &reused)
+                    .unwrap();
+                assert_eq!(p.model_packet(rank, plane, &input, &words).unwrap(), naive);
+                for idx in [0, 7, 8, len / 2, len - 9, len - 1] {
+                    reused[idx] ^= 1;
+                    assert_eq!(
+                        p.verify_packet_model(rank, plane.into(), &input, &words, &reused),
+                        Err(Error::Program)
+                    );
+                    reused[idx] ^= 1;
+                }
+                assert_eq!(
+                    p.verify_packet_model(rank, plane.into(), &input, &words, &reused[..len - 1]),
+                    Err(Error::Program)
+                );
+                assert_eq!(
+                    p.verify_packet_model(rank, plane.into(), &input[..len - 1], &words, &reused),
+                    Err(Error::Program)
+                );
+            }
+        }
+    }
+    // Exhaustive single-bit packet mutations against verify_packet_model.
+    let plane = Plane::dense(16, 16, 128, 32768, Turn::CounterClockwise);
+    let input: Vec<u8> = (0..256).map(|i| i as u8).collect();
+    let expected = p.reference(1, plane, &input).unwrap();
+    let mut words = p.packet(1, 1, plane).unwrap();
+    for i in 0..words.len() {
+        for bit in 0..32 {
+            words[i] ^= 1 << bit;
+            assert_eq!(
+                p.verify_packet_model(1, plane.into(), &input, &words, &expected),
+                Err(Error::Program)
+            );
+            words[i] ^= 1 << bit;
+        }
+    }
+}
+
+#[test]
+fn check_lane_dense_and_strided_reject_every_poison_and_guard_corruption() {
+    let p = plan(Path::Direct);
+    for (plane, is_dense) in [
+        (Plane::dense(24, 16, 128, 32768, Turn::Clockwise), true),
+        (
+            Plane {
+                src_stride: 256,
+                dst_stride: 128,
+                ..Plane::dense(24, 16, 32768, 128, Turn::CounterClockwise)
+            },
+            false,
+        ),
+    ] {
+        let len = (plane.width * plane.height) as usize;
+        let input: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+        let mut expected = p.reference(0, plane, &input).unwrap();
+        let mut before = vec![0x6c; 65536];
+        for (y, row) in input.chunks_exact(plane.width as usize).enumerate() {
+            let at = (plane.src + y as u32 * plane.src_stride) as usize;
+            before[at..at + row.len()].copy_from_slice(row);
+        }
+        let mut after = before.clone();
+        for (y, row) in expected.chunks_exact(plane.height as usize).enumerate() {
+            let at = (plane.dst + y as u32 * plane.dst_stride) as usize;
+            for (j, &b) in row.iter().enumerate() {
+                before[at + j] = !b;
+                after[at + j] = b;
+            }
+        }
+        p.check_lane(0, plane.into(), &before, &after, Some(&expected))
+            .unwrap();
+        // Simultaneous corruption of expected + after must still fail the poison complement check.
+        let dst0 = plane.dst as usize;
+        for off in [0, 7, 8, 15] {
+            let mut bad_exp = expected.clone();
+            let mut bad_after = after.clone();
+            bad_exp[off] ^= 1;
+            bad_after[dst0 + off] ^= 1;
+            assert_eq!(
+                p.check_lane(0, plane.into(), &before, &bad_after, Some(&bad_exp)),
+                Err(Error::Readback),
+                "dense={is_dense} off={off}"
+            );
+        }
+        // Corrupting any byte outside dst fails.
+        for idx in [
+            0,
+            plane.src as usize - 1,
+            plane.src as usize,
+            plane.dst as usize - 1,
+            if is_dense {
+                plane.dst as usize + len
+            } else {
+                plane.dst as usize + plane.height as usize
+            },
+            65535,
+        ] {
+            after[idx] ^= 1;
+            assert_eq!(
+                p.check_lane(0, plane.into(), &before, &after, Some(&expected)),
+                Err(Error::Readback)
+            );
+            after[idx] ^= 1;
+        }
+        expected.pop();
+        assert_eq!(
+            p.check_lane(0, plane.into(), &before, &after, Some(&expected)),
+            Err(Error::Readback)
+        );
     }
 }

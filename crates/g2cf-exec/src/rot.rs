@@ -12,10 +12,12 @@ use g2cf_proto::arc_engine::{CPU_ID_MAX, ENGINE_ARC_HBM_IMAGE_SIZE};
 use g2cf_proto::rot::*;
 use std::fmt;
 
+mod axes;
 mod encode;
 mod image;
 mod oracle;
 
+pub use axes::{Orientation, OrientedPlane};
 pub use image::{Angle, ImagePlan};
 
 // SCAL createCoreConfigQmanProgram uses the physical CPU ID as the
@@ -62,6 +64,11 @@ pub const QUEUE_SHA256: [u8; 32] = [
     0x32, 0xa5, 0x93, 0xb1, 0xdf, 0x5b, 0x8c, 0x3c, 0x5a, 0xd1, 0x4e, 0xe9, 0x3c, 0x47, 0x18, 0x62,
     0x41, 0xd9, 0x21, 0x6b, 0x4a, 0x59, 0xb2, 0x26, 0xea, 0xbf, 0x64, 0xbe, 0x50, 0x34, 0x40, 0xfb,
 ];
+/// Stock Queue 0 worker with all eight image orientations.
+pub const AXES_SHA256: [u8; 32] = [
+    0x3b, 0x31, 0x0a, 0xc5, 0xc7, 0x2b, 0x94, 0x3b, 0x5c, 0x5a, 0x31, 0xb4, 0x3d, 0x2b, 0x2e, 0x60,
+    0xce, 0xaf, 0x07, 0x71, 0x39, 0x5a, 0x9f, 0x62, 0x72, 0x10, 0x9c, 0x4f, 0xae, 0x49, 0x70, 0xd2,
+];
 pub const IMAGE_BYTES: usize = 0x2c + 0x8000 + 0x40000;
 
 /// Check exact identity, mirrored metadata and role before considering an
@@ -74,6 +81,11 @@ pub fn check_image(bytes: &[u8]) -> Result<()> {
 /// container with the same ABI version cannot pass this check.
 pub fn check_queue_image(bytes: &[u8]) -> Result<()> {
     check_container(bytes, CAPS_STOCK, QUEUE_SHA256)
+}
+
+/// Require the Queue 0 worker with the additional axis transforms.
+pub fn check_axes_image(bytes: &[u8]) -> Result<()> {
+    check_container(bytes, CAPS_AXES, AXES_SHA256)
 }
 
 fn check_container(bytes: &[u8], caps: u32, sha: [u8; 32]) -> Result<()> {
@@ -99,16 +111,17 @@ fn check_container(bytes: &[u8], caps: u32, sha: [u8; 32]) -> Result<()> {
 
 /// One plane in a rank's lane, with byte offsets relative to that lane.
 /// Each byte stride is dense or a larger multiple of 128. There are
-/// `width` output rows, each containing `height` image bytes.
+/// `width` rows of `height` bytes for a quarter turn. [OrientedPlane]
+/// also supports transforms that preserve the input dimensions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Plane {
+pub struct Plane<T = Turn> {
     pub width: u32,
     pub height: u32,
     pub src: u32,
     pub dst: u32,
     pub src_stride: u32,
     pub dst_stride: u32,
-    pub turn: Turn,
+    pub turn: T,
 }
 
 impl Plane {
@@ -176,6 +189,11 @@ impl Boot {
     /// Decode the distinct stock scheduler worker only.
     pub fn decode_stock(ready: Ctrl, words: [u32; BOOT_WORDS]) -> Result<Self> {
         Self::decode_with(ready, words, CAPS_STOCK)
+    }
+
+    /// Decode the eight-orientation worker's boot record only.
+    pub fn decode_axes(ready: Ctrl, words: [u32; BOOT_WORDS]) -> Result<Self> {
+        Self::decode_with(ready, words, CAPS_AXES)
     }
 
     fn decode_with(ready: Ctrl, words: [u32; BOOT_WORDS], caps: u32) -> Result<Self> {
@@ -283,12 +301,31 @@ impl Plan {
         Ok(plan)
     }
 
+    /// Bind the eight-orientation worker. All scheduler, counter and
+    /// memory requirements of [Self::stock_queue] apply.
+    pub fn axes_queue(
+        data: Span,
+        counters: Counters,
+        table: Span,
+        cg_base: u32,
+        cg_count: u32,
+        poll_budget: u32,
+    ) -> Result<Self> {
+        let mut plan = Self::stock_queue(data, counters, table, cg_base, cg_count, poll_budget)?;
+        plan.caps = CAPS_AXES;
+        Ok(plan)
+    }
+
+    fn stock(&self) -> bool {
+        matches!(self.caps, CAPS_STOCK | CAPS_AXES)
+    }
+
     /// The expected global SOB for one stock job. The caller must verify
     /// that its actual completion group started empty and advanced once
     /// for every previously retired pair on this exclusive stream.
     pub fn stock_cg(&self, ordinal: u32) -> Result<u32> {
         let b = self.owners[0];
-        if self.caps != CAPS_STOCK || !(1..=MAX_JOBS).contains(&ordinal) {
+        if !self.stock() || !(1..=MAX_JOBS).contains(&ordinal) {
             return Err(Error::Completion);
         }
         Ok(b.cg_base + (ordinal - 1) % b.cg_count)
@@ -402,15 +439,22 @@ impl Plan {
 
     /// One-based job ordinal, strictly increasing through MAX_JOBS.
     pub fn request(&self, rank: u32, ordinal: u32, plane: Plane) -> Result<Request> {
+        self.oriented_request(rank, ordinal, plane.into())
+    }
+
+    /// Validate a plane against this plan's capability and lane assignment.
+    pub fn oriented_request(
+        &self,
+        rank: u32,
+        ordinal: u32,
+        plane: OrientedPlane,
+    ) -> Result<Request> {
         let b = self.binding(rank)?;
         let seq = ordinal.checked_add(1).ok_or(Error::Request)?;
         let request = Request {
             seq,
             rank,
-            turn: match plane.turn {
-                Turn::Clockwise => CW90,
-                Turn::CounterClockwise => CCW90,
-            },
+            turn: plane.turn.wire_code(),
             width: plane.width,
             height: plane.height,
             src: plane.src,
@@ -420,10 +464,12 @@ impl Plan {
             reserved: [0; 6],
             end_seq: seq,
         };
-        request
-            .valid(&b, seq)
-            .then_some(request)
-            .ok_or(Error::Request)
+        let valid = if self.caps == CAPS_AXES {
+            request.valid_axes(&b, seq)
+        } else {
+            request.valid(&b, seq)
+        };
+        valid.then_some(request).ok_or(Error::Request)
     }
 
     /// Compare a stable, post-drain terminal snapshot to an independent
@@ -466,7 +512,7 @@ impl Plan {
             c.ack == 1
                 && c.queue_words == 13 * ordinal
                 && c.header == c.last_cg << 5
-                && (self.caps != CAPS_STOCK || self.stock_cg(ordinal)? == c.last_cg)
+                && (!self.stock() || self.stock_cg(ordinal)? == c.last_cg)
                 && (b.cg_base..b.cg_base + b.cg_count).contains(&c.last_cg)
         };
         ok.then_some(()).ok_or(Error::Completion)

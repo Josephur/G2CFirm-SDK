@@ -2,11 +2,15 @@
 //! Per-worker QMAN envelopes for a checked resident sequence.
 use super::*;
 mod prepared;
+mod split;
 use crate::{
     packets::dag::WorkerSlot,
     trace::{self, Coverage, Engine, Interval},
 };
 pub use prepared::{PreparedQueueTrace, QueueCapture};
+pub use split::{
+    PreparedSplitQueueTrace, SplitQueueCapture, SplitQueueProfile, SplitWorkerInterval,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct WorkerInterval {

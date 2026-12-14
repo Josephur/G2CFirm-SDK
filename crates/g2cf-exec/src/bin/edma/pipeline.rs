@@ -66,6 +66,8 @@ struct Data {
 mod qualification;
 #[path = "residency.rs"]
 pub(super) mod residency;
+#[path = "staging.rs"]
+pub(super) mod staging;
 
 impl Data {
     fn new(

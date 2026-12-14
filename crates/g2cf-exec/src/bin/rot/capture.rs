@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Verify both workers' offline snapshots with bounded memory use.
-use super::{Arena, Counters, File, Path as Mode, Plan, Plane, Result, Turn};
-use g2cf_exec::rot::Boot;
-use g2cf_proto::rot::{CCW90, CW90, Ctrl, MODE_DIRECT, MODE_QUEUE, TABLE_BYTES};
+use super::{Arena, Counters, File, Path as Mode, Plan, Result};
+use g2cf_exec::rot::{Boot, Orientation, OrientedPlane};
+use g2cf_proto::rot::{Ctrl, MODE_DIRECT, MODE_QUEUE, TABLE_BYTES};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -30,7 +30,7 @@ fn pair(lo: u32, hi: u32) -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 
-fn check_lane(dir: &Path, plan: &Plan, rank: u32, p: Plane) -> Result<()> {
+fn check_lane(dir: &Path, plan: &Plan, rank: u32, p: OrientedPlane) -> Result<()> {
     let bytes = u64::from(plan.binding(rank)?.lane_bytes);
     let mut before = open(&dir.join(format!("before{rank}.bin")), bytes)?;
     let mut after = open(&dir.join(format!("after{rank}.bin")), bytes)?;
@@ -42,11 +42,13 @@ fn check_lane(dir: &Path, plan: &Plan, rank: u32, p: Plane) -> Result<()> {
         ))?;
         before.read_exact(row)?;
     }
-    let expected = plan.reference(rank, p, &input)?;
-    if expected == input || expected.iter().eq(expected.iter().rev()) {
-        return Err("test input cannot distinguish both rotations from a copy".into());
+    let expected = plan.oriented_reference(rank, p, &input)?;
+    if (p.turn != Orientation::Identity && expected == input)
+        || expected.iter().eq(expected.iter().rev())
+    {
+        return Err("ambiguous orientation test pattern".into());
     }
-    if plan.model_packet(rank, p, &input, &packet)? != expected {
+    if plan.oriented_model(rank, p, &input, &packet)? != expected {
         return Err("packet and reference disagree".into());
     }
     before.rewind()?;
@@ -54,8 +56,8 @@ fn check_lane(dir: &Path, plan: &Plan, rank: u32, p: Plane) -> Result<()> {
     let mut new = [0; 8192];
     let dst = p.dst as usize;
     let stride = p.dst_stride as usize;
-    let row_bytes = p.height as usize;
-    let end = dst + (p.width as usize - 1) * stride + row_bytes;
+    let row_bytes = p.output_width() as usize;
+    let end = dst + (p.output_height() as usize - 1) * stride + row_bytes;
     for base in (0..bytes as usize).step_by(old.len()) {
         let n = old.len().min(bytes as usize - base);
         before.read_exact(&mut old[..n])?;
@@ -82,7 +84,8 @@ fn check_lane(dir: &Path, plan: &Plan, rank: u32, p: Plane) -> Result<()> {
 pub(super) fn verify(dir: &Path) -> Result<()> {
     let mut digest = [0; 32];
     open(&dir.join("image.sha256.bin"), 32)?.read_exact(&mut digest)?;
-    let stock_queue = digest == g2cf_exec::rot::QUEUE_SHA256;
+    let axes = digest == g2cf_exec::rot::AXES_SHA256;
+    let stock_queue = axes || digest == g2cf_exec::rot::QUEUE_SHA256;
     if !stock_queue && digest != g2cf_exec::rot::OFFLINE_SHA256 {
         return Err("unexpected reported image digest".into());
     }
@@ -110,12 +113,21 @@ pub(super) fn verify(dir: &Path) -> Result<()> {
                 cg_base,
                 cg_count,
             },
-        ) => Plan::stock_queue(data, counters, table, cg_base, cg_count, b[12])?,
+        ) => {
+            let build = if axes {
+                Plan::axes_queue
+            } else {
+                Plan::stock_queue
+            };
+            build(data, counters, table, cg_base, cg_count, b[12])?
+        }
         (true, Mode::Direct) => return Err("stock Queue 0 image in direct mode".into()),
         (false, _) => Plan::new(data, counters, path, b[12])?,
     };
     let sob = words::<4>(dir, "sob.bin")?;
-    let decode = if stock_queue {
+    let decode = if axes {
+        Boot::decode_axes
+    } else if stock_queue {
         Boot::decode_stock
     } else {
         Boot::decode
@@ -138,21 +150,17 @@ pub(super) fn verify(dir: &Path) -> Result<()> {
         let control = Ctrl::from_words(words(dir, &format!("bound{rank}.bin"))?);
         plan.check_bound(rank, &control, bound[rank as usize])?;
         let r = words::<16>(dir, &format!("request{rank}.bin"))?;
-        let p = Plane {
+        let p = OrientedPlane {
             width: r[3],
             height: r[4],
             src: r[5],
             dst: r[6],
             src_stride: r[7],
             dst_stride: r[8],
-            turn: match r[2] {
-                CW90 => Turn::Clockwise,
-                CCW90 => Turn::CounterClockwise,
-                _ => return Err("unknown turn".into()),
-            },
+            turn: Orientation::from_wire(r[2])?,
         };
         let ordinal = r[0].checked_sub(1).ok_or("bad generation")?;
-        if r != plan.request(rank, ordinal, p)?.words() {
+        if r != plan.oriented_request(rank, ordinal, p)?.words() {
             return Err("request mismatch".into());
         }
         let c = Ctrl::from_words(words(dir, &format!("ctrl{rank}.bin"))?);
@@ -174,7 +182,7 @@ pub(super) fn verify(dir: &Path) -> Result<()> {
         if stock_queue && pair(cg[2], cg[3]) != u64::from(ordinal) {
             return Err("stock Queue 0 requires a fresh exclusive completion group".into());
         }
-        if words(dir, "table.bin")? != plan.table(ordinal, [planes[0], planes[1]])? {
+        if words(dir, "table.bin")? != plan.oriented_table(ordinal, [planes[0], planes[1]])? {
             return Err("queue table mismatch".into());
         }
     }

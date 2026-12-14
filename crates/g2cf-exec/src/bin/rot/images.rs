@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Check the complete assembled image, independent of the per-job verifier.
 use super::{Arena, Counters, Plan, Result};
-use g2cf_exec::rot::{Angle, ImagePlan};
+use g2cf_exec::rot::{Angle, ImagePlan, Orientation};
 
 #[derive(Default)]
 struct Counts {
@@ -19,7 +19,17 @@ impl Counts {
     }
 }
 
-fn sweep(mut run: impl FnMut(&ImagePlan, &[u8]) -> Result<Vec<u8>>) -> Result<Counts> {
+#[derive(Clone, Copy)]
+pub(super) enum Suite {
+    TwoPass,
+    Rotations,
+    All,
+}
+
+fn sweep(
+    suite: Suite,
+    mut run: impl FnMut(&ImagePlan, &[u8]) -> Result<Vec<u8>>,
+) -> Result<Counts> {
     let mut totals = Counts::default();
     for (width, height, pixel_bytes, padding) in [
         (1, 1, 1, 0),
@@ -38,8 +48,22 @@ fn sweep(mut run: impl FnMut(&ImagePlan, &[u8]) -> Result<Vec<u8>>) -> Result<Co
                 (x >> 24) as u8
             })
             .collect();
-        for angle in [Angle::Cw90, Angle::Ccw90, Angle::HalfTurn] {
-            let plan = ImagePlan::new(width, height, pixel_bytes, stride, angle)?;
+        let tags: &[u8] = match suite {
+            Suite::All => &[1, 2, 3, 4, 5, 6, 7, 8],
+            _ => &[6, 8, 3],
+        };
+        for &tag in tags {
+            let orientation = Orientation::try_from(tag)?;
+            let plan = if matches!(suite, Suite::TwoPass) {
+                let angle = match tag {
+                    6 => Angle::Cw90,
+                    8 => Angle::Ccw90,
+                    _ => Angle::HalfTurn,
+                };
+                ImagePlan::new(width, height, pixel_bytes, stride, angle)?
+            } else {
+                ImagePlan::oriented(width, height, pixel_bytes, stride, orientation)?
+            };
             let out = run(&plan, &input)?;
             if out.len() != width * height * pixel_bytes {
                 return Err("incorrect rotated image length".into());
@@ -47,14 +71,19 @@ fn sweep(mut run: impl FnMut(&ImagePlan, &[u8]) -> Result<Vec<u8>>) -> Result<Co
             for y in 0..height {
                 for x in 0..width {
                     let src = y * stride + x * pixel_bytes;
-                    let dst = match angle {
-                        Angle::Cw90 => x * height + height - y - 1,
-                        Angle::Ccw90 => (width - x - 1) * height + y,
-                        Angle::HalfTurn => (height - y - 1) * width + width - x - 1,
+                    let dst = match orientation {
+                        Orientation::Identity => y * width + x,
+                        Orientation::MirrorX => y * width + width - x - 1,
+                        Orientation::HalfTurn => (height - y - 1) * width + width - x - 1,
+                        Orientation::MirrorY => (height - y - 1) * width + x,
+                        Orientation::Transpose => x * height + y,
+                        Orientation::Cw90 => x * height + height - y - 1,
+                        Orientation::Transverse => (width - x - 1) * height + height - y - 1,
+                        Orientation::Ccw90 => (width - x - 1) * height + y,
                     } * pixel_bytes;
                     if input[src..src + pixel_bytes] != out[dst..dst + pixel_bytes] {
                         return Err(format!(
-                            "incorrect {angle:?} {width}x{height}x{pixel_bytes} at ({x},{y})"
+                            "incorrect {orientation:?} {width}x{height}x{pixel_bytes} at ({x},{y})"
                         )
                         .into());
                     }
@@ -68,8 +97,12 @@ fn sweep(mut run: impl FnMut(&ImagePlan, &[u8]) -> Result<Vec<u8>>) -> Result<Co
     Ok(totals)
 }
 
-pub(super) fn model() -> Result<()> {
-    let plan = Plan::stock_queue(
+pub(super) fn model(suite: Suite) -> Result<()> {
+    let make = match suite {
+        Suite::TwoPass => Plan::stock_queue,
+        _ => Plan::axes_queue,
+    };
+    let plan = make(
         Arena::hbm(0x1001_6001_1000_0000, 262144)?.backing(),
         Counters {
             sm_address: 0x1000_007f_fc50_0000,
@@ -83,7 +116,7 @@ pub(super) fn model() -> Result<()> {
     )?;
     let mut completed = 0;
     let mut slot = 0;
-    let counts = sweep(|image, input| {
+    let counts = sweep(suite, |image, input| {
         let output = image.model_after(&plan, completed, input)?;
         for _ in 0..image.jobs() {
             completed += 1;
@@ -102,15 +135,18 @@ pub(super) fn model() -> Result<()> {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(super) fn live() -> Result<()> {
+pub(super) fn live(batched: bool, suite: Suite, axes: bool) -> Result<()> {
     let mut elapsed = std::time::Duration::ZERO;
-    let counts = super::rot::with_queue(|q| {
+    let run = |q: &mut super::rot::Queue<'_>| -> Result<Counts> {
+        if !batched {
+            q.set_transfer_batching(false);
+        }
         let before = q.remaining_jobs();
         let image = ImagePlan::new(2, 1, 1, 2, Angle::HalfTurn)?;
         if q.rotate(&image, &[0]).is_ok() || q.remaining_jobs() != before {
             return Err("short image should leave the queue unchanged".into());
         }
-        let counts = sweep(|image, input| {
+        let counts = sweep(suite, |image, input| {
             let start = std::time::Instant::now();
             let output = q.rotate(image, input)?;
             elapsed += start.elapsed();
@@ -120,7 +156,12 @@ pub(super) fn live() -> Result<()> {
             return Err("unexpected number of paired jobs".into());
         }
         Ok(counts)
-    })?;
+    };
+    let counts = if axes {
+        super::rot::with_axes_queue(run)?
+    } else {
+        super::rot::with_queue(run)?
+    };
     counts.report("Queue 0 images, clean close");
     println!("ROT Queue::rotate total_ns={}", elapsed.as_nanos());
     Ok(())
