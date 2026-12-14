@@ -12,7 +12,7 @@ use reader::Reader;
 type Cores = [G2cfMmeCtrlV1; 2];
 
 const REPORT_CAPS: u32 = CAP_ALL | report::CAP_REPORTS;
-const PROFILE_CAPS: u32 = REPORT_CAPS | profile::CAP_PROFILES;
+pub(in crate::runtime) const PROFILE_CAPS: u32 = REPORT_CAPS | profile::CAP_PROFILES;
 pub(in crate::runtime) const SRAM_B_CAPS: u32 =
     PROFILE_CAPS | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES;
 

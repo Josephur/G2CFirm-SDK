@@ -2034,7 +2034,7 @@ impl DagSession {
         Self::open_segmented_inner(config, max_segment_bytes, Images::StockSram)
     }
 
-    fn open_segmented_inner(
+    pub(in crate::runtime) fn open_segmented_inner(
         config: DagConfig,
         max_segment_bytes: u64,
         images: Images,
@@ -2201,11 +2201,13 @@ impl DagSession {
         Ok(())
     }
 
-    fn open_inner(config: DagConfig, segment_plan: Option<&[u64]>, images: Images) -> Result<Self> {
-        let compact = matches!(
-            images,
-            Images::DagCompactMme | Images::DagCompactReports | Images::DagCompactSramB
-        );
+    pub(in crate::runtime) fn open_inner(
+        config: DagConfig,
+        segment_plan: Option<&[u64]>,
+        images: Images,
+    ) -> Result<Self> {
+        use crate::firmware::MmeImage;
+        let compact = images.dag_mme().is_some();
         let (private_bytes, total_shared) = if compact {
             let total = config.total_hbm_bytes_compact()?;
             (
@@ -2235,12 +2237,23 @@ impl DagSession {
         };
         let mme = if compact {
             let mut pair = Pair::open(&session.dev, MmeLayout::Compact)?;
-            if matches!(images, Images::DagCompactSramB)
+            if matches!(images, Images::CustomDag(_)) {
+                let expected = match images.dag_mme() {
+                    Some(MmeImage::Compact) => g2cf_proto::mme_indirect::CAP_ALL,
+                    Some(MmeImage::Reports) => pair::PROFILE_CAPS,
+                    Some(MmeImage::SramB) => pair::SRAM_B_CAPS,
+                    None => return Err("missing MME image for custom Compact DAG".into()),
+                };
+                if pair.capabilities() != expected {
+                    return Err("active MME capabilities disagree with the deployment".into());
+                }
+            }
+            if (images.dag_mme() == Some(MmeImage::SramB))
                 != (pair.capabilities() == pair::SRAM_B_CAPS)
             {
                 return Err("Compact MME image and SRAM capabilities disagree".into());
             }
-            if matches!(images, Images::DagCompactReports | Images::DagCompactSramB) {
+            if matches!(images.dag_mme(), Some(MmeImage::Reports | MmeImage::SramB)) {
                 pair.probe_reports(report_area(shared)?)?;
             }
             pair.set_parallel_setup_readback(compact_setup.parallel_setup_readback)?;

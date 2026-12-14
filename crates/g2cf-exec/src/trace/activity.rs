@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Opt-in validation of **already decoded physical engine events**.
 //!
-//! No device access, raw record decoder or capture provider lives here.
+//! [coresight] separately decodes a narrow set of physical signal pairs
+//! from external memory traces. It cannot infer ownership or work tokens.
+//! No device access or capture provider lives here.
 //! The provider must establish physical start and completion semantics,
 //! source identity, ownership, loss accounting and an exact clock map.
 //! Build the [Manifest] independently from the work actually issued,
@@ -18,6 +20,8 @@
 //!     queue.into()
 //! }
 //! ```
+
+pub mod coresight;
 
 use super::{Coverage, Engine, Interval, analyze_bounded, calibrate};
 use crate::packets::dag::EdmaIssue;
@@ -260,11 +264,9 @@ fn scale(ticks: u64, from: u64, to: u64) -> Result<u64> {
 }
 
 struct Cursor {
-    clock: SourceClock,
-    mask: u64,
+    timing: ClockMap,
     next: u64,
     end: u64,
-    last: u64,
 }
 
 impl Cursor {
@@ -275,7 +277,32 @@ impl Cursor {
         {
             return Err("missing or incomplete source stream");
         }
-        let clock = stream.clock.ok_or("missing exact source clock map")?;
+        Ok(Self {
+            timing: ClockMap::new(stream.clock, reference)?,
+            next: stream.first_serial,
+            end: stream.next_serial,
+        })
+    }
+
+    fn read(&mut self, event: Event, reference: ReferenceClock) -> Result<u64> {
+        if event.serial != self.next || self.next == self.end {
+            return Err("missing, extra or malformed source event");
+        }
+        self.next += 1;
+        self.timing.read(event.raw_tick, reference)
+    }
+}
+
+/// Shared clock proof, independent of the transport's loss accounting.
+struct ClockMap {
+    clock: SourceClock,
+    mask: u64,
+    last: u64,
+}
+
+impl ClockMap {
+    fn new(clock: Option<SourceClock>, reference: ReferenceClock) -> Result<Self> {
+        let clock = clock.ok_or("missing exact source clock map")?;
         let mask = match clock.bits {
             1..=63 => (1u64 << clock.bits) - 1,
             64 => u64::MAX,
@@ -293,18 +320,15 @@ impl Cursor {
         Ok(Self {
             clock,
             mask,
-            next: stream.first_serial,
-            end: stream.next_serial,
             last: 0,
         })
     }
 
-    fn read(&mut self, event: Event, reference: ReferenceClock) -> Result<u64> {
-        if event.serial != self.next || self.next == self.end || event.raw_tick > self.mask {
+    fn read(&mut self, tick: u64, reference: ReferenceClock) -> Result<u64> {
+        if tick > self.mask {
             return Err("missing, extra or malformed source event");
         }
-        self.next += 1;
-        let raw = event.raw_tick.wrapping_sub(self.clock.at_before) & self.mask;
+        let raw = tick.wrapping_sub(self.clock.at_before) & self.mask;
         let offset = scale(raw, self.clock.hz, reference.hz)?;
         if offset == 0
             || offset >= reference.after.wrapping_sub(reference.before)

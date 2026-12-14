@@ -11,6 +11,8 @@ use std::io;
 use std::mem::{offset_of, size_of};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{Ordering, fence};
+mod roles;
+pub(super) use roles::RoleMapping;
 
 // Gaudi 2 ARCFARM_0 has two consecutive DCCM banks in one driver block.
 const SCHED_DCCM: u64 = 0x1000_007f_fce9_0000;
@@ -88,7 +90,62 @@ impl Mapping {
         Self::query(dev, SCHED_DCCM)
     }
 
+    /// Only public HCL status fields, never the firmware's scratch space.
+    pub(super) fn arc_status(
+        dev: &Device,
+        core: g2cf_proto::topology::ArcCore,
+    ) -> Result<[u32; 6]> {
+        let m = Self::query_length(dev, core.dccm(), core.mapping_bytes())?;
+        let start = core.status_offset() as usize;
+        // SAFETY: the fixed six-word prefix of either register block is aligned
+        // and fully inside the queried DCCM. No reference aliases the device.
+        Ok(std::array::from_fn(|i| unsafe {
+            m.base.as_ptr().byte_add(start + i * 4).read_volatile()
+        }))
+    }
+
+    /// Read only the declared discovery prefix of a selected external NIC.
+    /// The owner has already checked the SCAL core-to-cluster assignment.
+    pub(super) fn nic_prefix(
+        dev: &Device,
+        core: g2cf_proto::topology::ArcCore,
+        image: &crate::firmware::Image,
+    ) -> Result<Vec<u32>> {
+        use crate::firmware::{Role, Source};
+        let Source::External(abi) = image.source() else {
+            return Err("no caller-owned NIC control block".into());
+        };
+        let fields = image
+            .nic_discovery()
+            .ok_or("missing NIC discovery metadata")?;
+        if !matches!(image.role(), Role::NicScaleUp | Role::NicScaleOut)
+            || !(45..=68).contains(&core.id())
+            || core.mapping_bytes() != image.role().control_limit()
+            || abi.check(image.role()).is_err()
+            || !(8..=32).contains(&fields.words)
+            || abi.control_offset > core.mapping_bytes() - fields.words * 4
+        {
+            return Err("invalid NIC control binding".into());
+        }
+        let m = Self::query_length(dev, core.dccm(), core.mapping_bytes())?;
+        let start = abi.control_offset as usize;
+        // SAFETY: the declared prefix is aligned and wholly within this bank.
+        // No reference, mapping or writable pointer escapes.
+        Ok((0..fields.words as usize)
+            .map(|i| unsafe { m.base.as_ptr().byte_add(start + i * 4).read_volatile() })
+            .collect())
+    }
+
     fn query(dev: &Device, address: u64) -> Result<Self> {
+        let expected = if address == SCHED_DCCM {
+            SCHED_ARC_DCCM_SIZE
+        } else {
+            ENGINE_ARC_DCCM_SIZE
+        };
+        Self::query_length(dev, address, expected)
+    }
+
+    fn query_length(dev: &Device, address: u64, expected: u32) -> Result<Self> {
         if dev.fd < 0 || dev.scal.is_null() {
             return Err("invalid device".into());
         }
@@ -99,11 +156,6 @@ impl Mapping {
         let rc =
             unsafe { (dev.api.hlthunk_get_hw_block)(dev.fd, address, &mut length, &mut handle) };
         check("hlthunk_get_hw_block", rc)?;
-        let expected = if address == SCHED_DCCM {
-            SCHED_ARC_DCCM_SIZE
-        } else {
-            ENGINE_ARC_DCCM_SIZE
-        };
         if length != expected {
             return Err(format!("ARC hardware block length {length}, expected {expected}").into());
         }

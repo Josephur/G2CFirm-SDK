@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! One independent MME train per barrier. Gaudi 2 ARC engine packet headers
-//! (Tier B) and the Stage 5 ECB parser in firmware/g2cf-arc-mme/main.c.
+//! (Tier B) and the Stage 5 ECB parser in upstream main.c.
 use super::engine::{ALL, CHUNK_WORDS, NOP, SWITCH, YIELD, finish_chunk};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use super::{Ccb, Completion};
 use super::{
-    Ccb, Completion, Group, Job, PacketError, Result, core_span, mme_context, mme_program,
-    mme_program_after,
+    Group, Job, PacketError, Result, core_span, mme_context, mme_program, mme_program_after,
 };
 use crate::arena::Span;
 use g2cf_mme_desc::{CMD_COMMIT, Gemm, PairedReduction};
@@ -33,6 +34,7 @@ fn seal(list: &mut Vec<u32>) -> u32 {
 }
 
 impl Train {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     pub fn new(commands: Span, plans: &[Gemm], timestamps: Option<Span>) -> Result<Self> {
         Self::new_fenced(
             commands,

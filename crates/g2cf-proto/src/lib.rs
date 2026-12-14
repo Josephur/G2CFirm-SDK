@@ -8,17 +8,23 @@
 
 pub mod arc_engine;
 pub mod boot_desc;
+pub mod collective;
 pub mod comms;
 pub mod cpucp;
 pub mod crc;
 pub mod crypto;
+pub mod dec;
 pub mod edma;
 pub mod fdt;
 pub mod mem_map;
 pub mod mme_indirect;
+pub mod network;
+pub mod pdma;
 pub mod regs;
+pub mod rot;
 pub mod sched;
 pub mod sched_loop;
+pub mod topology;
 pub mod tpc_indirect;
 pub mod window;
 
@@ -39,10 +45,16 @@ impl core::fmt::Display for ProtoError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::BufferTooSmall { expected, actual } => {
-                write!(f, "buffer too small: expected >= {expected} B, got {actual} B")
+                write!(
+                    f,
+                    "buffer too small: expected >= {expected} B, got {actual} B"
+                )
             }
             Self::InvalidMagic { expected, actual } => {
-                write!(f, "invalid magic: expected {expected:#010x}, got {actual:#010x}")
+                write!(
+                    f,
+                    "invalid magic: expected {expected:#010x}, got {actual:#010x}"
+                )
             }
             Self::UnsupportedVersion { expected, actual } => {
                 write!(f, "unsupported version: expected {expected}, got {actual}")
@@ -51,7 +63,10 @@ impl core::fmt::Display for ProtoError {
                 write!(f, "invalid size: expected {expected} B, got {actual} B")
             }
             Self::CrcMismatch { expected, actual } => {
-                write!(f, "CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}")
+                write!(
+                    f,
+                    "CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}"
+                )
             }
             Self::UnknownVariant(v) => write!(f, "unknown enum variant: {v} ({v:#x})"),
             Self::InvalidAlignment => write!(f, "invalid alignment"),
@@ -105,5 +120,7 @@ pub fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
 /// Caller must ensure `T` contains no uninitialized padding bytes or interior mutability.
 #[inline]
 pub unsafe fn struct_as_bytes<T: Copy>(val: &T) -> &[u8] {
-    unsafe { core::slice::from_raw_parts((val as *const T).cast::<u8>(), core::mem::size_of::<T>()) }
+    unsafe {
+        core::slice::from_raw_parts((val as *const T).cast::<u8>(), core::mem::size_of::<T>())
+    }
 }

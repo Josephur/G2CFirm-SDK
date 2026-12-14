@@ -60,7 +60,7 @@ pub enum ProgramTrial {
     Quantized,
 }
 
-const SHARED_BYTES: u64 = 16 << 20; // 16 MiB shared region-5 allocation
+pub(in crate::runtime) const SHARED_BYTES: u64 = 16 << 20; // 16 MiB shared region-5 allocation
 
 /// Exact host-side BF16 rounding helper for reference verification.
 fn f32_to_bf16(v: f32) -> u16 {
@@ -675,6 +675,60 @@ pub fn preflight(check_live_env: bool) -> Result<()> {
     Ok(())
 }
 
+fn checked_wrap(owner: &mut ProgramOwner<'_>, limit: u32) -> Result<()> {
+    let sc = build_wrap_showcase(owner.layout(), limit)?;
+    owner.put_data(sc.prog.data(), &sc.init_data)?;
+    let mut seen = 0;
+    let r = owner.run_streaming(
+        &sc.prog,
+        ProgramOptions {
+            head: 59,
+            ..Default::default()
+        },
+        |_, _| {
+            seen += 1;
+            StreamAction::Continue
+        },
+    )?;
+    if seen != limit
+        || r.control.count != limit
+        || r.trace.mme_ops != 2 * limit
+        || r.trace.tpc_ops != 2 * limit
+        || r.tokens.iter().any(|&v| v != sc.expected_token)
+    {
+        return Err("stock two-stage launch or direct feedback mismatch".into());
+    }
+    compare(&owner.get_data(sc.prog.data())?, &sc.expected)?;
+    let mut flag = vec![0; PAGE as usize];
+    flag[128..384].copy_from_slice(&sc.expected[24576..24576 + 256]);
+    compare(&owner.read_feedback()?, &flag)?;
+    println!(
+        "PASS V5 stock two products and two TPC launches per step. steps={limit} exact, guards, live={} mme_credits={} tpc_credits={}",
+        r.live_tokens, r.trace.mme_credits, r.trace.tpc_credits
+    );
+    Ok(())
+}
+
+/// Reuse a single compute owner for a combined local firmware run. The
+/// caller keeps its separate global HBM and all non-compute workers idle.
+pub(in crate::runtime) fn combined(session: &Session, steps: u32) -> Result<()> {
+    owner::in_session(session, false, false, |owner| {
+        if owner.scheduler_caps() != wire::PREFIX_CAPS {
+            return Err("unexpected combined scheduler".into());
+        }
+        owner.configure_sync()?;
+        owner.clear_sync([0; 7])?;
+        if steps != 0 {
+            checked_wrap(owner, steps)?;
+            if steps > 1 {
+                tables::exercise(owner)?;
+            }
+            probe_tokens(owner)?;
+        }
+        Ok(())
+    })
+}
+
 /// Live HL-225 qualification entrypoint for `g2cf-sched-program`.
 pub fn qualify(trial: ProgramTrial) -> Result<()> {
     match trial {
@@ -701,37 +755,7 @@ pub fn qualify(trial: ProgramTrial) -> Result<()> {
                 } else {
                     128
                 };
-                let sc = build_wrap_showcase(owner.layout(), limit)?;
-                owner.put_data(sc.prog.data(), &sc.init_data)?;
-                let mut seen = 0;
-                let r = owner.run_streaming(
-                    &sc.prog,
-                    ProgramOptions {
-                        head: 59,
-                        ..Default::default()
-                    },
-                    |_, _| {
-                        seen += 1;
-                        StreamAction::Continue
-                    },
-                )?;
-                if seen != limit
-                    || r.control.count != limit
-                    || r.trace.mme_ops != 2 * limit
-                    || r.trace.tpc_ops != 2 * limit
-                    || r.tokens.iter().any(|&v| v != sc.expected_token)
-                {
-                    return Err("stock two-stage launch or direct feedback mismatch".into());
-                }
-                compare(&owner.get_data(sc.prog.data())?, &sc.expected)?;
-                let mut flag = vec![0; PAGE as usize];
-                flag[128..384].copy_from_slice(&sc.expected[24576..24576 + 256]);
-                compare(&owner.read_feedback()?, &flag)?;
-                println!(
-                    "PASS V5 stock two products and two TPC launches per step. steps={limit} exact, guards, live={} mme_credits={} tpc_credits={}",
-                    r.live_tokens, r.trace.mme_credits, r.trace.tpc_credits
-                );
-                Ok(())
+                checked_wrap(owner, limit)
             })
         }
         ProgramTrial::MixedMme => with_program_owner(SHARED_BYTES, false, tables::exercise),

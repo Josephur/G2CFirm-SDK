@@ -40,7 +40,7 @@ struct SimulatedList {
     chunks: usize,
 }
 
-/// Independently simulate `firmware/g2cf-arc-mme/main.c` + `udma.h` +
+/// Independently simulate `upstream main.c` + `udma.h` +
 /// `direct_offset.h` on an MME dynamic ECB and its HBM context image.
 ///
 /// Runs BOTH extreme uDMA channel-2 completion timings:
@@ -1023,7 +1023,7 @@ fn negative_bounds_and_corrupted_dynamic_ecb_are_rejected() {
 
 #[test]
 fn replay_rejects_loads_into_the_wrong_slot() {
-    use crate::packets::dag::markers::{check_mme_context_replay, replay_mme_contexts};
+    use crate::packets::dag::mme_replay::{check_mme_context_replay, replay_mme_contexts};
 
     let canon = mme_context(CMD_COMMIT);
     let logical: Vec<u32> = [canon, custom_ctx(1), canon, custom_ctx(2), canon].concat();

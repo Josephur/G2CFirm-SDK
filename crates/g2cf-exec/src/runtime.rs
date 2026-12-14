@@ -3,6 +3,7 @@
 //! and mappings belong to one Device. No packet is sent during discovery.
 
 mod clock;
+pub mod collective;
 mod compute;
 mod worker_images;
 pub use compute::bf16_silu::bf16_silu_test;
@@ -25,11 +26,15 @@ pub use compute::native::{
 pub use compute::special::{special_check, special_test};
 pub use compute::vlm::{dag_vlm_test, dag_vlm_train_test, special_vlm_test};
 mod control;
+pub mod custom;
 pub mod dag;
 mod edma;
+pub mod pdma;
+pub mod rot;
 mod sched;
 mod submit;
 mod sync;
+pub mod topology;
 use crate::arena::{Arena, SRAM_BYTES, Span};
 use crate::scal::{
     self, Api, BufferInfo, ClusterInfo, CompletionGroupInfoV3, Handle, PoolInfo, StreamInfo,
@@ -59,7 +64,7 @@ fn holder_matches(record: &str, owner: &str) -> bool {
             .eq([owner])
 }
 
-fn lease() -> Result<()> {
+pub(crate) fn lease() -> Result<()> {
     let owner = env::var("GAUDI_CARD_OWNER")?;
     let dir = env::var_os("GAUDI_CARDLOCK_DIR").ok_or("no card queue directory")?;
     if !holder_matches(&fs::read_to_string(Path::new(&dir).join("holder"))?, &owner) {
@@ -69,9 +74,13 @@ fn lease() -> Result<()> {
 }
 
 #[derive(Copy, Clone)]
-enum Images {
+enum Images<'a> {
     Stock,
     StockSram,
+    Rot,
+    RotQueue,
+    Pdma(pdma::Workers),
+    Collective(collective::Profile),
     Mme(MmeLayout),
     DagCompactMme,
     DagCompactReports,
@@ -84,6 +93,21 @@ enum Images {
     SchedulerGraph,
     SchedulerProgram,
     SchedulerProgramSram,
+    CustomProgram(&'a custom::Trusted<'a>),
+    CustomDag(&'a custom::TrustedDag<'a>),
+}
+
+impl Images<'_> {
+    fn dag_mme(self) -> Option<crate::firmware::MmeImage> {
+        use crate::firmware::MmeImage;
+        match self {
+            Self::DagCompactMme => Some(MmeImage::Compact),
+            Self::DagCompactReports => Some(MmeImage::Reports),
+            Self::DagCompactSramB => Some(MmeImage::SramB),
+            Self::CustomDag(policy) => policy.mme(),
+            _ => None,
+        }
+    }
 }
 
 fn check_image(dir: &Path, name: &str, digests: &[&str]) -> Result<()> {
@@ -108,6 +132,16 @@ fn check_image(dir: &Path, name: &str, digests: &[&str]) -> Result<()> {
 }
 
 type ImagePin = (&'static str, &'static [&'static str]);
+
+const ROT_PIN: ImagePin = (
+    "eng_g2cf_rot.bin",
+    &["8df0b4fe5b0c35c19947d2f417e0ca9b9baf51aad0affabb1c9c2b8d32206897"],
+);
+
+const ROT_QUEUE_PIN: ImagePin = (
+    "eng_g2cf_rot.bin",
+    &["32a593b1df5b8c3c5ad14ee93c47186241d9216b4a59b226eabf64be503440fb"],
+);
 
 fn check_images(expected: &[u8], pins: &[ImagePin]) -> Result<()> {
     let value = env::var_os("HABANA_SCAL_BIN_PATH").ok_or("no private image directory")?;
@@ -134,7 +168,11 @@ fn check_images(expected: &[u8], pins: &[ImagePin]) -> Result<()> {
 }
 
 fn expected_sram_bytes(images: Images) -> u64 {
-    if matches!(images, Images::Mme(_) | Images::StockSram) {
+    if matches!(
+        images,
+        Images::Mme(_) | Images::StockSram | Images::Rot | Images::RotQueue
+    ) || matches!(images, Images::Collective(profile) if !profile.local())
+    {
         SRAM_BYTES - crate::arena::SCAL_BARRIER_BYTES
     } else {
         SRAM_BYTES
@@ -160,6 +198,8 @@ fn check_stock_override(
 
 fn validate_environment(images: Images) -> Result<()> {
     let image: Option<(&[u8], &str, &[&str])> = match images {
+        Images::CustomProgram(trusted) => return trusted.check(),
+        Images::CustomDag(trusted) => return trusted.check(),
         Images::Mixed
         | Images::MixedTyped
         | Images::SchedulerGraph
@@ -168,6 +208,14 @@ fn validate_environment(images: Images) -> Result<()> {
             return worker_images::check(images);
         }
         Images::Stock | Images::StockSram => None,
+        Images::Pdma(workers) => return workers.check(),
+        Images::Collective(profile) => return profile.check(),
+        Images::Rot => Some((include_bytes!("../rot.json"), ROT_PIN.0, ROT_PIN.1)),
+        Images::RotQueue => Some((
+            include_bytes!("../rot.json"),
+            ROT_QUEUE_PIN.0,
+            ROT_QUEUE_PIN.1,
+        )),
         Images::Mme(layout) => Some((
             include_bytes!("../mme.json"),
             "eng_g2cf_mme.bin",
@@ -332,9 +380,33 @@ struct Device {
     scal: Handle,
     buffers: Vec<Handle>,
     firmware: Box<[u32; 16]>,
+    // Keep H6 verification tied to the scheduler selected at DAG open.
+    dag_scheduler: Option<std::path::PathBuf>,
 }
 
 impl Device {
+    /// Return the close error even when discovery or a checked probe failed.
+    fn scoped<T>(images: Images, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let mut dev = Self::open(images)?;
+        let result = f(&mut dev);
+        dev.finish(result)
+    }
+
+    /// Preserve both the original diagnostic and any error releasing SCAL.
+    fn finish<T>(&mut self, result: Result<T>) -> Result<T> {
+        Self::combine(result, self.close())
+    }
+
+    fn combine<T>(result: Result<T>, closed: Result<()>) -> Result<T> {
+        match (result, closed) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(close)) => Err(close),
+            (Err(probe), Err(close)) => {
+                Err(format!("{probe}. Device cleanup failed {close}").into())
+            }
+        }
+    }
+
     fn open(images: Images) -> Result<Self> {
         validate_environment(images)?;
         let api = libraries()?;
@@ -350,6 +422,7 @@ impl Device {
             scal: ptr::null_mut(),
             buffers: Vec::new(),
             firmware: Box::new(scal::GAUDI2_COMPUTE_CONFIG),
+            dag_scheduler: None,
         };
         // SAFETY: fd is live. The fw configuration has the full union size,
         // stable storage through scal_destroy, and the Gaudi 2 sync scheme.
@@ -372,6 +445,12 @@ impl Device {
                 return Err("null SCAL handle".into());
             }
             dev.scal = handle;
+        }
+        if let Images::CustomDag(trusted) = images {
+            if let Err(e) = trusted.confirm(&dev) {
+                return dev.finish(Err(e));
+            }
+            dev.dag_scheduler = Some(trusted.scheduler_path());
         }
         Ok(dev)
     }
@@ -462,7 +541,7 @@ impl Device {
                 (self.api.scal_buffer_get_info)(h, &mut info),
             )?;
         }
-        // The whole allocation lies within its actual SCAL pool.
+        // Check the entire allocation against the actual SCAL pool.
         let Some(offset) = info.device_address.checked_sub(p.device_base_address) else {
             return Err("buffer below pool".into());
         };
@@ -677,11 +756,19 @@ impl Session {
         let rx = Port::bind(&mut dev, c"pdma_rx0", c"pdma_rx_completion_queue0", 3)?;
         let staging = dev.allocate(c"host_shared", STAGING, 4096)?;
         let shared = dev.allocate(c"hbm_shared", shared_bytes, 4096)?;
-        let global = dev.allocate(c"global_hbm", hbm_bytes, 4096)?;
-        let hbm = Arena::hbm(global.info.device_address, global.bytes)?.backing();
+        let hbm = if matches!(images, Images::Rot | Images::RotQueue)
+            || matches!(images, Images::Collective(profile) if profile.local())
+        {
+            rot::isolated_data(&mut dev, hbm_bytes)?
+        } else {
+            let global = dev.allocate(c"global_hbm", hbm_bytes, 4096)?;
+            Arena::hbm(global.info.device_address, global.bytes)?.backing()
+        };
         println!(
             "Direct SCAL ready, SRAM {bytes}, HBM {}, shared {}, staging {}, libSynapse absent",
-            global.bytes, shared.bytes, staging.bytes
+            hbm.bytes(),
+            shared.bytes,
+            staging.bytes
         );
         Ok(Self {
             compute,
@@ -701,12 +788,7 @@ impl Session {
     // Keep the entire private segmented Compact allocation (H6, tables
     // and routes) in one HBM2 window. Device::allocate checks the actual VA.
     fn dag_private_alignment(images: Images, bytes: u64, segmented: bool) -> Result<u64> {
-        if segmented
-            && matches!(
-                images,
-                Images::DagCompactMme | Images::DagCompactReports | Images::DagCompactSramB
-            )
-        {
+        if segmented && images.dag_mme().is_some() {
             bytes
                 .checked_next_power_of_two()
                 .filter(|&align| align <= u64::from(g2cf_proto::mme_indirect::G2CF_HBM_WINDOW_SIZE))
@@ -897,7 +979,12 @@ impl Session {
         if readback.bytes() != READBACK_BYTES {
             return Err("invalid H6 readback span".into());
         }
-        let scheduler = fs::read("/opt/habanalabs/engines_fw/sched_cmpt_media.bin")?;
+        let path = self
+            .dev
+            .dag_scheduler
+            .as_deref()
+            .unwrap_or_else(|| Path::new("/opt/habanalabs/engines_fw/sched_cmpt_media.bin"));
+        let scheduler = fs::read(path)?;
         if g2cf_proto::crypto::sha256(&scheduler) != SCHED_SHA256 {
             return Err("unaudited compute scheduler".into());
         }
@@ -1063,6 +1150,23 @@ pub fn scheduler(boot_only: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_preserves_the_primary_failure() {
+        assert_eq!(Device::combine(Ok(7), Ok(())).unwrap(), 7);
+        for (a, b, parts) in [
+            (Err("trial".into()), Ok(()), &["trial"][..]),
+            (Ok(()), Err("close".into()), &["close"][..]),
+            (
+                Err("trial".into()),
+                Err("close".into()),
+                &["trial", "close"][..],
+            ),
+        ] {
+            let e = Device::combine(a, b).unwrap_err().to_string();
+            assert!(parts.iter().all(|s| e.contains(s)));
+        }
+    }
 
     #[test]
     fn exact_queue_authority() {

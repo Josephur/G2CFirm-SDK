@@ -358,6 +358,7 @@ bindings! {
 
         fn scal_get_cluster_handle_by_name(Handle, *const c_char, *mut Handle) -> c_int;
         fn scal_cluster_get_info(Handle, *mut ClusterInfo) -> c_int;
+        fn scal_get_core_handle_by_id(Handle, u32, *mut Handle) -> c_int;
         fn scal_get_core_handle_by_name(Handle, *const c_char, *mut Handle) -> c_int;
         fn scal_control_core_get_info(Handle, *mut CoreInfo) -> c_int;
 

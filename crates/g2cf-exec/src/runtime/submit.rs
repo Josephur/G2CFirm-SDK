@@ -26,7 +26,7 @@ fn validate_spin_limit(limit: Duration) -> Result<Duration> {
 
 // Only progress and timer values can change while the port owns the CG.
 // A later value from a different binding cannot retire these mappings.
-fn same_binding(a: &CompletionGroupInfoV3, b: &CompletionGroupInfoV3) -> bool {
+pub(super) fn same_binding(a: &CompletionGroupInfoV3, b: &CompletionGroupInfoV3) -> bool {
     a.scheduler_handle == b.scheduler_handle
         && a.index_in_scheduler == b.index_in_scheduler
         && a.sm == b.sm

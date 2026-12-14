@@ -85,7 +85,7 @@ pub fn with_sram_program_owner<T>(
     with_profile(shared_bytes, with_h6, Images::SchedulerProgramSram, f)
 }
 
-fn with_profile<T>(
+pub(in crate::runtime) fn with_profile<T>(
     shared_bytes: u64,
     with_h6: bool,
     images: Images,
@@ -95,16 +95,29 @@ fn with_profile<T>(
         return Err("invalid V5 shared HBM allocation".into());
     }
     let mut s = Session::acquire_sized(images, 32 << 20, shared_bytes)?;
-    let result = ProgramOwner::open(&s, with_h6, matches!(images, Images::SchedulerProgramSram))
-        .and_then(|mut owner| {
-            let result = f(&mut owner);
-            let close = owner.verify_idle();
-            let value = result?;
-            close?;
-            Ok(value)
-        });
-    s.dev.close()?;
-    result
+    let result = in_session(
+        &s,
+        with_h6,
+        matches!(images, Images::SchedulerProgramSram),
+        f,
+    );
+    s.dev.finish(result)
+}
+
+// Also used by the isolated combined image qualification. No stock CCB
+// may be submitted when the private transport rings own the PCIe workers.
+pub(super) fn in_session<T>(
+    session: &Session,
+    with_h6: bool,
+    with_sram: bool,
+    f: impl FnOnce(&mut ProgramOwner<'_>) -> Result<T>,
+) -> Result<T> {
+    let mut owner = ProgramOwner::open(session, with_h6, with_sram)?;
+    let result = f(&mut owner);
+    let close = owner.verify_idle();
+    let value = result?;
+    close?;
+    Ok(value)
 }
 
 fn tpc_trigger_page() -> Result<Vec<u8>> {

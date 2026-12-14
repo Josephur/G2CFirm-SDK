@@ -32,6 +32,8 @@ cargo test --workspace --locked --offline
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo doc --workspace --no-deps --locked --offline
 cargo run --locked --offline -p g2cf-exec --example fp8_pipeline
+cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- audit
+cargo run --locked --offline -p g2cf-exec --bin g2cf-dec -- sim-pilot
 ```
 
 These checks require no card, firmware images, SDK installation or device
@@ -40,11 +42,41 @@ an exclusive accelerator lease and a successful preflight. See the
 [execution guide](crates/g2cf-exec/README.md) before using the runtime.
 The TPC, eDMA and scheduler firmware fixtures are experimental.
 
+The minimum toolchain is Rust 1.87. The two `no_std` crates also check
+on bare-metal AArch64. Offline planning, including the MME context replay
+validator, builds on AArch64 Linux. Direct-SCAL execution targets Linux
+x86-64.
+
 ## Snapshots
 
-The current snapshot adds FP8-143 inputs with BF16 or FP32 stores, native
+### Per-role firmware selection
+
+An engine can now [replace an individual firmware image](FIRMWARE.md),
+keep the remaining stock or G2CF roles, and validate the complete selection
+before launching a child. Standard profiles retain their existing pins.
+Start with the [custom DAG example](crates/g2cf-exec/examples/custom_dag.rs)
+for the stock scheduler and a selectable MME. The
+[V5 example](crates/g2cf-exec/examples/custom_v5.rs) uses a compatible
+custom compute scheduler. Firmware images are supplied separately.
+
+This snapshot adds ROT, PDMA, local collective and decoder tools. The
+[role guide](crates/g2cf-exec/README.md#additional-hardware-roles) lists
+the tested configurations, including one that keeps both NIC images
+stock. JPEG decode is a simulator test. Multi-host collectives and video
+decode have no qualified execution path in these tools.
+
+When upgrading from `c7dd673`, check exhaustive `CpucpPacketId` matches
+for `MemoryConsumptionSet`, `DriverVersionSet` and `EarlyWriteRespSet`.
+Applications can continue to use the same stock and Compact compute
+entry points. To change a firmware role, choose an explicit new profile
+or a checked custom deployment.
+
+### Compute and streaming
+
+The [compute snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/c7dd67380f31c849f491d40ed7143d46b77483a5)
+corresponds to upstream revision `0eb83240`. It added FP8-143 inputs with BF16 or FP32 stores, native
 TPC quantization and activation kernels, and checked eDMA copies in compute
-graphs. It also adds two in-flight submissions, selective SRAM refresh,
+graphs. It also added two in-flight submissions, selective SRAM refresh,
 Compact SRAM weights and the opt-in V5 scheduler with streamed feedback.
 Start with [the offline example](crates/g2cf-exec/examples/fp8_pipeline.rs)
 and the [runtime guide](crates/g2cf-exec/README.md#choosing-a-compute-path).
@@ -58,7 +90,7 @@ and `streaming`. `CpucpPacket::build` initializes the fence to
 `CPUCP_PACKET_PENDING` (`u32::MAX`). Check the completion fence before
 using the response.
 
-The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/5e8a28f1267e135cf4bfe14d58ce3f292eeec32b)
+The [unified MME snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/5e8a28f1267e135cf4bfe14d58ce3f292eeec32b)
 corresponds to upstream revision `5770bcbb`. It added accepted pins for the unified `arc-2026.09`
 (GCC 16.2 `-O2` + ARCv2 assembly) MME default image (including G2P1
 retained profiles with zero measured drain overhead), its opt-out
@@ -123,7 +155,7 @@ Use `DagSession::prepare_grouped` for grouped completion signals on checked stoc
 Use `DagSession::run_sequence` to validate a sequence of resident programs before the first submission and drain each program in order. Keep inputs resident between programs.
 
 The current snapshot supports 128 simultaneously prepared Compact MME programs per session.
-The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/4770376942bd2300aa120fb7c3e407879e602da0)
+The [unified MME snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/4770376942bd2300aa120fb7c3e407879e602da0)
 corresponds to upstream revision `d6156b64` and added producer-fenced Compact MME trains
 in mixed resident graphs. The
 [large HBM snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/5d9391387c3885bf352f43698f94265d3031d35c)
@@ -151,9 +183,9 @@ own image capability checks.
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`0eb83240b9db3d04ba9a7e181a36928c462ede8b`. The SDK ships their Rust
-implementation and tests. The checks against the six matching firmware C
-headers run in the upstream tree. Firmware sources, binaries and vendor
+`d53336ca0cb9e3022d605d3ddd930b75f1167843`. The SDK ships their Rust
+implementation and tests. Checks against matching firmware C headers
+and ARC executables run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.
 
 ## License

@@ -8,6 +8,26 @@ The fixed SDK contract and one-context design are deliberate. Never run
 the tests in a process with another accelerator runtime or reuse a pool
 while a submission is outstanding.
 
+## Bring your own firmware
+
+The [deployment guide](../../FIRMWARE.md) covers all 17 Stage 5 slots.
+Inherit a baseline, choose the roles you own and pin each replacement
+by digest and ABI. The [offline planner](examples/custom_firmware.rs)
+generates a complete inventory and a guarded patch. The standard runtime
+paths continue to enforce their original image checks.
+
+* The [stock scheduler example](examples/custom_dag.rs) uses stock,
+  Compact, Reports or SRAM-B MME. An engine that supplies NIC firmware
+  can also declare its discovery fields and validate every active rank
+  in `runtime::custom::open_dag`. It owns the external protocol and
+  must ensure the NICs are quiescent before teardown.
+* The [V5 example](examples/custom_v5.rs) accepts compatible compute
+  replacements while keeping the other 13 images stock. Both examples
+  stage a fresh deployment and use a child process. Running custom
+  firmware requires a separate code and ABI review.
+* For a new ABI, use a matching host implementation with the verified
+  deployment. A matching identity alone cannot establish compatibility.
+
 ## Choosing a compute path
 
 Start with the [offline FP8 example](examples/fp8_pipeline.rs). From the
@@ -294,3 +314,79 @@ Submit-to-drain includes the V3 completion check. During an incomplete
 wait the process keeps the lease and backing allocations and reports the
 target. Inspect device health and the firmware console on a stall. A
 successful exit requires observed completion and teardown.
+
+## Additional hardware roles
+
+Use these opt-in tools in separate processes. The stock compute path above
+requires no additional replacement. Each row gives an offline preflight
+for a pinned installation of SCAL 1.24.2 on Linux x86-64. Set
+`SCAL_CFG_OVERRIDE_PATH` to the absolute path of the linked file,
+`HABANA_SCAL_BIN_PATH` to a private image directory and
+`HABANA_SHIM_DISABLE=1`. Unset `HABANA_SCAL_DEBUG_BIN_PATH`. Use one
+regular file for each selected replacement. Include same-name absolute
+symlinks to the original vendor images for stock roles. Keep digests,
+patches and other files outside that directory. Do not mix variants with
+the same filename.
+
+| Profile | SCAL patch | Preflight command | Tested operation on HL-225 |
+|---|---|---|---|
+| ROT direct | [rot.json](rot.json) | `g2cf-rot --preflight` | Two U8 planes, 90° in either direction |
+| ROT Queue 0 | [rot.json](rot.json) | `g2cf-rot --queue-preflight` | Same operation with the stock compute scheduler |
+| PDMA direct | [pdma.json](pdma.json) | `g2cf-pdma --preflight pair` | Descriptor ring transfers and fill |
+| PDMA GPQ1 | [pdma.json](pdma.json) | `g2cf-pdma-capture --q0-preflight` | Stock scheduler host uploads and downloads |
+| PDMA GPQ2 RX with GPQ1 TX | [pdma.json](pdma.json) | `g2cf-pdma-capture --device-preflight` | Additional HBM copies and byte fill |
+| Seven local roles | [stock-network.json](stock-network.json) | `g2cf-collective --preflight --local` | V5 Compact, direct ROT and PDMA with all network roles stock |
+| Eight collective roles | [collective.json](collective.json) | `g2cf-collective --preflight --copy` | Five schedulers and three network eDMA workers doing local copies |
+| All 15 non-NIC roles | [stock-nic.json](stock-nic.json) | `g2cf-collective --preflight --all --copy` | Local workloads with both stock NIC images |
+
+Each `--copy` selection uses the three NCP2 images with local
+acknowledgments and independent physical completion checks. Omitting
+`--copy` selects three separate staging builds. Those builds validate
+commands without issuing copies. The 15-role test checked all 44 replaced
+cores and 24 active vendor NIC cores. No test here establishes inter-card
+traffic, distributed collectives or general media support. Keep the stock
+network group for workloads requiring its scheduling protocol.
+
+Use `g2cf-pdma-check --device --rx RX.bin` for the GPQ2 image and
+`g2cf-pdma-check --stock --tx TX.bin` for its GPQ1 peer. These offline
+commands check the wrapper and capabilities. Preflight also checks
+the complete image hashes. The offline `g2cf-rot verify CAPTURE_DIR`
+distinguishes the direct and Queue 0 digests and checks both ranks.
+The Queue 0 image requires a fresh, exclusive completion group.
+
+`g2cf-dec sim-pilot` runs the 48 × 48 monochrome JPEG fixture offline.
+The decoder is a fixed-function unit outside the 17 slots. Only the
+guarded register probe has been exercised on hardware. JPEG and
+postprocessing run in simulation. H.264, HEVC and VP9 support covers
+headers and register planning. `trace::activity::coresight` parses a
+separately obtained capture offline. It cannot acquire a physical trace.
+
+### Additional image digests
+
+Use the four [V5 Compact images](#v5-image-preflight) for the compute
+part of the seven- and fifteen-role configurations. The remaining
+image identities below are SHA-256 hashes. The experimental paths pin
+the exact configurations above. Do not substitute older ROT builds,
+even for a boot test. Early builds could time out when SCAL placed
+binary and shared memory in the same extension slot.
+
+| Selection | Filename | SHA-256 |
+|---|---|---|
+| ROT direct | `eng_g2cf_rot.bin` | `8df0b4fe5b0c35c19947d2f417e0ca9b9baf51aad0affabb1c9c2b8d32206897` |
+| ROT Queue 0 | `eng_g2cf_rot.bin` | `32a593b1df5b8c3c5ad14ee93c47186241d9216b4a59b226eabf64be503440fb` |
+| PDMA direct | `eng_g2cf_pdma_rx.bin` | `cf5766e702bbd3a45772673e506bfd329936cc5acb2399d6c3cd1e132216bdeb` |
+| PDMA direct | `eng_g2cf_pdma_tx.bin` | `72560b06bbe83490d6a0d3f96a5d9ee8cad9efb177738deed562ef2169e57c36` |
+| PDMA GPQ1 | `eng_g2cf_pdma_rx.bin` | `cd334487f4701270c96361c4efb6f2bf3e3967dab6918439fc6c26f949b4f92f` |
+| PDMA GPQ1 | `eng_g2cf_pdma_tx.bin` | `299c28dba240bbe2d5a40e3d263113057a841adbd67b582cd2e7ea05b5c756a1` |
+| PDMA GPQ2 RX | `eng_g2cf_pdma_rx.bin` | `9fd55064c429699000ba486ff16bb9ba821971850740730deec3a965b70b238e` |
+| Collective schedulers | `sched_g2cf_garbage_reduction.bin` | `8292b2ecf7c5cf88612305aa1bb8b44a8b9c114de084fad2b786d733da943b85` |
+| Collective schedulers | `sched_g2cf_scaleup_recv.bin` | `6a3c1aa4f84d6ddff3e0886c9c48b500c2bb901eaf65994acd4b19a23787a931` |
+| Collective schedulers | `sched_g2cf_scaleup_send.bin` | `2168a7ad8dfef83cd401391ca1c138f3312274239a4df42dc19340217c9f8c90` |
+| Collective schedulers | `sched_g2cf_scaleout_recv.bin` | `8b61fbed51b43a21c1f9583e19f0f14df402ff9d65c91bdc83909e31110d7081` |
+| Collective schedulers | `sched_g2cf_scaleout_send.bin` | `3c1009f934d8f897a56952057e47f4fdc011aaf90efbc9b9bec40da03235bc8e` |
+| Network eDMA, NCP2 | `eng_g2cf_edma_nic_pm.bin` | `971a08abefbd6fccaf2018589bdfdb5575cefe96fd59135191647decb271c793` |
+| Network eDMA, NCP2 | `eng_g2cf_edma_nic_sm.bin` | `8156532a3b9de571c12801f4769eb9ea150ec508da66935c8a0642b665345b9e` |
+| Network eDMA, NCP2 | `eng_g2cf_edma_nic_slave.bin` | `aaa319eee3e96bd5fde7f50fbc56f77fbf8fd66cf2c4cf2c3f3dff7088c14a7e` |
+| Network eDMA, staging | `eng_g2cf_edma_nic_pm.bin` | `50fb9dfee627aa9348f98375e1b5b80c6234fa187f4823aa7da0fca8dd3d5703` |
+| Network eDMA, staging | `eng_g2cf_edma_nic_sm.bin` | `301aedaa70bd5bfc3a102044392628f73e88736b0c362c4ead592ddbe588be5c` |
+| Network eDMA, staging | `eng_g2cf_edma_nic_slave.bin` | `3b75868eef3b8daa88cde9bc29838a41c8e31440389b74917ae4668a6500f4f3` |

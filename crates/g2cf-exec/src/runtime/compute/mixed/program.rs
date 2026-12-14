@@ -26,6 +26,8 @@ mod fp32_tests;
 mod owner;
 mod stream;
 mod trial;
+pub(in crate::runtime) use owner::with_profile;
+pub(in crate::runtime) use trial::{SHARED_BYTES, combined};
 
 pub use owner::{ProgramOwner, with_program_owner, with_sram_program_owner};
 pub use trial::{

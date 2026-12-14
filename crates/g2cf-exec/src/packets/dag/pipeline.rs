@@ -130,7 +130,7 @@ impl Dag {
     /// retirement (`PREFETCH = 7`, `dma_completion = 1`).
     ///
     /// Proven against the clean-room MME ARC firmware
-    /// (`firmware/g2cf-arc-mme/main.c`, `udma.h`, `direct_offset.h`); does not
+    /// (`upstream main.c`, `udma.h`, `direct_offset.h`); does not
     /// assume support in stock vendor MME images. Live execution is gated to
     /// Compact MME sessions via [`crate::runtime::dag::DagSession::prepare_reused_contexts`].
     pub fn new_reused_contexts(
@@ -645,7 +645,7 @@ pub(super) fn dynamic(group: Group, n: usize, limit: usize) -> Result<(Vec<u32>,
     Ok((words, chunks))
 }
 
-// Clean-room MME ARC firmware (firmware/g2cf-arc-mme/main.c, udma.h,
+// Clean-room MME ARC firmware (upstream main.c, udma.h,
 // direct_offset.h) retires channel-2 SCHED_DMA descriptors strictly in FIFO
 // order on WD_FENCE_AND_EXE with dma_completion = 1, skips channel-2 pop on
 // dma_completion = 0, admits ctxt_id in 0..=7 with dma_completion in {0, 1}
@@ -834,7 +834,7 @@ impl Dag {
                 let (ecb, chunks, packed) = dynamic_reused_mme(&lane.contexts, lane.wds, limit)?;
                 // Replay the slots from the emitted words alone. Every WD must
                 // read its own context whenever each queued copy completes.
-                super::markers::check_mme_context_replay(&ecb, &packed, &lane.contexts)?;
+                super::mme_replay::check_mme_context_replay(&ecb, &packed, &lane.contexts)?;
                 (ecb, chunks, Some(packed))
             } else {
                 let (ecb, chunks) = dynamic(group, lane.wds, limit)?;

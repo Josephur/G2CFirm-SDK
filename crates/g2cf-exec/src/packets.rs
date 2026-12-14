@@ -14,6 +14,8 @@ mod chain;
 pub mod dag;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) mod h6;
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+mod rot;
 pub(crate) mod train;
 pub use chain::MmeTpcMme;
 

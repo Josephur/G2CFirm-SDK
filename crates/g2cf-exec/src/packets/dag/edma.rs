@@ -135,6 +135,7 @@ impl EdmaTransfer {
         }
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     fn program_bytes(&self, deps: usize) -> Result<u32> {
         Self::list_bytes(self.packets(), deps)
     }
@@ -150,6 +151,7 @@ impl EdmaTransfer {
         Ok(bytes)
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     pub(super) fn pages(&self, deps: usize) -> Result<usize> {
         let n = self.program_bytes(deps)? as usize;
         Ok(((n * RANKS).next_multiple_of(256) + LIST_BYTES).div_ceil(PAGE))

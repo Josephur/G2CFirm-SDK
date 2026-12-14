@@ -23,6 +23,7 @@ pub use edma::EdmaTransfer;
 pub use edma_issues::EdmaIssue;
 mod fast_sync;
 mod independent;
+mod mme_replay;
 mod mme_run;
 mod pipeline;
 mod planning;
@@ -107,6 +108,8 @@ enum Dispatch {
     Three([(Job, u32, u32); 3]),
 }
 
+// A few policies in these two enums are selected only by the live DAG
+// owner or tests. Keep their lowering in the portable planner as well.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fusion {
     Chains,
@@ -117,12 +120,20 @@ pub(crate) enum Fusion {
     Planned,
     PlannedFastSync,
     WidePairs,
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+        expect(dead_code)
+    )]
     RoutedSync,
     LongRuns,
     Pipelined,
     PipelinedShort,
     ReductionPipeline,
     LongPipeline,
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+        expect(dead_code)
+    )]
     RoutedPipeline,
     MixedPipeline,
     ReusedContexts,
@@ -143,8 +154,17 @@ pub(crate) enum Signaling {
     },
     Chains,
     Compact(Span),
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+        expect(dead_code)
+    )]
     CompactGrouped(Span),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     Windowed(WindowPolicy),
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+        expect(dead_code)
+    )]
     CompactWindowed(Span, WindowPolicy),
 }
 
@@ -329,9 +349,9 @@ impl Dag {
             } if depth > 1 => Some(table),
             Signaling::Fused { table: Some(_), .. } => return Err(PacketError::Sync),
             Signaling::CompactWindowed(table, policy) if policy.depth > 1 => Some(table),
-            Signaling::Windowed(_) | Signaling::CompactWindowed(..) => {
-                return Err(PacketError::Sync);
-            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Signaling::Windowed(_) => return Err(PacketError::Sync),
+            Signaling::CompactWindowed(..) => return Err(PacketError::Sync),
             _ => None,
         };
         let has_edma = nodes.iter().any(|n| matches!(n.op, Operation::Edma(_)));

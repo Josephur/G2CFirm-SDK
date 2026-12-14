@@ -6,6 +6,9 @@ use core::mem::{offset_of, size_of};
 
 use crate::{ProtoError, struct_as_bytes};
 
+pub mod handoff;
+pub mod management;
+
 /// Tier B, common/habanalabs.h, HL_QUEUE_LENGTH and HL_EQ_LENGTH (entries).
 pub const HL_QUEUE_LENGTH: usize = 4096;
 pub const HL_EQ_LENGTH: usize = 64;
@@ -146,6 +149,9 @@ pub enum CpucpPacketId {
     NicInitTmrMem = 67,
     NicClrMem = 68,
     SetHostTime = 69,
+    MemoryConsumptionSet = 70,
+    DriverVersionSet = 71,
+    EarlyWriteRespSet = 72,
 }
 
 impl TryFrom<u32> for CpucpPacketId {
@@ -222,6 +228,9 @@ impl TryFrom<u32> for CpucpPacketId {
             67 => Self::NicInitTmrMem,
             68 => Self::NicClrMem,
             69 => Self::SetHostTime,
+            70 => Self::MemoryConsumptionSet,
+            71 => Self::DriverVersionSet,
+            72 => Self::EarlyWriteRespSet,
             _ => return Err(ProtoError::UnknownVariant(v)),
         })
     }

@@ -35,6 +35,8 @@ const fn workers(
     ]
 }
 
+pub(super) const PREFIX_COMPACT: Set = workers(&[COMPACT], &[STREAM], &[MODE5], &[V5_PREFIX]);
+
 fn sets(images: Images) -> Vec<Set> {
     let legacy = workers(
         MmeLayout::Compact.pins(),
