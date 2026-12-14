@@ -13,7 +13,10 @@ use g2cf_proto::rot::*;
 use std::fmt;
 
 mod encode;
+mod image;
 mod oracle;
+
+pub use image::{Angle, ImagePlan};
 
 // SCAL createCoreConfigQmanProgram uses the physical CPU ID as the
 // 256 KiB image index. The shared pool may start in the same aperture.

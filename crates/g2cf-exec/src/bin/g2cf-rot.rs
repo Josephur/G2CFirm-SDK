@@ -11,6 +11,8 @@ use std::io::{BufWriter, Read, Write};
 
 #[path = "rot/capture.rs"]
 mod capture;
+#[path = "rot/images.rs"]
+mod images;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -102,6 +104,9 @@ fn audit(mut output: Option<&mut dyn Write>) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [op] if op == "image-sweep" => images::model(),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        [op] if op == "--queue-images" => images::live(),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         [op] if op == "--queue-preflight" => {
             rot::queue_preflight()?;
@@ -141,7 +146,7 @@ fn main() -> Result<()> {
         [op, file] if op == "vectors" => audit(Some(&mut BufWriter::new(File::create_new(file)?))),
         [op, dir] if op == "verify" => capture::verify(std::path::Path::new(dir)),
         _ => {
-            Err("usage: g2cf-rot audit | image BIN | queue-image BIN | vectors NEW_FILE | verify CAPTURE_DIR | --preflight | --boot | --single | --sweep | --queue-preflight | --queue-single | --queue-sweep".into())
+            Err("usage: g2cf-rot audit | image BIN | queue-image BIN | vectors NEW_FILE | verify CAPTURE_DIR | image-sweep | --preflight | --boot | --single | --sweep | --queue-preflight | --queue-single | --queue-sweep | --queue-images".into())
         }
     }
 }

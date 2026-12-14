@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Exclusive, single-flight stock compute scheduler transport for ROT.
 
-use super::super::submit::Credits;
+use super::super::{STAGING, submit::Credits};
 use super::*;
-use crate::rot::check_queue_image;
+use crate::rot::{ImagePlan, check_queue_image};
 use crate::scal::{CompletionGroupInfoV3, StreamInfo};
 use std::{env, fs, path};
 
 const PAGE: usize = 4096;
+// The retirement checks below expect one stock dispatch per transfer.
+const _: () =
+    assert!(DATA as u64 <= STAGING && PAGE as u64 <= STAGING && PAGE >= TABLE_BYTES as usize);
 const TABLE_OFFSET: usize = (PAGE - TABLE_BYTES as usize) / 2;
 const SCHEDULER: [u8; 32] = [
     0xab, 0xad, 0x56, 0x2f, 0x2a, 0x0a, 0xb9, 0xe8, 0xbd, 0x91, 0x31, 0x0d, 0xd6, 0x8a, 0xe0, 0x79,
@@ -201,6 +204,17 @@ pub struct Queue<'a> {
     shared: Span,
     completed: u32,
     failed: bool,
+    lanes: Vec<u8>,
+}
+
+fn pair_budget(failed: bool, completed: u32, tx: u64, rx: u64) -> u32 {
+    if failed {
+        return 0;
+    }
+    // Each pair uploads two spans and reads both before and after execution.
+    u64::from(MAX_JOBS.saturating_sub(completed))
+        .min((u64::MAX - tx) / 2)
+        .min((u64::MAX - rx) / 4) as u32
 }
 
 impl<'a> Queue<'a> {
@@ -229,6 +243,7 @@ impl<'a> Queue<'a> {
             shared,
             completed: 0,
             failed: false,
+            lanes: Vec::new(),
         })
     }
 
@@ -238,8 +253,51 @@ impl<'a> Queue<'a> {
     /// are compared after completion. A malformed pair is rejected before
     /// submission. A failed execution cannot be retried in this session.
     pub fn submit(&mut self, planes: [Plane; 2], inputs: [&[u8]; 2]) -> Result<Rotation> {
-        let job = Job::build(&self.owner.plan, self.completed + 1, planes, Some(inputs))?;
+        self.admit(1)?;
+        let job = Job::prepare(
+            &self.owner.plan,
+            self.completed + 1,
+            planes,
+            Some(inputs),
+            std::mem::take(&mut self.lanes),
+        )?;
         self.run(job)
+    }
+
+    /// Remaining paired submissions in this session. Returns zero if an
+    /// execution error ended admission. Compare with [ImagePlan::jobs].
+    #[must_use]
+    pub fn remaining_jobs(&self) -> u32 {
+        pair_budget(
+            self.failed,
+            self.completed,
+            self.session.tx.state.current_value,
+            self.session.rx.state.current_value,
+        )
+    }
+
+    fn admit(&self, jobs: u32) -> Result<()> {
+        if self.failed {
+            return Err("ROT queue owner is unusable after an error".into());
+        }
+        if jobs > self.remaining_jobs() {
+            return Err("ROT request exceeds worker or transfer counter budget".into());
+        }
+        Ok(())
+    }
+
+    /// Rotate an interleaved image using the existing paired U8 workers.
+    /// Each pair goes through [Self::submit], including full readback and
+    /// guard checks. The result has dense rows with unchanged channel order.
+    ///
+    /// The complete image must fit the remaining queue budget. A bad input
+    /// length or insufficient budget rejects the call before the first pair.
+    /// A device error discards the partial image and ends admission.
+    pub fn rotate(&mut self, plan: &ImagePlan, input: &[u8]) -> Result<Vec<u8>> {
+        self.admit(plan.jobs())?;
+        plan.apply(input, self.completed, |planes, inputs| {
+            Ok(self.submit(planes, inputs)?.outputs)
+        })
     }
 
     fn boundary(&self, n: u32) -> Result<()> {
@@ -272,26 +330,28 @@ impl<'a> Queue<'a> {
         result
     }
 
-    fn download(&mut self, span: Span, n: u32) -> Result<Vec<u8>> {
-        let target = self
-            .session
+    fn inspect<T>(
+        session: &mut Session,
+        span: Span,
+        n: u32,
+        inspect: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        let target = session
             .rx
             .state
             .current_value
             .checked_add(1)
             .ok_or("RX wrap")?;
         let pending = Retention::arm("download", n);
-        let result = self.session.download(span);
-        if self.session.rx.state.current_value == target {
+        let result = session.consume_download(span, inspect);
+        if session.rx.state.current_value == target {
             pending.proved();
         }
         result
     }
 
     fn run(&mut self, job: Job) -> Result<Rotation> {
-        if self.failed {
-            return Err("ROT queue owner is unusable after an error".into());
-        }
+        self.admit(1)?;
         let n = self.completed + 1;
         let page = page(&self.owner.plan, n, job.planes)?;
         let port = &self.session.compute;
@@ -304,7 +364,9 @@ impl<'a> Queue<'a> {
         let data = self.session.hbm;
         self.upload(data, &job.before, n)?;
         self.upload(self.shared, &page, n)?;
-        if self.download(data, n)? != job.before || self.download(self.shared, n)? != page {
+        if !Self::inspect(self.session, data, n, |b| Ok(b == job.before))?
+            || !Self::inspect(self.session, self.shared, n, |b| Ok(b == page))?
+        {
             return Err("ROT input, table, poison or guard staging mismatch".into());
         }
         self.boundary(n - 1)?;
@@ -334,13 +396,17 @@ impl<'a> Queue<'a> {
         if late {
             return Err("ROT worker completion was late".into());
         }
-        let after = self.download(data, n)?;
-        if self.download(self.shared, n)? != page {
+        // Validate each transfer in the borrowed staging slice before the next
+        // transfer reuses it. Only the dense worker output leaves this scope.
+        let result = Self::inspect(self.session, data, n, |after| {
+            job.result(&self.owner.plan, n, after)
+        })?;
+        if !Self::inspect(self.session, self.shared, n, |b| Ok(b == page))? {
             return Err("ROT table or its guards changed after completion".into());
         }
-        let result = job.result(&self.owner.plan, n, &after)?;
         self.owner.packets(&job)?;
         self.boundary(n)?;
+        self.lanes = job.before;
         self.failed = false;
         Ok(result)
     }

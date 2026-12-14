@@ -33,6 +33,7 @@ cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo doc --workspace --no-deps --locked --offline
 cargo run --locked --offline -p g2cf-exec --example fp8_pipeline
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- audit
+cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- image-sweep
 cargo run --locked --offline -p g2cf-exec --bin g2cf-dec -- sim-pilot
 ```
 
@@ -50,6 +51,16 @@ use a C11 compiler (`cc` or `CC`) to build temporary test libraries.
 They need no vendor installation or hardware.
 
 ## Snapshots
+
+### Whole-image rotation and external JPEG tests
+
+[ImagePlan and Queue::rotate](crates/g2cf-exec/README.md#whole-image-rotation)
+handle padded, interleaved images through the existing Queue 0 firmware.
+The [offline JPEG pilot](crates/g2cf-exec/README.md#grayscale-jpeg-pilot)
+accepts external 48 × 48 grayscale files. The signal hook, per-role
+overrides and image hashes from [`bfaff271`](https://github.com/Josephur/G2CFirm-SDK/commit/bfaff271a669a591f22ec3c83e672b848ef0c952)
+remain compatible. This is a host library update. No new device images
+are required.
 
 ### Service shutdown
 
@@ -195,7 +206,7 @@ own image capability checks.
 ## Source
 
 This snapshot contains the three crates from G2CFirm revision
-`b1709b73f0a528c46913e30ae2dcc0c551f65808`. The SDK ships their Rust
+`a53bb33007a8401eb36b2cf651de7c7e4542f608`. The SDK ships their Rust
 implementation, tests and local C11 loader fixtures. Checks against matching firmware C headers
 and ARC executables run in the upstream tree. Firmware sources, binaries and vendor
 libraries are distributed separately.

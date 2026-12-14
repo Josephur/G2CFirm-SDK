@@ -96,6 +96,11 @@ pub const PILOT_Y_SURFACE_BYTES: usize = (PILOT_HEIGHT as usize) * (PILOT_Y_STRI
 /// when allocated in a guarded 3-page region).
 pub const PILOT_Y_BUFFER_BYTES: u64 = 8192;
 
+/// Maximum bounded offline JPEG file size accepted by the 48x48 diagnostic pilot
+/// (`64 KiB`, ~28x the 2,304-byte uncompressed Y plane, leaving ample headroom for
+/// APP/EXIF/COM metadata while keeping offline buffers strictly bounded).
+pub const PILOT_MAX_JPEG_BYTES: usize = 64 * 1024;
+
 /// Minimum 16-byte (128-bit) stream base alignment for `build_id = 0x1f84`
 /// (Tier C `feature_list[0x1f84].word[55] == 1` / `FUN_0019cff0`).
 pub const PILOT_STREAM_ALIGN: u64 = 16;
@@ -662,27 +667,36 @@ impl PilotFixture {
     /// Parse, validate, reference-decode, and pack DMA tables for a baseline
     /// grayscale JPEG matching the fixed bounded `48x48` pilot geometry.
     pub fn from_jpeg_bytes(jpeg_bytes: Vec<u8>) -> PilotResult<Self> {
+        if jpeg_bytes.is_empty() || jpeg_bytes.len() > PILOT_MAX_JPEG_BYTES {
+            return Err(PilotError::InvalidBitstream(
+                "JPEG size out of bounded 64 KiB pilot limit",
+            ));
+        }
         let parsed = parse_grayscale_jpeg(&jpeg_bytes)?;
         validate_pilot_geometry(parsed.width, parsed.height)?;
+        if parsed.restart_interval != 0 {
+            return Err(PilotError::InvalidBitstream(
+                "pilot requires DRI=0 grayscale JPEG",
+            ));
+        }
         let reference_y = reference_decode_grayscale_jpeg(&jpeg_bytes, &parsed)?;
 
-        // Pack 412B BE-in-LE-word VC8000D qtable/Huffman blob into a 544B (0x220) buffer.
-        let mut qtable_dma = vec![0u8; PILOT_QTABLE_BUFFER_BYTES as usize];
-        let written = pack_vc8000d_jpeg_qtable_blob(
-            1,
-            &parsed.qtable_zigzag,
-            None,
-            None,
-            &parsed.ac_vals,
-            &[],
-            &parsed.dc_vals,
-            &[],
-            &mut qtable_dma[..JPEG_QTABLE_1COMP_BYTES],
-        )
-        .map_err(|_| PilotError::InvalidBitstream("qtable/Huffman blob packing failed"))?;
-        if written != JPEG_QTABLE_1COMP_BYTES {
-            return Err(PilotError::InvalidBitstream("unexpected qtable blob size"));
+        // Cross-check against the independent `dec::jpeg` baseline decoder so
+        // `PilotFixture` can never be constructed when the two oracles disagree.
+        let oracle2 = crate::dec::jpeg::decode_baseline_jpeg(&jpeg_bytes)
+            .map_err(|_| PilotError::InvalidBitstream("secondary baseline JPEG oracle failed"))?;
+        if oracle2.consumed_bytes != jpeg_bytes.len()
+            || oracle2.width != PILOT_WIDTH
+            || oracle2.height != PILOT_HEIGHT
+            || oracle2.sampling != JpegSampling::Yuv400
+            || oracle2.y != reference_y
+        {
+            return Err(PilotError::InvalidBitstream(
+                "independent baseline JPEG reference decoders disagree",
+            ));
         }
+
+        let qtable_dma = pack_pilot_qtable_dma(&parsed)?;
 
         Ok(Self {
             width: parsed.width,
@@ -693,6 +707,27 @@ impl PilotFixture {
             qtable_dma,
         })
     }
+}
+
+fn pack_pilot_qtable_dma(parsed: &ParsedGrayscaleJpeg) -> PilotResult<Vec<u8>> {
+    // Pack 412B BE-in-LE-word VC8000D qtable/Huffman blob into a 544B (0x220) buffer.
+    let mut qtable_dma = vec![0u8; PILOT_QTABLE_BUFFER_BYTES as usize];
+    let written = pack_vc8000d_jpeg_qtable_blob(
+        1,
+        &parsed.qtable_zigzag,
+        None,
+        None,
+        &parsed.ac_vals,
+        &[],
+        &parsed.dc_vals,
+        &[],
+        &mut qtable_dma[..JPEG_QTABLE_1COMP_BYTES],
+    )
+    .map_err(|_| PilotError::InvalidBitstream("qtable/Huffman blob packing failed"))?;
+    if written != JPEG_QTABLE_1COMP_BYTES {
+        return Err(PilotError::InvalidBitstream("unexpected qtable blob size"));
+    }
+    Ok(qtable_dma)
 }
 
 // =========================================================================
@@ -960,24 +995,32 @@ pub fn encode_grayscale_baseline_jpeg(
 }
 
 /// Independent strict parser for baseline SOF0 YUV400 grayscale JPEG streams.
+///
+/// Supports standard ITU-T T.81 Baseline DCT 8-bit DQT slots (`Tq` in `0..=3`)
+/// and Baseline Huffman table slots (`Th` in `0..=1`, including streams that
+/// emit unused secondary tables or select slot 1 for luma, which VC8000D
+/// normalizes into hardware slot 0 `DC1`/`AC1` per Tier C `FUN_0019b6e0`).
 pub fn parse_grayscale_jpeg(data: &[u8]) -> PilotResult<ParsedGrayscaleJpeg> {
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
         return Err(PilotError::InvalidBitstream("missing SOI marker"));
     }
     let mut pos = 2usize;
-    let mut qtable = [0u8; 64];
-    let mut have_q = false;
-    let mut dc_bits = [0u8; 16];
-    let mut dc_vals = Vec::new();
-    let mut have_dc = false;
-    let mut ac_bits = [0u8; 16];
-    let mut ac_vals = Vec::new();
-    let mut have_ac = false;
+    let mut qtables = [[0u8; 64]; 4];
+    let mut qdefined = [false; 4];
+    let mut dc_bits_slots = [[0u8; 16]; 2];
+    let mut dc_vals_slots: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+    let mut dc_defined = [false; 2];
+    let mut ac_bits_slots = [[0u8; 16]; 2];
+    let mut ac_vals_slots: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+    let mut ac_defined = [false; 2];
     let mut width = 0u32;
     let mut height = 0u32;
     let mut comp_id = 0u8;
+    let mut comp_tq = 0usize;
     let mut have_sof = false;
     let mut restart_interval = 0u16;
+    let mut scan_td = 0usize;
+    let mut scan_ta = 0usize;
     let mut scan_data_offset = None;
 
     while pos + 2 <= data.len() && scan_data_offset.is_none() {
@@ -1017,16 +1060,19 @@ pub fn parse_grayscale_jpeg(data: &[u8]) -> PilotResult<ParsedGrayscaleJpeg> {
                 while pos < seg_end {
                     let pq_tq = data[pos];
                     pos += 1;
-                    if pq_tq != 0x00 || pos + 64 > seg_end {
+                    let pq = pq_tq >> 4;
+                    let tq = usize::from(pq_tq & 0x0F);
+                    if pq != 0 || tq >= 4 || pos + 64 > seg_end {
                         return Err(PilotError::InvalidBitstream(
-                            "pilot requires single 8-bit DQT table 0",
+                            "pilot requires 8-bit DQT table (Pq=0, Tq=0..=3)",
                         ));
                     }
-                    qtable.copy_from_slice(&data[pos..pos + 64]);
-                    if qtable.contains(&0) {
+                    let qslice = &data[pos..pos + 64];
+                    if qslice.contains(&0) {
                         return Err(PilotError::InvalidBitstream("DQT contains zero entry"));
                     }
-                    have_q = true;
+                    qtables[tq].copy_from_slice(qslice);
+                    qdefined[tq] = true;
                     pos += 64;
                 }
             }
@@ -1038,10 +1084,10 @@ pub fn parse_grayscale_jpeg(data: &[u8]) -> PilotResult<ParsedGrayscaleJpeg> {
                     let tc_th = data[pos];
                     pos += 1;
                     let tc = tc_th >> 4;
-                    let th = tc_th & 0x0F;
-                    if tc > 1 || th != 0 || pos + 16 > seg_end {
+                    let th = usize::from(tc_th & 0x0F);
+                    if tc > 1 || th > 1 || pos + 16 > seg_end {
                         return Err(PilotError::InvalidBitstream(
-                            "pilot requires single-slot DHT table 0 for DC/AC",
+                            "pilot requires baseline DHT table ID 0 or 1",
                         ));
                     }
                     let mut bits = [0u8; 16];
@@ -1070,13 +1116,13 @@ pub fn parse_grayscale_jpeg(data: &[u8]) -> PilotResult<ParsedGrayscaleJpeg> {
                     // Eagerly validate canonical Huffman tree at parse time.
                     let _ = RefHuffDecoder::build(&bits, &vals)?;
                     if tc == 0 {
-                        dc_bits = bits;
-                        dc_vals = vals;
-                        have_dc = true;
+                        dc_bits_slots[th] = bits;
+                        dc_vals_slots[th] = vals;
+                        dc_defined[th] = true;
                     } else {
-                        ac_bits = bits;
-                        ac_vals = vals;
-                        have_ac = true;
+                        ac_bits_slots[th] = bits;
+                        ac_vals_slots[th] = vals;
+                        ac_defined[th] = true;
                     }
                 }
             }
@@ -1098,11 +1144,12 @@ pub fn parse_grayscale_jpeg(data: &[u8]) -> PilotResult<ParsedGrayscaleJpeg> {
                         "SOF0 dimensions out of baseline bounds (1..=4096)",
                     ));
                 }
-                if prec != 8 || nf != 1 || hv != 0x11 || tq != 0 {
+                if prec != 8 || nf != 1 || hv != 0x11 || tq >= 4 {
                     return Err(PilotError::InvalidBitstream(
-                        "pilot requires 8-bit 1-component H=1 V=1 Tq=0 SOF0",
+                        "pilot requires 8-bit 1-component H=1 V=1 Tq=0..=3 SOF0",
                     ));
                 }
+                comp_tq = usize::from(tq);
                 have_sof = true;
                 pos = seg_end;
             }
@@ -1122,14 +1169,19 @@ pub fn parse_grayscale_jpeg(data: &[u8]) -> PilotResult<ParsedGrayscaleJpeg> {
                 let ns = data[pos];
                 let cs = data[pos + 1];
                 let td_ta = data[pos + 2];
+                let td = usize::from(td_ta >> 4);
+                let ta = usize::from(td_ta & 0x0F);
                 let ss = data[pos + 3];
                 let se = data[pos + 4];
                 let ah_al = data[pos + 5];
-                if ns != 1 || cs != comp_id || td_ta != 0x00 || ss != 0 || se != 63 || ah_al != 0 {
+                if ns != 1 || cs != comp_id || td > 1 || ta > 1 || ss != 0 || se != 63 || ah_al != 0
+                {
                     return Err(PilotError::InvalidBitstream(
-                        "SOS parameters do not match baseline grayscale slot 0",
+                        "SOS parameters do not match baseline grayscale slot 0..=1",
                     ));
                 }
+                scan_td = td;
+                scan_ta = ta;
                 scan_data_offset = Some(seg_end);
                 pos = seg_end;
             }
@@ -1142,11 +1194,16 @@ pub fn parse_grayscale_jpeg(data: &[u8]) -> PilotResult<ParsedGrayscaleJpeg> {
     }
 
     let scan_off = scan_data_offset.ok_or(PilotError::InvalidBitstream("missing SOS marker"))?;
-    if !have_q || !have_dc || !have_ac {
+    if !qdefined[comp_tq] || !dc_defined[scan_td] || !ac_defined[scan_ta] {
         return Err(PilotError::InvalidBitstream(
             "missing DQT or DC/AC DHT table",
         ));
     }
+    let qtable = qtables[comp_tq];
+    let dc_bits = dc_bits_slots[scan_td];
+    let dc_vals = dc_vals_slots[scan_td].clone();
+    let ac_bits = ac_bits_slots[scan_ta];
+    let ac_vals = ac_vals_slots[scan_ta].clone();
 
     // Locate EOI (`0xFF 0xD9`) strictly, counting stuffed `0xFF 0x00` bytes and
     // rejecting trailing garbage, illegal 0xFF fill before 0x00, or bad markers.
@@ -1574,9 +1631,9 @@ impl PilotPlan {
         let aligned_scan_base_va = scan_va & !(PILOT_STREAM_ALIGN - 1);
         let align_delta = scan_va - aligned_scan_base_va;
         let strm_start_bit = (align_delta * 8) as u32;
-        if strm_start_bit > 120 || aligned_scan_base_va < buffers.stream_span.dev_va {
+        if strm_start_bit > 120 || aligned_scan_base_va <= buffers.stream_span.dev_va {
             return Err(PilotError::BufferLayout(
-                "aligned scan base fell outside stream buffer",
+                "aligned scan base must lie strictly past SOI inside stream buffer",
             ));
         }
         let stream_end_va = buffers
@@ -1882,47 +1939,51 @@ impl PilotPlan {
         };
 
         // Run independent wire-level preflight audit before returning the plan!
-        preflight_audit_plan(&plan, fixture)?;
+        // The fixture was validated before encoding and is still borrowed.
+        audit_plan_against_fixture(&plan, fixture)?;
         Ok(plan)
     }
 }
 
 fn validate_pilot_fixture(fixture: &PilotFixture) -> PilotResult<()> {
     validate_pilot_geometry(fixture.width, fixture.height)?;
-    if fixture.parsed.width != fixture.width || fixture.parsed.height != fixture.height {
+    if fixture.jpeg_bytes.is_empty() || fixture.jpeg_bytes.len() > PILOT_MAX_JPEG_BYTES {
         return Err(PilotError::InvalidBitstream(
-            "fixture parsed dimensions do not match fixture width/height",
-        ));
-    }
-    if fixture.parsed.restart_interval != 0 {
-        return Err(PilotError::InvalidBitstream(
-            "pilot requires DRI=0 grayscale JPEG",
-        ));
-    }
-    if fixture.reference_y.len() != (PILOT_WIDTH as usize) * (PILOT_HEIGHT as usize) {
-        return Err(PilotError::InvalidBitstream(
-            "fixture reference_y buffer size mismatch",
-        ));
-    }
-    if fixture.jpeg_bytes.is_empty()
-        || fixture.parsed.scan_data_offset >= fixture.parsed.eoi_offset
-        || fixture
-            .parsed
-            .eoi_offset
-            .checked_add(2)
-            .is_none_or(|e| e > fixture.jpeg_bytes.len())
-    {
-        return Err(PilotError::InvalidBitstream(
-            "fixture JPEG scan/EOI offsets out of bounds",
-        ));
-    }
-    if fixture.parsed.qtable_zigzag.contains(&0) {
-        return Err(PilotError::InvalidBitstream(
-            "fixture DQT contains zero entry",
+            "fixture JPEG size out of bounded 64 KiB pilot limit",
         ));
     }
     if fixture.qtable_dma.len() != PILOT_QTABLE_BUFFER_BYTES as usize {
         return Err(PilotError::InvalidBitstream("wrong qtable_dma buffer size"));
+    }
+    // Re-derive parsed metadata, reference pixels, and packed DMA tables
+    // directly from `jpeg_bytes` so post-construction mutation of any public
+    // `PilotFixture` field fails closed.
+    let reparsed = parse_grayscale_jpeg(&fixture.jpeg_bytes)?;
+    validate_pilot_geometry(reparsed.width, reparsed.height)?;
+    if reparsed.restart_interval != 0 {
+        return Err(PilotError::InvalidBitstream(
+            "pilot requires DRI=0 grayscale JPEG",
+        ));
+    }
+    if fixture.width != reparsed.width
+        || fixture.height != reparsed.height
+        || fixture.parsed != reparsed
+    {
+        return Err(PilotError::InvalidBitstream(
+            "fixture parsed metadata does not match JPEG bitstream",
+        ));
+    }
+    let expected_y = reference_decode_grayscale_jpeg(&fixture.jpeg_bytes, &reparsed)?;
+    if fixture.reference_y != expected_y {
+        return Err(PilotError::InvalidBitstream(
+            "fixture reference_y does not match decoded JPEG bitstream",
+        ));
+    }
+    let expected_qtable = pack_pilot_qtable_dma(&reparsed)?;
+    if fixture.qtable_dma != expected_qtable {
+        return Err(PilotError::InvalidBitstream(
+            "fixture qtable_dma does not match packed JPEG tables",
+        ));
     }
     Ok(())
 }
@@ -2199,13 +2260,17 @@ pub fn disassemble_cb(cb: &[u8]) -> PilotResult<Vec<DecodedPacket>> {
 /// register ordering, alignment, swap/table coupling, PP0-only output discipline,
 /// and linked termination invariant of a [`PilotPlan`].
 pub fn preflight_audit_plan(plan: &PilotPlan, fixture: &PilotFixture) -> PilotResult<()> {
+    validate_pilot_fixture(fixture)?;
+    audit_plan_against_fixture(plan, fixture)
+}
+
+fn audit_plan_against_fixture(plan: &PilotPlan, fixture: &PilotFixture) -> PilotResult<()> {
     if plan.capability != PilotPlan::CAPABILITY {
         return Err(PilotError::WireAudit(
             "unexpected capability level on offline pilot plan",
         ));
     }
     plan.synthesis.validate_for_pilot()?;
-    validate_pilot_fixture(fixture)?;
     validate_pilot_buffers(&plan.buffers, fixture.jpeg_bytes.len() as u64, plan.policy)?;
 
     // Verify qtable DMA blob round-trips cleanly back to natural 8x8 DQT +
@@ -2264,16 +2329,26 @@ pub fn preflight_audit_plan(plan: &PilotPlan, fixture: &PilotFixture) -> PilotRe
         return Err(PilotError::WireAudit("non-zero inter-CB alignment padding"));
     }
 
-    validate_cb(&plan.cb_bytes[..cb0_end], false)
+    let cb0_sum = validate_cb(&plan.cb_bytes[..cb0_end], false)
         .map_err(|_| PilotError::WireAudit("CB0 failed canonical validate_cb"))?;
-    validate_cb(&plan.cb_bytes[cb1_start..cb1_end], false)
+    let cb1_sum = validate_cb(&plan.cb_bytes[cb1_start..cb1_end], false)
         .map_err(|_| PilotError::WireAudit("CB1 failed canonical validate_cb"))?;
+    if plan.rdy_cmdbuf_count != 2
+        || plan.expected_cb_id != 1
+        || plan.cb0_summary != cb0_sum
+        || plan.cb1_summary != cb1_sum
+    {
+        return Err(PilotError::WireAudit(
+            "PilotPlan summary/count metadata does not match CB0/CB1 bytes",
+        ));
+    }
 
     let pkts0 = disassemble_cb(&plan.cb_bytes[..cb0_end])?;
     let pkts1 = disassemble_cb(&plan.cb_bytes[cb1_start..cb1_end])?;
 
     // Independently recompute every expected VSI_DEC setup register from
-    // `fixture` + `plan.buffers` so ANY tampered wire register fails closed.
+    // `fixture` + `plan.buffers` so ANY tampered wire register or mutated
+    // `plan.regs` field fails closed.
     let scan_va = plan
         .buffers
         .stream_span
@@ -2282,6 +2357,11 @@ pub fn preflight_audit_plan(plan: &PilotPlan, fixture: &PilotFixture) -> PilotRe
         .ok_or(PilotError::BufferLayout("stream scan VA overflow"))?;
     let aligned_scan_base_va = scan_va & !(PILOT_STREAM_ALIGN - 1);
     let strm_start_bit = ((scan_va - aligned_scan_base_va) * 8) as u32;
+    if strm_start_bit > 120 || aligned_scan_base_va <= plan.buffers.stream_span.dev_va {
+        return Err(PilotError::BufferLayout(
+            "aligned scan base must lie strictly past SOI inside stream buffer",
+        ));
+    }
     let stream_end_va = plan
         .buffers
         .stream_span
@@ -2329,6 +2409,55 @@ pub fn preflight_audit_plan(plan: &PilotPlan, fixture: &PilotFixture) -> PilotRe
         .map_err(|_| PilotError::WireAudit("SWREG331 recompute failed"))?;
     let exp_sw332 = pack_wh(fixture.width, fixture.height)
         .map_err(|_| PilotError::WireAudit("SWREG332 recompute failed"))?;
+
+    let expected_pilot_regs = PilotJpegRegs {
+        swreg2_dev_cfg: exp_sw2,
+        swreg3_dec_ctrl0: exp_sw3,
+        swreg4_pic_params: exp_sw4,
+        swreg5_strm_ctrl: exp_sw5,
+        swreg6_stream_len: aligned_stream_len,
+        swreg7_ctrl4: exp_sw7,
+        swreg8_dri: exp_sw8,
+        swreg12_sync: exp_sw12,
+        swreg15_slice_h: exp_sw15,
+        vlc: exp_vlc,
+        swreg58_dev_cfg2: PILOT_SWREG58_DEFAULT,
+        swreg60_axi_id: 0,
+        swreg168_strm_msb: (aligned_scan_base_va >> 32) as u32,
+        swreg169_strm_lsb: aligned_scan_base_va as u32,
+        swreg174_qtable_msb: (plan.buffers.qtable_span.dev_va >> 32) as u32,
+        swreg175_qtable_lsb: plan.buffers.qtable_span.dev_va as u32,
+        swreg258_strm_buf_len: aligned_stream_len,
+        swreg259_strm_start_off: 0,
+        swreg265_axi4_misc: PILOT_SWREG265_DEFAULT,
+        swreg266_cfg_misc: PILOT_SWREG266_BYPASS_SHAPER,
+        swreg318_ext_timeout: PILOT_TIMEOUT_OVERRIDE_WORD,
+        swreg319_timeout: PILOT_TIMEOUT_OVERRIDE_WORD,
+        swreg320_pp0_cfg: 0x0000_0001,
+        swreg321_pp0_swap: 0,
+        swreg322_pp0_scale0: u32::from(PILOT_PP0_FMT_MONOCHROME_8B) << 18,
+        swreg323_pp0_scale1: 0,
+        swreg324_pp0_scale2: 0,
+        swreg325_pp0_lu_msb: (plan.buffers.out_y_span.dev_va >> 32) as u32,
+        swreg326_pp0_lu_lsb: plan.buffers.out_y_span.dev_va as u32,
+        swreg327_pp0_ch_msb: 0,
+        swreg328_pp0_ch_lsb: 0,
+        swreg329_pp0_stride: exp_sw329,
+        swreg330_pp0_crop_xy: exp_sw330,
+        swreg331_pp0_in_wh: exp_sw331,
+        swreg332_pp0_out_wh: exp_sw332,
+        swreg333_pp0_bot_msb: 0,
+        swreg334_pp0_bot_lsb: 0,
+        swreg342_pp1_cfg: 0,
+        aligned_scan_base_va,
+        strm_start_bit,
+        aligned_stream_len,
+    };
+    if plan.regs != expected_pilot_regs {
+        return Err(PilotError::WireAudit(
+            "PilotPlan::regs metadata does not match audited hardware registers",
+        ));
+    }
 
     let mut expected_regs: [(u16, u32, bool); 48] = [
         (vsi::SWREG2_DEV_CFG, exp_sw2, false),
@@ -2740,6 +2869,40 @@ pub fn verify_pilot_execution(
     out_y_host: &[u8],
     max_abs_pixel_diff: u8,
 ) -> PilotResult<PilotVerifyReport> {
+    verify_audited_pilot(
+        AuditedPilot::new(plan, fixture)?,
+        retirement,
+        cb_host,
+        vcmd_status_host,
+        vsi_status_host,
+        out_y_host,
+        max_abs_pixel_diff,
+    )
+}
+
+// Public plans and fixtures can be edited between calls. Keep both borrowed
+// from preflight through readback so the simulator can use the same audit.
+pub(super) struct AuditedPilot<'a> {
+    plan: &'a PilotPlan,
+    fixture: &'a PilotFixture,
+}
+
+impl<'a> AuditedPilot<'a> {
+    pub(super) fn new(plan: &'a PilotPlan, fixture: &'a PilotFixture) -> PilotResult<Self> {
+        preflight_audit_plan(plan, fixture)?;
+        Ok(Self { plan, fixture })
+    }
+}
+
+pub(super) fn verify_audited_pilot(
+    AuditedPilot { plan, fixture }: AuditedPilot<'_>,
+    retirement: PilotVcmdRetirement,
+    cb_host: &[u8],
+    vcmd_status_host: &[u8],
+    vsi_status_host: &[u8],
+    out_y_host: &[u8],
+    max_abs_pixel_diff: u8,
+) -> PilotResult<PilotVerifyReport> {
     if cb_host.len() != PILOT_CB_BUFFER_BYTES as usize
         || vcmd_status_host.len() != PILOT_VCMD_STATUS_BYTES as usize
         || vsi_status_host.len() != PILOT_VSI_STATUS_BYTES as usize
@@ -2750,8 +2913,6 @@ pub fn verify_pilot_execution(
             "host buffer slice length mismatch",
         ));
     }
-    validate_pilot_fixture(fixture)?;
-
     let mut guard_bytes_verified = 0usize;
 
     // 1. Verify CB immutability and trailing CB guard bytes.
@@ -2893,9 +3054,14 @@ pub fn verify_pilot_execution(
         .regs
         .aligned_scan_base_va
         .saturating_add(u64::from(plan.regs.aligned_stream_len) + 16);
-    if vsi_status.strm_end_va < min_end || vsi_status.strm_end_va > max_end {
+    if vsi_status.strm_end_va <= min_end || vsi_status.strm_end_va > max_end {
         return Err(PilotError::Retirement(
             "VSI SWREG168/169 stream end VA out of bounds",
+        ));
+    }
+    if vsi_status.swreg62_mb_loc == 0 {
+        return Err(PilotError::Retirement(
+            "VSI SWREG62 macroblock location is zero",
         ));
     }
     if vsi_status.swreg63_perf_cycles == 0 {

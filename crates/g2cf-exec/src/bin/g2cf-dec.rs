@@ -42,7 +42,8 @@ fn usage() -> ! {
            info                         Show Gaudi 2 DEC topology and capability levels\n\
            sim-probe [core]             Run VCMD probe + RREG-to-SOB on software simulator\n\
            sim-jpeg [path.jpg]          Decode Baseline JPEG through VCMD+VC8000D simulator\n\
-           sim-pilot [--export DIR|--compare GRAY]   Verify the 48x48 build 0x1f84 fixture\n\
+           sim-pilot [--input FILE.jpg] [--compare GRAY] | --export DIR\n\
+                                        Verify the 48x48 build 0x1f84 grayscale pilot\n\
            plan-h264 <file.264>         Preview H.264 Annex-B headers, DPB and registers\n\
            plan-hevc <file.hevc>        Preview HEVC Annex-B headers, DPB and registers\n\
            plan-vp9 <file.ivf>          Preview first VP9 keyframe, DPB and registers\n\
@@ -169,9 +170,14 @@ fn read_input(path: &str, limit: u64) -> Result<Vec<u8>, String> {
             "expected a nonempty regular file up to {limit} bytes"
         ));
     }
+    let file = fs::File::open(path).map_err(|e| format!("read {path}: {e}"))?;
+    let open_meta = file.metadata().map_err(|e| format!("read {path}: {e}"))?;
+    if !open_meta.is_file() || open_meta.len() != meta.len() {
+        return Err("input changed or is not a regular file".into());
+    }
     let mut data = Vec::new();
-    fs::File::open(path)
-        .and_then(|f| f.take(limit + 1).read_to_end(&mut data))
+    file.take(limit + 1)
+        .read_to_end(&mut data)
         .map_err(|e| format!("read {path}: {e}"))?;
     if data.len() as u64 != meta.len() {
         return Err("input size changed".into());
@@ -321,27 +327,70 @@ fn cmd_video(codec: &str, path: &str) -> Result<(), String> {
     }
 }
 
+struct SimPilotArgs<'a> {
+    input: Option<&'a str>,
+    export: Option<&'a str>,
+    compare: Option<&'a str>,
+}
+
+fn parse_sim_pilot_args(args: &[String]) -> Result<SimPilotArgs<'_>, ()> {
+    let mut opts = SimPilotArgs {
+        input: None,
+        export: None,
+        compare: None,
+    };
+    for pair in args.chunks(2) {
+        let [flag, value] = pair else { return Err(()) };
+        if value.is_empty() || value.starts_with("--") {
+            return Err(());
+        }
+        let slot = match flag.as_str() {
+            "--input" => &mut opts.input,
+            "--compare" => &mut opts.compare,
+            "--export" if args.len() == 2 => &mut opts.export,
+            _ => return Err(()),
+        };
+        if slot.replace(value.as_str()).is_some() {
+            return Err(());
+        }
+    }
+    Ok(opts)
+}
+
 // Synthetic VMAs only. No plan or command buffer crosses into a device process.
 fn sim_pilot(args: &[String]) -> Result<(), String> {
     use g2cf_exec::dec::pilot::{
-        HL225_DEC0_TIER_A_SYNTHESIS, PILOT_CB_BUFFER_BYTES, PILOT_QTABLE_BUFFER_BYTES,
-        PILOT_VCMD_STATUS_BYTES, PILOT_VSI_STATUS_BYTES, PILOT_Y_BUFFER_BYTES, PilotBuffers,
-        PilotFixture, PilotPlan, PilotPolicy,
+        EXPECTED_VCMD_VERSION, HL225_DEC0_TIER_A_SYNTHESIS, PILOT_CB_BUFFER_BYTES, PILOT_HEIGHT,
+        PILOT_MAX_JPEG_BYTES, PILOT_QTABLE_BUFFER_BYTES, PILOT_VCMD_STATUS_BYTES,
+        PILOT_VSI_STATUS_BYTES, PILOT_VSI_STATUS_WORDS, PILOT_WIDTH, PILOT_Y_BUFFER_BYTES,
+        PILOT_Y_STRIDE, PILOT_Y_SURFACE_BYTES, PilotBuffers, PilotFixture, PilotPlan, PilotPolicy,
+        REQUIRED_VSI_BUILD_ID,
     };
+    use g2cf_exec::dec::sim::SimProfile;
     use std::io::Write;
-    let fixture = PilotFixture::canonical_48x48_grayscale().map_err(|e| e.to_string())?;
-    let reference = decode_baseline_jpeg(&fixture.jpeg_bytes).map_err(|e| e.to_string())?;
-    if reference.y != fixture.reference_y || reference.y.len() != 48 * 48 {
-        return Err("grayscale reference decoders disagree".into());
-    }
+
+    let opts = parse_sim_pilot_args(args).unwrap_or_else(|()| usage());
+    let fixture = match opts.input {
+        Some(path) => {
+            let bytes = read_input(path, PILOT_MAX_JPEG_BYTES as u64)?;
+            PilotFixture::from_jpeg_bytes(bytes).map_err(|e| e.to_string())?
+        }
+        None => PilotFixture::canonical_48x48_grayscale().map_err(|e| e.to_string())?,
+    };
+    let expected_pixels = (PILOT_WIDTH * PILOT_HEIGHT) as usize;
+    // PilotFixture checks two independent decoders before returning the pixels.
+    let reference = &fixture.reference_y;
+    let stream_bytes = (fixture.jpeg_bytes.len() as u64)
+        .max(4096)
+        .next_multiple_of(4096);
     let span = |va, bytes, write| PinnedSpan::new(va, bytes, write).map_err(|e| e.to_string());
     let buffers = PilotBuffers {
         cb_span: span(0xfff0_0000_0010_0000, PILOT_CB_BUFFER_BYTES, false)?,
         vcmd_status_span: span(0xfff0_0000_0010_2000, PILOT_VCMD_STATUS_BYTES, true)?,
         vsi_status_span: span(0xfff0_0000_0010_4000, PILOT_VSI_STATUS_BYTES, true)?,
-        stream_span: span(0x1001_6000_0010_0000, 4096, false)?,
-        qtable_span: span(0x1001_6000_0011_0000, PILOT_QTABLE_BUFFER_BYTES, false)?,
-        out_y_span: span(0x1001_6000_0012_0000, PILOT_Y_BUFFER_BYTES, true)?,
+        stream_span: span(0x1001_6000_0010_0000, stream_bytes, false)?,
+        qtable_span: span(0x1001_6000_0012_0000, PILOT_QTABLE_BUFFER_BYTES, false)?,
+        out_y_span: span(0x1001_6000_0013_0000, PILOT_Y_BUFFER_BYTES, true)?,
     };
     let core = DecCore::new(0).map_err(|e| e.to_string())?;
     let plan = PilotPlan::build(
@@ -353,47 +402,96 @@ fn sim_pilot(args: &[String]) -> Result<(), String> {
         PilotPolicy::default(),
     )
     .map_err(|e| e.to_string())?;
+    let expected_guards = (PILOT_CB_BUFFER_BYTES as usize - plan.cb_bytes.len())
+        + (PILOT_VCMD_STATUS_BYTES as usize - 0x70)
+        + (PILOT_VSI_STATUS_BYTES as usize - PILOT_VSI_STATUS_WORDS * 4)
+        + (PILOT_HEIGHT as usize) * ((PILOT_Y_STRIDE - PILOT_WIDTH) as usize)
+        + (PILOT_Y_BUFFER_BYTES as usize - PILOT_Y_SURFACE_BYTES);
+    let expected_mb_loc = ((PILOT_HEIGHT / 8) << 16) | (PILOT_WIDTH / 8);
+    let expected_end_va = plan.regs.aligned_scan_base_va + u64::from(plan.regs.aligned_stream_len);
+
     for clear in [false, true] {
         let mut sim = SimDevice::new_vc8000d_1f84(core);
+        if sim.profile != SimProfile::Vc8000d1f84
+            || sim.vcmd_regs[0] != EXPECTED_VCMD_VERSION
+            || sim.vsi_regs[309] != REQUIRED_VSI_BUILD_ID
+            || sim.vsi_regs[320] != 0x0000_0008
+        {
+            return Err("unexpected build 0x1f84 simulator reset state".into());
+        }
         let report = sim
             .execute_pilot_plan(&plan, &fixture, clear)
             .map_err(|e| e.to_string())?;
-        if report.max_abs_pixel_diff != 0 || report.exact_pixel_matches != 48 * 48 {
-            return Err("scan-only simulation disagrees with reference pixels".into());
+        if report.max_abs_pixel_diff != 0
+            || report.exact_pixel_matches != expected_pixels
+            || report.guard_bytes_verified != expected_guards
+        {
+            return Err("scan-only simulation disagrees with reference pixels or guards".into());
+        }
+        if report.vsi_status.swreg0_id != HL225_DEC0_TIER_A_SYNTHESIS[0]
+            || report.vsi_status.swreg1_irq
+                != (g2cf_proto::dec::vsi::IRQ_IRQ | g2cf_proto::dec::vsi::IRQ_RDY_INT)
+            || report.vsi_status.strm_end_va != expected_end_va
+            || report.vsi_status.swreg315_strm_end_off != plan.regs.aligned_stream_len
+            || report.vsi_status.swreg62_mb_loc != expected_mb_loc
+            || report.vsi_status.swreg63_perf_cycles == 0
+            || report.vsi_status.swreg320_pp0_status != 0x0000_0001
+        {
+            return Err("VSI status dump failed exact build 0x1f84 terminal invariants".into());
+        }
+        // The shared verifier checks both valid terminal IRQ values, every
+        // pixel, all stride and tail guards, the AXI counts and both CBs.
+        // Here the selected simulation mode determines which IRQ must remain.
+        let expected_irq = if clear { 0 } else { vcmd::IRQ_JMP };
+        if sim.normal_irq_count != 1
+            || sim.abnormal_irq_count != 0
+            || sim.pilot_retirement().swreg17_irq_status != expected_irq
+        {
+            return Err("unexpected VCMD interrupt state".into());
         }
     }
-    match args {
-        [] => (),
-        [flag, dir] if flag == "--export" => {
-            let dir = Path::new(dir);
-            fs::create_dir(dir).map_err(|e| format!("new output directory required ({e})"))?;
-            for (name, bytes) in [
-                ("pilot.jpg", &fixture.jpeg_bytes),
-                ("reference.y8", &reference.y),
-            ] {
-                fs::File::create_new(dir.join(name))
-                    .and_then(|mut f| f.write_all(bytes))
-                    .map_err(|e| format!("could not write {name} ({e})"))?;
-            }
+
+    if let Some(dir) = opts.export {
+        let dir = Path::new(dir);
+        fs::create_dir(dir).map_err(|e| format!("new output directory required ({e})"))?;
+        for (name, bytes) in [
+            ("pilot.jpg", &fixture.jpeg_bytes),
+            ("reference.y8", reference),
+        ] {
+            fs::File::create_new(dir.join(name))
+                .and_then(|mut f| f.write_all(bytes))
+                .map_err(|e| format!("could not write {name} ({e})"))?;
         }
-        [flag, path] if flag == "--compare" => {
-            let bytes = read_input(path, reference.y.len() as u64)?;
-            if bytes.len() != reference.y.len() {
-                return Err("expected exactly 2304 tightly packed grayscale bytes".into());
-            }
-            let errors = bytes.iter().zip(&reference.y).map(|(&a, &b)| a.abs_diff(b));
-            let exact = errors.clone().filter(|&d| d == 0).count();
-            let diff = errors.max().unwrap_or_default();
-            if diff > 1 {
-                return Err(format!(
-                    "external grayscale mismatch, max error {diff} exceeds 1"
-                ));
-            }
-            println!("external gray8 exact={exact}/2304 max_error={diff}");
-        }
-        _ => usage(),
     }
-    println!("PASS sim-pilot build=0x1f84 exact=2304/2304 scan-only guards=OK execution=simulated");
+    if let Some(path) = opts.compare {
+        let bytes = read_input(path, reference.len() as u64)?;
+        if bytes.len() != reference.len() {
+            return Err("expected exactly 2304 tightly packed grayscale bytes".into());
+        }
+        let errors = bytes.iter().zip(reference).map(|(&a, &b)| a.abs_diff(b));
+        let exact = errors.clone().filter(|&d| d == 0).count();
+        let diff = errors.max().unwrap_or_default();
+        if diff > 1 {
+            return Err(format!(
+                "external grayscale mismatch, max error {diff} exceeds 1"
+            ));
+        }
+        println!("external gray8 exact={exact}/2304 max_error={diff}");
+    }
+    if opts.input.is_some() {
+        println!(
+            "PASS sim-pilot build=0x1f84 source=external jpg_bytes={} scan_off={} start_bit={} dc_syms={} ac_syms={} exact=2304/2304 scan-only guards=OK execution=simulated",
+            fixture.jpeg_bytes.len(),
+            fixture.parsed.scan_data_offset,
+            plan.regs.strm_start_bit,
+            fixture.parsed.dc_vals.len(),
+            fixture.parsed.ac_vals.len(),
+        );
+    } else {
+        println!(
+            "PASS sim-pilot build=0x1f84 exact=2304/2304 scan-only guards=OK execution=simulated"
+        );
+    }
     Ok(())
 }
 

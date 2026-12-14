@@ -368,6 +368,7 @@ struct Job {
     requests: [[u32; 16]; 2],
     packets: [[u32; 122]; 2],
     before: Vec<u8>,
+    expected: [Vec<u8>; 2],
     pixels: u64,
 }
 
@@ -377,7 +378,18 @@ impl Job {
     }
 
     fn build(plan: &Plan, n: u32, planes: [Plane; 2], inputs: Option<[&[u8]; 2]>) -> Result<Self> {
-        let mut before = vec![0; DATA];
+        Self::prepare(plan, n, planes, inputs, Vec::new())
+    }
+
+    fn prepare(
+        plan: &Plan,
+        n: u32,
+        planes: [Plane; 2],
+        inputs: Option<[&[u8]; 2]>,
+        mut before: Vec<u8>,
+    ) -> Result<Self> {
+        before.resize(DATA, 0);
+        let mut reference = [Vec::new(), Vec::new()];
         let mut requests = [[0; 16]; 2];
         let mut packets = [[0; 122]; 2];
         let mut pixels = 0;
@@ -425,12 +437,14 @@ impl Job {
                 }
             }
             pixels += input.len() as u64;
+            reference[i] = expected;
         }
         Ok(Self {
             planes,
             requests,
             packets,
             before,
+            expected: reference,
             pixels,
         })
     }
@@ -441,8 +455,14 @@ impl Job {
         }
         for (i, p) in self.planes.iter().copied().enumerate() {
             let span = i * LANE..(i + 1) * LANE;
-            plan.check_readback(i as u32, p, &self.before[span.clone()], &after[span])
-                .map_err(|e| format!("ROT job {n} rank {i} {p:?} {e}"))?;
+            plan.check_lane(
+                i as u32,
+                p,
+                &self.before[span.clone()],
+                &after[span],
+                Some(&self.expected[i]),
+            )
+            .map_err(|e| format!("ROT job {n} rank {i} {p:?} {e}"))?;
         }
         Ok(())
     }

@@ -2,6 +2,8 @@
 use super::*;
 use crate::arena::Arena;
 
+mod images;
+
 const POOL: u64 = 0x1001_6001_1000_0000;
 const SHARED: u64 = 0x1001_6000_5000_0000;
 const PAIR: Counters = Counters {

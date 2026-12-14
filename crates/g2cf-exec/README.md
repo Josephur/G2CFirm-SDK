@@ -341,7 +341,7 @@ the same filename.
 | Profile | SCAL patch | Preflight command | Tested operation on HL-225 |
 |---|---|---|---|
 | ROT direct | [rot.json](rot.json) | `g2cf-rot --preflight` | Two U8 planes, 90° in either direction |
-| ROT Queue 0 | [rot.json](rot.json) | `g2cf-rot --queue-preflight` | Same operation with the stock compute scheduler |
+| ROT Queue 0 | [rot.json](rot.json) | `g2cf-rot --queue-preflight` | Paired U8 planes or tiled interleaved images with the stock compute scheduler |
 | PDMA direct | [pdma.json](pdma.json) | `g2cf-pdma --preflight pair` | Descriptor ring transfers and fill |
 | PDMA GPQ1 | [pdma.json](pdma.json) | `g2cf-pdma-capture --q0-preflight` | Stock scheduler host uploads and downloads |
 | PDMA GPQ2 RX with GPQ1 TX | [pdma.json](pdma.json) | `g2cf-pdma-capture --device-preflight` | Additional HBM copies and byte fill |
@@ -364,7 +364,60 @@ the complete image hashes. The offline `g2cf-rot verify CAPTURE_DIR`
 distinguishes the direct and Queue 0 digests and checks both ranks.
 The Queue 0 image requires a fresh, exclusive completion group.
 
-`g2cf-dec sim-pilot` runs the 48 × 48 monochrome JPEG fixture offline.
+### Whole-image rotation
+
+Use [`ImagePlan`](src/rot/image.rs) to specify width, height, bytes per
+pixel, input stride in bytes and rotation. Run `g2cf-rot image-sweep`
+without a device to check 21 images across 537 paired jobs. For live
+use, select the Queue 0 image and override above, acquire the exclusive
+lease and run `g2cf-rot --queue-preflight` before opening the queue.
+
+```rust
+use g2cf_exec::rot::{Angle, ImagePlan};
+use g2cf_exec::runtime::rot::with_queue;
+
+fn clockwise(rgb: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let plan = ImagePlan::new(641, 479, 3, 1928, Angle::Cw90)?;
+    assert_eq!(plan.output_size(), [479, 641]);
+    assert_eq!(plan.jobs(), 16);
+    with_queue(|queue| queue.rotate(&plan, rgb))
+}
+```
+
+Input padding between rows is skipped. The result packs rows tightly
+and preserves channel order across tile boundaries. `Angle::Ccw90`
+reverses the direction. `Angle::HalfTurn` uses two clockwise passes
+and needs one dense intermediate image. Multiple rotations can share
+a [queue](src/runtime/rot/queue.rs). Compare `plan.jobs()` with
+`queue.remaining_jobs()` before submitting. Each pair includes host
+reference checks, uploads, hardware execution and guarded readback.
+
+`g2cf-rot --queue-images` is the opt-in hardware sweep. The HL-225
+qualification returned 22,405,659 exact image bytes, including padded
+RGB and 1080p inputs. Session setup and the required lease are the
+same as for the paired Queue 0 tests.
+
+### Grayscale JPEG pilot
+
+`g2cf-dec sim-pilot` runs a built-in 48 × 48 grayscale frame through
+the build `0x1f84` simulator. To compare your own frame with an independent
+decoder, run
+
+```sh
+g2cf-dec sim-pilot --input frame.jpg --compare reference.y8
+```
+
+The pilot accepts 8-bit grayscale baseline JPEGs with 1 × 1 sampling,
+embedded tables, no restart interval and a file size of at most 65,536
+bytes. The optional reference must be 2,304 packed gray bytes. The two
+software decoders and the simulated scan must agree exactly. The
+external reference may differ by at most one gray level per pixel.
+Use `g2cf-dec sim-pilot --export DIR` with a new directory to export
+the built-in frame and its reference. This command is separate from
+`--input` and `--compare`.
+
+### Hardware coverage
+
 The decoder is a fixed-function unit outside the 17 slots. Only the
 guarded register probe has been exercised on hardware. JPEG and
 postprocessing run in simulation. H.264, HEVC and VP9 support covers

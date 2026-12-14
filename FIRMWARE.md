@@ -372,6 +372,63 @@ explicit close. A separate V5 session verified the policy inside the
 owner callback and after return. No signal was delivered to the vendor
 handler.
 
+On 2026-12-14 UTC, three fresh processes tested signal delivery under one
+exclusive HL-225 lease with [SDK `bfaff271`](https://github.com/Josephur/G2CFirm-SDK/commit/bfaff271a669a591f22ec3c83e672b848ef0c952).
+Each registered the application's restore function before loading SCAL.
+Before raising a signal on its own thread, the test verified the original
+handler address, flags, mask and executable mapping. A closed pipe returned
+`EPIPE`. Two Reports sessions each transferred and checked 8,192 bytes.
+One received SIGTERM at idle and closed explicitly. The other received
+SIGINT at idle and dropped the session. Both retained the stop request.
+
+The third process ran the V5 strided eDMA feedback test
+with a 1,024-step limit. At feedback word 70 the consumer raised SIGTERM,
+observed the application's stop flag and returned `StreamAction::Stop`.
+The scheduler reported `HOST_STOP` after 72 words. All 72 matched the
+expected sequence, all 131,072 input bytes were unchanged and the stop
+flag survived teardown. The two additional words reflect the asynchronous
+stop in this run. Callers must drain the published prefix and use the
+returned count. The device remained operational with no hard reset across
+the three processes. This test used synthetic feedback words.
+
+A separate mixed-program test
+delivered SIGTERM at a quota boundary with MME, TPC and eDMA work.
+The scheduler stopped after exactly 70 steps. The same owner then
+completed a 128-step diagnostic replay with changed routes.
+
+An HTTP service registered the hook before its first managed open and
+relied on the SDK for subsequent restoration. It ran the same 34 requests
+with stock NICs and with each of two caller-supplied scale-up images.
+The latter assigned two and five roles respectively, with read-only
+discovery and stock scale-out. In **each run**, all 2,349 returned token
+IDs matched the manual restoration control. These include 60 from a
+second candidate and a 96-token stream counted once. Two text-only
+responses matched in content and usage. The service handled a client
+disconnect, served the next request and exited on an idle SIGTERM.
+
+In a separate run with the two-role image, an external process sent SIGTERM
+after two content frames of an active stream. The server released the
+card and exited successfully. Only the ten completed requests before
+the interruption count toward the 918 IDs checked in that run.
+
+Another server handled a client disconnect, served the next request
+and stopped on an idle SIGINT. All 1,014 IDs from 11 requests matched.
+In a separate test, the server parked after a 15-second idle timeout.
+It opened a second session, verified all 24 scale-up ARCs again and
+reproduced both greedy and seeded responses. All 1,101 IDs from
+12 requests matched. One of 116 health samples reported
+`In reset after device release`, 0.47 seconds before the new
+request. That sample still showed an active clock and allocated
+memory. It cannot establish physical idle time. The hard reset
+counter was unchanged and the server exited cleanly on SIGTERM.
+
+A test callback rejected the first open after verifying the last of
+24 NIC entries. The client received HTTP 503 with the supplied error.
+The same server process released its device handle, checked its signal
+policy and opened a new session. All 918 IDs from ten subsequent
+requests matched the stock NIC control. The service exited on SIGTERM
+and the hard reset counter stayed unchanged.
+
 To exercise startup and teardown without an accelerator, run
 `cargo test --locked -p g2cf-exec --lib runtime::signal_restore` on
 dynamically linked Linux x86-64 with glibc and a C11 compiler. Child
@@ -471,6 +528,19 @@ All 48 pattern reads matched across the six sessions. The NIC check
 was read-only. It establishes boot and discovery alongside segmented
 compute memory. Network transmission, custom scale-out firmware and
 concurrent NIC commands still need separate qualification.
+
+Before the signal hook was added, two comparisons used the same application
+binary and Reports MME image (`abcfd127`). Each alternated stock NICs
+(A) with one external scale-up image (B) in eight exclusive sessions,
+ABBA then BAAB.
+In **each** comparison all 11,680 returned IDs matched over 96 requests,
+including warmups. Twenty requests per arm were timed. With two roles
+assigned, median decode was 140.814 tokens/s on both arms. With five
+roles assigned, it was 140.783 for A and 140.814 for B. The two-role
+series resumed after its first four sessions. Gaps between device
+sample blocks within a pair ranged from 14 to 897 seconds.
+These small differences give no practical reason to prefer one NIC
+image for decoding. The application issued no NIC commands.
 
 ## Run compatible custom compute firmware
 

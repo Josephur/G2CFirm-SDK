@@ -23,6 +23,9 @@ const MME_DESC_BASE: u32 = 0xb008;
 const MME_DESC_END: u32 = 0xb2e0;
 const MME_SYNC_ADDR0_WORD: usize = 81;
 const MME_SYNC_ADDR1_WORD: usize = 83;
+// Tier B, Gaudi 2 MME_CTRL_LO_ARCH_NON_TENSOR_END.PERF_EVT_IN/OUT.
+const PERF_IN: usize = ((0xb2a4 - MME_DESC_BASE) / 4) as usize;
+const PERF_OUT: usize = ((0xb2a8 - MME_DESC_BASE) / 4) as usize;
 
 fn read_words(bytes: &[u8]) -> Vec<u32> {
     assert_eq!(bytes.len() % 4, 0, "unaligned word slice");
@@ -742,6 +745,28 @@ fn valid_base_desc() -> [u32; 182] {
 }
 
 #[test]
+fn mme_event_words_after_null_commands_require_a_fresh_list() {
+    let prev = valid_base_desc();
+    let mut next = prev;
+    next[2] += 8192; // Only COut0 changes within this list.
+    let delta = mme_program_after(&prev, &next).unwrap();
+    let full = crate::packets::mme_program(&next).unwrap();
+    assert_eq!(replay_delta_words(&prev, &delta).0, next);
+
+    // Both a Queue 0 barrier and an ECB signal issue NULL_DESC. Model
+    // just their two event writes, independently of their other effects.
+    for payload in [0xe000, 0xffff] {
+        let mut stale = prev;
+        stale[PERF_IN] = 0x87f5_0000 | payload;
+        stale[PERF_OUT] = 0x8ff9_0000 | payload;
+        let (carried, _) = replay_delta_words(&stale, &delta);
+        assert_eq!(carried[PERF_IN..=PERF_OUT], stale[PERF_IN..=PERF_OUT]);
+        assert_ne!(carried, next);
+        assert_eq!(replay_delta_words(&stale, &full).0, next);
+    }
+}
+
+#[test]
 fn mme_program_after_unit_and_optimality_checks() {
     let base = valid_base_desc();
 
@@ -1066,6 +1091,11 @@ fn full_vs_short_replay_widths_2_to_64_mixed_dtypes_and_no_cross_list_carry() {
     for list in &rs.mme_lists {
         for wds in &list.engines {
             assert_eq!(wds[0].static_bytes, 736);
+            // Replay starts with unknown registers on each engine in each
+            // list. Equal event words cannot identify these distinct WDs.
+            for wd in wds {
+                assert_eq!(wd.regs[PERF_IN..=PERF_OUT], [0, 0]);
+            }
         }
     }
     assert!(rs.total_static_bytes < rf.total_static_bytes);

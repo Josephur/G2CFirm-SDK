@@ -6,13 +6,13 @@ use crate::dec::jpeg::{
     DecodedYuv444, decode_baseline_jpeg, decode_from_vc8000d_hw, format_planes, parse_header,
 };
 use crate::dec::pilot::{
-    EXPECTED_VCMD_VERSION, HL225_DEC0_TIER_A_SYNTHESIS, PILOT_CB_BUFFER_BYTES,
+    AuditedPilot, EXPECTED_VCMD_VERSION, HL225_DEC0_TIER_A_SYNTHESIS, PILOT_CB_BUFFER_BYTES,
     PILOT_PP0_FMT_MONOCHROME_8B, PILOT_QTABLE_ALIGN, PILOT_QTABLE_BUFFER_BYTES, PILOT_STREAM_ALIGN,
     PILOT_SWREG58_DEFAULT, PILOT_SWREG265_DEFAULT, PILOT_SWREG266_BYPASS_SHAPER,
     PILOT_TIMEOUT_OVERRIDE_WORD, PILOT_VCMD_STATUS_BYTES, PILOT_VSI_STATUS_BYTES,
     PILOT_Y_BUFFER_BYTES, PilotError, PilotFixture, PilotPlan, PilotVcmdRetirement,
     PilotVerifyReport, VC8000D_JPEG_MIN_HEIGHT, VC8000D_JPEG_MIN_WIDTH,
-    prepare_guarded_pilot_buffers, verify_pilot_execution,
+    prepare_guarded_pilot_buffers, verify_audited_pilot,
 };
 use crate::dec::{Error, GUARD_BYTE, Result, STATUS_POISON_U32, VcmdPlan};
 use g2cf_proto::dec::fault::{CompletionReport, IrqClassification, WorkState};
@@ -1126,7 +1126,7 @@ impl SimDevice {
     }
 
     /// Snapshot the VCMD retirement register set (`SWREG0/3/6..17/24/26`) for
-    /// [`verify_pilot_execution`].
+    /// [`verify_pilot_execution`](crate::dec::pilot::verify_pilot_execution).
     #[must_use]
     pub const fn pilot_retirement(&self) -> PilotVcmdRetirement {
         PilotVcmdRetirement {
@@ -1150,8 +1150,10 @@ impl SimDevice {
     }
 
     /// Execute a validated [`PilotPlan`] end-to-end on a [`SimProfile::Vc8000d1f84`]
-    /// simulator with **only** the aligned scan slice mapped (zero JPEG header
-    /// bytes mapped), then run [`verify_pilot_execution`] against `fixture`.
+    /// simulator. Only the entropy-coded scan and EOI are copied from the
+    /// JPEG. Poison replaces any header bytes before the scan in the first
+    /// aligned fetch. Both IRQ modes use the same checks as
+    /// [`verify_pilot_execution`](crate::dec::pilot::verify_pilot_execution).
     pub fn execute_pilot_plan(
         &mut self,
         plan: &PilotPlan,
@@ -1166,7 +1168,7 @@ impl SimDevice {
         if plan.core != self.core {
             return Err(PilotError::Dec(Error::Topology));
         }
-        crate::dec::pilot::preflight_audit_plan(plan, fixture)?;
+        let audited = AuditedPilot::new(plan, fixture)?;
 
         let mut cb_host = vec![0u8; PILOT_CB_BUFFER_BYTES as usize];
         let mut vcmd_status_host = vec![0u8; PILOT_VCMD_STATUS_BYTES as usize];
@@ -1180,15 +1182,12 @@ impl SimDevice {
             &mut out_y_host,
         )?;
 
-        // Map ONLY the aligned scan slice `[aligned_off..jpeg_len)` at
-        // `aligned_scan_base_va` (proving zero JPEG header bytes are accessed).
-        let aligned_off =
-            (plan.regs.aligned_scan_base_va - plan.buffers.stream_span.dev_va) as usize;
-        let scan_only = fixture
-            .jpeg_bytes
-            .get(aligned_off..)
-            .ok_or(PilotError::BufferLayout("aligned scan offset out of range"))?;
-        if scan_only.len() != plan.regs.aligned_stream_len as usize {
+        // The audit independently derived the aligned base, byte offset and
+        // stream length from the JPEG. Do not copy the tail of the SOS header.
+        let skip = (plan.regs.strm_start_bit / 8) as usize;
+        let scan = &fixture.jpeg_bytes[fixture.parsed.scan_data_offset..];
+        let length = plan.regs.aligned_stream_len as usize;
+        if length.checked_sub(skip) != Some(scan.len()) {
             return Err(PilotError::BufferLayout(
                 "aligned scan length mismatch against fixture JPEG",
             ));
@@ -1213,9 +1212,10 @@ impl SimDevice {
             true,
         );
         vsi_reg.payload_mut().copy_from_slice(&vsi_status_host);
-        let mut scan_reg =
-            GuardedRegion::new(plan.regs.aligned_scan_base_va, scan_only.len(), 64, false);
-        scan_reg.payload_mut().copy_from_slice(scan_only);
+        let mut scan_reg = GuardedRegion::new(plan.regs.aligned_scan_base_va, length, 64, false);
+        let (prefix, encoded) = scan_reg.payload_mut().split_at_mut(skip);
+        prefix.fill(0xa5);
+        encoded.copy_from_slice(scan);
         let mut qtbl_reg = GuardedRegion::new(
             plan.buffers.qtable_span.dev_va,
             fixture.qtable_dma.len(),
@@ -1257,9 +1257,8 @@ impl SimDevice {
         }
 
         let retirement = self.pilot_retirement();
-        verify_pilot_execution(
-            plan,
-            fixture,
+        verify_audited_pilot(
+            audited,
             retirement,
             self.regions[cb_idx].payload(),
             self.regions[st_idx].payload(),

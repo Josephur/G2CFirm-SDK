@@ -4,6 +4,23 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 const BASE: u32 = 3 * 8192 + 1152;
 
+#[test]
+fn images_and_individual_jobs_share_the_remaining_transfer_budget() {
+    let end = u64::MAX;
+    assert_eq!(pair_budget(false, 0, 0, 0), MAX_JOBS);
+    assert_eq!(pair_budget(true, 0, 0, 0), 0);
+    assert_eq!(pair_budget(false, MAX_JOBS, 0, 0), 0);
+    assert_eq!(pair_budget(false, u32::MAX, 0, 0), 0);
+    for jobs in [1, 2, 7, 128, 537, MAX_JOBS] {
+        let tx = end - u64::from(jobs) * 2;
+        let rx = end - u64::from(jobs) * 4;
+        assert_eq!(pair_budget(false, 0, tx, rx), jobs);
+        assert_eq!(pair_budget(false, 0, tx + 1, 0), jobs - 1);
+        assert_eq!(pair_budget(false, 0, 0, rx + 1), jobs - 1);
+        assert_eq!(pair_budget(false, MAX_JOBS - jobs + 1, tx, rx), jobs - 1);
+    }
+}
+
 fn plan() -> Plan {
     let data = Arena::hbm(0x1001_6001_1000_0000, DATA as u64)
         .unwrap()
@@ -273,6 +290,44 @@ fn packed_inputs_and_complete_guarded_table_before_and_after_wrap() {
             assert!(job.result(&plan, n, &result).is_err());
             result[index] ^= 1;
         }
+    }
+}
+
+#[test]
+fn reused_lanes_are_reinitialized_and_readback_checks_are_independent() {
+    let hw = plan();
+    let mut lanes = vec![0xff; DATA];
+    let ptr = lanes.as_ptr();
+    for n in [1, 128, 129, MAX_JOBS] {
+        let planes = [
+            Plane::dense(16, 8, 128, 65536, Turn::Clockwise),
+            Plane::dense(8, 16, 65536, 128, Turn::CounterClockwise),
+        ];
+        let a: Vec<u8> = (0..128).map(|i| i ^ n as u8).collect();
+        let b = [0; 128];
+        let mut job = Job::prepare(&hw, n, planes, Some([&a, &b]), lanes).unwrap();
+        assert_eq!(job.before.as_ptr(), ptr);
+        let fresh = Job::build(&hw, n, planes, Some([&a, &b])).unwrap();
+        assert_eq!(job.before, fresh.before);
+        let mut after = job.before.clone();
+        for (i, p) in planes.into_iter().enumerate() {
+            let range = i * LANE..(i + 1) * LANE;
+            let begin = i * LANE + p.dst as usize;
+            after[begin..begin + 128].copy_from_slice(&job.expected[i]);
+            hw.check_readback(i as u32, p, &job.before[range.clone()], &after[range])
+                .unwrap();
+        }
+        let got = job.result(&hw, n, &after).unwrap();
+        assert_eq!(got.outputs, fresh.expected);
+        job.expected[0][0] ^= 1;
+        assert!(job.result(&hw, n, &after).is_err());
+        after[65536] ^= 1;
+        // A matching corruption of the returned row and saved reference
+        // must still disagree with the independently staged poison.
+        assert!(job.result(&hw, n, &after).is_err());
+        job.expected[0].clear();
+        assert!(job.result(&hw, n, &after).is_err());
+        lanes = job.before;
     }
 }
 

@@ -311,7 +311,34 @@ fn plan_wires_exact_0x1f84_registers_and_stream_alignment_across_all_16_phases()
             p.regs.aligned_scan_base_va + u64::from(p.regs.aligned_stream_len),
             b.stream_span.dev_va + f.jpeg_bytes.len() as u64
         );
+        for clear in [false, true] {
+            let mut sim = crate::dec::sim::SimDevice::new_vc8000d_1f84(core0);
+            let report = sim.execute_pilot_plan(&p, &f, clear).unwrap();
+            assert_eq!(report.exact_pixel_matches, 48 * 48);
+            assert_scan_mapping(&sim, &p, &f);
+        }
     }
+}
+
+fn assert_scan_mapping(sim: &crate::dec::sim::SimDevice, plan: &PilotPlan, fixture: &PilotFixture) {
+    let span = plan.buffers.stream_span;
+    let scan_offset = fixture.parsed.scan_data_offset;
+    let base = span.dev_va + scan_offset as u64;
+    let skip = (base & 15) as usize;
+    let regions = sim
+        .regions
+        .iter()
+        .filter(|r| {
+            r.dev_va < span.dev_va + span.bytes && span.dev_va < r.dev_va + r.payload_len() as u64
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(regions.len(), 1);
+    let r = regions[0];
+    assert_eq!(r.dev_va, base & !15);
+    assert!(!r.writable);
+    let (prefix, scan) = r.payload().split_at(skip);
+    assert_eq!(prefix, &([0xa5; 15])[..skip]);
+    assert_eq!(scan, &fixture.jpeg_bytes[scan_offset..]);
 }
 
 #[test]
@@ -913,8 +940,7 @@ fn vc8000d_1f84_simulator_executes_pilot_plan_scan_only_and_proves_canonical_out
     assert_eq!(fixture.reference_y.len(), 48 * 48);
     assert_ne!(fnv1a_64(&fixture.reference_y), 0);
 
-    // 1. Execute PilotPlan end-to-end on SimProfile::Vc8000d1f84 with ZERO JPEG
-    //    header bytes mapped (only aligned scan bytes mapped!), testing BOTH
+    // 1. Execute the scan with poison in the alignment gap, testing both
     //    SWREG17=IRQ_JMP (auto_clear=false) and SWREG17=0 (HL-225 VDEC_BRDG_CTRL
     //    NRM_MSIX_FLOW_MASK=0x2 APB W1C auto-clear).
     for auto_clear in [false, true] {
@@ -928,6 +954,7 @@ fn vc8000d_1f84_simulator_executes_pilot_plan_scan_only_and_proves_canonical_out
         assert_eq!(sim.vsi_regs[320], 0x0000_0008);
 
         let report = sim.execute_pilot_plan(&plan, &fixture, auto_clear).unwrap();
+        assert_scan_mapping(&sim, &plan, &fixture);
         assert_eq!(report.exact_pixel_matches, 48 * 48);
         assert_eq!(report.max_abs_pixel_diff, 0);
         assert_eq!(
@@ -1026,16 +1053,22 @@ fn vc8000d_1f84_simulator_executes_pilot_plan_scan_only_and_proves_canonical_out
     //    STALL(0x0001), tab_swap=0, tile_e=1, SWREG322=0, and direct-out writes).
     let run_raw_1f84 = |mut_cb: &dyn Fn(&mut [u8])| -> crate::dec::Result<()> {
         let mut s = SimDevice::new_vc8000d_1f84(core0);
-        let aligned_off =
-            (plan.regs.aligned_scan_base_va - plan.buffers.stream_span.dev_va) as usize;
-        let scan_only = &fixture.jpeg_bytes[aligned_off..];
+        let scan_only = &fixture.jpeg_bytes[fixture.parsed.scan_data_offset..];
         let mut cb_bytes = plan.cb_bytes.clone();
         mut_cb(&mut cb_bytes);
         let mut cb_r = GuardedRegion::new(plan.buffers.cb_span.dev_va, cb_bytes.len(), 64, false);
         cb_r.payload_mut().copy_from_slice(&cb_bytes);
-        let mut scan_r =
-            GuardedRegion::new(plan.regs.aligned_scan_base_va, scan_only.len(), 64, false);
-        scan_r.payload_mut().copy_from_slice(scan_only);
+        let mut scan_r = GuardedRegion::new(
+            plan.regs.aligned_scan_base_va,
+            plan.regs.aligned_stream_len as usize,
+            64,
+            false,
+        );
+        let (gap, data) = scan_r
+            .payload_mut()
+            .split_at_mut((plan.regs.strm_start_bit / 8) as usize);
+        gap.fill(0x5a);
+        data.copy_from_slice(scan_only);
         let mut qt_r = GuardedRegion::new(
             plan.buffers.qtable_span.dev_va,
             fixture.qtable_dma.len(),
@@ -1322,5 +1355,301 @@ fn pilot_soundness_and_validation_holes_fail_closed() {
             0,
         ),
         Err(PilotError::Retirement(_))
+    ));
+
+    // Zero SWREG62 MB location or non-advancing SWREG168/169 stream end VA fail closed.
+    let mut zero_mb = vsi_st.clone();
+    zero_mb[16..20].copy_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        verify_pilot_execution(
+            &plan,
+            &fixture,
+            PilotVcmdRetirement::clean_hl225(0),
+            &cb_host,
+            &vcmd_st,
+            &zero_mb,
+            &out_y,
+            0,
+        ),
+        Err(PilotError::Retirement(_))
+    ));
+    let mut stuck_end = vsi_st.clone();
+    stuck_end[8..12]
+        .copy_from_slice(&((plan.regs.aligned_scan_base_va >> 32) as u32).to_le_bytes());
+    stuck_end[12..16].copy_from_slice(&(plan.regs.aligned_scan_base_va as u32).to_le_bytes());
+    assert!(matches!(
+        verify_pilot_execution(
+            &plan,
+            &fixture,
+            PilotVcmdRetirement::clean_hl225(0),
+            &cb_host,
+            &vcmd_st,
+            &stuck_end,
+            &out_y,
+            0,
+        ),
+        Err(PilotError::Retirement(_))
+    ));
+}
+
+#[test]
+fn fixture_metadata_reference_and_plan_regs_mutations_fail_closed() {
+    let fixture = PilotFixture::canonical_48x48_grayscale().unwrap();
+    let core0 = DecCore::new(0).unwrap();
+    let bufs = default_hbm_and_host_buffers(fixture.jpeg_bytes.len() as u64);
+    let plan = PilotPlan::build(
+        core0,
+        HL225_DRIVER_MASK,
+        HL225_DEC0_TIER_A_SYNTHESIS,
+        &fixture,
+        bufs,
+        PilotPolicy::default(),
+    )
+    .unwrap();
+
+    let mut cb_host = vec![0u8; PILOT_CB_BUFFER_BYTES as usize];
+    let mut vcmd_st = vec![0u8; PILOT_VCMD_STATUS_BYTES as usize];
+    let mut vsi_st = vec![0u8; PILOT_VSI_STATUS_BYTES as usize];
+    let mut out_y = vec![0u8; PILOT_Y_BUFFER_BYTES as usize];
+    simulate_clean_pilot_execution(
+        &plan,
+        &fixture,
+        &mut cb_host,
+        &mut vcmd_st,
+        &mut vsi_st,
+        &mut out_y,
+    );
+
+    // 1. Mutate `fixture.parsed` fields (scan_data_offset, qtable, Huffman bits/vals, stuffed count).
+    let mut mut_scan_off = fixture.clone();
+    mut_scan_off.parsed.scan_data_offset += 1;
+    let mut mut_qtable = fixture.clone();
+    mut_qtable.parsed.qtable_zigzag[0] = mut_qtable.parsed.qtable_zigzag[0].wrapping_add(1);
+    let mut mut_dc_val = fixture.clone();
+    mut_dc_val.parsed.dc_vals.swap(0, 1);
+    let mut mut_stuffed = fixture.clone();
+    mut_stuffed.parsed.stuffed_ff_count += 1;
+
+    // 2. Mutate `fixture.reference_y` (even 1 pixel bit flip must fail closed, never hide a diff).
+    let mut mut_ref = fixture.clone();
+    mut_ref.reference_y[17] ^= 0x01;
+
+    // 3. Mutate `fixture.jpeg_bytes` (alter APP0 comment byte or scan byte after construction).
+    let mut mut_jpg = fixture.clone();
+    let scan_mid = fixture.parsed.scan_data_offset + 8;
+    mut_jpg.jpeg_bytes[scan_mid] ^= 0x01;
+
+    for (label, bad_fix) in [
+        ("parsed.scan_data_offset", mut_scan_off),
+        ("parsed.qtable_zigzag", mut_qtable),
+        ("parsed.dc_vals", mut_dc_val),
+        ("parsed.stuffed_ff_count", mut_stuffed),
+        ("reference_y", mut_ref),
+        ("jpeg_bytes", mut_jpg),
+    ] {
+        assert!(
+            matches!(
+                PilotPlan::build(
+                    core0,
+                    HL225_DRIVER_MASK,
+                    HL225_DEC0_TIER_A_SYNTHESIS,
+                    &bad_fix,
+                    bufs,
+                    PilotPolicy::default(),
+                ),
+                Err(PilotError::InvalidBitstream(_))
+            ),
+            "PilotPlan::build must reject mutated {label}"
+        );
+        assert!(
+            matches!(
+                preflight_audit_plan(&plan, &bad_fix),
+                Err(PilotError::InvalidBitstream(_))
+            ),
+            "preflight_audit_plan must reject mutated {label}"
+        );
+        assert!(
+            matches!(
+                verify_pilot_execution(
+                    &plan,
+                    &bad_fix,
+                    PilotVcmdRetirement::clean_hl225(0),
+                    &cb_host,
+                    &vcmd_st,
+                    &vsi_st,
+                    &out_y,
+                    0,
+                ),
+                Err(PilotError::InvalidBitstream(_))
+            ),
+            "verify_pilot_execution must reject mutated {label}"
+        );
+    }
+
+    // 4. Mutate `plan.regs` or `plan.rdy_cmdbuf_count` without touching `cb_bytes`.
+    let mut bad_regs = plan.clone();
+    bad_regs.regs.aligned_stream_len += 16;
+    assert!(matches!(
+        preflight_audit_plan(&bad_regs, &fixture),
+        Err(PilotError::WireAudit(_))
+    ));
+    assert!(matches!(
+        verify_pilot_execution(
+            &bad_regs,
+            &fixture,
+            PilotVcmdRetirement::clean_hl225(0),
+            &cb_host,
+            &vcmd_st,
+            &vsi_st,
+            &out_y,
+            0,
+        ),
+        Err(PilotError::WireAudit(_))
+    ));
+
+    let mut bad_rdy = plan.clone();
+    bad_rdy.rdy_cmdbuf_count = 1;
+    assert!(matches!(
+        preflight_audit_plan(&bad_rdy, &fixture),
+        Err(PilotError::WireAudit(_))
+    ));
+}
+
+#[test]
+fn vendor_and_optimized_huffman_slots_normalize_and_unproved_layouts_reject() {
+    use crate::dec::sim::SimDevice;
+
+    let base = PilotFixture::canonical_48x48_grayscale().unwrap();
+    let core0 = DecCore::new(0).unwrap();
+
+    // 1. Rewrite canonical JPEG to use DQT Tq=1 and DHT Th=1 (with an extra
+    //    unused Th=0 table), matching encoders that emit secondary baseline slots.
+    let mut slotted = base.jpeg_bytes.clone();
+    let dqt_pos = slotted.windows(2).position(|w| w == [0xFF, 0xDB]).unwrap();
+    let sof_pos = slotted.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+    let dht_dc_pos = slotted.windows(2).position(|w| w == [0xFF, 0xC4]).unwrap();
+    let dht_ac_pos = slotted[dht_dc_pos + 2..]
+        .windows(2)
+        .position(|w| w == [0xFF, 0xC4])
+        .unwrap()
+        + dht_dc_pos
+        + 2;
+    let sos_pos = slotted.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+    slotted[dqt_pos + 4] = 0x01; // DQT Pq=0, Tq=1
+    slotted[sof_pos + 12] = 0x01; // SOF0 component 0 Tq=1
+    slotted[dht_dc_pos + 4] = 0x01; // DHT DC Th=1
+    slotted[dht_ac_pos + 4] = 0x11; // DHT AC Th=1
+    slotted[sos_pos + 6] = 0x11; // SOS Td=1, Ta=1
+    // Also prepend an unused minimal valid Th=0 DC+AC DHT segment right before DHT DC Th=1.
+    let mut unused_dht = vec![0xFF, 0xC4, 0x00, 0x26];
+    unused_dht.push(0x00); // DC Th=0
+    unused_dht.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    unused_dht.push(0x00);
+    unused_dht.push(0x10); // AC Th=0
+    unused_dht.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    unused_dht.push(0x00);
+    let mut dual_slot = Vec::with_capacity(slotted.len() + unused_dht.len());
+    dual_slot.extend_from_slice(&slotted[..dht_dc_pos]);
+    dual_slot.extend_from_slice(&unused_dht);
+    dual_slot.extend_from_slice(&slotted[dht_dc_pos..]);
+
+    let fix_slot = PilotFixture::from_jpeg_bytes(dual_slot).unwrap();
+    assert_eq!(fix_slot.reference_y, base.reference_y);
+    assert_eq!(fix_slot.qtable_dma, base.qtable_dma);
+    let bufs = default_hbm_and_host_buffers(fix_slot.jpeg_bytes.len() as u64);
+    let plan = PilotPlan::build(
+        core0,
+        HL225_DRIVER_MASK,
+        HL225_DEC0_TIER_A_SYNTHESIS,
+        &fix_slot,
+        bufs,
+        PilotPolicy::default(),
+    )
+    .unwrap();
+    let mut sim = SimDevice::new_vc8000d_1f84(core0);
+    let rep = sim.execute_pilot_plan(&plan, &fix_slot, true).unwrap();
+    assert_eq!(rep.exact_pixel_matches, 48 * 48);
+    assert_eq!(rep.max_abs_pixel_diff, 0);
+
+    // 2. Minimal 1-symbol optimized Huffman tables (constant 128 gray 48x48 frame).
+    let mut minimal = Vec::new();
+    minimal.extend_from_slice(&[0xFF, 0xD8]); // SOI
+    minimal.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+    minimal.extend_from_slice(&PILOT_QTABLE_ZIGZAG);
+    minimal.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x30, 0x00, 0x30, 0x01, 0x01, 0x11, 0x00,
+    ]);
+    // 1-symbol DC table (sym 0 -> code 0, len 1) and 1-symbol AC table (sym 0x00 EOB -> code 0, len 1).
+    minimal.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00]);
+    minimal.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    minimal.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10]);
+    minimal.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    minimal.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+    // 36 blocks x (1-bit DC0 '0' + 1-bit EOB '0') = 72 zero bits = 9 zero bytes!
+    minimal.extend_from_slice(&[0x00; 9]);
+    minimal.extend_from_slice(&[0xFF, 0xD9]);
+
+    let fix_min = PilotFixture::from_jpeg_bytes(minimal).unwrap();
+    assert_eq!(fix_min.parsed.dc_vals, vec![0]);
+    assert_eq!(fix_min.parsed.ac_vals, vec![0]);
+    assert!(fix_min.reference_y.iter().all(|&p| p == 128));
+    let plan_min = PilotPlan::build(
+        core0,
+        HL225_DRIVER_MASK,
+        HL225_DEC0_TIER_A_SYNTHESIS,
+        &fix_min,
+        default_hbm_and_host_buffers(fix_min.jpeg_bytes.len() as u64),
+        PilotPolicy::default(),
+    )
+    .unwrap();
+    let mut sim_min = SimDevice::new_vc8000d_1f84(core0);
+    let rep_min = sim_min
+        .execute_pilot_plan(&plan_min, &fix_min, false)
+        .unwrap();
+    assert_eq!(rep_min.exact_pixel_matches, 48 * 48);
+
+    // 3. Controlled rejections of non-baseline / unproved layouts:
+    // (a) Non-baseline DHT Th=2
+    let mut bad_th2 = base.jpeg_bytes.clone();
+    bad_th2[dht_dc_pos + 4] = 0x02;
+    assert!(matches!(
+        PilotFixture::from_jpeg_bytes(bad_th2),
+        Err(PilotError::InvalidBitstream(_))
+    ));
+    // (b) 16-bit DQT Pq=1
+    let mut bad_pq1 = base.jpeg_bytes.clone();
+    bad_pq1[dqt_pos + 4] = 0x10;
+    assert!(matches!(
+        PilotFixture::from_jpeg_bytes(bad_pq1),
+        Err(PilotError::InvalidBitstream(_))
+    ));
+    // (c) Non-zero DRI restart interval (unproved in fixed DRI=0 pilot)
+    let mut with_dri = Vec::with_capacity(base.jpeg_bytes.len() + 6);
+    with_dri.extend_from_slice(&base.jpeg_bytes[..sos_pos]);
+    with_dri.extend_from_slice(&[0xFF, 0xDD, 0x00, 0x04, 0x00, 0x06]);
+    with_dri.extend_from_slice(&base.jpeg_bytes[sos_pos..]);
+    assert!(matches!(
+        PilotFixture::from_jpeg_bytes(with_dri),
+        Err(PilotError::InvalidBitstream(_))
+    ));
+    // (d) SOF0 non-1x1 sampling factor (hv=0x22)
+    let mut bad_hv = base.jpeg_bytes.clone();
+    bad_hv[sof_pos + 11] = 0x22;
+    assert!(matches!(
+        PilotFixture::from_jpeg_bytes(bad_hv),
+        Err(PilotError::InvalidBitstream(_))
+    ));
+    // (e) Progressive SOF2 marker
+    let mut bad_sof2 = base.jpeg_bytes.clone();
+    bad_sof2[sof_pos + 1] = 0xC2;
+    assert!(matches!(
+        PilotFixture::from_jpeg_bytes(bad_sof2),
+        Err(PilotError::InvalidBitstream(_))
+    ));
+    // (f) Oversized > PILOT_MAX_JPEG_BYTES rejected fail-closed
+    let oversized = vec![0xFFu8; PILOT_MAX_JPEG_BYTES + 1];
+    assert!(matches!(
+        PilotFixture::from_jpeg_bytes(oversized),
+        Err(PilotError::InvalidBitstream(_))
     ));
 }

@@ -113,22 +113,51 @@ impl Plan {
     /// Compare the complete lane. This protects source, padding, both
     /// guards and every byte outside the single authorized destination.
     pub fn check_readback(&self, rank: u32, p: Plane, before: &[u8], after: &[u8]) -> Result<()> {
+        self.check_lane(rank, p, before, after, None)
+    }
+
+    // The synchronous owner already computed the reference from the input
+    // and checked it against the inverse mapping before staging the lane.
+    pub(crate) fn check_lane(
+        &self,
+        rank: u32,
+        p: Plane,
+        before: &[u8],
+        after: &[u8],
+        prepared: Option<&[u8]>,
+    ) -> Result<()> {
         let b = self.binding(rank)?;
         self.request(rank, 1, p)?;
         if before.len() != b.lane_bytes as usize || before.len() != after.len() {
             return Err(Error::Readback);
         }
-        let mut input = Vec::with_capacity((p.width * p.height) as usize);
-        for y in 0..p.height {
-            let start = (p.src + y * p.src_stride) as usize;
-            input.extend_from_slice(&before[start..start + p.width as usize]);
-        }
-        let expected = self.reference(rank, p, &input)?;
+        let size = (p.width * p.height) as usize;
+        let computed;
+        let expected = match prepared {
+            Some(bytes) if bytes.len() == size => bytes,
+            Some(_) => return Err(Error::Readback),
+            None => {
+                let mut input = Vec::with_capacity(size);
+                for y in 0..p.height {
+                    let start = (p.src + y * p.src_stride) as usize;
+                    input.extend_from_slice(&before[start..start + p.width as usize]);
+                }
+                computed = self.reference(rank, p, &input)?;
+                &computed
+            }
+        };
         let mut prev = 0;
         for (y, row) in expected.chunks_exact(p.height as usize).enumerate() {
             let start = p.dst as usize + y * p.dst_stride as usize;
             let end = start + row.len();
-            if before[prev..start] != after[prev..start] || row != &after[start..end] {
+            if before[prev..start] != after[prev..start]
+                || row != &after[start..end]
+                || (prepared.is_some()
+                    && row
+                        .iter()
+                        .zip(&before[start..end])
+                        .any(|(&v, &poison)| v != !poison))
+            {
                 return Err(Error::Readback);
             }
             prev = end;
