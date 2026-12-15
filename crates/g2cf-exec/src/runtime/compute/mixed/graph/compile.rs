@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Check every operand before making any worker page available for staging.
 use super::*;
+use g2cf_mme_desc::BLayout;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Access {
@@ -27,6 +28,10 @@ impl Access {
             return Err("a resident page must contain exactly one MME work descriptor".into());
         }
         let [m, k, n] = g.dimensions();
+        let (b_rows, b_cols) = match g.b_layout() {
+            BLayout::Kn => (k, n),
+            BLayout::Nk => (n, k),
+        };
         let input = match g.input() {
             Input::Bf16 => Element::Bf16,
             Input::Fp8_143 { .. } => Element::Fp8_143,
@@ -34,7 +39,11 @@ impl Access {
         let mut accesses = Vec::new();
         for (i, (addr, len)) in g.matrix_spans().into_iter().enumerate() {
             let span = data.subspan(addr.checked_sub(data.address()).ok_or("MME base")?, len)?;
-            let (rows, cols, kind) = [(m, k, input), (k, n, input), (m, n, Element::Bf16)][i];
+            let (rows, cols, kind) = [
+                (m, k, input),
+                (b_rows, b_cols, input),
+                (m, n, Element::Bf16),
+            ][i];
             accesses.push(Self::new(
                 span,
                 kind,
@@ -260,4 +269,25 @@ impl Layout {
         )?;
         Ok(p)
     }
+}
+
+#[test]
+fn transposed_dense_weight_edge_preserves_the_physical_view() {
+    use crate::arena::Arena;
+    use g2cf_mme_desc::Bf16Matrix;
+
+    let mut arena = Arena::hbm(0x1001_6000_5000_0000, 32 << 20).unwrap();
+    let (k, n) = (4096_u32, 2048_u32);
+    let mut matrix = |rows, cols| {
+        let s = arena.persistent(u64::from(rows * cols) * 2, 128).unwrap();
+        Bf16Matrix::new(s.address(), s.bytes(), cols)
+    };
+    let last = Gemm::bf16_long_nk(1, k, n, matrix(1, k), matrix(n, k), matrix(1, n)).unwrap();
+    assert!(Access::product(last, arena.backing()).is_err());
+    let accesses = Access::product(last.with_repeated_nk(n).unwrap(), arena.backing()).unwrap();
+    let weight = accesses[1].span;
+    let writer = Access::new(weight, Element::Bf16, n, k, k, true);
+    assert_eq!(dependency(&accesses, &[writer]).unwrap(), Edge::TpcToMme);
+    let gapped = Access::new(weight, Element::Bf16, n, k - n + 1, k + 1, true);
+    assert!(dependency(&accesses, &[gapped]).is_err());
 }

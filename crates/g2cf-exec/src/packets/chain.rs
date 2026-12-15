@@ -11,7 +11,7 @@ use crate::{
     arena::{Arena, Span},
     tpc::{Element, Launch},
 };
-use g2cf_mme_desc::{CMD_COMMIT, Gemm, Input};
+use g2cf_mme_desc::{BLayout, CMD_COMMIT, Gemm, Input};
 
 const PAGE: usize = 4096;
 const CONTEXT: usize = 3072;
@@ -131,6 +131,10 @@ fn check_link(
     // including writes into another input, the kernel or the command image.
     let [m0, _, n0] = first.dimensions();
     let [m1, k1, n1] = last.dimensions();
+    let (b_rows, b_cols) = match last.b_layout() {
+        BLayout::Kn => (k1, n1),
+        BLayout::Nk => (n1, k1),
+    };
     let [lda, ldb, _] = last.row_strides();
     let input = match last.input() {
         Input::Bf16 => Element::Bf16,
@@ -149,7 +153,7 @@ fn check_link(
             {
                 return Err(PacketError::Address);
             }
-            for (matrix, rows, cols, pitch) in [(y, m1, k1, lda), (weight, k1, n1, ldb)] {
+            for (matrix, rows, cols, pitch) in [(y, m1, k1, lda), (weight, b_rows, b_cols, ldb)] {
                 if s == matrix {
                     if !view.matches_matrix(input, rows, cols, pitch) {
                         return Err(PacketError::Job);
@@ -483,6 +487,40 @@ mod tests {
         let mut occupied = Ccb::new(0, 256, 4).unwrap();
         occupied.compute(1, CG, &chain.jobs).unwrap();
         assert_eq!(submit(&mut occupied), Err(PacketError::Sync));
+    }
+
+    #[test]
+    fn transposed_dense_weight_link_uses_physical_row_pitch() {
+        let (pool, commands, first, mut tpc, _) = fixture();
+        let mut extra = Arena::hbm(HBM + (32 << 20), 32 << 20).unwrap();
+        let (k, n) = (4096, 2048);
+        let a = extra.persistent(2 * k, 128).unwrap();
+        let b = extra.persistent(2 * n * k, 128).unwrap();
+        let c = extra.persistent(2 * n, 128).unwrap();
+        let view = |s: Span, cols: u64| Bf16Matrix::new(s.address(), s.bytes(), cols as u32);
+        let last = Gemm::bf16_long_nk(1, k as u32, n as u32, view(a, k), view(b, k), view(c, n))
+            .unwrap()
+            .with_repeated_nk(n as u32)
+            .unwrap();
+        let link =
+            |t: &Launch| validate_links(&[pool, extra.backing()], commands, &first, t, &last);
+        let output = &mut tpc.views[1];
+        output.span = b;
+        output.tensor = Tensor::dense(b, &[k as u32, n as u32]).unwrap();
+        output.descriptor = output.tensor;
+        link(&tpc).unwrap();
+        // Shorter rows with a larger pitch have the same bounding span.
+        // The gaps leave part of the dense weight uninitialized.
+        let gap = Tensor {
+            buffer: b,
+            size: [(k - n + 1) as u32, n as u32, 1, 1, 1],
+            stride: [1, (k + 1) as u32, 0, 0, 0],
+        };
+        tpc.views[1].tensor = gap;
+        tpc.views[1].descriptor = gap;
+        assert_eq!(link(&tpc), Err(PacketError::Job));
+        tpc.views[1].span = b.subspan(0, b.bytes() - 128).unwrap();
+        assert_eq!(link(&tpc), Err(PacketError::Address));
     }
 
     #[test]

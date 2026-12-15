@@ -186,6 +186,7 @@ impl Gemm {
         // New, packed-only geometries cannot be redirected to an
         // unqualified SRAM or sub-line destination after construction.
         if (self.layout.tall_rows
+            || self.layout.repeat_n != 0
             || self.layout.k > MAX_FP8_K
             || (!self.layout.fp32 && self.layout.trans_b() && self.input == Input::Bf16))
             && (!address.is_multiple_of(128) || !is_valid_user_hbm_va(address))
@@ -212,6 +213,11 @@ impl Gemm {
     /// advance across columns first, then rows. Both engines participate
     /// in completion even if a narrow tile has no data on one engine.
     pub const fn tile_count(&self) -> u32 {
+        if self.layout.repeat_n != 0 {
+            let full = self.layout.n / N;
+            return full.div_ceil(self.layout.repeat_n as u32)
+                + !self.layout.n.is_multiple_of(N) as u32;
+        }
         let (height, width) = self.layout.tile_shape(self.m);
         self.m.div_ceil(height) * self.layout.n.div_ceil(width)
     }
@@ -238,6 +244,20 @@ impl Gemm {
             {
                 return Err(Error::Sob);
             }
+        }
+        if self.layout.repeat_n != 0 {
+            // Never mix a clipped plane into repeated full-width walks.
+            // The half-width tail has a different port split and must
+            // reset the repeat count on both engines.
+            let width = u32::from(self.layout.repeat_n) * N;
+            let full = self.layout.n / N * N;
+            let col = (tile * width).min(full);
+            let cols = if col == full {
+                N / 2
+            } else {
+                (full - col).min(width)
+            };
+            return Ok(self.encode(0, self.m, col, cols, engine, sob_lbw));
         }
         let (height, width) = self.layout.tile_shape(self.m);
         let across = self.layout.n.div_ceil(width);

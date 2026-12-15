@@ -64,6 +64,21 @@ K, K and N. Each output traverses K before one final BF16 conversion.
 FP8-143 exponent biases are independent. Channel scaling remains a
 separate operation. The original constructors keep their limits.
 
+For 1–16 rows, `g.with_repeated_nk(32768).unwrap_or(g)` can reuse A
+in the MME scratch buffers while computing consecutive columns.
+It accepts column limits from 2,048 to 32,768 in steps of 1,024.
+N must be at least 2,048. The final 512 columns, when present, use
+their own descriptor. Allow up to 2,176 lines of A per port, computed
+as `ceil(M / 2) * K * input_bytes / 128`. FP8-143 requires bias 7 on
+both inputs. This leaves the user SRAM allocation unchanged.
+
+Choose the geometry before computing the physical descriptor count
+with `g.tile_count()`. Rebuild completion and route budgets whenever
+the count changes. Keep the original plan when reusing existing
+tables. The 32,768-column limit improved submit-to-drain time in
+621 of 672 paired stock measurements on one HL-225. Measure with
+the intended list cuts, especially for smaller products.
+
 For 128 or 256 rows, `g.with_tall_nk().unwrap_or(g)` selects a full
 height tile with 512 columns when the plan qualifies. This may read
 A more often and can change the physical tile count. Size command
@@ -364,8 +379,9 @@ and packed product library changes through upstream revision
 and the tiled fallback fix come from upstream revision
 `f7296183128a8eb58b120cc2c7ca4740326fbbe1`. Dense row tiles and
 stock FP32 list grouping come from upstream revision
-`936725213da6e10b7733e1f2ae60bfd1f1073860`. Image pins and hardware dependencies
-are unchanged.
+`936725213da6e10b7733e1f2ae60bfd1f1073860`. MME column reuse and
+physical transposed weight validation come from upstream revision
+`7b0c16b82eceac9996ba68d232181fabc5c4588b`. Image pins and hardware dependencies are unchanged.
 The SDK ships their Rust implementation, tests and local C11 loader
 fixtures. Checks against matching firmware C headers and ARC executables
 run in the upstream tree. Firmware sources, binaries and vendor libraries

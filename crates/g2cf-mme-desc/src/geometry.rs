@@ -94,6 +94,9 @@ pub(super) struct Layout {
     pub n: u32,
     pub fp32: bool,
     pub tall_rows: bool,
+    // Zero keeps the original tiling. Otherwise group that many complete
+    // 1024-column walks per activation, reusing A in the scratch buffers.
+    pub repeat_n: u8,
     pub b_layout: BLayout,
     pub strides: [u32; 3],
 }
@@ -101,6 +104,7 @@ pub(super) struct Layout {
 impl Layout {
     pub const FIXED: Self = Self {
         tall_rows: false,
+        repeat_n: 0,
         fp32: false,
         b_layout: BLayout::Kn,
         k: K,
@@ -116,9 +120,10 @@ impl Layout {
         if self.fp32 { 4 } else { 2 }
     }
 
-    // The tall plan clips the last block of up to 256 rows. Otherwise
-    // keep the original contiguous geometry or slice M into short rows
-    // and bound A reuse to four N iterations.
+    // Repeated N walks have a separate half-width tail and are handled
+    // by Gemm directly. The tall plan clips the last block of up to 256
+    // rows. Otherwise keep the original contiguous geometry or slice M
+    // into short rows and bound A reuse to four N iterations.
     pub const fn tile_shape(self, m: u32) -> (u32, u32) {
         if self.tall_rows {
             return (256, 512);
@@ -295,6 +300,58 @@ impl Gemm {
         Some(self)
     }
 
+    /// Group adjacent output columns while keeping A in the MME scratch
+    /// buffers. Each descriptor still reduces the entire K dimension and
+    /// writes BF16 once. A final 512 columns use their own two-port walk.
+    ///
+    /// `max_columns` is a multiple of 1024 from 2048 through 32768. Requires
+    /// 1–16 rows, dense 128-byte aligned HBM views in [`BLayout::Nk`], K a
+    /// multiple of 128 from 4096 through 32768, and N a multiple of 512
+    /// of at least 2048. A port can hold at most 2176 qualified lines
+    /// of A. FP8-143 has been qualified with both exponent biases set to 7.
+    ///
+    /// This changes descriptor, completion and route counts. Build the
+    /// schedule from the returned [`Self::tile_count`]. Leave the original
+    /// plan unchanged when an existing schedule or route table must be kept.
+    pub fn with_repeated_nk(mut self, max_columns: u32) -> Option<Self> {
+        let [m, k, n] = self.dimensions();
+        if !(2 * N..=32 * N).contains(&max_columns)
+            || !max_columns.is_multiple_of(N)
+            || m > 16
+            || self.layout.fp32
+            || !self.layout.trans_b()
+            || !(4096..=32768).contains(&k)
+            || !k.is_multiple_of(128)
+            || n < 2 * N
+            || !n.is_multiple_of(N / 2)
+            || self.row_strides() != [k, k, n]
+            || !matches!(
+                self.input,
+                Input::Bf16
+                    | Input::Fp8_143 {
+                        bias_a: 7,
+                        bias_b: 7
+                    }
+            )
+            || self
+                .matrix_spans()
+                .iter()
+                .any(|&(base, _)| !base.is_multiple_of(128) || !super::is_valid_user_hbm_va(base))
+        {
+            return None;
+        }
+        // Short wide tiles split A rows between two ports. Each row
+        // occupies whole 128-byte lines. Use the measured high water
+        // mark rather than assuming the entire scratch buffer is free.
+        let lines = m.div_ceil(2) * (k * self.input.bytes() / 128);
+        if lines > 2176 {
+            return None;
+        }
+        // Even at the largest K, one B tile fits in 2^30 elements.
+        self.layout.repeat_n = u8::try_from(max_columns / N).ok()?;
+        Some(self)
+    }
+
     fn packed_nk(
         [m, k, n]: [u32; 3],
         input: Input,
@@ -376,6 +433,7 @@ impl Gemm {
             c,
             layout: Layout {
                 tall_rows: false,
+                repeat_n: 0,
                 fp32: false,
                 b_layout: BLayout::Kn,
                 k,
@@ -480,6 +538,7 @@ impl Gemm {
             c,
             layout: Layout {
                 tall_rows: false,
+                repeat_n: 0,
                 fp32,
                 b_layout,
                 k,

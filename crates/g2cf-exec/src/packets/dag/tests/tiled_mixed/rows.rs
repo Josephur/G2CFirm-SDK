@@ -90,6 +90,86 @@ fn packed_tall_tiles_cross_the_list_limit_between_tpc_work() {
     }
 }
 
+#[test]
+fn repeated_nk_resets_the_column_loop_and_signals_once_per_descriptor() {
+    let auth = kernel(&[0; 32]);
+    let k = 4096;
+    for (width, n, count) in [
+        (32768, 32768, 1),
+        (32768, 32768 + 1024 + 512, 3),
+        (2048, 64 * 2048 + 512, 65),
+    ] {
+        let base = Gemm::bf16_long_nk(
+            1,
+            k,
+            n,
+            Bf16Matrix::new(matrix(0).address(), 2 * u64::from(k), k),
+            Bf16Matrix::new(BASE + (64 << 20), 2 * u64::from(k) * u64::from(n), k),
+            Bf16Matrix::new(BASE + (1100 << 20), 2 * u64::from(n), n),
+        )
+        .unwrap();
+        let g = base.with_repeated_nk(width).unwrap();
+        assert_eq!(g.tile_count(), count);
+        for cp in 0..2 {
+            let d = g.descriptor(0, cp, 0).unwrap();
+            assert_eq!(d.words()[158], width / 1024 - 1);
+            assert_eq!(d.words()[163], width / 1024 - 1);
+            if count == 3 {
+                for j in 1..=2 {
+                    assert_eq!(g.descriptor(j, cp, 0), base.descriptor(31 + j, cp, 0));
+                }
+            }
+        }
+        let nodes = [
+            Node {
+                op: add_from(&auth, 1, 0, Cache::Prefetch),
+                after: vec![],
+            },
+            Node {
+                op: Operation::Gemm(g),
+                after: vec![0],
+            },
+            Node {
+                op: add_from(&auth, 1, 2, Cache::Resident),
+                after: vec![1],
+            },
+        ];
+        let d = Dag::new_tiled_mixed_pipeline(
+            &nodes,
+            &buffers(),
+            commands(),
+            &[(code(), &auth)],
+            &pool(),
+        )
+        .unwrap();
+        assert_eq!((d.stock_mme_wds, d.issued_mme_wds), (count, count));
+        check_registers(&d, &nodes, &[]);
+        if count <= 64 {
+            let Dispatch::Pipeline([_, t]) = d.dispatches[0] else {
+                panic!()
+            };
+            let tc = read(&d, t.0.context.unwrap(), 44);
+            assert_eq!(tc[22 + 15] >> 16 & 3, 2);
+            assert_eq!(tc[22 + 17], count << 16);
+            assert_eq!(d.increments(), 1);
+        } else {
+            let tiles: Vec<_> = d
+                .dispatch_map()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, info)| match info {
+                    DispatchInfo::Work { tile, .. } if d.dispatch_nodes(i).unwrap() == [1] => {
+                        Some(*tile)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tiles, [0, 64]);
+        }
+    }
+}
+
 fn dense_row_product(m: u32, k: u32, n: u32, b: BLayout, offset: u64) -> Fp32Gemm {
     let ldb = if b == BLayout::Nk { k } else { n };
     Fp32Gemm::new(
