@@ -24,6 +24,10 @@ pub(super) struct Partition {
 }
 
 impl Partition {
+    pub(super) fn is_stock_only(&self) -> bool {
+        self.stock_only
+    }
+
     pub(super) fn stock_only(depth: u32) -> Self {
         Self {
             depth,

@@ -57,18 +57,25 @@ They need no vendor installation or hardware.
 ### Packed weights and mixed compute lists
 
 For dense projections with B already stored as N rows of K, use
-`Gemm::bf16_long_nk` or `Gemm::fp8_143_long_nk`. Both accept 1–16
+`Gemm::bf16_long_nk` or `Gemm::fp8_143_long_nk`. Both accept 1–256
 rows, K from 4096 to 32768 in steps of 128, and positive N divisible
 by 512. Use 128-byte-aligned user HBM addresses with element strides
 K, K and N. Each output traverses K before one final BF16 conversion.
 FP8-143 exponent biases are independent. Channel scaling remains a
 separate operation. The original constructors keep their limits.
 
+For 128 or 256 rows, `g.with_tall_nk().unwrap_or(g)` selects a full
+height tile with 512 columns when the plan qualifies. This may read
+A more often and can change the physical tile count. Size command
+storage and route tables after choosing the geometry.
+
 `DagSession::prepare_tiled_mixed_pipeline` groups eligible tiles. A
 dense BF16 product with K×N weights can occupy one list of 2–64
 tiles for up to 64 rows. Packed N×K products in the long geometry
 can span consecutive lists of up to 64 tiles in one completion
-window. Consumers wait for the entire product. In Compact tables,
+window. Consumers wait for the entire product. The wider row range
+also applies to existing dense FP8-143 products with matching
+geometry, so tiled dispatch boundaries can change. In Compact tables,
 reserve a zero route word per physical tile. For example, a 243-tile
 packed product alone needs four list completions and 243 route words.
 Use `DagBinder::with_tiled_dependencies` inside the binding closure for
@@ -86,6 +93,18 @@ retains cumulative signal counts until the final clear. Use `run`
 for a checked drain at each boundary, or `run_streamed` to check
 the final counters only. Additional drains can increase host time.
 This option excludes Compact MME, parallel GEMMs and compute eDMA.
+
+Stock windows also group complete BF16-input, FP32-output products
+of 2–64 tiles with one column tile per row block. Both B layouts
+qualify with dense, 128-byte-aligned HBM views and K and N multiples
+of 128 through 4096. The final tile gates all consumers. Other
+FP32 products keep the ordinary dispatch path.
+
+On the same dense BF16 input views, `g.with_tall_rows().unwrap_or(g)`
+selects up to 256 rows per tile for an `Fp32Gemm` with M = 96–2048
+in steps of 32, K = 256–4096 in steps of 128 and N = 256 or 512.
+This changes the number of descriptors. Plan from `tile_count()`
+and measure on the intended workload before opting in.
 
 `DagSession::prepare_parallel_gemms` can run two independent narrow
 BF16 products sharing the same A view on separate MME planes. Bind
@@ -343,8 +362,10 @@ This revision adds the scheduling and program reuse changes through
 and packed product library changes through upstream revision
 `82f5f22007433f76acac9dbbbfffdfeecfe33e86`. Stock completion windows
 and the tiled fallback fix come from upstream revision
-`f7296183128a8eb58b120cc2c7ca4740326fbbe1`. Existing image pins
-and hardware dependencies are unchanged.
+`f7296183128a8eb58b120cc2c7ca4740326fbbe1`. Dense row tiles and
+stock FP32 list grouping come from upstream revision
+`936725213da6e10b7733e1f2ae60bfd1f1073860`. Image pins and hardware dependencies
+are unchanged.
 The SDK ships their Rust implementation, tests and local C11 loader
 fixtures. Checks against matching firmware C headers and ARC executables
 run in the upstream tree. Firmware sources, binaries and vendor libraries

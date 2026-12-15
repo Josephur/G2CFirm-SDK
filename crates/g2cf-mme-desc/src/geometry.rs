@@ -93,12 +93,14 @@ pub(super) struct Layout {
     pub k: u32,
     pub n: u32,
     pub fp32: bool,
+    pub tall_rows: bool,
     pub b_layout: BLayout,
     pub strides: [u32; 3],
 }
 
 impl Layout {
     pub const FIXED: Self = Self {
+        tall_rows: false,
         fp32: false,
         b_layout: BLayout::Kn,
         k: K,
@@ -114,10 +116,13 @@ impl Layout {
         if self.fp32 { 4 } else { 2 }
     }
 
-    // The existing contiguous shape keeps its original geometry at every
-    // height. All other layouts use the short-row mapping, slicing M as
-    // needed. Bound A reuse to four N iterations within the observed range.
+    // The tall plan clips the last block of up to 256 rows. Otherwise
+    // keep the original contiguous geometry or slice M into short rows
+    // and bound A reuse to four N iterations.
     pub const fn tile_shape(self, m: u32) -> (u32, u32) {
+        if self.tall_rows {
+            return (256, 512);
+        }
         let [a, b, c] = self.strides;
         if !self.fp32 && !self.trans_b() && self.k == K && self.n == N && a == K && b == N && c == N
         {
@@ -216,7 +221,7 @@ impl Gemm {
 
     /// Plan a packed BF16 product with B stored as N rows of K.
     ///
-    /// For 1–16 rows, K from 4096 to 32768 in multiples of 128, and N
+    /// For 1–256 rows, K from 4096 to 32768 in multiples of 128, and N
     /// a positive multiple of 512. All bases must be 128-byte aligned in
     /// user HBM. One reduction per column keeps the accumulator live until
     /// the final BF16 store. Longer reductions and this layout are opt-in
@@ -265,12 +270,37 @@ impl Gemm {
         )
     }
 
+    /// Try a taller full-K tile with 512 output columns and one BF16 store.
+    /// Use on dense, aligned HBM products with 128 or 256 rows and the
+    /// dimensions of [Self::bf16_long_nk] or [Self::fp8_143_long_nk].
+    /// This can read A more often and change the number of descriptors.
+    /// Use [Self::tile_count] on the returned plan to budget list slots.
+    pub fn with_tall_nk(mut self) -> Option<Self> {
+        let [m, k, n] = self.dimensions();
+        if !matches!(m, 128 | 256)
+            || self.layout.fp32
+            || !self.layout.trans_b()
+            || !(4096..=32768).contains(&k)
+            || !k.is_multiple_of(128)
+            || !n.is_multiple_of(512)
+            || self.layout.strides != [k, k, n]
+            || self
+                .matrix_spans()
+                .iter()
+                .any(|&(a, _)| !a.is_multiple_of(128) || !super::is_valid_user_hbm_va(a))
+        {
+            return None;
+        }
+        self.layout.tall_rows = true;
+        Some(self)
+    }
+
     fn packed_nk(
         [m, k, n]: [u32; 3],
         input: Input,
         views: [(u64, u64, u32); 3],
     ) -> Result<Self, LayoutError> {
-        if !(1..=16).contains(&m) {
+        if !(1..=256).contains(&m) {
             return Err(Error::Rows.into());
         }
         // A full K walk with no A repeat, including a final half-width
@@ -345,6 +375,7 @@ impl Gemm {
             b,
             c,
             layout: Layout {
+                tall_rows: false,
                 fp32: false,
                 b_layout: BLayout::Kn,
                 k,
@@ -448,6 +479,7 @@ impl Gemm {
             b,
             c,
             layout: Layout {
+                tall_rows: false,
                 fp32,
                 b_layout,
                 k,

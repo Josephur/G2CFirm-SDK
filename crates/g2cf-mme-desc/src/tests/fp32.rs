@@ -237,3 +237,67 @@ fn transposed_ports_cover_each_column_once() {
         }
     }
 }
+
+// Decode COut0 from the physical port offsets. Each active port writes
+// one 128-column stripe. Check the entire product, including the last
+// clipped row block and the unused second engine for narrow outputs.
+#[test]
+fn tall_rows_write_each_fp32_stripe_exactly_once() {
+    for m in (96u32..=2048).step_by(32) {
+        for n in [256, 512] {
+            for layout in [Kn, Nk] {
+                let k = 384;
+                let ldb = if layout == Nk { k } else { n };
+                let g = Fp32Gemm::new(
+                    m,
+                    k,
+                    n,
+                    layout,
+                    Bf16Matrix::new(A, u64::from(m * k * 2), k),
+                    Bf16Matrix::new(B, u64::from(n * k * 2), ldb),
+                    Fp32Matrix::new(C, u64::from(m * n * 4), n),
+                )
+                .unwrap()
+                .with_tall_rows()
+                .unwrap();
+                let mut written = [0u8; 2048];
+                for tile in 0..g.tile_count() {
+                    for engine in 0..2 {
+                        let desc = g.descriptor(tile, engine, 0).unwrap();
+                        let d = desc.words();
+                        let base = address(d, 2) - C;
+                        assert_eq!(base % u64::from(n * 4), 0);
+                        let first = (base / u64::from(n * 4)) as u32;
+                        assert_eq!((d[58], d[68], d[158]), (n, 256, 0));
+                        for i in (137..157).step_by(5) {
+                            let clipped = d[i + 2] >= d[60];
+                            assert_eq!(clipped, n == 256 && engine == 1);
+                            if clipped {
+                                continue;
+                            }
+                            let x = d[i];
+                            assert!(x.is_multiple_of(128) && x + 128 <= n);
+                            assert_eq!(x / 256, engine);
+                            for step in 0..=d[157] {
+                                let y = d[76] + d[i + 1] + step * d[72];
+                                if y >= d[59] {
+                                    continue;
+                                }
+                                assert!(y.is_multiple_of(n));
+                                let row = first + y / n;
+                                assert!(row < m);
+                                let mask = &mut written[row as usize];
+                                let stripe = 1 << (x / 128);
+                                assert_eq!(*mask & stripe, 0);
+                                *mask |= stripe;
+                            }
+                        }
+                    }
+                }
+                let all = (1 << (n / 128)) - 1;
+                assert!(written[..m as usize].iter().all(|&w| w == all));
+                assert!(written[m as usize..].iter().all(|&w| w == 0));
+            }
+        }
+    }
+}

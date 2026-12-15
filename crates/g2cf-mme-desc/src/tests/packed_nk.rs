@@ -81,7 +81,7 @@ fn packed_nk_dimensions_preserve_one_full_reduction_and_column_offsets() {
 #[test]
 fn packed_nk_boundaries_and_view_checks_do_not_expand_other_constructors() {
     for fp8 in [false, true] {
-        for m in [0, 17] {
+        for m in [0, 257] {
             assert_eq!(
                 plan(m, 8192, 512, fp8),
                 Err(LayoutError::Matrix(Error::Rows))
@@ -128,4 +128,126 @@ fn packed_nk_boundaries_and_view_checks_do_not_expand_other_constructors() {
     );
     assert!(Gemm::fp8_143_long_nk(1, k, n, Fp8Matrix { bias: 0, ..a }, b, c).is_err());
     assert!(Gemm::fp8_143_long_nk(1, k, n, a, Fp8Matrix { bias: 0, ..b }, c).is_err());
+}
+
+#[test]
+fn packed_tall_row_tiles_preserve_k_and_restart_columns() {
+    for fp in [false, true] {
+        let bpe = if fp { 1 } else { 2 };
+        for rows in [17u32, 32, 63, 64, 65, 127, 128, 129, 255, 256] {
+            for (k, n) in [(4096, 512), (8320, 1536), (32768, 17 * 1024)] {
+                let g = plan(rows, k, n, fp).unwrap();
+                let cols = n.div_ceil(1024);
+                assert_eq!(g.tile_count(), cols * rows.div_ceil(64));
+                for tile in 0..g.tile_count() {
+                    let r = (tile / cols) * 64;
+                    let x = (tile % cols) * 1024;
+                    let h = (rows - r).min(64);
+                    let w = (n - x).min(1024);
+                    for engine in 0..2 {
+                        let desc = g.descriptor(tile, engine, 0).unwrap();
+                        let d = desc.words();
+                        assert_eq!(address(d, 2), C + 2 * u64::from(r * n + x));
+                        assert_eq!(address(d, 4), A + bpe * u64::from(r * k));
+                        assert_eq!(address(d, 6), B + bpe * u64::from(x * k));
+                        assert_eq!((d[14], d[15], d[24]), (k, h * k, k));
+                        assert_eq!((d[36], d[37], d[46], d[50]), (k, k * w, k, k));
+                        assert_eq!((d[58], d[59]), (w, h * n));
+                        assert_eq!(d[8] & 0x3f, 0);
+                        assert_eq!(d[10] & (1 << 21), 1 << 21);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tall_nk_agus_cover_all_input_rows_per_engine_and_each_output_once() {
+    for fp in [false, true] {
+        for m in [16, 64, 127, 129, 255] {
+            assert!(plan(m, 4096, 512, fp).unwrap().with_tall_nk().is_none());
+        }
+        for m in [128, 256] {
+            for k in [4096, 4224, 8192, 16512, 32768] {
+                for n in [512, 1024, 4608, 16896, 33280] {
+                    let base = plan(m, k, n, fp).unwrap();
+                    let g = base.with_tall_nk().unwrap();
+                    assert_eq!(g.matrix_spans(), base.matrix_spans());
+                    assert_eq!(g.tile_count(), n / 512);
+                    assert_eq!(g.with_b_address(B + 2), Err(Error::Address));
+                    let bytes = if fp { 1 } else { 2 };
+                    for tile in 0..g.tile_count() {
+                        let col = tile * 512;
+                        let mut writers = [0u8; 256];
+                        let mut weights = [0u8; 512];
+                        for cp in 0..2 {
+                            let desc = g.descriptor(tile, cp, 0).unwrap();
+                            let d = desc.words();
+                            let ptr = |i: usize| u64::from(d[i]) | (u64::from(d[i + 1]) << 32);
+                            assert_eq!(
+                                (ptr(2), ptr(4), ptr(6)),
+                                (
+                                    C + u64::from(col) * 2,
+                                    A,
+                                    B + u64::from(col) * u64::from(k) * bytes
+                                )
+                            );
+                            assert_eq!(
+                                (d[14], d[15], d[36], d[37], d[58], d[59]),
+                                (k, m * k, k, 512 * k, 512, m * n)
+                            );
+                            assert_eq!((d[135], d[136], d[157]), (m / 4 - 1, 63, m / 2 - 1));
+                            assert_eq!((d[158], d[163], d[8] & 63), (0, 0, 0));
+                            assert_eq!((d[10] >> 11 & 31, d[10] >> 16 & 31), (0x11, 0x0c));
+                            let mut inputs = [0u8; 256];
+                            for i in (85..135).step_by(5) {
+                                let port = (i - 85) / 10;
+                                let read_a = d[10] & (1 << (11 + port)) != 0;
+                                let read_b = d[10] & (1 << (16 + port)) != 0;
+                                if !(read_a || read_b) {
+                                    continue;
+                                }
+                                assert_eq!((d[i], d[i + 2]), (0, 0));
+                                assert_ne!(read_a, read_b);
+                                let (count, step) = if read_a {
+                                    (d[135], d[28])
+                                } else {
+                                    (d[136], d[50])
+                                };
+                                for t in 0..=count {
+                                    let y = d[i + 1] + t * step;
+                                    assert_eq!(y % k, 0);
+                                    let j = y / k;
+                                    if read_a {
+                                        assert!(j < m);
+                                        inputs[j as usize] += 1;
+                                    } else {
+                                        assert_eq!(j / 256, cp);
+                                        weights[j as usize] += 1;
+                                    }
+                                }
+                            }
+                            assert!(inputs[..m as usize].iter().all(|&v| v == 1));
+                            for i in (137..157).step_by(5) {
+                                let x = d[i];
+                                assert_eq!((x / 256, x % 128, d[i + 2]), (cp, 0, 0));
+                                for t in 0..=d[157] {
+                                    let y = d[i + 1] + t * d[72];
+                                    assert_eq!(y % n, 0);
+                                    assert!(y / n < m);
+                                    let old = &mut writers[(y / n) as usize];
+                                    let bit = 1 << (x / 128);
+                                    assert_eq!(*old & bit, 0);
+                                    *old |= bit;
+                                }
+                            }
+                        }
+                        assert!(weights.iter().all(|&v| v == 1));
+                        assert!(writers[..m as usize].iter().all(|&v| v == 15));
+                    }
+                }
+            }
+        }
+    }
 }

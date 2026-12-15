@@ -29,7 +29,7 @@ pub(super) const T: usize = Group::Tpc as usize;
 fn packed_nk(g: &g2cf_mme_desc::Gemm) -> bool {
     let [m, k, n] = g.dimensions();
     g.b_layout() == g2cf_mme_desc::BLayout::Nk
-        && m <= 16
+        && m <= 256
         && (4096..=32768).contains(&k)
         && k.is_multiple_of(128)
         && n.is_multiple_of(512)
@@ -37,6 +37,28 @@ fn packed_nk(g: &g2cf_mme_desc::Gemm) -> bool {
         && g.matrix_spans().iter().all(|&(address, _)| {
             address.is_multiple_of(128) && g2cf_proto::mme_indirect::is_valid_user_hbm_va(address)
         })
+}
+
+// A stock window can keep a whole run of row tiles in its paired list.
+// Require exactly one N tile per row block. Each signal retires one
+// full-K reduction on both CPs, even with the second output plane clipped.
+fn stock_fp32_tiles(g: &g2cf_mme_desc::Fp32Gemm) -> Option<usize> {
+    use g2cf_mme_desc::{BLayout, Input};
+    let [_, k, n] = g.dimensions();
+    let count = g.tile_count() as usize;
+    let b = if g.b_layout() == BLayout::Nk { k } else { n };
+    ((2..=LONG_LIMIT).contains(&count)
+        && g.input() == Input::Bf16
+        && k <= 4096
+        && n <= 4096
+        && k.is_multiple_of(128)
+        && n.is_multiple_of(128)
+        && g.row_strides() == [k, b, n]
+        && count == g.row_tile_count() as usize
+        && g.matrix_spans().iter().all(|&(addr, _)| {
+            addr.is_multiple_of(128) && g2cf_proto::mme_indirect::is_valid_user_hbm_va(addr)
+        }))
+    .then_some(count)
 }
 
 // Eligibility is identical for both cutting passes. A wider transposed
@@ -154,7 +176,7 @@ impl Dag {
     /// Like [Self::new_mixed_pipeline], but group dense BF16 products
     /// with K×N weights, up to 64 rows and 2–64 tiles. Packed N×K
     /// products in the long reduction geometry (BF16 or FP8-143, up
-    /// to 16 rows) also group tiles. A wider N×K product uses consecutive
+    /// to 256 rows) also group tiles. A wider N×K product uses consecutive
     /// 64-tile lists and one final list of up to 64. Its complete sequence
     /// and any outgoing signal must fit one completion window.
     /// Each physical tile still occupies one MME slot.
@@ -316,6 +338,9 @@ impl Dag {
                     if !matches!(plan.nodes[id].op, Operation::CompactMme(_)) =>
                 {
                     let count = match &plan.nodes[id].op {
+                        Operation::Fp32(g) if tiled && partition.is_stock_only() => {
+                            stock_fp32_tiles(g)
+                        }
                         Operation::Gemm(g) if tiled => mixed_tiles(g),
                         _ => None,
                     };
@@ -341,7 +366,8 @@ impl Dag {
             used += 1;
         }
         let packed_single = matches!(steps.first(), Some(ScheduleStep::Single(id))
-            if used == 1 && matches!(&plan.nodes[*id].op, Operation::Gemm(g) if g.tile_count() > 1));
+            if used == 1 && batch.lanes[M].wds > 1
+                && matches!(&plan.nodes[*id].op, Operation::Gemm(_) | Operation::Fp32(_)));
         if packed_single {
             self.linear.mark_packed_product();
         } else if batch.lanes[M].ids.len() + batch.lanes[T].ids.len() < 2 {
@@ -1028,6 +1054,7 @@ impl Dag {
                 let count = match &nodes[id].op {
                     Operation::Reduction(_) => 2,
                     Operation::CompactMme(train) => train.slots() as usize,
+                    Operation::Fp32(g) => g.tile_count() as usize,
                     Operation::Gemm(g) => g.tile_count() as usize,
                     _ => 1,
                 };
@@ -1087,7 +1114,7 @@ impl Dag {
                         let desc = match op {
                             Operation::Gemm(g) => self.parallel.descriptor(g, part as u32, cp)?,
                             Operation::Fp32(g) => g
-                                .descriptor(0, cp as u32, 0)
+                                .descriptor(part as u32, cp as u32, 0)
                                 .map_err(|_| PacketError::Job)?,
                             _ => return Err(PacketError::Job),
                         };

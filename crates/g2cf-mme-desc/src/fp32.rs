@@ -94,6 +94,40 @@ impl Fp32Gemm {
     pub const fn b_layout(&self) -> BLayout {
         self.0.b_layout()
     }
+
+    /// Try a 256-row tile for a dense BF16 product with a direct FP32
+    /// store. Both engines clip the last block to the remaining rows.
+    ///
+    /// Requires 128-byte aligned HBM matrices in either B layout.
+    /// M must be a multiple of 32 from 96 through 2048, K a multiple
+    /// of 128 from 256 through 4096, and N either 256 or 512.
+    /// Opt in before budgeting lists, since this changes [Self::tile_count].
+    pub fn with_tall_rows(mut self) -> Option<Self> {
+        let [m, k, n] = self.dimensions();
+        let b = if self.b_layout() == BLayout::Nk { k } else { n };
+        if self.input() != Input::Bf16
+            || m < 96
+            || !m.is_multiple_of(32)
+            || !(256..=4096).contains(&k)
+            || !k.is_multiple_of(128)
+            || !matches!(n, 256 | 512)
+            || self.row_strides() != [k, b, n]
+            || self
+                .matrix_spans()
+                .iter()
+                .any(|&(a, _)| !a.is_multiple_of(128) || !super::is_valid_user_hbm_va(a))
+        {
+            return None;
+        }
+        self.0.layout.tall_rows = true;
+        Some(self)
+    }
+
+    /// Number of independent row blocks, before subdividing columns.
+    pub const fn row_tile_count(&self) -> u32 {
+        self.0.m.div_ceil(self.0.layout.tile_shape(self.0.m).0)
+    }
+
     /// Rebind B and check its full extent as in [Gemm::with_b_address].
     pub fn with_b_address(self, address: u64) -> Result<Self, Error> {
         self.0.with_b_address(address).map(Self)

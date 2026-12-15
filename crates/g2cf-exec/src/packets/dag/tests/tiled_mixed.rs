@@ -121,7 +121,7 @@ fn tiled_mixed_single_product_uses_one_complete_list() {
 }
 
 #[test]
-fn stock_tiled_windows_resume_packing_after_a_full_precision_output() {
+fn stock_tiled_windows_resume_packing_after_a_pitched_full_precision_output() {
     let (m, k, n) = (96, 256, 4096);
     let head = Fp32Gemm::new(
         m,
@@ -129,7 +129,7 @@ fn stock_tiled_windows_resume_packing_after_a_full_precision_output() {
         n,
         BLayout::Kn,
         Bf16Matrix::new(BASE + (20 << 20), 2 << 20, k),
-        Bf16Matrix::new(BASE + (22 << 20), 4 << 20, n),
+        Bf16Matrix::new(BASE + (22 << 20), 4 << 20, n + 128),
         Fp32Matrix::new(BASE + (26 << 20), 4 << 20, n),
     )
     .unwrap();
@@ -431,3 +431,5 @@ fn tiled_mixed_multi_list_nk_preserves_compact_slots_and_window_budget() {
         }
     }
 }
+
+mod rows;

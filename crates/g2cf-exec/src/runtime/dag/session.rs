@@ -2790,6 +2790,11 @@ impl DagSession {
     /// Opt in when a single publication runs out of completion credits.
     /// [Self::run] drains each window and checks the cumulative counters.
     /// [Self::run_streamed] checks the counters once after the last credit.
+    ///
+    /// Dense, 128-byte aligned HBM products with BF16 inputs and FP32
+    /// output can share one list when K and N are multiples of 128 up to
+    /// 4096, with one column tile per row block and at most 64 tiles.
+    /// Other FP32 products keep the ordinary dispatch path.
     pub fn prepare_tiled_windows(
         &mut self,
         bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,

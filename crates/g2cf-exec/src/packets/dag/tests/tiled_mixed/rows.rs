@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Independent row-tile register replay and validation of consumer waits.
+
+use super::*;
+
+#[test]
+fn packed_tall_tiles_cross_the_list_limit_between_tpc_work() {
+    let auth = kernel(&[0; 32]);
+    for (m, n, tall, count) in [
+        (256u32, 18 * 1024u32, false, 72),
+        (128, 33280, true, 65),
+        (256, 33280, true, 65),
+    ] {
+        let k = 4224;
+        let a = BASE + (36 << 20);
+        let b = BASE + (64 << 20);
+        let c = Bf16Matrix::new(BASE + (512 << 20), u64::from(2 * m * n), n);
+        for fp in [false, true] {
+            let g = if fp {
+                Gemm::fp8_143_long_nk(
+                    m,
+                    k,
+                    n,
+                    Fp8Matrix::new(a, u64::from(m * k), k, 7),
+                    Fp8Matrix::new(b, u64::from(n * k), k, 7),
+                    c,
+                )
+            } else {
+                Gemm::bf16_long_nk(
+                    m,
+                    k,
+                    n,
+                    Bf16Matrix::new(a, u64::from(2 * m * k), k),
+                    Bf16Matrix::new(b, u64::from(2 * n * k), k),
+                    c,
+                )
+            }
+            .unwrap();
+            let g = if tall { g.with_tall_nk().unwrap() } else { g };
+            assert_eq!(g.tile_count(), count);
+            let nodes = [
+                Node {
+                    op: add_from(&auth, 1, 0, Cache::Prefetch),
+                    after: vec![],
+                },
+                Node {
+                    op: Operation::Gemm(g),
+                    after: vec![0],
+                },
+                Node {
+                    op: add_from(&auth, 1, 2, Cache::Resident),
+                    after: vec![1],
+                },
+            ];
+            for depth in [5, 128] {
+                let d = Dag::new_with_capabilities(
+                    &nodes,
+                    &[data(), span(32 << 20, 600 << 20)],
+                    commands(),
+                    &[KernelBinding::from_authenticated(code(), &auth)],
+                    &pool(),
+                    None,
+                    Signaling::Fused {
+                        table: None,
+                        depth,
+                        policy: Fusion::WindowedTiled,
+                    },
+                )
+                .unwrap();
+                assert_eq!(d.issued_mme_wds, count);
+                assert_eq!(d.stock_mme_wds, count);
+                let starts: Vec<_> = d
+                    .dispatch_map()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, r)| match r {
+                        DispatchInfo::Work { tile, .. } if d.dispatch_nodes(i).unwrap() == [1] => {
+                            Some(*tile)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(starts, [0, 64]);
+                assert_eq!(d.increments(), 6);
+                assert_eq!(d.windows.len(), if depth == 5 { 2 } else { 0 });
+                check_registers(&d, &nodes, &[]);
+            }
+        }
+    }
+}
+
+fn dense_row_product(m: u32, k: u32, n: u32, b: BLayout, offset: u64) -> Fp32Gemm {
+    let ldb = if b == BLayout::Nk { k } else { n };
+    Fp32Gemm::new(
+        m,
+        k,
+        n,
+        b,
+        Bf16Matrix::new(BASE + (64 << 20), u64::from(m * k) * 2, k),
+        Bf16Matrix::new(BASE + (96 << 20), u64::from(k * n) * 2, ldb),
+        Fp32Matrix::new(BASE + (160 << 20) + offset, u64::from(m * n) * 4, n),
+    )
+    .unwrap()
+}
+
+fn stock_rows(nodes: &[Node], auth: &Authenticated<'_>, depth: u32) -> Dag {
+    Dag::new_with_capabilities(
+        nodes,
+        &buffers(),
+        commands(),
+        &[KernelBinding::from_authenticated(code(), auth)],
+        &pool(),
+        None,
+        Signaling::Fused {
+            table: None,
+            depth,
+            policy: Fusion::WindowedTiled,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn stock_fp32_rows_replay_each_descriptor_and_wait_through_last_tile() {
+    let auth = kernel(&[0; 32]);
+    for m in [6u32, 48, 64, 65, 96, 192, 384, 768, 1536] {
+        for dim in [256, 512, 1024, 2048, 4096] {
+            for (layout, k, n) in [(BLayout::Nk, 256, dim), (BLayout::Kn, dim, 256)] {
+                let g = dense_row_product(m, k, n, layout, 0);
+                let count = g.tile_count();
+                assert_eq!(count, m.div_ceil(64));
+                let one = [Node {
+                    op: Operation::Fp32(g),
+                    after: vec![],
+                }];
+                let d = stock_rows(&one, &auth, 5);
+                assert_eq!(d.issued_mme_wds, count);
+                assert_eq!(d.increments(), 1);
+                assert_eq!(d.dispatch_nodes(0), Some([0].as_slice()));
+                check_registers(&d, &one, &[]);
+                let legacy = Dag::new_tiled_mixed_pipeline(
+                    &one,
+                    &buffers(),
+                    commands(),
+                    &[(code(), &auth)],
+                    &pool(),
+                )
+                .unwrap();
+                assert_eq!(legacy.increments(), count);
+                if count == 1 {
+                    assert_eq!(d.image(), legacy.image());
+                }
+                let nodes = [
+                    Node {
+                        op: add_from(&auth, 1, 0, Cache::Prefetch),
+                        after: vec![],
+                    },
+                    one[0].clone(),
+                    Node {
+                        op: add_from(&auth, 1, 2, Cache::Resident),
+                        after: vec![1],
+                    },
+                ];
+                let mut nodes = nodes;
+                nodes[1].after.push(0);
+                let d = stock_rows(&nodes, &auth, 5);
+                assert_eq!(d.increments(), 1);
+                assert_eq!(d.issued_mme_wds, count);
+                check_registers(&d, &nodes, &[]);
+                let Dispatch::Pipeline([a, b]) = d.dispatches[0] else {
+                    panic!()
+                };
+                let desc = read(&d, a.0.context.unwrap(), 9 * count as usize);
+                for (j, w) in desc.chunks_exact(9).enumerate() {
+                    let mut expect = mme_context(CMD_COMMIT);
+                    if j == 0 {
+                        expect[1] |= 1 << 24;
+                        expect[2] = 32;
+                    }
+                    assert_eq!(w, expect);
+                }
+                let t = read(&d, b.0.context.unwrap(), 44);
+                assert_eq!(t[37] >> 16 & 3, 2);
+                assert_eq!(t[39], count << 16);
+            }
+        }
+    }
+}
+
+#[test]
+fn stock_fp32_rows_cross_lists_only_between_complete_results() {
+    let auth = kernel(&[0; 32]);
+    for (m, lists) in [(768, 1), (1024, 1), (1025, 2), (1536, 2)] {
+        let mut nodes = vec![];
+        for i in 0..4 {
+            let g = dense_row_product(m, 256, 512, BLayout::Nk, i * (16 << 20));
+            nodes.push(Node {
+                op: Operation::Fp32(g),
+                after: vec![],
+            });
+        }
+        let d = stock_rows(&nodes, &auth, 5);
+        assert_eq!(d.increments(), lists);
+        assert_eq!(d.issued_mme_wds, 4 * m.div_ceil(64));
+        check_registers(&d, &nodes, &[]);
+        let mut one = 0;
+        for i in 0..lists {
+            let ids = d.dispatch_nodes(i as usize).unwrap();
+            for id in ids {
+                assert_eq!(*id, one);
+                one += 1;
+            }
+        }
+        assert_eq!(one, 4);
+    }
+}
+
+#[test]
+fn stock_fp32_rows_decline_other_formats_and_column_cuts() {
+    let auth = kernel(&[0; 32]);
+    let quant = Fp32Gemm::fp8_143(
+        128,
+        256,
+        512,
+        BLayout::Nk,
+        Fp8Matrix::new(BASE + (64 << 20), 128 * 256, 256, 7),
+        Fp8Matrix::new(BASE + (96 << 20), 512 * 256, 256, 7),
+        Fp32Matrix::new(BASE + (160 << 20), 128 * 512 * 4, 512),
+    )
+    .unwrap();
+    let subline = dense_row_product(128, 256, 512, BLayout::Nk, 4);
+    for g in [
+        quant,
+        subline,
+        dense_row_product(128, 2048, 4096, BLayout::Kn, 0),
+    ] {
+        let nodes = [Node {
+            op: Operation::Fp32(g),
+            after: vec![],
+        }];
+        let d = stock_rows(&nodes, &auth, 128);
+        assert!(g.tile_count() > 1);
+        assert_eq!(d.increments(), g.tile_count());
+        let old = Dag::new_tiled_mixed_pipeline(
+            &nodes,
+            &buffers(),
+            commands(),
+            &[(code(), &auth)],
+            &pool(),
+        )
+        .unwrap();
+        assert_eq!(d.image(), old.image());
+        assert_eq!(d.dispatch_map(), old.dispatch_map());
+    }
+}
+
+#[test]
+fn tall_fp32_rows_check_both_engine_bases_and_signal_the_final_tile() {
+    let auth = kernel(&[0; 32]);
+    for m in [96u32, 128, 160, 224, 256, 288, 384, 768, 1536, 2048] {
+        for k in [256, 512, 4096] {
+            for n in [256, 512] {
+                for layout in [BLayout::Kn, BLayout::Nk] {
+                    let g = dense_row_product(m, k, n, layout, 0);
+                    let tall = g.with_tall_rows().unwrap();
+                    assert_eq!(g.matrix_spans(), tall.matrix_spans());
+                    assert_eq!(tall.tile_count(), m.div_ceil(256));
+                    assert_eq!(tall.tile_count(), tall.row_tile_count());
+                    assert_eq!(tall.with_tall_rows(), Some(tall));
+                    assert!(tall.with_b_address(BASE + (96 << 20) + 2).is_err());
+                    let [a, b, c] = g.matrix_spans();
+                    let mut rows = 0;
+                    for tile in 0..tall.tile_count() {
+                        let h = (m - rows).min(256);
+                        for cp in [0u32, 1] {
+                            let desc = tall.descriptor(tile, cp, 0).unwrap();
+                            let d = desc.words();
+                            let ptr = |i: usize| u64::from(d[i]) | (u64::from(d[i + 1]) << 32);
+                            assert_eq!(ptr(2), c.0 + u64::from(4 * n * rows));
+                            assert_eq!(ptr(4), a.0 + u64::from(2 * k * rows));
+                            assert_eq!(ptr(6), b.0);
+                            assert_eq!((d[14], d[15], d[58], d[59]), (k, h * k, n, h * n));
+                            assert_eq!(d[10] >> 28, 10);
+                        }
+                        rows += h;
+                    }
+                    assert_eq!(rows, m);
+                    let nodes = [
+                        Node {
+                            op: add_from(&auth, 1, 0, Cache::Prefetch),
+                            after: vec![],
+                        },
+                        Node {
+                            op: Operation::Fp32(tall),
+                            after: vec![0],
+                        },
+                        Node {
+                            op: add_from(&auth, 1, 2, Cache::Resident),
+                            after: vec![1],
+                        },
+                    ];
+                    let d = stock_rows(&nodes, &auth, 5);
+                    assert_eq!(d.increments(), 1);
+                    assert_eq!(d.issued_mme_wds, tall.tile_count());
+                    check_registers(&d, &nodes, &[]);
+                    let Dispatch::Pipeline([_, b]) = d.dispatches[0] else {
+                        panic!()
+                    };
+                    assert_eq!(
+                        read(&d, b.0.context.unwrap(), 44)[39],
+                        tall.tile_count() << 16
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tall_fp32_stays_inside_its_contract() {
+    for (m, k, n, off) in [
+        (64, 256, 512, 0),
+        (97, 256, 512, 0),
+        (128, 256, 128, 0),
+        (128, 256, 1024, 0),
+        (128, 128, 256, 0),
+        (128, 256, 256, 4),
+        (128, 8192, 256, 0),
+    ] {
+        assert!(
+            dense_row_product(m, k, n, BLayout::Kn, off)
+                .with_tall_rows()
+                .is_none()
+        );
+    }
+    let pitched = Fp32Gemm::new(
+        128,
+        256,
+        512,
+        BLayout::Kn,
+        Bf16Matrix::new(BASE + (64 << 20), 128 * 512 * 2, 512),
+        Bf16Matrix::new(BASE + (96 << 20), 256 * 512 * 2, 512),
+        Fp32Matrix::new(BASE + (160 << 20), 128 * 512 * 4, 512),
+    )
+    .unwrap();
+    assert!(pitched.with_tall_rows().is_none());
+    let quant = Fp32Gemm::fp8_143(
+        128,
+        256,
+        512,
+        BLayout::Nk,
+        Fp8Matrix::new(BASE + (64 << 20), 128 * 256, 256, 7),
+        Fp8Matrix::new(BASE + (96 << 20), 512 * 256, 256, 7),
+        Fp32Matrix::new(BASE + (160 << 20), 128 * 512 * 4, 512),
+    )
+    .unwrap();
+    assert!(quant.with_tall_rows().is_none());
+}

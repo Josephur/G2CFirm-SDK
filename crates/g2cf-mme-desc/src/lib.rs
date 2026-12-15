@@ -185,7 +185,8 @@ impl Gemm {
     pub fn with_b_address(mut self, address: u64) -> Result<Self, Error> {
         // New, packed-only geometries cannot be redirected to an
         // unqualified SRAM or sub-line destination after construction.
-        if (self.layout.k > MAX_FP8_K
+        if (self.layout.tall_rows
+            || self.layout.k > MAX_FP8_K
             || (!self.layout.fp32 && self.layout.trans_b() && self.input == Input::Bf16))
             && (!address.is_multiple_of(128) || !is_valid_user_hbm_va(address))
         {
