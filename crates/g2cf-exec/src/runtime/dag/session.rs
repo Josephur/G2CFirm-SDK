@@ -1896,7 +1896,8 @@ impl DagBinder<'_> {
         )?)
     }
 
-    /// Infer edges before [DagSession::prepare_tiled_mixed_pipeline].
+    /// Infer edges before [DagSession::prepare_tiled_mixed_pipeline] or
+    /// [DagSession::prepare_tiled_windows].
     /// See [Dag::with_tiled_dependencies] for the larger logical budget
     /// and the unchanged completion and command ring bounds.
     pub fn with_tiled_dependencies(&self, nodes: Vec<Node>) -> Result<Vec<Node>> {
@@ -2780,6 +2781,25 @@ impl DagSession {
         self.prepare_optimized(Fusion::TiledMixed, bind)
     }
 
+    /// Pack tiled MME and TPC work on a stock owner, splitting publication
+    /// only after a complete signal group. Use [DagBinder::with_tiled_dependencies]
+    /// for dependency inference. The command image must fit one contiguous
+    /// allocation from the shared pool. Every group must fit one window.
+    /// Excludes Compact MME, parallel products and compute eDMA.
+    ///
+    /// Opt in when a single publication runs out of completion credits.
+    /// [Self::run] drains each window and checks the cumulative counters.
+    /// [Self::run_streamed] checks the counters once after the last credit.
+    pub fn prepare_tiled_windows(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        if self.mme.is_some() || self.has_compact_mme() {
+            return Err("stock tiled windows require a stock MME owner".into());
+        }
+        self.prepare_optimized(Fusion::WindowedTiled, bind)
+    }
+
     /// Prepare a mixed pipeline with explicit [ParallelGemm] companions.
     /// Each selected node uses both engines for different narrow products.
     /// It occupies one passthrough slot, with one set of predecessors and
@@ -3592,12 +3612,13 @@ impl DagSession {
                     false,
                     &mut profile,
                 )?;
-                pair::check_progress(
-                    mme_before.ok_or("missing activation baseline")?,
-                    cores.ok_or("missing Compact MME owner")?,
-                    Some((false, w.routed, w.stock)),
-                    0,
-                )?;
+                match (mme_before, cores) {
+                    (Some(before), Some(after)) => {
+                        pair::check_progress(before, after, Some((false, w.routed, w.stock)), 0)?;
+                    }
+                    (None, None) if program.graph.compact_plan().is_none() && w.routed == 0 => {}
+                    _ => return Err("inconsistent MME owner at window boundary".into()),
+                }
                 profile.mme_check += elapsed() - spent;
             }
             let timing = self.session.compute.submit(

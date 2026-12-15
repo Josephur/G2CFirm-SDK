@@ -150,6 +150,11 @@ pub(crate) enum Fusion {
     BalancedMixed,
     MixedThroughput,
     TiledMixed,
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+        expect(dead_code)
+    )]
+    WindowedTiled,
     ReusedContexts,
     ShortPrograms,
     FastSync,
@@ -385,6 +390,29 @@ impl Dag {
         signaling: Signaling,
     ) -> Result<Self> {
         let nodes = graph.nodes;
+        // Partition ordinary stock work only when the owner requested it.
+        // Keep the same work matcher and the same physical WD accounting.
+        let stock_depth = match signaling {
+            Signaling::Fused {
+                table,
+                depth,
+                policy: Fusion::WindowedTiled,
+            } => {
+                if table.is_some()
+                    || !graph.parallel.is_empty()
+                    || nodes
+                        .iter()
+                        .any(|n| matches!(n.op, Operation::Edma(_) | Operation::CompactMme(_)))
+                {
+                    return Err(PacketError::Sync);
+                }
+                if depth <= 4 {
+                    return Err(PacketError::Completion);
+                }
+                Some(depth)
+            }
+            _ => None,
+        };
         // Use exactly the mixed policy for validation, order and signal
         // lowering. The optional second layout changes only list boundaries.
         let (signaling, balance) = match signaling {
@@ -392,14 +420,21 @@ impl Dag {
                 table,
                 depth,
                 policy:
-                    policy @ (Fusion::BalancedMixed | Fusion::MixedThroughput | Fusion::TiledMixed),
+                    policy @ (Fusion::BalancedMixed
+                    | Fusion::MixedThroughput
+                    | Fusion::TiledMixed
+                    | Fusion::WindowedTiled),
             } => (
                 Signaling::Fused {
                     table,
                     depth,
                     policy: Fusion::MixedPipeline,
                 },
-                Some(policy),
+                Some(if stock_depth.is_some() {
+                    Fusion::TiledMixed
+                } else {
+                    policy
+                }),
             ),
             other => (other, None),
         };
@@ -460,7 +495,10 @@ impl Dag {
         // Keep the requested CG depth and synchronization policy. A copy
         // has five separate physical gates and its own completion counter.
         // Only the two-group work matcher is replaced for a graph with copies.
-        let mut partition = Partition::new(signaling);
+        let mut partition = match stock_depth {
+            Some(depth) => Partition::stock_only(depth),
+            None => Partition::new(signaling),
+        };
         let windowed = matches!(
             signaling,
             Signaling::CompactWindowed(..) | Signaling::Fused { table: Some(_), .. }

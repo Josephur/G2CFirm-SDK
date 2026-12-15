@@ -38,8 +38,8 @@ impl Dag {
 
     /// Like [Self::with_data_dependencies] for [Self::new_tiled_mixed_pipeline].
     /// A compute graph may have up to 4096 logical nodes. Multiple nodes can
-    /// share one compute credit. Without Compact the actual dispatches must
-    /// still fit one completion group and one command ring.
+    /// share one compute credit. The actual dispatches must still fit
+    /// the completion credits and command ring for each submission.
     pub fn with_tiled_dependencies(nodes: Vec<Node>, buffers: &[Span]) -> Result<Vec<Node>> {
         Self::infer_dependencies(nodes, &[], buffers, true)
     }

@@ -72,9 +72,20 @@ window. Consumers wait for the entire product. In Compact tables,
 reserve a zero route word per physical tile. For example, a 243-tile
 packed product alone needs four list completions and 243 route words.
 Use `DagBinder::with_tiled_dependencies` inside the binding closure for
-graphs of up to 4096 logical nodes. Without Compact, the emitted work
-still has to fit one command ring and one completion group. Compare
-with `prepare_mixed_pipeline` when delaying independent work matters.
+graphs of up to 4096 logical nodes. A product that cannot join a
+packed list falls back individually. Subsequent eligible products
+can still share lists. Compare with `prepare_mixed_pipeline` when
+delaying independent work matters.
+
+For stock MME and TPC graphs that exceed one completion group's
+credits, use `DagSession::prepare_tiled_windows` with the same
+binding closure. Inspect `PreparedDag::window_increments()` for the
+planned splits. Each complete signal group must fit one window and
+the program must fit one contiguous shared allocation. The session
+retains cumulative signal counts until the final clear. Use `run`
+for a checked drain at each boundary, or `run_streamed` to check
+the final counters only. Additional drains can increase host time.
+This option excludes Compact MME, parallel GEMMs and compute eDMA.
 
 `DagSession::prepare_parallel_gemms` can run two independent narrow
 BF16 products sharing the same A view on separate MME planes. Bind
@@ -330,7 +341,9 @@ backported from `6b5ef28828ded73a41f20e9303aac47f578db796`.
 This revision adds the scheduling and program reuse changes through
 `50fc9dac7b542e7f46d012d7b7d45d6016a9f76a` and the parallel, tiled
 and packed product library changes through upstream revision
-`82f5f22007433f76acac9dbbbfffdfeecfe33e86`. Existing image pins
+`82f5f22007433f76acac9dbbbfffdfeecfe33e86`. Stock completion windows
+and the tiled fallback fix come from upstream revision
+`f7296183128a8eb58b120cc2c7ca4740326fbbe1`. Existing image pins
 and hardware dependencies are unchanged.
 The SDK ships their Rust implementation, tests and local C11 loader
 fixtures. Checks against matching firmware C headers and ARC executables

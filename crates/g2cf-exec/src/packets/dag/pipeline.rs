@@ -345,9 +345,13 @@ impl Dag {
         if packed_single {
             self.linear.mark_packed_product();
         } else if batch.lanes[M].ids.len() + batch.lanes[T].ids.len() < 2 {
-            // A singleton before a wide product must not send the rest of
-            // this section down the ordinary one-dispatch-per-tile path.
-            if tiled && used == 1 && matches!(steps[0], ScheduleStep::Single(_)) {
+            // Whether the first stock operation fits by itself or cannot
+            // join a list at all, fall back for just that operation. The
+            // next product may require tiled lowering to fit the CG.
+            if tiled
+                && matches!(steps.first(), Some(ScheduleStep::Single(id))
+                    if !matches!(plan.nodes[*id].op, Operation::CompactMme(_)))
+            {
                 self.grouped(plan, &steps[..1], None, pool, signals, partition)?;
                 return Ok(1);
             }

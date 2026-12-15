@@ -299,3 +299,246 @@ fn tiled_dependencies_bound_logical_nodes_and_check_the_actual_single_ring() {
     );
     assert_eq!(encode(&over, 8192, tiled).err(), Some(PacketError::Job));
 }
+
+fn stock_windows(depth: u32) -> Signaling {
+    Signaling::Fused {
+        table: None,
+        depth,
+        policy: Fusion::WindowedTiled,
+    }
+}
+
+#[test]
+fn stock_tiled_windows_preserve_the_command_stream_and_all_credit_boundaries() {
+    let nodes = chain(64 * 9 + 1);
+    let reference = encode(
+        &nodes,
+        nodes.len() * 2,
+        Signaling::Fused {
+            table: None,
+            depth: 128,
+            policy: Fusion::TiledMixed,
+        },
+    )
+    .unwrap();
+    assert_eq!(reference.increments(), 10);
+    for depth in [5, 6, 9, 10, 11, 128] {
+        let d = encode(&nodes, nodes.len() * 2, stock_windows(depth)).unwrap();
+        assert_eq!(d.image(), reference.image());
+        assert_eq!(d.increments(), reference.increments());
+        assert_eq!(d.windows.is_empty(), depth > d.increments());
+        if d.windows.is_empty() {
+            continue;
+        }
+        assert_eq!(d.windows.len() as u32, d.increments().div_ceil(depth - 1));
+        let mut start = 0;
+        for w in &d.windows {
+            assert_eq!(w.end, (start + depth - 1).min(d.increments()));
+            assert_eq!(w.stock, (w.end * 64).min(nodes.len() as u32));
+            assert_eq!(
+                (w.routed, w.edma, w.edma_bank, w.counters),
+                (0, 0, 0, [0; 2])
+            );
+            start = w.end;
+        }
+        for pi in [0, 244, u32::MAX - 3] {
+            let first = || Ccb::new(pi, 256, 4).unwrap();
+            assert_eq!(
+                reference.enqueue(first(), 1, CG, [4, 24], depth).err(),
+                Some(PacketError::Completion)
+            );
+            let words: Vec<_> = d
+                .window_ccbs(first(), 1, CG, [4, 24], depth)
+                .unwrap()
+                .into_iter()
+                .flat_map(|ccb| ccb.finish().unwrap())
+                .collect();
+            let direct = reference
+                .enqueue(first(), 1, CG, [4, 24], 128)
+                .unwrap()
+                .finish()
+                .unwrap();
+            assert_eq!(words, direct);
+        }
+    }
+    for depth in [0, 1, 4] {
+        assert_eq!(
+            encode(&nodes, nodes.len() * 2, stock_windows(depth)).err(),
+            Some(PacketError::Completion)
+        );
+    }
+    assert_eq!(
+        encode(&long_graph(3), 6, stock_windows(8)).err(),
+        Some(PacketError::Sync)
+    );
+    let routed = Signaling::Fused {
+        table: Some(table()),
+        depth: 8,
+        policy: Fusion::WindowedTiled,
+    };
+    assert_eq!(
+        encode(&nodes, nodes.len() * 2, routed).err(),
+        Some(PacketError::Sync)
+    );
+}
+
+#[test]
+fn stock_tiled_windows_keep_physical_releases_with_their_producers() {
+    let k = kernel(&[0; 32]);
+    let nodes: Vec<_> = (0..900)
+        .map(|i: usize| {
+            let after = i.checked_sub(1).into_iter().collect();
+            if i.is_multiple_of(2) {
+                product(i + 1, 0, i + 2, after)
+            } else {
+                Node {
+                    op: add_from(&k, i + 1, i + 2, Cache::Prefetch),
+                    after,
+                }
+            }
+        })
+        .collect();
+    let graph = encode(&nodes, 2 * nodes.len(), stock_windows(6)).unwrap();
+    assert!(graph.windows.len() > 1);
+    let mut previous = Window::default();
+    for w in &graph.windows {
+        assert!((1..6).contains(&(w.end - previous.end)));
+        assert!(w.stock > previous.stock);
+        assert!(
+            w.counters
+                .iter()
+                .zip(previous.counters)
+                .all(|(&now, old)| now >= old)
+        );
+        assert_eq!(w.routed, 0);
+        previous = *w;
+    }
+    assert_eq!(previous.stock, 450);
+    assert_eq!(previous.end, graph.increments());
+    assert_eq!(previous.counters, graph.counters());
+    assert_ne!(previous.counters, [0; 2]);
+    let first = || Ccb::new(244, 256, 4).unwrap();
+    let words: Vec<_> = graph
+        .window_ccbs(first(), 1, CG, [4, 24], 6)
+        .unwrap()
+        .into_iter()
+        .flat_map(|ccb| ccb.finish().unwrap())
+        .collect();
+    assert_eq!(
+        words,
+        graph
+            .enqueue(first(), 1, CG, [4, 24], 128)
+            .unwrap()
+            .finish()
+            .unwrap()
+    );
+}
+
+#[test]
+fn stock_tiled_windows_cover_releases_after_two_tile_dependencies() {
+    const K: usize = 128;
+    const N: usize = 4224;
+    const LD: usize = N + 128;
+    const SLOT: usize = 2 * N + 256;
+
+    // Pitched weights force a fully released stock product. Interleaving
+    // dense products also exercises the virtual signal for the second tile.
+    let buffers = [span(16 << 20, 72 << 20)];
+    let auth = kernel(&[0; 32]);
+    let row = |i: usize| span((24 << 20) + (i * SLOT) as u64, (2 * N) as u64);
+    for interleave in [false, true] {
+        let last = 1 + (0x7fff / Group::Tpc.engines()) as usize;
+        for n in [1, 37, 131, 263, last, last + 1] {
+            if interleave && n >= last {
+                continue;
+            }
+            let mut nodes = Vec::new();
+            for i in 0..n {
+                let (off, ld) = if interleave && i.is_multiple_of(2) {
+                    (20, N)
+                } else {
+                    (16, LD)
+                };
+                let g = Gemm::bf16(
+                    1,
+                    K as u32,
+                    N as u32,
+                    Bf16Matrix::new(row(i * 2).address(), (K * 2) as u64, K as u32),
+                    Bf16Matrix::new(
+                        span(off << 20, (2 * ld * K) as u64).address(),
+                        (2 * ld * K) as u64,
+                        ld as u32,
+                    ),
+                    Bf16Matrix::new(row(i * 2 + 1).address(), (N * 2) as u64, N as u32),
+                )
+                .unwrap();
+                assert_eq!(g.tile_count(), 2);
+                let t = auth
+                    .launch(
+                        &[buffers[0], code()],
+                        code(),
+                        &[2 * i + 1, 2 * i + 2].map(|j| Tensor::dense(row(j), &[128, 33]).unwrap()),
+                        &[if i.is_multiple_of(2) { 0x3f80 } else { 0xbf80 }],
+                        IndexSpace {
+                            base: [0; 5],
+                            grid: [1, 33, 1, 1, 1],
+                            box_size: [1, 3, 1, 1, 1],
+                            first_tpc: 0,
+                        },
+                        Cache::Prefetch,
+                    )
+                    .unwrap();
+                nodes.push(Node {
+                    op: Operation::Gemm(g),
+                    after: vec![],
+                });
+                nodes.push(Node {
+                    op: Operation::Tpc(t),
+                    after: vec![],
+                });
+            }
+            let nodes = Dag::with_tiled_dependencies(nodes, &buffers).unwrap();
+
+            let result = encode(&nodes, 6 * n + 8, stock_windows(128));
+            if n > last {
+                assert_eq!(result.err(), Some(PacketError::Sync));
+                continue;
+            }
+            let graph = result.unwrap();
+            let n = n as u32;
+            let (credits, releases) = if interleave {
+                (5 * (n / 2) + 1, n / 2)
+            } else {
+                (5 * n - 1, n - 1)
+            };
+            assert_eq!(graph.stock_mme_wds(), 2 * n);
+            assert_eq!(graph.increments(), credits);
+            assert_eq!(graph.counters(), [0, 24 * releases]);
+            assert_eq!(graph.windows.is_empty(), credits < 128);
+            let first = || Ccb::new(244, 256, 4).unwrap();
+            if graph.windows.is_empty() {
+                graph
+                    .enqueue(first(), 1, CG, [4, 24], 128)
+                    .unwrap()
+                    .finish()
+                    .unwrap();
+                continue;
+            }
+            let chunks = graph.window_ccbs(first(), 1, CG, [4, 24], 128).unwrap();
+            assert_eq!(chunks.len(), graph.windows.len());
+            let strict: Vec<_> = chunks
+                .into_iter()
+                .flat_map(|x| x.finish().unwrap())
+                .collect();
+            let batches = graph.stream_batches(first(), 1, CG, [4, 24], 128).unwrap();
+            assert_eq!(batches.iter().map(|(_, n)| n).sum::<u32>(), credits);
+            assert_eq!(
+                strict,
+                batches
+                    .into_iter()
+                    .flat_map(|(words, _)| words)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}

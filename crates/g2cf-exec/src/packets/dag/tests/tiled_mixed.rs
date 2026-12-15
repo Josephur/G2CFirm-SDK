@@ -119,6 +119,71 @@ fn tiled_mixed_single_product_uses_one_complete_list() {
         }
     }
 }
+
+#[test]
+fn stock_tiled_windows_resume_packing_after_a_full_precision_output() {
+    let (m, k, n) = (96, 256, 4096);
+    let head = Fp32Gemm::new(
+        m,
+        k,
+        n,
+        BLayout::Kn,
+        Bf16Matrix::new(BASE + (20 << 20), 2 << 20, k),
+        Bf16Matrix::new(BASE + (22 << 20), 4 << 20, n),
+        Fp32Matrix::new(BASE + (26 << 20), 4 << 20, n),
+    )
+    .unwrap();
+    let head_tiles = head.tile_count();
+    assert!(head_tiles > 1);
+    for fp8 in [false, true] {
+        let nodes = [
+            Node {
+                op: Operation::Fp32(head),
+                after: vec![],
+            },
+            Node {
+                op: Operation::Gemm(nk_tiles(243, fp8)),
+                after: vec![0],
+            },
+        ];
+        for (policy, depth) in [
+            (Fusion::WindowedTiled, 128),
+            (Fusion::WindowedTiled, 5),
+            (Fusion::TiledMixed, 128),
+        ] {
+            let d = Dag::new_with_capabilities(
+                &nodes,
+                &[data(), span(64 << 20, 3300 << 20)],
+                commands(),
+                &[],
+                &pool(),
+                None,
+                Signaling::Fused {
+                    table: None,
+                    depth,
+                    policy,
+                },
+            )
+            .unwrap();
+            assert_eq!(d.issued_mme_wds, head_tiles + 243);
+            let firsts: Vec<_> = d
+                .dispatch_map()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, rec)| match rec {
+                    DispatchInfo::Work { tile, .. } if d.dispatch_nodes(i).unwrap() == [1] => {
+                        Some(*tile)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(firsts, [0, 64, 128, 192]);
+            assert_eq!(d.increments(), head_tiles + 4);
+            assert_eq!(d.windows.is_empty(), depth > d.increments());
+        }
+    }
+}
 #[test]
 fn tiled_mixed_multiple_products_never_cut_an_activation_sequence() {
     let a = wide(4, 256, 61 * 4096, 0);

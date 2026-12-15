@@ -16,6 +16,7 @@ pub(crate) struct Window {
 #[derive(Default)]
 pub(super) struct Partition {
     depth: u32,
+    stock_only: bool,
     pair_relays: bool,
     candidate: bool,
     progress: Window,
@@ -23,6 +24,14 @@ pub(super) struct Partition {
 }
 
 impl Partition {
+    pub(super) fn stock_only(depth: u32) -> Self {
+        Self {
+            depth,
+            stock_only: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn new(signaling: Signaling) -> Self {
         match signaling {
             Signaling::Fused {
@@ -75,7 +84,7 @@ impl Partition {
     }
 
     pub(super) fn stock(&mut self, op: &Operation) {
-        // The validated Compact table already bounds all WDs together.
+        // Validation has bounded the sum over every stock operation.
         if self.depth != 0 {
             self.progress.stock += validate::stock_counts(op).0;
         }
@@ -121,21 +130,25 @@ impl Partition {
         if self.depth == 0 {
             return Ok(());
         }
-        let plan = dag.compact.as_ref().ok_or(PacketError::Sync)?;
+        let (stock, routed, reset) = match (&dag.compact, self.stock_only) {
+            (Some(plan), false) => (plan.passthrough_wds, plan.compact_wds, plan.resets_wd_seq),
+            (None, true) if dag.edma_workers() == 0 => (dag.stock_mme_wds, 0, false),
+            _ => return Err(PacketError::Sync),
+        };
         if self.progress
             != (Window {
                 end: dag.increments(),
                 counters: dag.counters(),
                 edma: dag.edma_counter(),
                 edma_bank: dag.edma_counters()[1],
-                stock: plan.passthrough_wds,
-                routed: plan.compact_wds,
+                stock,
+                routed,
             })
         {
             return Err(PacketError::Sync);
         }
         if self.windows.len() > 1 {
-            if plan.resets_wd_seq {
+            if reset {
                 if self.progress.edma == 0 {
                     return Err(PacketError::Sync);
                 }
