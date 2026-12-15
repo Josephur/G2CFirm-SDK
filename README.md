@@ -54,6 +54,14 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Device open diagnostics
+
+When `hlthunk_open` fails, the Direct runtime keeps its return value and
+[reports the last OS error](FIRMWARE.md#diagnose-a-failed-device-open)
+when available. It captures the error before the signal restore hook runs.
+The lease policy and firmware images are unchanged from
+[`85e73a57`](https://github.com/Josephur/G2CFirm-SDK/commit/85e73a57932d8a5c06ec956d5baa628f02e89210).
+
 ### Weight placement, queue timing, local exchanges and oriented images
 
 All existing profiles keep the worker images and checksums from
@@ -247,11 +255,13 @@ own image capability checks.
 
 ## Source
 
-This snapshot contains the three crates from G2CFirm revision
-`8dde532bfd06d2d2a0084d9ea192c2879e145b8e`. The SDK ships their Rust
-implementation, tests and local C11 loader fixtures. Checks against matching firmware C headers
-and ARC executables run in the upstream tree. Firmware sources, binaries and vendor
-libraries are distributed separately.
+This snapshot uses the three crates from G2CFirm revision
+`8dde532bfd06d2d2a0084d9ea192c2879e145b8e` with the device open diagnostics
+backported from `6b5ef28828ded73a41f20e9303aac47f578db796`.
+The SDK ships their Rust implementation, tests and local C11 loader
+fixtures. Checks against matching firmware C headers and ARC executables
+run in the upstream tree. Firmware sources, binaries and vendor libraries
+are distributed separately.
 
 ## License
 

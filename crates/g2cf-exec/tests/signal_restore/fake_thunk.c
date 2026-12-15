@@ -3,6 +3,7 @@
 // symbols resolved by g2cf_exec::scal::Api.
 
 #define _GNU_SOURCE
+#include <errno.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -66,13 +67,25 @@ __attribute__((destructor)) static void fake_thunk_dtor(void) {
 }
 
 int hlthunk_open(unsigned int device_type, const char *busid) {
+    const int entry_errno = errno;
     (void)busid;
     trace_event("thunk:open");
     const char *api_clobber = getenv("G2CF_TEST_CLOBBER_ON_THUNK_API");
     if (api_clobber != NULL && strcmp(api_clobber, "1") == 0) {
         clobber_from_thunk();
     }
-    if (getenv("G2CF_FAIL_OPEN") || device_type != FAKE_HLTHUNK_DEVICE_GAUDI2) {
+    const char *fail = getenv("G2CF_FAIL_OPEN");
+    if (fail != NULL) {
+        /* Undo errno changes made by the fixture's own tracing and sigaction. */
+        if (strcmp(fail, "open-code-errno") == 0) {
+            errno = ENOENT;
+            return -EBUSY;
+        }
+        const int result = strcmp(fail, "open-code") == 0 ? -EBUSY : -1;
+        errno = strcmp(fail, "open-enomem") == 0 ? ENOMEM : entry_errno;
+        return result;
+    }
+    if (device_type != FAKE_HLTHUNK_DEVICE_GAUDI2) {
         return -1;
     }
     g_fd_open = 1;

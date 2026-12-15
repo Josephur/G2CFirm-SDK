@@ -412,6 +412,14 @@ pub fn dag_compact_preflight() -> Result<()> {
     check_libraries()
 }
 
+fn set_errno(value: std::ffi::c_int) {
+    unsafe extern "C" {
+        fn __errno_location() -> *mut std::ffi::c_int;
+    }
+    // SAFETY: Linux libc provides writable errno storage for this thread.
+    unsafe { *__errno_location() = value };
+}
+
 struct Device {
     api: Api,
     fd: i32,
@@ -456,10 +464,17 @@ impl Device {
     // Only open() can admit a real API. Tests exercise the same cleanup
     // path in a child process using local, verified fixture functions.
     fn initialize(api: Api, images: Images) -> Result<Self> {
+        // Some failures leave errno untouched. Discard stale state, then
+        // snapshot the calling thread's error before any application hook.
+        set_errno(0);
         // SAFETY: a single device lease is held. NULL selects the first Gaudi 2.
         let fd = unsafe { (api.hlthunk_open)(scal::HLTHUNK_DEVICE_GAUDI2, ptr::null()) };
+        let open_error = (fd < 0).then(std::io::Error::last_os_error);
         let restored = scal::restore_signals();
-        if fd < 0 {
+        if let Some(error) = open_error {
+            if error.raw_os_error().is_some_and(|code| code > 0) {
+                return Err(format!("hlthunk_open failed ({fd}), last OS error = {error}").into());
+            }
             return Err(format!("hlthunk_open failed ({fd})").into());
         }
         let mut dev = Self {

@@ -9,7 +9,7 @@
 //! or vendor library is accessed; no signal is ever sent to any non-app handler
 //! or external process; all temporary directories are removed on drop.
 
-use super::{Device, Images};
+use super::{Device, Images, set_errno};
 use crate::{runtime, scal};
 
 mod fixtures;
@@ -858,6 +858,9 @@ fn simulated_device_lifetime() {
             "close",
             "drop",
             "open",
+            "open-enomem",
+            "open-code",
+            "open-code-errno",
             "model",
             "init",
             "null",
@@ -877,7 +880,7 @@ fn simulated_device_lifetime() {
                 ("G2CF_TEST_CLOBBER_ON_FINI", "1"),
             ];
             match scenario {
-                "open" => env.push(("G2CF_FAIL_OPEN", "1")),
+                name if name.starts_with("open") => env.push(("G2CF_FAIL_OPEN", scenario)),
                 "model" => env.push(("G2CF_BAD_MODEL", "1")),
                 "init" | "both-errors" => env.push(("G2CF_FAIL_INIT", "1")),
                 "null" => env.push(("G2CF_NULL_HANDLE", "1")),
@@ -897,8 +900,15 @@ fn simulated_device_lifetime() {
     let probe = Probe::global();
     probe.install_full_app_policy();
     PANIC_ON_CALL.store(panic_at, Ordering::SeqCst);
-    runtime::install_signal_restore_hook(panicking_restore_hook).unwrap();
-    let result = Device::initialize(simulated_api(), Images::Stock).and_then(|dev| {
+    let open_failure = scenario.starts_with("open");
+    runtime::install_signal_restore_hook(|| {
+        panicking_restore_hook();
+        set_errno(4); // EINTR, distinct from the open failure.
+    })
+    .unwrap();
+    let api = simulated_api();
+    set_errno(13); // Stale EACCES left by an unrelated operation.
+    let result = Device::initialize(api, Images::Stock).and_then(|dev| {
         assert!(panic_at == 0 || panic_at > 4);
         probe.assert_full_app_policy_intact("inside device owner");
         assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 4);
@@ -912,7 +922,22 @@ fn simulated_device_lifetime() {
     let error = result.err().map(|e| e.to_string()).unwrap_or_default();
     match scenario.as_str() {
         "close" | "drop" => assert!(error.is_empty(), "{error}"),
-        "open" => assert!(error.contains("hlthunk_open failed"), "{error}"),
+        "open" => assert_eq!(error, "hlthunk_open failed (-1)"),
+        "open-code" => assert_eq!(error, "hlthunk_open failed (-16)"),
+        "open-enomem" => assert_eq!(
+            error,
+            format!(
+                "hlthunk_open failed (-1), last OS error = {}",
+                std::io::Error::from_raw_os_error(12)
+            )
+        ),
+        "open-code-errno" => assert_eq!(
+            error,
+            format!(
+                "hlthunk_open failed (-16), last OS error = {}",
+                std::io::Error::from_raw_os_error(2)
+            )
+        ),
         "model" => assert!(error.contains("device enum"), "{error}"),
         "init" => assert!(error.contains("scal_init returned -1"), "{error}"),
         "null" => assert!(error.contains("null SCAL handle"), "{error}"),
@@ -933,13 +958,13 @@ fn simulated_device_lifetime() {
         .filter(|e| !e.ends_with("tor"))
         .collect();
     let mut expected = vec!["thunk:open"];
-    if !matches!(scenario.as_str(), "open" | "model" | "3") {
+    if !open_failure && !matches!(scenario.as_str(), "model" | "3") {
         expected.push("scal:init");
         if !matches!(scenario.as_str(), "init" | "null" | "both-errors") {
             expected.push("scal:destroy");
         }
     }
-    if scenario != "open" {
+    if !open_failure {
         expected.push("thunk:close");
     }
     assert_eq!(calls, expected);

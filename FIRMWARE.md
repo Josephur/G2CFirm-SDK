@@ -451,6 +451,25 @@ processes use local fixture libraries. The tests cover loader and device
 errors, repeated loads, callback panics, signal delivery to test handlers
 and a write to a closed pipe.
 
+### Diagnose a failed device open
+
+The Direct runtime preserves the return value from `hlthunk_open`. The
+[vendor device search](https://github.com/HabanaAI/hl-thunk-open/blob/2a0673214b7ac03fefac5639b53d63fc3206ec49/src/libhlthunk.c#L460-L516)
+can also leave a more specific error in the calling thread's `errno`.
+The runtime clears stale state before the call and captures the OS error
+on failure before restoring signals or unloading libraries. For example,
+an open returning `-1` with `ENOMEM` can report
+`hlthunk_open failed (-1), last OS error = Cannot allocate memory (os error 12)`.
+The library may have tried several devices. Treat the last OS error as
+context and keep the original return value for diagnosis. Without a
+positive OS error the message stays `hlthunk_open failed (-1)`.
+
+A failed open precedes SCAL initialization. The runtime keeps the same
+lease checks and makes no automatic retry. The offline fixture checks
+that a restore hook setting `EINTR` cannot replace the captured error,
+and that a stale `EACCES` never appears when the open leaves `errno`
+untouched.
+
 ## Keep the stock scheduler and select an MME
 
 The [DAG example](crates/g2cf-exec/examples/custom_dag.rs) selects
