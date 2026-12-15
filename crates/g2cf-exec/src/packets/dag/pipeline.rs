@@ -6,6 +6,7 @@ use super::*;
 use engine::{ALL, CHUNK_WORDS, NOP, SWITCH, YIELD, finish_chunk};
 use validate::ScheduleStep;
 
+mod balance;
 pub(super) mod tail;
 
 // One chunk contains two leading words, a two-word DMA and one WD
@@ -24,6 +25,35 @@ const SLOTS: usize = tpc_train::SLOTS;
 const TPC_SHARED_SOB_SET_SIZE: u32 = 32;
 pub(super) const M: usize = Group::Mme as usize;
 pub(super) const T: usize = Group::Tpc as usize;
+
+fn packed_nk(g: &g2cf_mme_desc::Gemm) -> bool {
+    let [m, k, n] = g.dimensions();
+    g.b_layout() == g2cf_mme_desc::BLayout::Nk
+        && m <= 16
+        && (4096..=32768).contains(&k)
+        && k.is_multiple_of(128)
+        && n.is_multiple_of(512)
+        && g.row_strides() == [k, k, n]
+        && g.matrix_spans().iter().all(|&(address, _)| {
+            address.is_multiple_of(128) && g2cf_proto::mme_indirect::is_valid_user_hbm_va(address)
+        })
+}
+
+// Eligibility is identical for both cutting passes. A wider transposed
+// product is an indivisible sequence of complete lists, handled separately.
+fn mixed_tiles(g: &g2cf_mme_desc::Gemm) -> Option<usize> {
+    let [m, k, n] = g.dimensions();
+    let count = g.tile_count() as usize;
+    if !(2..=LONG_LIMIT).contains(&count) {
+        return None;
+    }
+    (packed_nk(g)
+        || (m <= 64
+            && g.input() == g2cf_mme_desc::Input::Bf16
+            && g.b_layout() == g2cf_mme_desc::BLayout::Kn
+            && g.row_strides() == [k, n, n]))
+    .then_some(count)
+}
 
 impl Dag {
     /// Like [Self::new_fast_sync], with versioned, checked launch contexts
@@ -119,6 +149,23 @@ impl Dag {
             pool,
             Fusion::MixedPipeline,
         )
+    }
+
+    /// Like [Self::new_mixed_pipeline], but group dense BF16 products
+    /// with K×N weights, up to 64 rows and 2–64 tiles. Packed N×K
+    /// products in the long reduction geometry (BF16 or FP8-143, up
+    /// to 16 rows) also group tiles. A wider N×K product uses consecutive
+    /// 64-tile lists and one final list of up to 64. Its complete sequence
+    /// and any outgoing signal must fit one completion window.
+    /// Each physical tile still occupies one MME slot.
+    pub fn new_tiled_mixed_pipeline(
+        nodes: &[Node],
+        buffers: &[Span],
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+    ) -> Result<Self> {
+        Self::pipeline_policy(nodes, buffers, commands, kernels, pool, Fusion::TiledMixed)
     }
 
     /// Opt-in variant of [Self::new_mixed_pipeline] that reduces MME context
@@ -249,7 +296,18 @@ impl Dag {
         pool: &SyncPool,
         signals: &mut Signals,
         partition: &mut Partition,
+        tiled: bool,
     ) -> Result<usize> {
+        if tiled {
+            if let Some(&ScheduleStep::Single(id)) = steps.first() {
+                if let Operation::Gemm(g) = &plan.nodes[id].op {
+                    if packed_nk(g) && g.tile_count() as usize > LONG_LIMIT {
+                        self.wide_product(plan, id, pool, signals, partition)?;
+                        return Ok(1);
+                    }
+                }
+            }
+        }
         let mut batch = Batch::default();
         let mut used = 0;
         for &step in steps {
@@ -257,7 +315,23 @@ impl Dag {
                 ScheduleStep::Single(id)
                     if !matches!(plan.nodes[id].op, Operation::CompactMme(_)) =>
                 {
-                    batch.try_ordinary(plan.nodes, id, LONG_LIMIT, true)?
+                    let count = match &plan.nodes[id].op {
+                        Operation::Gemm(g) if tiled => mixed_tiles(g),
+                        _ => None,
+                    };
+                    if let Some(count) = count {
+                        if count > LONG_LIMIT - batch.lanes[M].wds {
+                            break;
+                        }
+                        // The head carries all logical waits. Each later
+                        // tile is a disjoint write. A logical successor
+                        // needs the ordinal of the final physical signal.
+                        batch.add(id, &plan.nodes[id], M)?;
+                        batch.lanes[M].extend_signals(count)?;
+                        true
+                    } else {
+                        batch.try_ordinary(plan.nodes, id, LONG_LIMIT, true)?
+                    }
                 }
                 _ => batch.try_train(self, plan.nodes, Some(step))?.is_some(),
             };
@@ -266,11 +340,61 @@ impl Dag {
             }
             used += 1;
         }
-        if batch.lanes[M].ids.len() + batch.lanes[T].ids.len() < 2 {
+        let packed_single = matches!(steps.first(), Some(ScheduleStep::Single(id))
+            if used == 1 && matches!(&plan.nodes[*id].op, Operation::Gemm(g) if g.tile_count() > 1));
+        if packed_single {
+            self.linear.mark_packed_product();
+        } else if batch.lanes[M].ids.len() + batch.lanes[T].ids.len() < 2 {
+            // A singleton before a wide product must not send the rest of
+            // this section down the ordinary one-dispatch-per-tile path.
+            if tiled && used == 1 && matches!(steps[0], ScheduleStep::Single(_)) {
+                self.grouped(plan, &steps[..1], None, pool, signals, partition)?;
+                return Ok(1);
+            }
             return Ok(0);
         }
         self.emit_batch(plan, batch, &steps[..used], pool, signals, partition)?;
         Ok(used)
+    }
+
+    // Issue exactly one logical product. Every list begins with full
+    // registers and its own context ring. The MME list fence serializes
+    // consecutive lists on both CPs. Wait once and publish only at the end.
+    fn wide_product(
+        &mut self,
+        plan: &chains::Grouped<'_>,
+        id: usize,
+        pool: &SyncPool,
+        signals: &mut Signals,
+        partition: &mut Partition,
+    ) -> Result<()> {
+        let node = &plan.nodes[id];
+        let Operation::Gemm(g) = &node.op else {
+            return Err(PacketError::Job);
+        };
+        let count = g.tile_count() as usize;
+        self.linear.mark_packed_product();
+        self.linear.push(std::iter::once(id));
+        for start in (0..count).step_by(LONG_LIMIT) {
+            let mut batch = Batch::default();
+            batch.add(id, node, M)?;
+            let lane = &mut batch.lanes[M];
+            lane.extend_signals((count - start).min(LONG_LIMIT))?;
+            lane.first_tile = Some(start);
+            let gates = if start == 0 {
+                signals.gates(pool, Group::Mme, &lane.incoming, None)?
+            } else {
+                [vec![], vec![]]
+            };
+            let (job, engine, group) =
+                self.pipeline_job(plan.nodes, lane, Group::Mme, gates, LONG_LIMIT, false)?;
+            self.dispatches.push(Dispatch::Single(job, engine, group));
+        }
+        partition.stock(&node.op);
+        if signals.publish_after(id, id) {
+            self.flush_group(pool, Group::Mme, &mut vec![id], signals)?;
+        }
+        partition.boundary(self, 0)
     }
 
     fn emit_batch(
@@ -303,7 +427,8 @@ impl Dag {
             })
             .transpose()?;
         if tpc.ids.len() > 1 {
-            self.tpc_train_lengths.push(tpc.ids.len() as u8);
+            self.tpc_train_lengths
+                .push(u8::try_from(tpc.ids.len()).map_err(|_| PacketError::Length)?);
         }
         self.dispatches.push(match (m, t) {
             (Some(m), Some(t)) => Dispatch::Pipeline([m, t]),
@@ -344,6 +469,8 @@ pub(super) struct Lane {
     // signals once, a train once per slot even on a null descriptor.
     pub(super) ordinals: Vec<u32>,
     pub(super) wds: usize,
+    // Only for a dedicated list in a wider ordinary product.
+    first_tile: Option<usize>,
     // Physical WDs across all Compact trains, zero for ordinary lists.
     pub(super) routed: u32,
     pub(super) incoming: Vec<usize>,
@@ -385,6 +512,27 @@ pub(super) fn virt_sob_value(producer: usize, ordinal: u32) -> Result<u32> {
             return Err(PacketError::Sync);
         }
         Ok(ordinal)
+    }
+}
+
+impl Lane {
+    // Each subsequent work descriptor adds one more MME signal.
+    // The last ordinal covers every earlier slot of the same node.
+    fn extend_signals(&mut self, count: usize) -> Result<()> {
+        let extra = count.checked_sub(1).ok_or(PacketError::Job)?;
+        if self.wds + extra > LONG_LIMIT {
+            return Err(PacketError::Length);
+        }
+        let ordinal = self.ordinals.last_mut().ok_or(PacketError::Job)?;
+        *ordinal = ordinal
+            .checked_add(extra as u32)
+            .ok_or(PacketError::Length)?;
+        virt_sob_value(M, *ordinal)?;
+        for _ in 0..extra {
+            self.contexts.extend(mme_context(CMD_COMMIT));
+        }
+        self.wds += extra;
+        Ok(())
     }
 }
 
@@ -822,6 +970,25 @@ impl Dag {
         if lane.contexts.len() != lane.wds * (group.context_bytes() as usize / 4) {
             return Err(PacketError::Job);
         }
+        if let Some(start) = lane.first_tile {
+            let [id] = lane.ids[..] else {
+                return Err(PacketError::Job);
+            };
+            let Operation::Gemm(g) = &nodes[id].op else {
+                return Err(PacketError::Job);
+            };
+            let total = g.tile_count() as usize;
+            if group != Group::Mme
+                || !wd_gates.is_empty()
+                || !packed_nk(g)
+                || total <= LONG_LIMIT
+                || start >= total
+                || !start.is_multiple_of(LONG_LIMIT)
+                || lane.wds != (total - start).min(LONG_LIMIT)
+            {
+                return Err(PacketError::Job);
+            }
+        }
         let short = group == Group::Mme && self.short_intervals(nodes, lane)?;
         if group == Group::Mme {
             self.issued_mme_wds = self
@@ -847,7 +1014,7 @@ impl Dag {
         let lists = if per_engine { 2 } else { 1 };
         for (cp, gate) in gates.into_iter().take(lists).enumerate() {
             let mut list = vec![0];
-            let mut previous: Option<&Launch> = None;
+            let mut tpc = crate::tpc::LaunchSequence::default();
             // Each CP starts with an unknown architectural bank. Never
             // reuse a routed descriptor or the last WD of an earlier list.
             let mut prior_mme: Option<[u32; 182]> = None;
@@ -857,9 +1024,14 @@ impl Dag {
                 let count = match &nodes[id].op {
                     Operation::Reduction(_) => 2,
                     Operation::CompactMme(train) => train.slots() as usize,
+                    Operation::Gemm(g) => g.tile_count() as usize,
                     _ => 1,
                 };
-                (0..count).map(move |part| (logical_idx, id, part))
+                let parts = match lane.first_tile {
+                    Some(start) => start..start + lane.wds,
+                    None => 0..count,
+                };
+                parts.map(move |part| (logical_idx, id, part))
             });
             let mut consumed = 0;
             for (i, (logical_idx, id, part)) in physical.enumerate() {
@@ -873,11 +1045,7 @@ impl Dag {
                 }
                 match &nodes[id].op {
                     Operation::Tpc(t) if !per_engine => {
-                        match previous {
-                            Some(p) => programs.extend(t.program_after(p)?),
-                            _ => programs.extend_from_slice(t.program()),
-                        }
-                        previous = Some(t);
+                        tpc.append(t, &mut programs)?;
                     }
                     Operation::Reduction(r) if per_engine => {
                         // Neither descriptor is a delta, and the following
@@ -913,11 +1081,12 @@ impl Dag {
                     }
                     op if per_engine => {
                         let desc = match op {
-                            Operation::Gemm(g) => g.descriptor(0, cp as u32, 0),
-                            Operation::Fp32(g) => g.descriptor(0, cp as u32, 0),
+                            Operation::Gemm(g) => self.parallel.descriptor(g, part as u32, cp)?,
+                            Operation::Fp32(g) => g
+                                .descriptor(0, cp as u32, 0)
+                                .map_err(|_| PacketError::Job)?,
                             _ => return Err(PacketError::Job),
-                        }
-                        .map_err(|_| PacketError::Job)?;
+                        };
                         if let Some(prev) = &prior_mme {
                             programs.extend(mme_program_after(prev, desc.words())?);
                         } else {

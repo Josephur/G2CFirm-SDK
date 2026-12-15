@@ -6,6 +6,8 @@
 //! [Fp32Gemm] supports either B layout and a direct FP32 store.
 //! [Gemm::fp8_143] and [Fp32Gemm::fp8_143] accept strided FP8-143
 //! matrices, including transposed B and independent hardware biases.
+//! [Gemm::bf16_long_nk] and [Gemm::fp8_143_long_nk] use packed N×K
+//! weights for reductions through K=32768 with one final BF16 conversion.
 //! [Fp32Batch] validates independent products before submission.
 //! [`Gemm::bf16`] accepts row-major BF16 matrices with independent strides,
 //! variable K and partial N tiles. [`Gemm::new`] retains the fixed contiguous
@@ -181,6 +183,14 @@ impl Gemm {
     /// Recheck the new footprint and aliases. The caller still owns the
     /// backing allocation and must ensure it contains the entire B view.
     pub fn with_b_address(mut self, address: u64) -> Result<Self, Error> {
+        // New, packed-only geometries cannot be redirected to an
+        // unqualified SRAM or sub-line destination after construction.
+        if (self.layout.k > MAX_FP8_K
+            || (!self.layout.fp32 && self.layout.trans_b() && self.input == Input::Bf16))
+            && (!address.is_multiple_of(128) || !is_valid_user_hbm_va(address))
+        {
+            return Err(Error::Address);
+        }
         self.b = address;
         self.check_spans()?;
         Ok(self)

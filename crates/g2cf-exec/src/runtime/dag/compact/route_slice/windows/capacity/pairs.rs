@@ -387,7 +387,9 @@ impl Check<'_> {
                     s.prepare_routed_pipeline(graph)?
                 }
                 (PairTrial::MixedPipeline, 1) | (PairTrial::ReusedContexts, 0) => {
-                    s.prepare_mixed_pipeline(graph)?
+                    // This control checks the fill-to-64 cuts independently.
+                    // The reuse arm must change only context loads.
+                    s.prepare_greedy_mixed_pipeline(graph)?
                 }
                 (PairTrial::ReusedContexts, 1) => s.prepare_reused_contexts(graph)?,
                 (PairTrial::PipelineBytes, 1) => s.prepare_pipelined_short(graph)?,

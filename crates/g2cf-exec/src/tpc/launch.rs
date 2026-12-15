@@ -3,7 +3,7 @@
 //! All shapes and strides use elements, fastest dimension first. Only
 //! explicitly authenticated 32-bit index kernels can enter this encoder.
 
-use super::{KERNEL_BYTES, TPCS, encode};
+use super::{Fetch, KERNEL_BYTES, TPCS, encode};
 use crate::{
     arena::{Arena, CACHE_LINE, Span},
     kernel::Kernel,
@@ -16,7 +16,10 @@ const MAX_SCALARS: usize = 32;
 
 pub use g2cf_proto::tpc_indirect::Element;
 mod typed;
+mod window;
 pub use typed::{TypedBinding, TypedPlan};
+pub(crate) use window::LaunchSequence;
+pub use window::{KernelWindow, WindowPacking};
 
 /// Slot order, access and format are part of the trusted kernel contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +153,8 @@ pub type ValidateArgs = fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), Error>;
 /// Trusted metadata distributed separately from the untrusted kernel file.
 /// The validator must check the kernel-specific relationship between the
 /// index space, tensor shapes and scalar values (including vector tails).
+/// Review all branch targets, loop exits and termination for the pinned
+/// text. Execution must stay inside that text on every valid input.
 /// Authentication cannot prove what arbitrary machine code will access.
 #[derive(Clone, Copy)]
 pub struct KernelSpec<'a> {
@@ -216,9 +221,13 @@ impl U32Slice {
 /// An immutable reviewed instruction stream and its argument contract.
 pub struct Authenticated<'a> {
     kernel: Kernel<'a>,
+    entry: Option<u32>,
+    fetch: Fetch,
     spec: KernelSpec<'a>,
     slice: Option<U32Slice>,
     needs_h6: bool,
+    small_vlm: bool,
+    prefetch_on_growth: bool,
 }
 
 impl<'a> KernelSpec<'a> {
@@ -259,11 +268,20 @@ impl<'a> KernelSpec<'a> {
             return Err(Error::Job);
         }
         let needs_h6 = super::scan::needs_h6(kernel.text())?;
+        let fetch = if kernel.text().len() <= KERNEL_BYTES as usize / 2 {
+            Fetch::Half
+        } else {
+            Fetch::Full
+        };
         Ok(Authenticated {
             kernel,
+            fetch,
             spec: self,
+            entry: None,
             slice: None,
             needs_h6,
+            small_vlm: needs_h6,
+            prefetch_on_growth: false,
         })
     }
 }
@@ -272,9 +290,13 @@ impl<'a> KernelSpec<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cache {
     /// Include instruction prefetch and the CP fence before first use.
+    /// Within one list an earlier launch can supply the same window
+    /// when its active workers cover every worker in this launch.
+    /// Text up to 32 KiB fetches the lower half of the 64 KiB window.
+    /// See [`Authenticated::with_full_prefetch`] for the full-window control.
     Prefetch,
     /// Only after a successful prefetch launch with identical, immutable
-    /// code at the same address on every active worker, with no intervening
+    /// code and entry on every active worker, at the same address and with no intervening
     /// eviction. Prefetch again when growing the box count or changing the
     /// starting worker of a partial round. DAGs enforce both conditions.
     Resident,
@@ -285,6 +307,7 @@ pub enum Cache {
 #[derive(Clone)]
 pub struct Launch {
     pub(crate) code: Span,
+    pub(crate) entry: Option<u32>,
     pub(crate) digest: [u8; 48],
     pub(crate) needs_h6: bool,
     pub(crate) small_vlm: bool,
@@ -292,6 +315,8 @@ pub struct Launch {
     pub(crate) views: Vec<View>,
     scalars: Vec<u32>,
     program: Vec<u32>,
+    prefetch_words: usize,
+    prefetch_on_growth: bool,
     context: [u32; 22],
 }
 
@@ -337,10 +362,11 @@ impl Launch {
     pub(crate) fn requires_fresh_list(&self, previous: &Self) -> bool {
         let current = self.active_boxes();
         let prior = previous.active_boxes();
-        // A different authenticated kernel necessarily emits its entire
-        // prefetch, CP fence and kernel base on every rank (program_after).
-        // Preserve that path at a fixed start. Never use a delta on growth.
-        let fresh_kernel = self.cache == Cache::Prefetch && self.digest != previous.digest;
+        // A changed entry on growth writes the whole register bank and
+        // fetches code unless this list already covered every worker.
+        // Never use a tensor delta for newly active workers.
+        let fresh_kernel = self.cache == Cache::Prefetch
+            && (self.digest != previous.digest || self.entry != previous.entry);
         (current > prior && !fresh_kernel)
             || (self.context[15] & 0xff != previous.context[15] & 0xff
                 && (current < TPCS || prior < TPCS))
@@ -349,12 +375,33 @@ impl Launch {
     // Only within a single ordered train. All ranks received the complete
     // first descriptor. No other list can change their CFG_QM registers.
     pub(crate) fn program_after(&self, previous: &Self) -> Result<Vec<u32>, Error> {
-        if self.requires_fresh_list(previous) {
+        self.program_after_covered(previous, previous.active_boxes())
+    }
+
+    fn program_after_covered(&self, previous: &Self, covered: u32) -> Result<Vec<u32>, Error> {
+        if self.requires_fresh_list(previous)
+            || !(previous.active_boxes()..=TPCS).contains(&covered)
+        {
             return Err(Error::Job);
         }
-        if self.code != previous.code || self.digest != previous.digest {
+        let same_window = self.code == previous.code && self.digest == previous.digest;
+        if !same_window || self.entry != previous.entry {
             if self.cache != Cache::Prefetch {
                 return Err(Error::Job);
+            }
+            // A new entry always reloads the kernel base, the full tensor
+            // setup and all scalars. Only omit the shared prefetch and its
+            // fence when every current worker has seen this window.
+            if same_window
+                && self.entry.is_some()
+                && previous.entry.is_some()
+                && self.active_boxes() <= covered
+            {
+                return Ok(self
+                    .program
+                    .get(self.prefetch_words..)
+                    .ok_or(Error::Length)?
+                    .to_vec());
             }
             return Ok(self.program.clone());
         }
@@ -406,6 +453,19 @@ impl Launch {
 }
 
 impl Authenticated<'_> {
+    /// Request 64 KiB whenever this kernel emits a prefetch. An in-list
+    /// update in the same immutable window can reuse a previous fetch. Apply this
+    /// setting to the first use too if the upper half must be initialized.
+    /// The default short fetch leaves the upper half of the instruction
+    /// cache unspecified. Both policies require the same immutable, aligned,
+    /// zero-padded 64 KiB allocation and the same reviewed kernel text.
+    /// Resident launches never issue an instruction prefetch.
+    #[must_use]
+    pub fn with_full_prefetch(mut self) -> Self {
+        self.fetch = Fetch::Full;
+        self
+    }
+
     pub(crate) fn digest(&self) -> [u8; 48] {
         self.spec.text_sha384
     }
@@ -433,14 +493,14 @@ impl Authenticated<'_> {
         self.bind(owned, code, tensors, scalars, space, cache)
     }
 
-    /// Lookup kernels must run through a context with verified H6 state.
+    /// True if any entry in this instruction window requires verified H6 state.
     pub fn needs_h6(&self) -> bool {
         self.needs_h6
     }
 
     /// True when launches of this kernel set `KERNEL_CONFIG.small_vlm` (bit 0).
     pub fn small_vlm(&self) -> bool {
-        self.needs_h6
+        self.small_vlm
     }
 
     // Only called after the standalone check above or by the owning runtime.
@@ -493,24 +553,28 @@ impl Authenticated<'_> {
             });
         }
         (self.spec.validate)(tensors, scalars, &space)?;
-        let small_vlm = self.needs_h6;
-        let program = encode(
+        let small_vlm = self.small_vlm;
+        let (program, prefetch_words) = encode(
             code.address(),
+            self.entry.unwrap_or(0),
             tensors,
             self.spec.operands,
             scalars,
-            cache,
+            (cache == Cache::Prefetch).then_some(self.fetch),
             small_vlm,
         );
         Ok(Launch {
             code,
             digest: self.digest(),
+            entry: self.entry,
             needs_h6: self.needs_h6,
             small_vlm,
             cache,
             views,
             scalars: scalars.to_vec(),
             program,
+            prefetch_words,
+            prefetch_on_growth: self.prefetch_on_growth,
             context,
         })
     }

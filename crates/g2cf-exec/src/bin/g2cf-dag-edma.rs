@@ -36,8 +36,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             flights::run(path, spin, reverse, selective)
         }
         ["--staging", path, uses, flags @ ..] if !path.starts_with('-') => {
+            let (after, flags) = match flags {
+                ["--after", n, rest @ ..] => (Some(n.parse()?), rest),
+                other => (None, other),
+            };
             let (spin, reverse) = parse_flights_flags(flags)?;
-            pipeline::staging::run(path, uses.parse()?, spin, reverse, selective)
+            pipeline::staging::run(path, uses.parse()?, after, spin, reverse, selective)
         }
         ["--residency",path,flags @ ..] => {
             let strict = flags.first()==Some(&"--strict");
@@ -70,7 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             pipeline::run(path,mode,retained,single,reverse,queues,selective)
         }
-        _ => Err("usage: g2cf-dag-edma [--full-clear] --smoke | --copies | --flights [ADD.bin [--spin] [--reverse]] | --staging ADD.bin USES [--spin] [--reverse] | --residency ADD.bin [--strict] [--spin] [--reverse] | --pipeline ADD.bin [--reports|--sram-b] [--retained] [--queues] [--single|--reverse]".into()),
+        _ => Err("usage: g2cf-dag-edma [--full-clear] --smoke | --copies | --flights [ADD.bin [--spin] [--reverse]] | --staging ADD.bin USES [--after DIRECT_USES] [--spin] [--reverse] | --residency ADD.bin [--strict] [--spin] [--reverse] | --pipeline ADD.bin [--reports|--sram-b] [--retained] [--queues] [--single|--reverse]".into()),
     }
 }
 

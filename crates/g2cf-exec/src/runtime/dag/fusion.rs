@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Cross-chain data dependencies. Each matrix rotates the input by one
 //! column, so every store has a different, independently predictable value.
+mod adjacent;
+pub use adjacent::adjacent_sweep;
 pub(super) mod branches;
 pub use branches::branch_sweep;
 mod independent;

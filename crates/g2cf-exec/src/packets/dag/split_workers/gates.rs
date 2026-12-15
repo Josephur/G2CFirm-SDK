@@ -163,9 +163,9 @@ pub(super) fn check_tpc_entry_fence(words: &[u32]) -> Result<usize> {
             .any(|v| v != [0, wreg(0xbc38, 0)])
             || prefix[27] != wreg(0xbda0, 0)
             || prefix[29] != wreg(0xbda4, 0)
-            || prefix[30..]
+            || !matches!(prefix[30], 16 | 32)
+            || prefix[31..]
                 != [
-                    16,
                     wreg(0xbd94, EB),
                     1,
                     reg(0xa2c8),

@@ -4,6 +4,7 @@ use super::*;
 mod fp32;
 mod fp8;
 mod geometry;
+mod packed_nk;
 
 const FP8: Input = Input::Fp8_143 {
     bias_a: 7,

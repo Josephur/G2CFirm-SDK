@@ -3,6 +3,9 @@
 //! H6 special functions (`rsqrt_f32`, immediate BV32 LUT ID 1) with 12 KiB of
 //! static vector local memory (`KERNEL_CONFIG.small_vlm` = 1).
 
+mod window;
+pub use window::dag_vlm_window_test;
+
 use super::*;
 use crate::{
     kernel::Kernel,

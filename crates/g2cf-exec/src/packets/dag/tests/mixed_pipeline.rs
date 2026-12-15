@@ -81,7 +81,45 @@ fn make(stages: usize, lead: usize, extra: usize, slots: u32) -> Vec<Node> {
 
 // The programs use two independent static ECBs. Decode every WREG
 // between arbitrary Compact and reduction boundaries on both processors.
-fn check_registers(d: &Dag, nodes: &[Node], triple: (Job, u32, u32)) {
+pub(super) fn check_registers(d: &Dag, nodes: &[Node], pairs: &[ParallelGemm]) {
+    let mut seen = vec![];
+    for (index, dispatch) in d.dispatches.iter().enumerate() {
+        let Some(ids) = d.dispatch_nodes(index) else {
+            continue;
+        };
+        let DispatchInfo::Work { tile, .. } = d.dispatch_map().unwrap()[index] else {
+            panic!()
+        };
+        if tile == 0 {
+            seen.extend_from_slice(ids);
+        } else {
+            assert_eq!(ids, [*seen.last().unwrap()]);
+        }
+        let triple = match *dispatch {
+            Dispatch::Pipeline([m, _]) => m,
+            Dispatch::Single(job, dc, sc) if job.group == Group::Mme => (job, dc, sc),
+            Dispatch::Single(job, _, _) if job.group == Group::Tpc => {
+                assert!(
+                    ids.iter()
+                        .all(|&id| matches!(nodes[id].op, Operation::Tpc(_)))
+                );
+                continue;
+            }
+            _ => panic!("unexpected mixed dispatch at {index}"),
+        };
+        check_job(d, nodes, triple, pairs, ids, tile);
+    }
+    assert_eq!(seen, (0..nodes.len()).collect::<Vec<_>>());
+}
+
+fn check_job(
+    d: &Dag,
+    nodes: &[Node],
+    triple: (Job, u32, u32),
+    pairs: &[ParallelGemm],
+    ids: &[usize],
+    first_tile: u32,
+) {
     let (job, dc, sc) = triple;
     let start = (BASE & !0xffffffff) + u64::from(job.ecb) + u64::from(dc) * 256;
     for cp in 0..2 {
@@ -89,9 +127,16 @@ fn check_registers(d: &Dag, nodes: &[Node], triple: (Job, u32, u32)) {
         let mut regs = [0xfeed_cafe; 182];
         let mut reload = true;
         let mut i = 1;
-        for node in nodes {
+        for &id in ids {
+            let node = &nodes[id];
             let expected = match &node.op {
-                Operation::Gemm(g) => vec![g.descriptor(0, cp as u32, 0).unwrap()],
+                Operation::Gemm(g) => {
+                    let peer = pairs.iter().find(|p| p.node == id).filter(|_| cp == 1);
+                    let (active, plane) = peer.map_or((*g, cp as u32), |p| (p.second, 0));
+                    (first_tile..active.tile_count().min(first_tile + 64))
+                        .map(|tile| active.descriptor(tile, plane, 0).unwrap())
+                        .collect()
+                }
                 Operation::Reduction(r) => r.descriptors(cp as u32).unwrap().to_vec(),
                 Operation::CompactMme(train) => train
                     .plans()
@@ -106,15 +151,27 @@ fn check_registers(d: &Dag, nodes: &[Node], triple: (Job, u32, u32)) {
                     i += 1 + (list[i] >> 9) as usize;
                 }
                 assert_eq!(list[i] & 15, 5);
-                let bytes = ((list[i] >> 16) & 0x1fff) as usize;
+                let total = ((list[i] >> 16) & 0x1fff) as usize;
+                let program = read(d, job.program + u64::from(list[i + 1]), total / 4);
+                // A new list may include leading CP waits. Its first WD
+                // must always finish with a complete 182-word reload.
+                let program = if i == 1 {
+                    let (prefix, full) = program.split_at(program.len() - 184);
+                    assert_eq!(full[0], 91);
+                    assert_eq!((full[1] >> 24) & 31, 2);
+                    assert_eq!(prefix.len() % 2, 0);
+                    full
+                } else {
+                    &program[..]
+                };
+                let bytes = program.len() * 4;
                 match &node.op {
                     Operation::CompactMme(_) => assert_eq!(bytes, if part == 0 { 736 } else { 24 }),
                     Operation::Reduction(_) => assert_eq!(bytes, 736),
-                    _ if reload => assert_eq!(bytes, 736),
+                    _ if reload && part == 0 => assert_eq!(bytes, 736),
                     _ => assert!(bytes < 736),
                 }
-                let program = read(d, job.program + u64::from(list[i + 1]), bytes / 4);
-                regs = replay_delta_words(&regs, &program).0;
+                regs = replay_delta_words(&regs, program).0;
                 assert_eq!(regs, *desc.words(), "cp {cp}, command {i}");
                 i += 2;
             }
@@ -216,13 +273,19 @@ fn every_train_signals_through_its_last_slot_and_every_reduction_signals_once() 
             [u32::try_from(mw - stages).unwrap(), tw as u32 + 31]
         );
         assert!(mwords.next().is_none() && twords.next().is_none());
-        check_registers(&d, &nodes, m);
+        check_registers(&d, &nodes, &[]);
         check_marked_and_workers(&d, 26);
     }
 }
 
 #[test]
 fn cuts_preserve_complete_publications_physical_credits_and_reduction_pairs() {
+    check_cuts(Fusion::MixedPipeline);
+    check_cuts(Fusion::BalancedMixed);
+}
+
+fn check_cuts(policy: Fusion) {
+    let mut saved = 0;
     for (n, lead, extra, slots) in [
         (2, 29, 13, 8),
         (3, 60, 15, 8),
@@ -235,7 +298,18 @@ fn cuts_preserve_complete_publications_physical_credits_and_reduction_pairs() {
         let control =
             prepare_compact(&nodes, Some(weights()), Fusion::RoutedPipeline, 128).unwrap();
         for depth in [5, 6, 9, 128] {
-            let d = prepare_compact(&nodes, Some(weights()), Fusion::MixedPipeline, depth).unwrap();
+            let d = prepare_compact(&nodes, Some(weights()), policy, depth).unwrap();
+            if policy == Fusion::BalancedMixed {
+                let old =
+                    prepare_compact(&nodes, Some(weights()), Fusion::MixedPipeline, depth).unwrap();
+                assert!(d.increments() <= old.increments());
+                assert!(d.image.len() <= old.image.len());
+                assert!(d.windows.len() <= old.windows.len());
+                if d.increments() == old.increments() {
+                    assert_eq!(d.image, old.image);
+                }
+                saved += old.increments() - d.increments();
+            }
             assert_same_compact_table(&control, &d);
             let mut seen = Vec::new();
             let mut total = [0, 0];
@@ -308,6 +382,9 @@ fn cuts_preserve_complete_publications_physical_credits_and_reduction_pairs() {
             check_marked_and_workers(&d, workers);
         }
     }
+    if policy == Fusion::BalancedMixed {
+        assert!(saved > 0);
+    }
 }
 
 #[test]
@@ -320,7 +397,99 @@ fn missing_publication_ancestry_never_defaults_to_slot_order() {
     let saved = nodes[first - 1].after.clone();
     nodes[first - 1].after.clear();
     assert!(prepare_compact(&nodes, Some(weights()), Fusion::MixedPipeline, 128).is_err());
+    assert!(prepare_compact(&nodes, Some(weights()), Fusion::BalancedMixed, 128).is_err());
     nodes[first - 1].after = saved;
     nodes[first + 2].after.clear();
     assert!(prepare_compact(&nodes, Some(weights()), Fusion::MixedPipeline, 128).is_err());
+    assert!(prepare_compact(&nodes, Some(weights()), Fusion::BalancedMixed, 128).is_err());
+}
+
+#[test]
+fn parallel_gemms_preserve_compact_slots_and_per_engine_registers() {
+    let mut saved = 0;
+    for (stages, lead, extra, slots) in [
+        (1, 1, 3, 8),
+        (2, 4, 5, 8),
+        (3, 1, 63, 8),
+        (7, 28, 19, 8),
+        (2, 29, 13, 8),
+        (3, 60, 15, 8),
+        (4, 2, 57, 4),
+        (4, 31, 2, 16),
+    ] {
+        let nodes = make(stages, lead, extra, slots);
+        let mut pairs = Vec::new();
+        for (id, node) in nodes.iter().enumerate() {
+            if matches!(node.op, Operation::Gemm(_)) && id % 3 != 1 {
+                let n = if id % 2 == 0 { 4 } else { 64 };
+                let second = Gemm::contiguous(
+                    64,
+                    64,
+                    n,
+                    Input::Bf16,
+                    matrix(0).address(),
+                    matrix(3).address(),
+                    matrix(600 + pairs.len()).address(),
+                )
+                .unwrap();
+                pairs.push(ParallelGemm { node: id, second });
+            }
+        }
+        assert!(pairs.len() >= 2);
+        let build = |pairs: &[ParallelGemm], policy| {
+            Dag::compile(
+                &GraphNodes::new(&nodes, pairs)?,
+                &[data(), weights()],
+                span(0, (Dag::page_count(&nodes)? * PAGE) as u64),
+                &[
+                    KernelBinding::from_authenticated(code(), &kernel(&[0; 32])),
+                    KernelBinding::from_authenticated(
+                        super::long_runs::pub_code(),
+                        &kernel(&[0; 64]),
+                    ),
+                ],
+                &pool(),
+                None,
+                Signaling::Fused {
+                    table: Some(span(10 << 20, PAGE as u64)),
+                    depth: 128,
+                    policy,
+                },
+            )
+        };
+        for policy in [
+            Fusion::MixedPipeline,
+            Fusion::BalancedMixed,
+            Fusion::MixedThroughput,
+        ] {
+            let base = prepare_compact(&nodes, Some(weights()), policy, 128).unwrap();
+            let d = build(&pairs, policy).unwrap();
+            assert_same_compact_table(&base, &d);
+            assert_eq!(d.issued_mme_wds, base.issued_mme_wds);
+            assert_ne!(d.image().1, base.image().1);
+            assert!(d.parallel.is_empty());
+            check_registers(&d, &nodes, &pairs);
+            if policy == Fusion::BalancedMixed {
+                saved +=
+                    build(&pairs, Fusion::MixedPipeline).unwrap().increments() - d.increments();
+            }
+            if stages <= 2 {
+                // A second result cannot overwrite the implicit zero of
+                // a passthrough slot or a later device-published route.
+                let mut bad = pairs.clone();
+                bad[0].second = Gemm::contiguous(
+                    64,
+                    64,
+                    4,
+                    Input::Bf16,
+                    matrix(0).address(),
+                    matrix(3).address(),
+                    matrix(32).address(),
+                )
+                .unwrap();
+                assert_eq!(build(&bad, policy).err(), Some(PacketError::Address));
+            }
+        }
+    }
+    assert!(saved > 0);
 }

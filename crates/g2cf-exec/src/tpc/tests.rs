@@ -70,6 +70,38 @@ fn pin_and_contract_precede_any_code_or_argument_emission() {
 }
 
 #[test]
+fn instruction_fetch_width_follows_authenticated_text_only() {
+    let (owned, code, views) = allocations();
+    for len in [32, 32768, 32800, 65536] {
+        // Zero tails count toward authenticated length. Trimming them
+        // would silently turn the 32,800-byte case into a half fetch.
+        let text = vec![0; len];
+        let mut spec = BF16_ADD;
+        spec.text_sha384 = sha384(&text);
+        let kernel = spec.authenticate(Kernel::binary(&text).unwrap()).unwrap();
+        let launch = |k: &Authenticated<'_>, cache| {
+            k.launch(&owned, code, &views, &[BIAS], SPACE, cache)
+                .unwrap()
+        };
+        let cold = launch(&kernel, Cache::Prefetch);
+        let warm = launch(&kernel, Cache::Resident);
+        let image = kernel.image();
+        let full = kernel.with_full_prefetch();
+        let control = launch(&full, Cache::Prefetch);
+        assert_eq!(image.len(), 65536);
+        assert_eq!(image, full.image());
+        assert_eq!(warm.program(), launch(&full, Cache::Resident).program());
+        assert_eq!(cold.context(), control.context());
+        assert_eq!(control.program()[30..32], [16, 0x21bd_9400]);
+        let mut expected = control.program().to_vec();
+        if len <= 32768 {
+            expected[30] = 32;
+        }
+        assert_eq!(cold.program(), expected);
+    }
+}
+
+#[test]
 fn partial_box_and_scalar_fields_are_exact() {
     let (owned, code, views) = allocations();
     let kernel = addon();
@@ -463,6 +495,14 @@ fn partial_u32_contract_preserves_descriptors_and_narrows_only_the_selected_stor
     let file = || Kernel::binary(&TEXT).unwrap();
     let auth = spec.authenticate_u32_slice(file(), slice).unwrap();
     let ordinary = spec.authenticate(file()).unwrap();
+    let other = KernelSpec {
+        text_sha384: sha384(&[0; 64]),
+        ..BF16_ADD
+    }
+    .authenticate(Kernel::binary(&[0; 64]).unwrap())
+    .unwrap();
+    let window = KernelWindow::new(&[(0, &other), (1024, &auth)]).unwrap();
+    let member = window.entry(&auth).unwrap();
     let (owned, code, [data, sram]) = allocations();
     let dst = data.buffer;
     let side = |i: u64| Tensor::dense(sram.buffer.subspan(i * 128, 32).unwrap(), &[8]).unwrap();
@@ -493,6 +533,12 @@ fn partial_u32_contract_preserves_descriptors_and_narrows_only_the_selected_stor
         let actual = dst.subspan(len - 64, 64).unwrap();
         assert_eq!(checked.views[2].span, actual);
         assert_eq!(checked.views[2].descriptor, t[2]);
+        let shared = member
+            .launch(&owned, code, &t, &[0, offset], space, Cache::Prefetch)
+            .unwrap();
+        assert_eq!(shared.views[2].span, actual);
+        assert_eq!(shared.views[2].descriptor, t[2]);
+        assert_eq!(&shared.program()[40..], &checked.program()[40..]);
         let next = dst.subspan(256, len).unwrap();
         let moved = launch(&tensors(next, offset + 16), offset, space).unwrap();
         let base = next.address();
@@ -743,3 +789,6 @@ fn typed_pages_exclude_special_and_partial_contracts() {
     assert!(special.needs_h6());
     assert_eq!(plan.encode(&special, 1), Err(Error::Job));
 }
+
+#[path = "tests/windows.rs"]
+mod windows;

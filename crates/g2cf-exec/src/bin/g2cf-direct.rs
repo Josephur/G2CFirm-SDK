@@ -37,6 +37,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [mode, text, table] if mode == "--special-vlm" => {
             runtime::special_vlm_test(text.as_ref(), table.as_ref())?
         }
+        [mode, slab, vlm, table] if mode == "--dag-vlm-window" => {
+            runtime::dag_vlm_window_test(slab.as_ref(), vlm.as_ref(), table.as_ref())?
+        }
         [mode, add, vlm, table] if mode == "--dag-vlm-trains" => {
             runtime::dag_vlm_train_test(add.as_ref(), vlm.as_ref(), table.as_ref())?
         }
@@ -234,6 +237,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             runtime::dag::sram_placement_sweep(add.as_ref(), arm, tail == ["--reverse"])?
         }
+        [mode, add, route, sub, tail @ ..]
+            if matches!(mode.as_str(), "--dag-tpc-coverage" | "--dag-tpc-pack")
+                && (tail.is_empty() || tail == ["--reverse"]) =>
+        {
+            let sweep = if mode == "--dag-tpc-pack" {
+                runtime::dag::tpc_packing_sweep
+            } else {
+                runtime::dag::tpc_coverage_sweep
+            };
+            sweep(
+                add.as_ref(),
+                route.as_ref(),
+                sub.as_ref(),
+                tail == ["--reverse"],
+            )?
+        }
+        [mode, add, route, tail @ ..]
+            if mode == "--dag-tpc-window" && (tail.is_empty() || tail == ["--reverse"]) =>
+        {
+            runtime::dag::tpc_window_sweep(add.as_ref(), route.as_ref(), tail == ["--reverse"])?
+        }
+        [mode, add, route, tail @ ..]
+            if mode == "--dag-tpc-fetch" && (tail.is_empty() || tail == ["--reverse"]) =>
+        {
+            runtime::dag::tpc_fetch_sweep(add.as_ref(), route.as_ref(), tail == ["--reverse"])?
+        }
         [mode, add, route] if mode == "--dag-tpc-trains" => {
             runtime::dag::tpc_train_sweep(add.as_ref(), route.as_ref(), false)?
         }
@@ -291,6 +320,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         [mode, path, flag] if mode == "--dag-short-programs" && flag == "--reverse" => {
             runtime::dag::short_program_sweep(path.as_ref(), true)?
+        }
+        [mode, path] if mode == "--dag-adjacent" => {
+            runtime::dag::adjacent_sweep(path.as_ref(), false)?
+        }
+        [mode, path, flag] if mode == "--dag-adjacent" && flag == "--reverse" => {
+            runtime::dag::adjacent_sweep(path.as_ref(), true)?
         }
         [mode, path] if mode == "--dag-wide-pairs" => {
             runtime::dag::wide_pair_sweep(path.as_ref(), false)?
@@ -373,7 +408,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [mode] if mode == "--sched" => runtime::scheduler(false)?,
         _ => {
             return Err(
-                "usage: g2cf-direct --native-check | --native-tpc [--single] | --native-bench [ADD.bin ADD-MUL.bin] [--reverse] | --dag-compact-report-preflight | --dag-compact-report-probe | --dag-compact-report-check | --dag-compact-report-mixed ROUTE.bin SPECIAL.bin H6 | --dag-compact-capacity SLICE.bin [--reverse] | --dag-compact-profiles SLICE.bin [--reverse|--smoke] | --dag-compact-alternating SLICE.bin [--stages N] [--products N] [--aux N] [--trains N] [--slots N] [--rows N] [--calls N] [--rounds N] [--spin-us N] [--smoke] [--reverse] | --dag-compact-setup SLICE.bin [--reverse|--smoke] | --dag-compact-short-programs SLICE.bin [--reverse|--smoke] | --dag-compact-pipeline-short SLICE.bin [--reverse|--smoke] | --dag-compact-sync SLICE.bin [--reverse|--smoke] | --dag-compact-pipeline SLICE.bin [--reverse|--smoke] | --dag-compact-routed-pipeline SLICE.bin [--reverse|--smoke] | --dag-compact-mixed-pipeline SLICE.bin [--reverse|--smoke] | --dag-compact-reused-contexts SLICE.bin [--reverse|--smoke] | --dag-compact-mixed-links SLICE.bin ADD.bin [--smoke|--reverse] | --dag-compact-wide SLICE.bin [--reverse|--smoke] | --dag-compact-reports SLICE.bin [--reverse] | --dag-compact-snapshots SLICE.bin | --dag-compact-queues SLICE.bin | --dag-compact-relays SLICE.bin ADD.bin | --dag-compact-trains SLICE.bin ADD.bin [--reverse] | --dag-compact-branches SLICE.bin ADD.bin [--reverse] | --dag-compact-planned-sync SLICE.bin ADD.bin [--reverse] | --dag-compact-planned SLICE.bin ADD.bin [--reverse] | --dag-compact-independent SLICE.bin ADD.bin [--reverse] | --dag-compact-fusion SLICE.bin ADD.bin [--reverse] | --dag-compact-windows SLICE.bin | --dag-compact-grouped SLICE.bin SPECIAL.bin H6 | --dag-route-slice SLICE.bin | --dag-reduction [ROUTE.bin] | --mme-preflight | --dag-compact-preflight | --dag-compact ROUTE.bin [SPECIAL.bin H6] | --mme-compact | --mme-v2 | --mme-trace | --special-check ADD CONTROL SPECIAL H6 | --h6-setup H6 | --special-control CONTROL | --special SPECIAL H6 | --bf16-silu-check TEXT H6 | --bf16-silu TEXT H6 | --special-vlm VLM_RMSNORM H6 | --dag-vlm-trains ADD VLM_RMSNORM H6 | --dag-vlm ADD VLM_RMSNORM H6 | --preflight | --stock-sram-preflight | --dag-sram-placement ADD.bin <--full-sram|--stock-sram> [--reverse] | --probe | --signals | --fence | --copy | --canary | --gemm | --geometry | --fp32 | --dag ADD.bin | --dag-tpc-trains ADD.bin ROUTE.bin [--reverse] | --dag-wide-pairs ADD.bin [--reverse] | --dag-matrix-runs ADD.bin [--reverse] | --dag-short-programs ADD.bin [--reverse] | --dag-long-runs ADD.bin [--reverse] | --dag-pipeline ADD.bin [--reverse|--smoke] | --dag-long-pipeline ADD.bin [--reverse|--smoke] | --dag-reduction-pipeline ADD.bin [--smoke|--reverse] | --dag-planned-sync ADD.bin [--reverse] | --dag-branches ADD.bin [--reverse] | --dag-planned ADD.bin [--reverse] | --dag-independent ADD.bin [--reverse] | --dag-fusion ADD.bin [--reverse] | --dag-large ADD.bin | --dag-resident ADD.bin SPECIAL.bin H6 | --dag-slices PAIR.bin | --chain ADD.bin | --chain-batch PAIR.bin [--reverse] | --overlap COPY.bin | --tpc-preflight | --tpc-boot | --tpc COPY.bin | --edma-preflight | --edma-boot | --edma | --tpc-typed-preflight TEXT.bin | --tpc-typed TEXT.bin [--single|--short|--wrap|--stress|--reverse] | --sched-mixed ADD.bin [--single|--short|--wrap|--stress|--reverse] | --sched-mixed-preflight | --sched-mixed-audit | --sched-mixed-steps | --sched-preflight | --sched-boot | --sched".into(),
+                "usage: g2cf-direct --native-check | --native-tpc [--single] | --native-bench [ADD.bin ADD-MUL.bin] [--reverse] | --dag-compact-report-preflight | --dag-compact-report-probe | --dag-compact-report-check | --dag-compact-report-mixed ROUTE.bin SPECIAL.bin H6 | --dag-compact-capacity SLICE.bin [--reverse] | --dag-compact-profiles SLICE.bin [--reverse|--smoke] | --dag-compact-alternating SLICE.bin [--stages N] [--products N] [--aux N] [--trains N] [--slots N] [--rows N] [--calls N] [--rounds N] [--spin-us N] [--smoke] [--reverse] | --dag-compact-setup SLICE.bin [--reverse|--smoke] | --dag-compact-short-programs SLICE.bin [--reverse|--smoke] | --dag-compact-pipeline-short SLICE.bin [--reverse|--smoke] | --dag-compact-sync SLICE.bin [--reverse|--smoke] | --dag-compact-pipeline SLICE.bin [--reverse|--smoke] | --dag-compact-routed-pipeline SLICE.bin [--reverse|--smoke] | --dag-compact-mixed-pipeline SLICE.bin [--reverse|--smoke] | --dag-compact-reused-contexts SLICE.bin [--reverse|--smoke] | --dag-compact-mixed-links SLICE.bin ADD.bin [--smoke|--reverse] | --dag-compact-wide SLICE.bin [--reverse|--smoke] | --dag-compact-reports SLICE.bin [--reverse] | --dag-compact-snapshots SLICE.bin | --dag-compact-queues SLICE.bin | --dag-compact-relays SLICE.bin ADD.bin | --dag-compact-trains SLICE.bin ADD.bin [--reverse] | --dag-compact-branches SLICE.bin ADD.bin [--reverse] | --dag-compact-planned-sync SLICE.bin ADD.bin [--reverse] | --dag-compact-planned SLICE.bin ADD.bin [--reverse] | --dag-compact-independent SLICE.bin ADD.bin [--reverse] | --dag-compact-fusion SLICE.bin ADD.bin [--reverse] | --dag-compact-windows SLICE.bin | --dag-compact-grouped SLICE.bin SPECIAL.bin H6 | --dag-route-slice SLICE.bin | --dag-reduction [ROUTE.bin] | --mme-preflight | --dag-compact-preflight | --dag-compact ROUTE.bin [SPECIAL.bin H6] | --mme-compact | --mme-v2 | --mme-trace | --special-check ADD CONTROL SPECIAL H6 | --h6-setup H6 | --special-control CONTROL | --special SPECIAL H6 | --bf16-silu-check TEXT H6 | --bf16-silu TEXT H6 | --special-vlm VLM_RMSNORM H6 | --dag-vlm-trains ADD VLM_RMSNORM H6 | --dag-vlm-window VLM_SLAB VLM_RMSNORM H6 | --dag-vlm ADD VLM_RMSNORM H6 | --preflight | --stock-sram-preflight | --dag-sram-placement ADD.bin <--full-sram|--stock-sram> [--reverse] | --probe | --signals | --fence | --copy | --canary | --gemm | --geometry | --fp32 | --dag ADD.bin | --dag-tpc-trains ADD.bin ROUTE.bin [--reverse] | --dag-tpc-fetch ADD.bin ROUTE.bin [--reverse] | --dag-tpc-window ADD.bin ROUTE.bin [--reverse] | --dag-tpc-coverage ADD.bin ROUTE.bin SUB.bin [--reverse] | --dag-tpc-pack ADD.bin ROUTE.bin SUB.bin [--reverse] | --dag-adjacent ADD.bin [--reverse] | --dag-wide-pairs ADD.bin [--reverse] | --dag-matrix-runs ADD.bin [--reverse] | --dag-short-programs ADD.bin [--reverse] | --dag-long-runs ADD.bin [--reverse] | --dag-pipeline ADD.bin [--reverse|--smoke] | --dag-long-pipeline ADD.bin [--reverse|--smoke] | --dag-reduction-pipeline ADD.bin [--smoke|--reverse] | --dag-planned-sync ADD.bin [--reverse] | --dag-branches ADD.bin [--reverse] | --dag-planned ADD.bin [--reverse] | --dag-independent ADD.bin [--reverse] | --dag-fusion ADD.bin [--reverse] | --dag-large ADD.bin | --dag-resident ADD.bin SPECIAL.bin H6 | --dag-slices PAIR.bin | --chain ADD.bin | --chain-batch PAIR.bin [--reverse] | --overlap COPY.bin | --tpc-preflight | --tpc-boot | --tpc COPY.bin | --edma-preflight | --edma-boot | --edma | --tpc-typed-preflight TEXT.bin | --tpc-typed TEXT.bin [--single|--short|--wrap|--stress|--reverse] | --sched-mixed ADD.bin [--single|--short|--wrap|--stress|--reverse] | --sched-mixed-preflight | --sched-mixed-audit | --sched-mixed-steps | --sched-preflight | --sched-boot | --sched".into(),
             );
         }
     }

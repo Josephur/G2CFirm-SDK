@@ -9,11 +9,15 @@ use crate::{
     tpc::{BF16_ADD, Cache, IndexSpace, Tensor, U32_ROUTE},
 };
 
+mod fetch;
+pub use fetch::{tpc_coverage_sweep, tpc_fetch_sweep, tpc_packing_sweep, tpc_window_sweep};
+
 const ROWS: u32 = 94;
 const BYTES: usize = ROWS as usize * 256;
 const GUARD: usize = 4096;
 const PITCH: usize = BYTES + 2 * GUARD;
 const N: usize = 24;
+const GROW_HEIGHTS: [u32; 8] = [4, 12, ROWS, ROWS, 4, ROWS, 8, 4];
 
 fn bits(value: usize) -> u16 {
     ((value as f32).to_bits() >> 16) as u16
@@ -25,19 +29,61 @@ struct Fixture<'a> {
     alternate: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Grid {
+    One,
+    All,
+    Resize,
+    Partial,
+    Varying,
+    Grow,
+}
+
 impl Fixture<'_> {
     fn bind(&self, b: &DagBinder<'_>, n: usize) -> Result<Vec<Node>> {
+        self.bind_grid(b, n, Grid::All, None)
+    }
+
+    fn bind_grid(
+        &self,
+        b: &DagBinder<'_>,
+        n: usize,
+        workers: Grid,
+        first: Option<(StagedKernel, &Authenticated<'_>)>,
+    ) -> Result<Vec<Node>> {
         let mut nodes = Vec::new();
         for i in 0..n {
+            let (height, first_tpc) = match workers {
+                Grid::One => (ROWS, 0),
+                Grid::All => (4, ((24 - i % 24) % 24) as u32),
+                // Shrink 24 -> 12 -> 6 -> 1, then grow to a full grid.
+                Grid::Resize => ([4, 8, 16, ROWS][i % 4], 0),
+                // Partial covers only ranks 0..8, including a short last box.
+                Grid::Partial => ([12, ROWS, 12, 12, ROWS, ROWS, 12, ROWS][i % 8], 0),
+                Grid::Varying => ([4, 32, 4, ROWS, 8, ROWS, 4, 4][i % 8], 0),
+                // Prime all ranks from a different slot. Start the measured
+                // window on eight workers, then require 24 after shrinking.
+                Grid::Grow => (GROW_HEIGHTS[i % 8], 0),
+            };
             let route = self.alternate && i % 2 == 1;
-            let (code, kernel) = self.kernels[usize::from(route)];
+            let subtract = matches!(workers, Grid::Grow) && i % 8 == 0;
+            let (code, kernel) = if subtract {
+                first.ok_or("missing coverage primer")?
+            } else if i == 0 {
+                first.unwrap_or(self.kernels[0])
+            } else {
+                self.kernels[usize::from(route)]
+            };
             let tensor = |j: usize| -> Result<Tensor> {
                 let span = self
                     .rows
                     .subspan((j * PITCH + GUARD) as u64, BYTES as u64)?;
                 Ok(Tensor::dense(span, &[if route { 64 } else { 128 }, ROWS])?)
             };
-            let bias = [u32::from(bits(1 + i % 3))];
+            // x - (-bias) == x + bias. On a later add, stale code at
+            // the same offset in the previous slot would subtract instead.
+            let sign = if subtract { 0x8000 } else { 0 };
+            let bias = [u32::from(bits(1 + i % 3)) | sign];
             let args = [i as u32 + 7, 0xff >> (i % 3)];
             let t = b.tpc_launch(
                 code,
@@ -47,8 +93,8 @@ impl Fixture<'_> {
                 IndexSpace {
                     base: [0; 5],
                     grid: [1, ROWS, 1, 1, 1],
-                    box_size: [1, 4, 1, 1, 1],
-                    first_tpc: ((24 - i % 24) % 24) as u32,
+                    box_size: [1, height, 1, 1, 1],
+                    first_tpc,
                 },
                 if i == 0 || self.alternate {
                     Cache::Prefetch

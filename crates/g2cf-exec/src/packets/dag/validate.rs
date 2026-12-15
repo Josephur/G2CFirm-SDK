@@ -10,7 +10,7 @@ use g2cf_proto::mme_indirect::{
 mod dataflow;
 
 const MAX_NODES: usize = (RING - 256) / 56;
-const MAX_WINDOWED_NODES: usize = 4096;
+pub(super) const MAX_WINDOWED_NODES: usize = 4096;
 const MAX_EDGES: usize = CONTEXT / (2 * 24);
 
 #[derive(Clone)]
@@ -283,10 +283,20 @@ fn check_read(v: &Access, ancestors: &[bool], previous: &[(usize, Access)]) -> R
 // possible Compact banks and strided padding, including read-only aliases.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn flight_accesses(nodes: &[Node], buffers: &[Span]) -> Result<Vec<(Span, bool)>> {
+    graph_accesses(&GraphNodes::plain(nodes), buffers)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn graph_accesses(
+    graph: &GraphNodes<'_>,
+    buffers: &[Span],
+) -> Result<Vec<(Span, bool)>> {
     let mut out = Vec::new();
-    for n in nodes {
+    for n in graph.nodes {
         out.extend(
-            accesses(&n.op, buffers)?
+            graph
+                .parallel
+                .accesses(&n.op, buffers)?
                 .into_iter()
                 .map(|a| (a.span, a.write)),
         );
@@ -306,19 +316,19 @@ pub(super) fn disjoint(a: &Operation, b: &Operation, buffers: &[Span]) -> Result
 }
 
 pub(super) fn order(
-    nodes: &[Node],
+    graph: &GraphNodes<'_>,
     buffers: &[Span],
     commands: Span,
     kernels: &[KernelBinding],
     verified_h6_table: Option<Span>,
     compact_table: Option<Span>,
-    windowed: bool,
+    large_closure: bool,
 ) -> Result<ValidatedGraph> {
+    let nodes = graph.nodes;
     // Bound the quadratic ancestor matrix before allocating it. Windowed
-    // Compact graphs have a separate 16 MiB closure budget. Their CCBs are
-    // checked individually at the live PI. All other paths keep the original
-    // single-ring cap, including fused stock graphs.
-    let limit = if windowed {
+    // Compact and tiled compute graphs may use up to 16 MiB. In either
+    // case every CCB must still fit the ring at its actual producer index.
+    let limit = if large_closure {
         MAX_WINDOWED_NODES
     } else {
         MAX_NODES
@@ -429,7 +439,7 @@ pub(super) fn order(
             | Operation::Reduction(_)
             | Operation::Edma(_) => {}
         }
-        let views = accesses(&node.op, buffers)?;
+        let views = graph.parallel.accesses(&node.op, buffers)?;
         for v in &views {
             if v.write {
                 // Single assignment per byte. No conflicting writers and no
@@ -573,6 +583,7 @@ pub(super) fn order(
                     && resident.is_none_or(|last| {
                         last.code != t.code
                             || last.digest != t.digest
+                            || last.entry != t.entry
                             || t.requires_fresh_list(last)
                     })
                 {

@@ -37,9 +37,9 @@ pub use compact::{
     window_sweep,
 };
 pub use fusion::{
-    branch_sweep, fast_sync_sweep, fusion_sweep, independent_sweep, long_pipeline_sweep,
-    long_run_sweep, matrix_run_sweep, pipeline_sweep, planned_sweep, planned_sync_sweep,
-    reduction_pipeline_sweep, short_program_sweep, wide_pair_sweep,
+    adjacent_sweep, branch_sweep, fast_sync_sweep, fusion_sweep, independent_sweep,
+    long_pipeline_sweep, long_run_sweep, matrix_run_sweep, pipeline_sweep, planned_sweep,
+    planned_sync_sweep, reduction_pipeline_sweep, short_program_sweep, wide_pair_sweep,
 };
 pub use large::large_sweep;
 pub use resident::resident_sweep;
@@ -49,12 +49,15 @@ pub use session::{
     MIN_HBM_BYTES, MIN_SHARED_BYTES, PrefetchSession, PreparedDag, PreparedFlight,
     PreparedPrefetch, PreparedQueueTrace, PreparedSplitQueueTrace, ProfiledRun, QueueCapture,
     QueueProfile, ResidentBuffer, RunProfile, RunReport, SequenceProfile, SplitQueueCapture,
-    SplitQueueProfile, SplitWorkerInterval, StagedKernel, WeightPlacement, WeightStaging,
-    WorkerInterval,
+    SplitQueueProfile, SplitWorkerInterval, StagedKernel, WeightPlacement, WeightSchedule,
+    WeightStaging, WorkerInterval,
 };
 pub use slices::chain_sweep;
 pub use sram_placement::{SramPlacement, sram_placement_sweep};
-pub use tpc_trains::{tpc_fast_sync_sweep, tpc_train_sweep};
+pub use tpc_trains::{
+    tpc_coverage_sweep, tpc_fast_sync_sweep, tpc_fetch_sweep, tpc_packing_sweep, tpc_train_sweep,
+    tpc_window_sweep,
+};
 
 /// Check the pinned Compact override and time-sync entry point offline.
 pub fn queue_trace_preflight() -> Result<()> {

@@ -2295,11 +2295,13 @@ mod capacity;
 mod fast_sync;
 mod long_runs;
 mod mixed_pipeline;
+mod parallel_gemms;
 mod pipeline;
 mod reduction_pipeline;
 mod reused_contexts;
 mod routed_pipeline;
 mod short_programs;
+mod tiled_mixed;
 mod wide;
 mod wide_compact;
 

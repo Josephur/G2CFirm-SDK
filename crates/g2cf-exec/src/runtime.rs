@@ -39,7 +39,7 @@ pub use compute::native::{
     bf16 as native_bf16, native_bench, native_check, native_tpc, quant as native_quant,
 };
 pub use compute::special::{special_check, special_test};
-pub use compute::vlm::{dag_vlm_test, dag_vlm_train_test, special_vlm_test};
+pub use compute::vlm::{dag_vlm_test, dag_vlm_train_test, dag_vlm_window_test, special_vlm_test};
 mod control;
 pub mod custom;
 pub mod dag;

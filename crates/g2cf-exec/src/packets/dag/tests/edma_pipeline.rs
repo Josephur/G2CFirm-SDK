@@ -1387,3 +1387,86 @@ fn device_retirement_gates_paired_reduction_only_on_its_first_wd() {
         assert_ne!(second, p.arm_message_nowait(&plan, cp));
     }
 }
+
+// Every possible switch point including both ends and the ECB chunk
+// crossings. Reconstruct the programs in *physical* order on both CPs.
+// A descriptor uses HBM until the one retired wait, then SRAM throughout.
+#[test]
+fn delayed_staging_fences_the_first_sram_reader_in_physical_order() {
+    const WDS: usize = 64;
+    let p = pool();
+    let src = matrix(0).subspan(0, 8192).unwrap();
+    let bank = sram_arena().subspan(0, 8192).unwrap();
+    let buffers = [data(), sram_arena()];
+    for first in 0..WDS {
+        let mut nodes = vec![copy_span(src, bank, vec![])];
+        let mut products = Vec::new();
+        for i in 0..WDS {
+            let weight = if i < first { src } else { bank };
+            let g = Gemm::bf16(
+                64,
+                64,
+                64,
+                bf(1 + 2 * i),
+                Bf16Matrix::new(weight.address(), 8192, 64),
+                bf(2 + 2 * i),
+            )
+            .unwrap();
+            products.push(g);
+            nodes.push(Node {
+                op: Operation::Gemm(g),
+                after: Vec::new(),
+            });
+        }
+        let wired = Dag::with_data_dependencies(nodes, &buffers).unwrap();
+        let d = Dag::new_edma_retiring(&wired, &buffers, commands(), &[], &p).unwrap();
+        let Dispatch::Independent([_, (job, dynamic, stride)]) = d.dispatches[0] else {
+            panic!()
+        };
+        assert_eq!(d.edma_counters(), [0; 2]);
+        assert_eq!(d.increments(), 1);
+        let base = (job.ecb - d.storage.address() as u32) as usize;
+        for cp in 0..2 {
+            let start = base + (dynamic as usize + cp * stride as usize) * 256;
+            let mut spans = Vec::new();
+            markers::walk_static(
+                &d.image[start..start + stride as usize * 256],
+                |word, off| {
+                    assert_ne!(word & engine::YIELD, 0);
+                    spans.push((u64::from(off), ((word >> 16) & 0x1fff) as usize / 4));
+                },
+            )
+            .unwrap();
+            assert_eq!(spans.len(), WDS);
+            let mut prev = None;
+            for (wd, (off, len)) in spans.into_iter().enumerate() {
+                let mut expected = Vec::new();
+                if wd == first {
+                    let target = if cp == 0 { 261 } else { 5 };
+                    let plan = p.monitor_plan(2, 0, target, Group::Mme, None).unwrap();
+                    expected.extend(if wd == 0 {
+                        p.arm_message(&plan, cp)
+                    } else {
+                        p.arm_message_nowait(&plan, cp)
+                    });
+                    expected.extend(qman_fence3());
+                    expected.extend(
+                        p.adjust_after_wait(2, if cp == 0 { -261 } else { 256 })
+                            .unwrap(),
+                    );
+                }
+                let desc = products[wd].descriptor(0, cp as u32, 0).unwrap();
+                expected.extend(
+                    match &prev {
+                        None => mme_program(desc.words()),
+                        Some(prior) => mme_program_after(prior, desc.words()),
+                    }
+                    .unwrap(),
+                );
+                let actual = read_words_at(&d, job.program + off, len);
+                assert_eq!(expected, actual, "switch={first}, cp={cp}, wd={wd}");
+                prev = Some(*desc.words());
+            }
+        }
+    }
+}

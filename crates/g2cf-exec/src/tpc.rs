@@ -22,9 +22,10 @@ mod route;
 mod scan;
 pub use add::BF16_ADD;
 pub use g2cf_proto::tpc_indirect::{Refresh, Scalars};
+pub(crate) use launch::LaunchSequence;
 pub use launch::{
-    Authenticated, Cache, Element, IndexSpace, KernelSpec, Launch, Operand, Tensor, TypedBinding,
-    TypedPlan, U32Slice, ValidateArgs,
+    Authenticated, Cache, Element, IndexSpace, KernelSpec, KernelWindow, Launch, Operand, Tensor,
+    TypedBinding, TypedPlan, U32Slice, ValidateArgs, WindowPacking,
 };
 pub use pair::BF16_PAIR;
 pub use route::U32_ROUTE;
@@ -144,7 +145,7 @@ fn program(src: u64, dst: u64, kernel: u64, first: bool) -> Result<Vec<u32>, Pac
     // Preserve the audited all-HBM address table and WR64 relocations.
     let mut out = Vec::with_capacity(if first { 104 } else { 68 });
     if first {
-        prefetch(&mut out, kernel);
+        prefetch(&mut out, kernel, Fetch::Full);
     }
     out.extend([3, MB | BULK | (0xa900 << 8)]);
     for base in [kernel, src.address(), dst.address()] {
@@ -167,7 +168,24 @@ fn program(src: u64, dst: u64, kernel: u64, first: bool) -> Result<Vec<u32>, Pac
     Ok(finish(out, &[], false))
 }
 
-fn prefetch(out: &mut Vec<u32>, kernel: u64) {
+// Tier B, reg_tpc_cmd in asic_reg_structs/tpc_regs.h. The prefetch
+// address and the CP fence are identical for both transfer sizes.
+#[derive(Clone, Copy)]
+enum Fetch {
+    Half,
+    Full,
+}
+
+impl Fetch {
+    const fn command(self) -> u32 {
+        match self {
+            Self::Half => 1 << 5,
+            Self::Full => 1 << 4,
+        }
+    }
+}
+
+fn prefetch(out: &mut Vec<u32>, kernel: u64, fetch: Fetch) {
     // Preserve the observed 128-byte topology setup, including the
     // repeated zero writes to TSB_CFG_MTRR_2_0 and final engine barrier.
     for _ in 0..13 {
@@ -175,7 +193,7 @@ fn prefetch(out: &mut Vec<u32>, kernel: u64) {
     }
     write(out, 0xbda0, kernel as u32, 0);
     write(out, 0xbda4, (kernel >> 32) as u32, 0);
-    write(out, 0xbd94, 1 << 4, EB); // TPC_CMD.ICACHE_PREFETCH_64KB
+    write(out, 0xbd94, fetch.command(), EB);
 }
 
 fn wait_prefetch(out: &mut Vec<u32>) {
@@ -204,24 +222,26 @@ fn return_to_arc(out: &mut Vec<u32>) {
 
 fn encode(
     kernel: u64,
+    entry: u32,
     tensors: &[Tensor],
     operands: &[Operand],
     scalars: &[u32],
-    cache: Cache,
+    fetch: Option<Fetch>,
     small_vlm: bool,
-) -> Vec<u32> {
+) -> (Vec<u32>, usize) {
     let mut out = Vec::with_capacity(50 + 26 * tensors.len() + 2 * scalars.len());
-    if cache == Cache::Prefetch {
-        prefetch(&mut out, kernel);
+    if let Some(width) = fetch {
+        prefetch(&mut out, kernel, width);
         wait_prefetch(&mut out);
     }
-    absolute(&mut out, 0xbae4, kernel);
+    let prefetch_words = out.len();
+    absolute(&mut out, 0xbae4, kernel + u64::from(entry));
     for (i, (t, operand)) in tensors.iter().zip(operands).enumerate() {
         let reg = tensor_base(i);
         absolute(&mut out, reg, t.buffer.address());
         tensor(&mut out, reg, t, operand.element());
     }
-    finish(out, scalars, small_vlm)
+    (finish(out, scalars, small_vlm), prefetch_words)
 }
 
 fn finish(mut out: Vec<u32>, scalars: &[u32], small_vlm: bool) -> Vec<u32> {

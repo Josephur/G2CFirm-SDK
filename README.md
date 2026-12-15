@@ -54,6 +54,75 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Packed weights and mixed compute lists
+
+For dense projections with B already stored as N rows of K, use
+`Gemm::bf16_long_nk` or `Gemm::fp8_143_long_nk`. Both accept 1–16
+rows, K from 4096 to 32768 in steps of 128, and positive N divisible
+by 512. Use 128-byte-aligned user HBM addresses with element strides
+K, K and N. Each output traverses K before one final BF16 conversion.
+FP8-143 exponent biases are independent. Channel scaling remains a
+separate operation. The original constructors keep their limits.
+
+`DagSession::prepare_tiled_mixed_pipeline` groups eligible tiles. A
+dense BF16 product with K×N weights can occupy one list of 2–64
+tiles for up to 64 rows. Packed N×K products in the long geometry
+can span consecutive lists of up to 64 tiles in one completion
+window. Consumers wait for the entire product. In Compact tables,
+reserve a zero route word per physical tile. For example, a 243-tile
+packed product alone needs four list completions and 243 route words.
+Use `DagBinder::with_tiled_dependencies` inside the binding closure for
+graphs of up to 4096 logical nodes. Without Compact, the emitted work
+still has to fit one command ring and one completion group. Compare
+with `prepare_mixed_pipeline` when delaying independent work matters.
+
+`DagSession::prepare_parallel_gemms` can run two independent narrow
+BF16 products sharing the same A view on separate MME planes. Bind
+the primary node and a `ParallelGemm` companion, compute dependencies
+with `DagBinder::with_parallel_dependencies`, and return the nodes
+and companions together. Account for **one** Compact zero route word
+for the pair. Both results share a completion. A short product may
+wait for a longer neighbor. This policy is separate from tiled lists,
+weight staging, flights and compute eDMA.
+
+### Device scheduling and program reuse
+
+The firmware profiles and all library dependencies are unchanged from
+[`b23611f5`](https://github.com/Josephur/G2CFirm-SDK/commit/b23611f5ea34ba0e3f6e8c07727567bd4cd06064).
+Two defaults change device commands. An authenticated TPC program that
+fits in the lower 32 KiB uses the short instruction fetch. A program
+must stop within its authenticated text. Use `with_full_prefetch` on
+the authenticated program to request the former size. The code slot
+still occupies 64 KiB. For eligible Compact graphs,
+`prepare_mixed_pipeline` also considers list boundaries that remove
+at least two MME-to-TPC relays without enlarging the image or adding
+windows. Use `prepare_greedy_mixed_pipeline` to keep the old cuts.
+
+Three optional changes need application input or measurement.
+
+* Pass sorted right-hand node indices to `DagBinder::with_adjacent_pairs`
+  to allow independent TPC and GEMM neighbors to run together. Keep
+  mandatory edges in `Node::after`. Both the original ordering and the
+  resulting joins must fit the edge budget. This can increase contention.
+* Use `KernelWindow::pack` to suggest groups from a launch profile. Only
+  use reviewed position-independent code. Every entry must terminate
+  within its own text. Inspect offsets, stage each window once and use
+  its `entry` method with the original authenticated kernel when binding.
+  Mixed lookup windows require H6 throughout. `with_growth_prefetch`
+  gives the control that forces a fetch on regrowth.
+* Measure `DagBinder::stage_weights_after` with the same inputs and wait
+  policy as direct HBM. Supply the elapsed times and per-weight counts
+  of leading HBM readers to `DagSession::prepare_weight_schedule`. The
+  first SRAM reader waits for its copy. Early reads can compete with
+  the copy, so retain the direct control.
+
+These choices depend on the graph. Measure whole calls and check outputs
+for each workload. The checked diagnostics include `--dag-adjacent`,
+`--dag-tpc-fetch`, `--dag-tpc-window`, `--dag-tpc-coverage` and
+`--dag-tpc-pack` in `g2cf-direct`, and `--staging` with `--after` in
+`g2cf-dag-edma`. Live runs still need exclusive access and the matching
+artifacts described in [the firmware guide](FIRMWARE.md).
+
 ### Device open diagnostics
 
 When `hlthunk_open` fails, the Direct runtime keeps its return value and
@@ -258,6 +327,11 @@ own image capability checks.
 This snapshot uses the three crates from G2CFirm revision
 `8dde532bfd06d2d2a0084d9ea192c2879e145b8e` with the device open diagnostics
 backported from `6b5ef28828ded73a41f20e9303aac47f578db796`.
+This revision adds the scheduling and program reuse changes through
+`50fc9dac7b542e7f46d012d7b7d45d6016a9f76a` and the parallel, tiled
+and packed product library changes through upstream revision
+`82f5f22007433f76acac9dbbbfffdfeecfe33e86`. Existing image pins
+and hardware dependencies are unchanged.
 The SDK ships their Rust implementation, tests and local C11 loader
 fixtures. Checks against matching firmware C headers and ARC executables
 run in the upstream tree. Firmware sources, binaries and vendor libraries

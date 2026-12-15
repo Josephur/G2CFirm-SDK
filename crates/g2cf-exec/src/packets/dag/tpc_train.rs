@@ -178,12 +178,13 @@ impl Dag {
         if !(2..=SLOTS).contains(&work.len()) {
             return Err(PacketError::Length);
         }
-        programs.extend_from_slice(work[0].program());
-        let mut lengths = vec![programs.len() as u32 * 4];
-        for pair in work.windows(2) {
-            let update = pair[1].program_after(pair[0])?;
-            lengths.push(update.len() as u32 * 4);
-            programs.extend(update);
+        let mut sequence = crate::tpc::LaunchSequence::default();
+        let mut lengths = Vec::with_capacity(work.len());
+        let mut offset = 0;
+        for launch in work {
+            sequence.append(launch, &mut programs)?;
+            lengths.push((programs.len() - offset) as u32 * 4);
+            offset = programs.len();
         }
         let context_offset = programs.len() * 4;
         for (i, t) in work.iter().enumerate() {

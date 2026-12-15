@@ -25,6 +25,9 @@ mod fast_sync;
 mod independent;
 mod mme_replay;
 mod mme_run;
+mod parallel;
+pub(crate) use parallel::GraphNodes;
+pub use parallel::ParallelGemm;
 mod pipeline;
 mod planning;
 pub use planning::{ChainBlock, PairBlock, ScheduleReport, WorkGroup, WorkKind};
@@ -45,7 +48,7 @@ mod tests;
 mod tpc_train;
 mod validate;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) use validate::{Access, accesses, flight_accesses};
+pub(crate) use validate::{Access, accesses, flight_accesses, graph_accesses};
 mod wide_compact;
 mod windows;
 use fast_sync::Signals;
@@ -140,6 +143,13 @@ pub(crate) enum Fusion {
     )]
     RoutedPipeline,
     MixedPipeline,
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+        expect(dead_code)
+    )]
+    BalancedMixed,
+    MixedThroughput,
+    TiledMixed,
     ReusedContexts,
     ShortPrograms,
     FastSync,
@@ -198,6 +208,7 @@ pub struct Dag {
     compact: Option<DagCompactPlan>,
     stock_mme_wds: u32,
     short_mme_programs: bool,
+    parallel: parallel::Plan,
     issued_mme_wds: u32,
     tpc_train_lengths: Vec<u8>,
     report: Option<Box<ScheduleReport>>,
@@ -246,7 +257,15 @@ impl Dag {
             .iter()
             .map(|&(w, k)| KernelBinding::from_authenticated(w, k))
             .collect();
-        Self::build(nodes, buffers, commands, &bindings, pool, None, signaling)
+        Self::build(
+            &GraphNodes::plain(nodes),
+            buffers,
+            commands,
+            &bindings,
+            pool,
+            None,
+            signaling,
+        )
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
@@ -280,6 +299,27 @@ impl Dag {
         h6: Option<(&h6::VerifiedH6, Span)>,
         signaling: Signaling,
     ) -> Result<Self> {
+        Self::compile(
+            &GraphNodes::plain(nodes),
+            buffers,
+            commands,
+            kernels,
+            pool,
+            h6,
+            signaling,
+        )
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub(crate) fn compile(
+        graph: &GraphNodes<'_>,
+        buffers: &[Span],
+        commands: Span,
+        kernels: &[KernelBinding],
+        pool: &SyncPool,
+        h6: Option<(&h6::VerifiedH6, Span)>,
+        signaling: Signaling,
+    ) -> Result<Self> {
         let verified_table = match h6 {
             Some((proof, table)) => {
                 if !proof.matches(table) {
@@ -290,7 +330,7 @@ impl Dag {
             None => None,
         };
         Self::build(
-            nodes,
+            graph,
             buffers,
             commands,
             kernels,
@@ -336,7 +376,7 @@ impl Dag {
     }
 
     fn build(
-        nodes: &[Node],
+        graph: &GraphNodes<'_>,
         buffers: &[Span],
         commands: Span,
         kernels: &[KernelBinding],
@@ -344,6 +384,25 @@ impl Dag {
         verified_h6_table: Option<Span>,
         signaling: Signaling,
     ) -> Result<Self> {
+        let nodes = graph.nodes;
+        // Use exactly the mixed policy for validation, order and signal
+        // lowering. The optional second layout changes only list boundaries.
+        let (signaling, balance) = match signaling {
+            Signaling::Fused {
+                table,
+                depth,
+                policy:
+                    policy @ (Fusion::BalancedMixed | Fusion::MixedThroughput | Fusion::TiledMixed),
+            } => (
+                Signaling::Fused {
+                    table,
+                    depth,
+                    policy: Fusion::MixedPipeline,
+                },
+                Some(policy),
+            ),
+            other => (other, None),
+        };
         let compact_table = match signaling {
             Signaling::Compact(table) | Signaling::CompactGrouped(table) => Some(table),
             Signaling::Fused {
@@ -359,6 +418,18 @@ impl Dag {
             _ => None,
         };
         let has_edma = nodes.iter().any(|n| matches!(n.op, Operation::Edma(_)));
+        if !graph.parallel.is_empty()
+            && (has_edma
+                || !matches!(
+                    signaling,
+                    Signaling::Fused {
+                        policy: Fusion::MixedPipeline,
+                        ..
+                    }
+                ))
+        {
+            return Err(PacketError::Job);
+        }
         let edma_pipeline = matches!(
             signaling,
             Signaling::Fused {
@@ -409,13 +480,13 @@ impl Dag {
             signaling
         };
         let mut validated = validate::order(
-            nodes,
+            graph,
             buffers,
             commands,
             kernels,
             verified_h6_table,
             compact_table,
-            windowed,
+            windowed || (balance == Some(Fusion::TiledMixed) && !has_edma),
         )?;
         let mut dag = Self::empty(
             commands,
@@ -423,6 +494,7 @@ impl Dag {
             validated.compact,
             validated.stock_mme_wds,
         );
+        dag.parallel = graph.parallel.clone();
         dag.short_mme_programs = matches!(
             signaling,
             Signaling::Fused {
@@ -639,8 +711,14 @@ impl Dag {
                     Some((Fusion::MixedPipeline | Fusion::ReusedContexts, _))
                 );
                 if mixed && partition.fits_group(4) {
-                    let used =
-                        dag.mixed_prefix(plan, schedule, pool, &mut signals, &mut partition)?;
+                    let used = dag.mixed_prefix(
+                        plan,
+                        schedule,
+                        pool,
+                        &mut signals,
+                        &mut partition,
+                        balance == Some(Fusion::TiledMixed),
+                    )?;
                     if used != 0 {
                         schedule = &schedule[used..];
                         continue;
@@ -782,6 +860,19 @@ impl Dag {
             dag.dispatch_map = report.index_dispatches(nodes, &dag.dispatches)?;
         } else {
             dag.index_linear(nodes)?;
+        }
+        dag.parallel.finish()?;
+        if !has_edma {
+            if let (Some(plan), Some(policy)) = (&grouped, balance) {
+                return Ok(dag.balance_mixed(
+                    plan,
+                    &validated.schedule,
+                    pool,
+                    signaling,
+                    policy,
+                    &graph.parallel,
+                ));
+            }
         }
         Ok(dag)
     }
@@ -1098,6 +1189,7 @@ impl Dag {
             compact,
             stock_mme_wds,
             short_mme_programs: false,
+            parallel: parallel::Plan::default(),
             issued_mme_wds: 0,
             report: None,
             dispatch_map: Box::default(),
@@ -1327,16 +1419,17 @@ impl Dag {
                 programs.extend_from_slice(gate);
             }
             let desc = match op {
-                Operation::Gemm(g) => g.descriptor(tile, engine as u32, 0),
-                Operation::Fp32(g) => g.descriptor(tile, engine as u32, 0),
+                Operation::Gemm(g) => self.parallel.descriptor(g, tile, engine),
+                Operation::Fp32(g) => g
+                    .descriptor(tile, engine as u32, 0)
+                    .map_err(|_| PacketError::Job),
                 Operation::Edma(_)
                 | Operation::Tpc(_)
                 | Operation::CompactMme(_)
                 | Operation::Reduction(_) => {
                     return Err(PacketError::Job);
                 }
-            }
-            .map_err(|_| PacketError::Job)?;
+            }?;
             programs.extend(mme_program(desc.words())?);
         }
         let job = self.stage_page(Group::Mme, &programs, true, Some(&mme_context(CMD_COMMIT)))?;
@@ -1455,7 +1548,15 @@ impl Dag {
             .iter()
             .map(|&(w, k)| KernelBinding::from_authenticated(w, k))
             .collect();
-        let validated = validate::order(nodes, buffers, commands, &bindings, None, None, false)?;
+        let validated = validate::order(
+            &GraphNodes::plain(nodes),
+            buffers,
+            commands,
+            &bindings,
+            None,
+            None,
+            false,
+        )?;
         let mut plan = Self::empty(commands, validated.needs_h6, None, validated.stock_mme_wds);
         for step in validated.schedule {
             let validate::ScheduleStep::Single(id) = step else {

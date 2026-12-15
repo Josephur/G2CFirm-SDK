@@ -89,18 +89,11 @@ impl Batch {
         }
         // A zero-row descriptor retains its signal. A train consumer
         // must wait for the last physical slot, not just the first.
-        let extra = train.slots().checked_sub(1).ok_or(PacketError::Job)?;
-        let ordinal = mme.ordinals.last_mut().ok_or(PacketError::Job)?;
-        *ordinal = ordinal.checked_add(extra).ok_or(PacketError::Length)?;
-        virt_sob_value(M, *ordinal)?;
+        mme.extend_signals(train.slots() as usize)?;
         mme.routed = mme
             .routed
             .checked_add(train.slots())
             .ok_or(PacketError::Length)?;
-        for _ in 1..train.slots() {
-            mme.wds += 1;
-            mme.contexts.extend(mme_context(CMD_COMMIT));
-        }
         Ok(Some(step))
     }
 }

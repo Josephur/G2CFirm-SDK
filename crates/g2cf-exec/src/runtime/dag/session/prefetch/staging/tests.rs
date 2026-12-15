@@ -37,7 +37,7 @@ impl Fixture {
     }
 
     fn bind(&self, graph: Vec<Node>, pairs: &[[Span; 2]]) -> Result<Vec<Node>> {
-        stage(graph, &[self.h, self.s], self.s, pairs)
+        stage(graph, &[self.h, self.s], self.s, pairs, immediate(pairs)?)
     }
 }
 
@@ -186,6 +186,10 @@ fn invalid_scratch_fails_even_if_another_option_is_faster() {
             elapsed: Duration::from_nanos(2),
         },
     ];
+    let choices = choices.map(|measured| WeightSchedule {
+        measured,
+        direct_uses: immediate(measured.bindings).unwrap(),
+    });
     for winner in [None, Some(0), Some(1)] {
         assert!(select_nodes(f.graph(1), &[f.h, f.s], f.s, &choices, winner).is_err());
     }
@@ -325,4 +329,138 @@ fn transposed_fp8_input_and_fp32_output_use_byte_pitches() {
     assert_eq!(rebound.b_layout(), BLayout::Nk);
     assert_eq!(rebound.row_strides()[1], 2176);
     assert_eq!(nodes[1].after, [0]);
+    let make = |offset| Node {
+        op: Operation::Fp32(
+            Fp32Gemm::fp8_143(
+                24,
+                2048,
+                512,
+                BLayout::Nk,
+                Fp8Matrix::new(BASE + B, B, 2048, 7),
+                Fp8Matrix::new(BASE, bytes, 2176, 7),
+                Fp32Matrix::new(BASE + offset, B, 512),
+            )
+            .unwrap(),
+        ),
+        after: vec![],
+    };
+    let delayed = stage(
+        vec![make(2 * B), make(3 * B)],
+        &[f.h, f.s],
+        f.s,
+        &[[src, dst]],
+        &[1],
+    )
+    .unwrap();
+    for (node, weight) in delayed[1..].iter().zip([src, dst]) {
+        let Operation::Fp32(used) = node.op else {
+            panic!()
+        };
+        assert_eq!(used.matrix_spans()[1], (weight.address(), bytes));
+        assert_eq!(used.row_strides()[1], 2176);
+    }
+    assert!(delayed[1].after.is_empty());
+    assert_eq!(delayed[2].after, [0]);
+}
+
+#[test]
+fn first_and_last_switch_preserve_receipts_at_the_64_product_limit() {
+    let f = Fixture::new();
+    let commands = Arena::hbm(BASE + (192 << 20), 8 << 20).unwrap().backing();
+    let pool = SyncPool::new(0x1000_007f_fc50_0000, 512, 8, 640, 24).unwrap();
+    let buffers = &[f.h, f.s];
+    let pair = &f.pairs[1..];
+    let graph = f.graph(63);
+    let immediate = f.bind(graph.clone(), pair).unwrap();
+    let mut images = std::collections::BTreeSet::new();
+    for direct in [0, 1, 2, 7, 8, 15, 16, 31, 32, 62] {
+        let nodes = stage(graph.clone(), buffers, f.s, pair, &[direct]).unwrap();
+        assert!(matches!(nodes[0].op, Operation::Edma(_)));
+        assert!(nodes[0].after.is_empty());
+        assert!(nodes[1].after.is_empty());
+        for (i, n) in nodes[2..].iter().enumerate() {
+            let moved = i >= direct;
+            assert_eq!(b_address(n), pair[0][usize::from(moved)].address());
+            assert_eq!(n.after.as_slice(), if moved { &[0][..] } else { &[] });
+        }
+        let dag = Dag::new_edma_retiring(&nodes, buffers, commands, &[], &pool).unwrap();
+        assert_eq!(dag.edma_issues().unwrap().len(), 5);
+        assert_eq!(dag.increments(), 1);
+        assert_eq!(dag.edma_counters(), [0; 2]);
+        if direct == 0 {
+            let old = Dag::new_edma_retiring(&immediate, buffers, commands, &[], &pool).unwrap();
+            assert_eq!(old.image(), dag.image());
+        }
+        assert!(images.insert(dag.image().1.to_vec()));
+    }
+    for counts in [&[][..], &[63], &[usize::MAX], &[0, 0]] {
+        assert!(stage(graph.clone(), buffers, f.s, pair, counts).is_err());
+    }
+    assert!(stage(graph, buffers, f.s, &[], &[0]).is_err());
+}
+
+#[test]
+fn interleaved_bindings_count_exact_b_only_and_keep_control_edges() {
+    let f = Fixture::new();
+    let mut nodes = f.graph(5);
+    // B0, B1, B0, B1, B0, B1. A0 is also a read of the B1 allocation.
+    for i in [0, 2, 4] {
+        let Operation::Gemm(g) = nodes[i].op else {
+            panic!()
+        };
+        let [a, _, c] = g.matrix_spans();
+        nodes[i] = product(
+            if i == 0 { f.pairs[1][0].address() } else { a.0 },
+            BASE,
+            c.0,
+        );
+    }
+    nodes[2].after = vec![1];
+    nodes[5].after = vec![4];
+    let graph = stage(nodes, &[f.h, f.s], f.s, &f.pairs, &[2, 1]).unwrap();
+    for (i, n) in graph[2..].iter().enumerate() {
+        let pair = i % 2;
+        let staged = i / 2 >= [2, 1][pair];
+        assert_eq!(b_address(n), f.pairs[pair][usize::from(staged)].address());
+        assert_eq!(n.after.contains(&pair), staged);
+    }
+    assert_eq!(graph[4].after, [3]);
+    assert_eq!(graph[7].after, [6, 1]);
+    let commands = Arena::hbm(BASE + (192 << 20), 8 << 20).unwrap().backing();
+    let pool = SyncPool::new(0x1000_007f_fc50_0000, 512, 8, 640, 24).unwrap();
+    let dag = Dag::new_edma_retiring(&graph, &[f.h, f.s], commands, &[], &pool).unwrap();
+    assert_eq!(dag.increments(), 1);
+    assert_eq!(dag.edma_issues().unwrap().len(), 10);
+    assert_eq!(dag.edma_counters(), [0, 0]);
+}
+
+#[test]
+fn invalid_delays_are_rejected_even_for_losing_alternatives() {
+    let f = Fixture::new();
+    let option = |elapsed, direct_uses| WeightSchedule {
+        measured: WeightStaging {
+            bindings: &f.pairs[1..],
+            elapsed: Duration::from_nanos(elapsed),
+        },
+        direct_uses,
+    };
+    let mut choices = [option(10, &[2]), option(10, &[0])];
+    let fastest = |d, c: &[WeightSchedule<'_>]| WeightSchedule::fastest(Duration::from_nanos(d), c);
+    assert_eq!(fastest(10, &choices).unwrap(), None);
+    assert_eq!(fastest(20, &choices).unwrap(), Some(0));
+    let bind =
+        |cs: &[WeightSchedule<'_>], winner| select_nodes(f.graph(3), &[f.h, f.s], f.s, cs, winner);
+    let direct = bind(&choices, None).unwrap();
+    assert_eq!(direct.len(), 4);
+    for winner in 0..2 {
+        let nodes = bind(&choices, Some(winner)).unwrap();
+        assert_eq!(b_address(&nodes[2]), f.pairs[1][winner].address());
+        assert_eq!(b_address(&nodes[4]), f.pairs[1][1].address());
+    }
+    choices[1] = option(20, &[]);
+    assert!(fastest(5, &choices).is_err());
+    choices[1] = option(20, &[3]);
+    for winner in [None, Some(0), Some(1)] {
+        assert!(bind(&choices, winner).is_err());
+    }
 }

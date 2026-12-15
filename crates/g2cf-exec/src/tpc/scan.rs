@@ -80,6 +80,23 @@ pub(super) fn needs_h6(text: &[u8]) -> Result<bool, Error> {
     Ok(required)
 }
 
+// Only authenticated instruction pairs reach this check. Gen3 SPU
+// JMPA (0x25) is position dependent, including its register form.
+// A full-width LOOP has no second SPU. In compressed pairs, only
+// arithmetic halves carry SPU opcodes. See CORPUS_TRACEABILITY.md.
+pub(super) fn has_absolute_jump(text: &[u8]) -> bool {
+    text.chunks_exact(32).any(|pair| {
+        let jmpa = |byte: u8| byte >> 2 == 0x25;
+        if pair[0] & 1 == 0 {
+            jmpa(pair[0])
+        } else {
+            [pair[0], pair[16]]
+                .into_iter()
+                .any(|b| b & 3 == 1 && jmpa(b))
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -14,8 +14,9 @@ use crate::{
     packets::{
         self, Group, SyncPool,
         dag::{
-            CompactTrain, Dag, DagCompactPlan, DispatchInfo, Fusion, KernelBinding,
-            MmeContextDmaStats, Node, Operation, ScheduleReport, Signaling, WindowPolicy,
+            CompactTrain, Dag, DagCompactPlan, DispatchInfo, Fusion, GraphNodes, KernelBinding,
+            MmeContextDmaStats, Node, Operation, ParallelGemm, ScheduleReport, Signaling,
+            WindowPolicy,
         },
         h6::{READBACK_BYTES, VerifiedH6},
     },
@@ -35,7 +36,9 @@ mod flights;
 pub use flights::{Flight, FlightBank, FlightProfile, FlightQueue, FlightReport, PreparedFlight};
 mod prefetch;
 mod profiles;
-pub use prefetch::{PrefetchSession, PreparedPrefetch, WeightPlacement, WeightStaging};
+pub use prefetch::{
+    PrefetchSession, PreparedPrefetch, WeightPlacement, WeightSchedule, WeightStaging,
+};
 mod sequence;
 pub use sequence::{
     DeviceMarkers, PreparedQueueTrace, PreparedSplitQueueTrace, ProfiledRun, QueueCapture,
@@ -630,6 +633,15 @@ impl PreparedDag {
 
     pub(super) fn image_bytes(&self) -> &[u8] {
         self.graph.image().1
+    }
+
+    /// SHA-384 of the sealed, unmarked command pages on the host, including
+    /// the per-processor static programs and dynamic work contexts. Useful
+    /// for comparing two builds with the same buffer addresses. This omits
+    /// dispatch metadata, kernel text and external tables. Use
+    /// [DagSession::verify_program] for a separate device readback.
+    pub fn command_sha384(&self) -> [u8; 48] {
+        g2cf_proto::crypto::sha384(self.image_bytes())
     }
 
     pub fn command_pages(&self) -> usize {
@@ -1501,7 +1513,7 @@ impl ResidentState {
         signaling: Signaling,
     ) -> Result<(usize, usize, Dag)> {
         let (first, pages, graph, shared) =
-            self.plan_dag_with_sharing(nodes, pool, signaling, false)?;
+            self.plan_dag_with_sharing(&GraphNodes::plain(nodes), pool, signaling, false)?;
         if shared.is_some() {
             return Err("unexpected shared Compact MME table".into());
         }
@@ -1510,12 +1522,13 @@ impl ResidentState {
 
     fn plan_dag_with_sharing(
         &self,
-        nodes: &[Node],
+        input: &GraphNodes<'_>,
         pool: &SyncPool,
         signaling: Signaling,
         share_identical_tables: bool,
     ) -> Result<(usize, usize, Dag, Option<u64>)> {
         self.check_healthy()?;
+        let nodes = input.nodes;
         if matches!(
             signaling,
             Signaling::Fused {
@@ -1586,8 +1599,8 @@ impl ResidentState {
             None
         };
 
-        let mut graph = Dag::new_with_capabilities(
-            nodes,
+        let mut graph = Dag::compile(
+            input,
             &self.data_buffers,
             slot_span,
             &used_kernels,
@@ -1880,6 +1893,43 @@ impl DagBinder<'_> {
         Ok(Dag::with_data_dependencies(
             nodes,
             &self.state.data_buffers,
+        )?)
+    }
+
+    /// Infer edges before [DagSession::prepare_tiled_mixed_pipeline].
+    /// See [Dag::with_tiled_dependencies] for the larger logical budget
+    /// and the unchanged completion and command ring bounds.
+    pub fn with_tiled_dependencies(&self, nodes: Vec<Node>) -> Result<Vec<Node>> {
+        self.state.check_healthy()?;
+        Ok(Dag::with_tiled_dependencies(
+            nodes,
+            &self.state.data_buffers,
+        )?)
+    }
+
+    /// Infer every tensor edge of both products. See
+    /// [Dag::with_parallel_dependencies] for required control edges.
+    pub fn with_parallel_dependencies(
+        &self,
+        nodes: Vec<Node>,
+        pairs: &[ParallelGemm],
+    ) -> Result<Vec<Node>> {
+        self.state.check_healthy()?;
+        Ok(Dag::with_parallel_dependencies(
+            nodes,
+            pairs,
+            &self.state.data_buffers,
+        )?)
+    }
+
+    /// Build a graph with optional overlap at designated adjacent pairs.
+    /// See [Dag::with_adjacent_pairs] for the ordering and purity contract.
+    pub fn with_adjacent_pairs(&self, nodes: Vec<Node>, ordered: &[usize]) -> Result<Vec<Node>> {
+        self.state.check_healthy()?;
+        Ok(Dag::with_adjacent_pairs(
+            nodes,
+            &self.state.data_buffers,
+            ordered,
         )?)
     }
 
@@ -2705,18 +2755,85 @@ impl DagSession {
     /// descriptors per engine share a dispatch. Every route publisher
     /// stays with its consuming train. An MME consumer observes the last
     /// signal of a train, including zero-row descriptors.
+    ///
+    /// On long Compact schedules the compiler also tries placing cuts
+    /// where fewer dependencies cross engines. It takes the alternative
+    /// only when it removes at least two MME-to-TPC relays and reduces
+    /// compute credits without increasing command storage or completion
+    /// windows. For the one-pass control see [Self::prepare_greedy_mixed_pipeline].
     pub fn prepare_mixed_pipeline(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::MixedThroughput, bind)
+    }
+
+    /// Pack eligible BF16 and FP8-143 tiles in mixed dispatches.
+    /// Each tile retains its own physical work descriptor and signal.
+    /// Consumers wait for the entire product. A large product can delay
+    /// independent work at the next list boundary, so measure this policy.
+    /// See [Dag::new_tiled_mixed_pipeline] for eligibility.
+    pub fn prepare_tiled_mixed_pipeline(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::TiledMixed, bind)
+    }
+
+    /// Prepare a mixed pipeline with explicit [ParallelGemm] companions.
+    /// Each selected node uses both engines for different narrow products.
+    /// It occupies one passthrough slot, with one set of predecessors and
+    /// one completion. A short result can wait longer for its sibling.
+    /// Recompute any Compact route offsets from that combined schedule.
+    ///
+    /// Supply all dependencies or call [DagBinder::with_parallel_dependencies]
+    /// with the final indices and the same companions. Both outputs remain
+    /// owned by this graph until completion. Compute eDMA nodes are excluded.
+    pub fn prepare_parallel_gemms(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<(Vec<Node>, Vec<ParallelGemm>)>,
+    ) -> Result<PreparedDag> {
+        self.state.check_healthy()?;
+        self.session.dev.check_chain_pools()?;
+        self.state.clear_carried_idle();
+        let (nodes, pairs) = bind(&DagBinder { state: &self.state })?;
+        self.prepare_graph(
+            &GraphNodes::new(&nodes, &pairs)?,
+            Signaling::Fused {
+                table: None,
+                depth: self.session.compute.state.sos_num,
+                policy: Fusion::MixedThroughput,
+            },
+            None,
+        )
+    }
+
+    /// Also consider cuts that save compute credits but remove fewer
+    /// than two relays. This can fit a smaller command pool on later
+    /// preparations, at the cost of a second lowering pass and sometimes
+    /// longer execution. The initial, greedy layout must still fit.
+    pub fn prepare_mixed_for_credits(
+        &mut self,
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_optimized(Fusion::BalancedMixed, bind)
+    }
+
+    /// Fill each mixed list as far as possible. Avoids considering a
+    /// second layout during preparation and preserves the original cuts.
+    pub fn prepare_greedy_mixed_pipeline(
         &mut self,
         bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
     ) -> Result<PreparedDag> {
         self.prepare_optimized(Fusion::MixedPipeline, bind)
     }
 
-    /// Opt-in variant of [Self::prepare_mixed_pipeline] that pins the canonical
+    /// Opt-in variant of [Self::prepare_greedy_mixed_pipeline] that pins the canonical
     /// wait-free `mme_context(CMD_COMMIT)` in context slot 0 on its first use
     /// in each mixed MME list and reuses it (`dma_completion = 0`) on
     /// subsequent identical WDs, cycling custom WDs through slots `1..=7` with
-    /// ordered FIFO channel-2 DMA retirement.
+    /// ordered FIFO channel-2 DMA retirement. These lists keep the original
+    /// cuts and can use more credits than [Self::prepare_mixed_pipeline].
     ///
     /// Strictly gated to clean-room MME ARC sessions
     /// ([Self::open_compact_mme] / [Self::open_compact_mme_reports]), which
@@ -2845,7 +2962,11 @@ impl DagSession {
         Ok((wall, sum))
     }
 
-    pub(super) fn check_kernel_image(&mut self, code: StagedKernel, image: &[u8]) -> Result<()> {
+    pub(in crate::runtime) fn check_kernel_image(
+        &mut self,
+        code: StagedKernel,
+        image: &[u8],
+    ) -> Result<()> {
         self.state.check_healthy()?;
         if !self.state.staged_kernels.contains(&code) || self.session.download(code.span)? != image
         {
@@ -2909,11 +3030,20 @@ impl DagSession {
         signaling: Signaling,
         flight: Option<FlightBank>,
     ) -> Result<PreparedDag> {
+        self.prepare_graph(&GraphNodes::plain(nodes), signaling, flight)
+    }
+
+    fn prepare_graph(
+        &mut self,
+        input: &GraphNodes<'_>,
+        signaling: Signaling,
+        flight: Option<FlightBank>,
+    ) -> Result<PreparedDag> {
         let second = flight == Some(FlightBank::B);
         let alternate = second.then(|| self.sync.second_pool()).transpose()?;
         let pool = alternate.as_ref().unwrap_or(&self.sync.pool);
         let (first_page, pages, graph, shared_table_id) = self.state.plan_dag_with_sharing(
-            nodes,
+            input,
             pool,
             signaling,
             self.compact_setup.share_identical_tables,
@@ -2929,7 +3059,7 @@ impl DagSession {
         // Remember writes even on graphs prepared before a conflicting table.
         let route_window_writes = if let Some(c) = &self.state.compact {
             let window = c.table_pool.address() >> 28;
-            let writes: Vec<_> = packets::dag::flight_accesses(nodes, &self.state.data_buffers)?
+            let writes: Vec<_> = packets::dag::graph_accesses(input, &self.state.data_buffers)?
                 .into_iter()
                 .filter_map(|(s, write)| {
                     (write
@@ -3721,7 +3851,7 @@ pub(super) mod tests {
             share_identical_tables: bool,
         ) -> Result<PreparedDag> {
             let (first, pages, graph, shared) = self.0.plan_dag_with_sharing(
-                nodes,
+                &GraphNodes::plain(nodes),
                 &sync_pool(),
                 Signaling::Fused {
                     table: None,

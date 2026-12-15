@@ -229,3 +229,73 @@ fn dependency_builder_also_accepts_a_windowed_compact_graph() {
         ));
     }
 }
+
+#[test]
+fn tiled_dependencies_bound_logical_nodes_and_check_the_actual_single_ring() {
+    let buffers = &[span(16 << 20, 72 << 20)];
+    let depth = 128;
+    let tiled = Signaling::Fused {
+        table: None,
+        depth,
+        policy: Fusion::TiledMixed,
+    };
+    let control = Signaling::Fused {
+        table: None,
+        depth,
+        policy: Fusion::MixedThroughput,
+    };
+    let max = (RING - 256) / 56;
+    for n in [max + 1, 4096] {
+        let mut nodes = chain(n);
+        for node in &mut nodes {
+            node.after.clear();
+        }
+        assert_eq!(
+            Dag::with_data_dependencies(nodes.clone(), buffers).err(),
+            Some(PacketError::Length)
+        );
+        let nodes = Dag::with_tiled_dependencies(nodes, buffers).unwrap();
+        for (i, node) in nodes.iter().enumerate().skip(1) {
+            assert!(node.after.contains(&(i - 1)));
+        }
+        assert_eq!(
+            encode(&nodes, 2 * n, control).err(),
+            Some(PacketError::Length)
+        );
+        let d = encode(&nodes, 2 * n, tiled).unwrap();
+        assert_eq!(d.stock_mme_wds, n as u32);
+        assert_eq!(d.issued_mme_wds, n as u32);
+        assert_eq!(d.increments(), n.div_ceil(64) as u32);
+        assert!(d.windows.is_empty());
+        for (i, ids) in (0..n).collect::<Vec<_>>().chunks(64).enumerate() {
+            assert_eq!(d.dispatch_nodes(i), Some(ids));
+        }
+        for start in [0, 244, u32::MAX - 3] {
+            let first = || Ccb::new(start, 256, 4).unwrap();
+            let words = d
+                .enqueue(first(), 1, CG, [4, 24], depth)
+                .unwrap()
+                .finish()
+                .unwrap();
+            assert!((1..=RING - 256).contains(&(words.len() * 4)));
+            assert_eq!(
+                d.enqueue(first(), 1, CG, [4, 24], d.increments()).err(),
+                Some(PacketError::Completion)
+            );
+        }
+        assert_eq!(encode(&nodes, 1, tiled).err(), Some(PacketError::Length));
+    }
+    let mut over = chain(4097);
+    over[0].after.push(usize::MAX);
+    assert_eq!(
+        Dag::with_tiled_dependencies(over.clone(), buffers).err(),
+        Some(PacketError::Length)
+    );
+    assert_eq!(encode(&over, 8194, tiled).err(), Some(PacketError::Length));
+    over.pop();
+    assert_eq!(
+        Dag::with_tiled_dependencies(over.clone(), buffers).err(),
+        Some(PacketError::Job)
+    );
+    assert_eq!(encode(&over, 8192, tiled).err(), Some(PacketError::Job));
+}

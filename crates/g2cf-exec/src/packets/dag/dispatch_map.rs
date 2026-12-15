@@ -7,7 +7,7 @@ use super::*;
 /// One scheduler dispatch in a graph, including unmarked lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DispatchInfo {
-    /// The work group index and zero-based tile. For planned graphs the
+    /// The work group index and first zero-based tile. For planned graphs the
     /// index also points into [ScheduleReport::groups].
     /// An ordinary product may span several dispatches. A train, pair
     /// or fused group always has a single entry with `tile == 0`.
@@ -46,8 +46,24 @@ impl Dag {
         if self.linear.ids.len() != nodes.len() {
             return Err(PacketError::Job);
         }
-        let work = (0..self.linear.ends.len())
-            .map(|index| (self.linear.group(index).expect("recorded group"), None));
+        let work = (0..self.linear.ends.len()).map(|index| {
+            let kind = self
+                .linear
+                .packed_products
+                .binary_search(&index)
+                .is_ok()
+                .then_some(WorkKind::MatrixRun);
+            let step = if kind.is_some() {
+                pipeline::LONG_LIMIT
+            } else {
+                1
+            };
+            (
+                self.linear.group(index).expect("recorded group"),
+                kind,
+                step,
+            )
+        });
         self.dispatch_map = index(nodes, &self.dispatches, work)?;
         Ok(())
     }
@@ -59,12 +75,19 @@ impl Dag {
 pub(super) struct LinearGroups {
     ids: Vec<usize>,
     ends: Vec<usize>,
+    packed_products: Vec<usize>,
 }
 
 impl LinearGroups {
     pub(super) fn push(&mut self, ids: impl Iterator<Item = usize>) {
         self.ids.extend(ids);
         self.ends.push(self.ids.len());
+    }
+
+    // A singleton normally emits a work dispatch per tile. A product
+    // packed by the mixed encoder occupies consecutive whole lists.
+    pub(super) fn mark_packed_product(&mut self) {
+        self.packed_products.push(self.ends.len());
     }
 
     fn group(&self, index: usize) -> Option<&[usize]> {
@@ -90,7 +113,7 @@ impl ScheduleReport {
             dispatches,
             self.groups
                 .iter()
-                .map(|g| (g.nodes.as_slice(), Some(g.kind))),
+                .map(|g| (g.nodes.as_slice(), Some(g.kind), 1)),
         )
     }
 }
@@ -98,18 +121,20 @@ impl ScheduleReport {
 fn index<'a>(
     nodes: &[Node],
     dispatches: &[Dispatch],
-    groups: impl Iterator<Item = (&'a [usize], Option<WorkKind>)>,
+    groups: impl Iterator<Item = (&'a [usize], Option<WorkKind>, usize)>,
 ) -> Result<Box<[DispatchInfo]>> {
-    let mut work = groups.enumerate().flat_map(|(index, (ids, kind))| {
-        // A single multi-tile ordinary product issues once per tile,
-        // except when packed as a complete list behind a shared barrier.
+    let mut work = groups.enumerate().flat_map(|(index, (ids, kind, step))| {
+        // A packed product records the first physical tile in each list.
         let count = match (ids, kind) {
+            ([id], _) if step > 1 => validate::stock_counts(&nodes[*id].op).1,
             ([id], None | Some(WorkKind::Matrix)) => {
                 validate::stock_counts(&nodes[*id].op).1.max(1)
             }
             _ => 1,
         };
-        (0..count).map(move |tile| (index, tile, ids, kind))
+        (0..count)
+            .step_by(step)
+            .map(move |tile| (index, tile, ids, kind))
     });
     let mut map = Vec::with_capacity(dispatches.len());
     for dispatch in dispatches {

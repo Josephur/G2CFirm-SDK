@@ -469,6 +469,7 @@ impl Dag {
                 compact: self.compact.clone(),
                 stock_mme_wds: self.stock_mme_wds,
                 short_mme_programs: self.short_mme_programs,
+                parallel: Default::default(),
                 issued_mme_wds: self.issued_mme_wds,
                 report: None,
                 dispatch_map: Box::default(),

@@ -1532,3 +1532,5 @@ fn long_pipeline_exact_chunk_boundaries_and_virt_sob_bounds() {
         }
     }
 }
+
+mod adjacent;

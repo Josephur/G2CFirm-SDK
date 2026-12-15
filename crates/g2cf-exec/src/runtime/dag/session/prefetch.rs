@@ -6,7 +6,7 @@ use super::*;
 use crate::{packets::dag::EdmaTransfer, tpc::Element};
 
 mod staging;
-pub use staging::WeightStaging;
+pub use staging::{WeightSchedule, WeightStaging};
 
 /// Checked full and resident command images. A banked plan additionally
 /// holds an image for each individual root HBM → SRAM transfer.
@@ -139,17 +139,22 @@ impl Roots {
 // A same-dispatch copy must match the exact consumer view so dataflow
 // validation can prove which bytes are produced before the matrix read.
 #[derive(Clone, Copy)]
-enum CopyScope {
+enum CopyScope<'a> {
     Footprint,
-    Consumer,
+    // One count per binding. Copy at dispatch, but leave the first
+    // matching products on HBM so they can run during the transfer.
+    Consumer(&'a [usize]),
 }
 
 fn weight_copies(
     nodes: &mut Vec<Node>,
     pairs: &[[Span; 2]],
     sram: Span,
-    scope: CopyScope,
+    scope: CopyScope<'_>,
 ) -> Result<Vec<(usize, Operation)>> {
+    if matches!(scope, CopyScope::Consumer(counts) if counts.len() != pairs.len()) {
+        return Err("expected one direct-use count per staging binding".into());
+    }
     if pairs.is_empty()
         || pairs.len() > nodes.len()
         || nodes.iter().any(|n| {
@@ -174,6 +179,11 @@ fn weight_copies(
             return Err("invalid or duplicate prefetch binding".into());
         }
         let mut view = None;
+        let mut direct = match scope {
+            CopyScope::Footprint => 0,
+            CopyScope::Consumer(counts) => counts[i],
+        };
+        let first = replacements.len();
         for (index, node) in nodes.iter().enumerate() {
             let (range, input, [_, k, n], layout, pitch) = match node.op {
                 Operation::Gemm(g) => (
@@ -203,7 +213,7 @@ fn weight_copies(
                 g2cf_mme_desc::BLayout::Kn => (k, n),
                 g2cf_mme_desc::BLayout::Nk => (n, k),
             };
-            let pitched = if matches!(scope, CopyScope::Consumer) && rows > 1 && cols != pitch {
+            let pitched = if matches!(scope, CopyScope::Consumer(_)) && rows > 1 && cols != pitch {
                 let bytes = |x: u32| {
                     x.checked_mul(input.bytes())
                         .ok_or("B row exceeds eDMA limits")
@@ -219,6 +229,11 @@ fn weight_copies(
             {
                 return Err("incompatible B aliases".into());
             }
+            // Even a direct reader must agree with the copied view.
+            if direct > 0 {
+                direct -= 1;
+                continue;
+            }
             let op = match node.op {
                 Operation::Gemm(g) => Operation::Gemm(g.with_b_address(dst.address())?),
                 Operation::Fp32(g) => Operation::Fp32(g.with_b_address(dst.address())?),
@@ -227,6 +242,9 @@ fn weight_copies(
             replacements.push((index, op));
         }
         let (kind, pitched) = view.ok_or("prefetch source must match a complete B footprint")?;
+        if replacements.len() == first {
+            return Err("each staging binding needs at least one SRAM consumer".into());
+        }
         let t = match pitched {
             Some((rows, width, pitch)) => {
                 EdmaTransfer::pitched(src, dst, rows, width, [pitch; 2], kind)?
@@ -352,7 +370,9 @@ impl DagSession {
         )?;
         let remaining = roots.project(nodes, &fill.graph.copy_order, None);
         // Retain the refill lane's long lists, reductions, Compact trains
-        // and short stock deltas when the last copy disappears.
+        // and short stock deltas when the last copy disappears. Keep the
+        // fill-to-capacity policy across the refill and resident variants
+        // so dropping a copy does not also switch the list planner.
         let signal = if remaining
             .iter()
             .any(|node| matches!(node.op, Operation::Edma(_)))

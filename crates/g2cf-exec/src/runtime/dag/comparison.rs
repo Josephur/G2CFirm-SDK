@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Paired stock scheduler trials, including guarded output and accounting.
 use super::*;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const WARM: usize = 4;
 const TIMED: usize = 63;
@@ -22,6 +22,16 @@ impl Comparison {
         s: &mut DagSession,
         plans: &[PreparedDag; 2],
         trial: impl Fn(usize) -> (Vec<u8>, Vec<u8>),
+    ) -> Result<()> {
+        self.run_with_samples(s, plans, trial, |_, _, _| {})
+    }
+
+    pub fn run_with_samples(
+        &self,
+        s: &mut DagSession,
+        plans: &[PreparedDag; 2],
+        trial: impl Fn(usize) -> (Vec<u8>, Vec<u8>),
+        record: impl Fn(usize, [Duration; 2], [Duration; 2]),
     ) -> Result<()> {
         let mut host = [Vec::new(), Vec::new()];
         let mut drain = [Vec::new(), Vec::new()];
@@ -91,6 +101,11 @@ impl Comparison {
             }
         }
         if self.timed {
+            // Record pairs in trial order, after all the timed calls and
+            // correctness checks. Distribution reporting sorts each arm.
+            for i in 0..TIMED {
+                record(i, [host[0][i], host[1][i]], [drain[0][i], drain[1][i]]);
+            }
             for ((label, wall), active) in self.labels.into_iter().zip(host).zip(drain) {
                 compute::report_distribution(&format!("{label} host"), wall);
                 compute::report_distribution(&format!("{label} submit-to-drain"), active);

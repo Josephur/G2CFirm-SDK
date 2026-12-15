@@ -8,6 +8,8 @@
 //! `P -> T0 -> C1 -> T1 -> C2 -> T2` chains, independent guarded stock/passthrough
 //! spans, BF16 paired reductions with full post-reduction reloads, route
 //! changes, zero-row skips, 8-context wraps, and 64-WD physical splits.
+//! Four cut controls compare greedy lists with either the credit policy
+//! or the default repeated-relay policy.
 
 use super::*;
 use crate::{
@@ -25,7 +27,7 @@ const ELEMS_4096: usize = TRAIN_SLOTS * DIM;
 const ELEMS_2048: usize = 2048;
 const SLOT_BODY: usize = ELEMS_4096 * 2;
 const SLOT_PITCH: usize = SLOT_BODY + 2 * GUARD;
-const NUM_SLOTS: usize = 96;
+const NUM_SLOTS: usize = 216;
 const EXPERTS: usize = 16;
 const BANK_MAT_BYTES: usize = DIM * DIM * 2;
 const BANK_STRIDE: usize = BANK_MAT_BYTES + GUARD;
@@ -78,20 +80,68 @@ enum Case {
     /// WDs) straddling the 64-WD physical MME boundary both between `C1` and
     /// `C2` of one publisher (`60 + 8`) and on a 2-WD paired reduction (`63 + 2`).
     Split64,
+    /// Five independent 18-WD groups. Filling 64 WDs splits a group
+    /// between two trains. A cut at a group boundary can avoid a relay.
+    IndependentGroups,
+    /// Fifteen chains with no dependencies between successive publishers.
+    LongGroups,
+    /// A full TPC list would separate a train from its first TPC reader.
+    ReaderCut,
+    /// Three successive cuts after C1 when the TPC lane fills.
+    RepeatedReaders,
 }
 
 impl Case {
+    fn compares_cuts(self) -> bool {
+        matches!(
+            self,
+            Self::IndependentGroups | Self::LongGroups | Self::ReaderCut | Self::RepeatedReaders
+        )
+    }
+
     fn list(smoke: bool) -> &'static [Self] {
         if smoke {
-            &[Self::SmokeLinks, Self::Split64]
+            &[Self::SmokeLinks, Self::Split64, Self::IndependentGroups]
         } else {
-            &[Self::SmokeLinks, Self::Exact64TpcWrap, Self::Split64]
+            &[
+                Self::SmokeLinks,
+                Self::Exact64TpcWrap,
+                Self::Split64,
+                Self::IndependentGroups,
+                Self::LongGroups,
+                Self::ReaderCut,
+                Self::RepeatedReaders,
+            ]
         }
     }
 
     fn steps(self) -> Vec<Step> {
         let mut b = GraphBuilder::new();
         match self {
+            Self::ReaderCut | Self::RepeatedReaders => {
+                let groups = if self == Self::ReaderCut { 3 } else { 7 };
+                for i in 0..groups {
+                    let (last, out) = b.linked_group(i, SEED_SLOT, vec![]);
+                    // 31 + 31 + (32 + 32) * k leaves two TPC slots
+                    // for the publisher and T0 of the following group.
+                    let tail = if i < 2 {
+                        27
+                    } else if i + 1 == groups {
+                        0
+                    } else {
+                        28
+                    };
+                    let (last, out) = b.tpc_chain4096(out, last, tail);
+                    b.reduction_bf16(out, vec![last]);
+                }
+            }
+            Self::IndependentGroups | Self::LongGroups => {
+                let groups = if self == Self::LongGroups { 15 } else { 5 };
+                for i in 0..groups {
+                    let (last, output) = b.linked_group(i, SEED_SLOT, vec![]);
+                    b.reduction_bf16(output, vec![last]);
+                }
+            }
             Self::SmokeLinks => {
                 // Independent guarded stock/passthrough prefix (3 MME WDs).
                 let s0 = b.stock_bf16(INDEP_SLOT, vec![]);
@@ -1281,10 +1331,13 @@ impl Fixture<'_> {
         let order = [0usize, 1].map(|i| i ^ usize::from(reverse));
         let mut built = Vec::with_capacity(2);
         for arm in order {
-            let p = if arm == 0 {
-                s.prepare_routed_pipeline(bind)?
-            } else {
-                prepare_candidate(s, bind)?
+            let p = match (case, arm) {
+                (_, 0) if case.compares_cuts() => s.prepare_greedy_mixed_pipeline(bind)?,
+                (_, 0) => s.prepare_routed_pipeline(bind)?,
+                _ if case.compares_cuts() && case != Case::RepeatedReaders => {
+                    s.prepare_mixed_for_credits(bind)?
+                }
+                _ => prepare_candidate(s, bind)?,
             };
             built.push(p);
         }
@@ -1295,6 +1348,12 @@ impl Fixture<'_> {
             return Err("missing comparison arms".into());
         };
         check_cross_arm_plans(ctrl, cand)?;
+        if case.compares_cuts()
+            && (cand.increments() >= ctrl.increments()
+                || cand.command_pages() > ctrl.command_pages())
+        {
+            return Err("expected a smaller checked mixed schedule".into());
+        }
         let audits = [ctrl, cand].map(|p| {
             audit_dispatch_plan(
                 &steps,
@@ -1512,6 +1571,19 @@ impl ArmComparison {
             {
                 return Err("incomplete or mismatched mixed-links switch/replay timings".into());
             }
+            if case.compares_cuts() {
+                // Preserve pair order before percentiles sorts the samples.
+                // Each plain trial is followed by a separate profiled trial.
+                for i in 0..expected {
+                    let [wall, setup, apply, reset, active, reset_drain, check] =
+                        self.profiled[arm][i].map(|t| t.as_nanos());
+                    println!(
+                        "CUTS {case:?} replay={repeat} arm={arm} pair={i} plain_ns={} full_ns={} prof_ns={wall} setup_ns={setup} apply_ns={apply} reset_ns={reset} drain_ns={active} reset_drain_ns={reset_drain} check_ns={check}",
+                        self.plain[arm][i].as_nanos(),
+                        self.full[arm][i].as_nanos()
+                    );
+                }
+            }
             let (plain_p50, plain_p95, _) = percentiles(&mut self.plain[arm]);
             let (full_p50, full_p95, _) = percentiles(&mut self.full[arm]);
             let medians: [f64; 7] = std::array::from_fn(|i| {
@@ -1525,7 +1597,8 @@ impl ArmComparison {
     }
 }
 
-/// Qualified live driver comparing `prepare_routed_pipeline` (control) against
+/// Qualified live driver comparing `prepare_routed_pipeline` (greedy mixed
+/// for independent groups) against
 /// `prepare_mixed_pipeline` on linked `P -> T0 -> C1 -> T1 -> C2 -> T2`
 /// graphs with independent guarded stock/passthrough spans and paired reductions.
 pub fn compact_mixed_links_sweep(
@@ -2077,6 +2150,30 @@ mod tests {
                     assert_eq!(groups, 5);
                     assert_eq!(reductions, 2);
                 }
+                Case::IndependentGroups => {
+                    assert_eq!(stats.total_mme_wds, 90);
+                    assert_eq!(total_tpc, 20);
+                    assert_eq!(groups, 5);
+                    assert_eq!(reductions, 5);
+                }
+                Case::LongGroups => {
+                    assert_eq!(stats.total_mme_wds, 270);
+                    assert_eq!(total_tpc, 60);
+                    assert_eq!(groups, 15);
+                    assert_eq!(reductions, 15);
+                }
+                Case::ReaderCut => {
+                    assert_eq!(stats.total_mme_wds, 54);
+                    assert_eq!(total_tpc, 66);
+                    assert_eq!(groups, 3);
+                    assert_eq!(reductions, 3);
+                }
+                Case::RepeatedReaders => {
+                    assert_eq!(stats.total_mme_wds, 126);
+                    assert_eq!(total_tpc, 194);
+                    assert_eq!(groups, 7);
+                    assert_eq!(reductions, 7);
+                }
             }
         }
     }
@@ -2113,6 +2210,57 @@ mod tests {
                     },
                 )
                 .unwrap();
+            if case.compares_cuts() {
+                let balanced = env
+                    .compile(
+                        &nodes,
+                        Signaling::Fused {
+                            table: Some(env.table),
+                            depth: 128,
+                            policy: Fusion::BalancedMixed,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(
+                    mixed.compact_plan().unwrap().table_bytes,
+                    balanced.compact_plan().unwrap().table_bytes
+                );
+                assert!(
+                    balanced.increments() < mixed.increments(),
+                    "credits {} -> {}",
+                    mixed.increments(),
+                    balanced.increments()
+                );
+                assert!(balanced.image().1.len() <= mixed.image().1.len());
+                let selected = env
+                    .compile(
+                        &nodes,
+                        Signaling::Fused {
+                            table: Some(env.table),
+                            depth: 128,
+                            policy: Fusion::MixedThroughput,
+                        },
+                    )
+                    .unwrap();
+                let relays = |dag: &Dag| {
+                    dag.dispatch_map()
+                        .unwrap()
+                        .iter()
+                        .filter(|row| {
+                            matches!(row, DispatchInfo::TpcRelay | DispatchInfo::SignalAndRelay)
+                        })
+                        .count()
+                };
+                let removed = match case {
+                    Case::RepeatedReaders => 3,
+                    Case::ReaderCut => 1,
+                    _ => 0,
+                };
+                assert_eq!(relays(&mixed), relays(&balanced) + removed);
+                let expected = if removed >= 2 { &balanced } else { &mixed };
+                assert_eq!(selected.dispatch_map(), expected.dispatch_map());
+                assert_eq!(selected.image().1, expected.image().1);
+            }
             let long = env
                 .compile(
                     &nodes,

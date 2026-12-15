@@ -5,7 +5,7 @@
 use super::{BLayout, Error, Gemm, Input, K, MAX_M, N, TILE_ROWS, matrix_end};
 use core::fmt;
 
-/// Longest single BF16 reduction qualified by this encoder.
+/// Maximum K of the general, strided BF16 planner.
 pub const MAX_BF16_K: u32 = 8192;
 /// Maximum FP8 reduction encoded by the opt-in strided planner.
 pub const MAX_FP8_K: u32 = 8192;
@@ -70,9 +70,9 @@ pub enum LayoutError {
 impl fmt::Display for LayoutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Reduction => "K must be in 1..=8192 and a multiple of 64 (BF16) or 128 (FP8-143)",
-            Self::Columns => "N must be positive",
-            Self::Stride => "row stride is smaller than the active width",
+            Self::Reduction => "K is outside the range or alignment of the selected reduction",
+            Self::Columns => "N is zero or has an unsupported column count",
+            Self::Stride => "row stride is incompatible with the active width or layout",
             Self::Overflow => "stride or extent exceeds a signed MME field",
             Self::Capacity => "matrix exceeds the supplied byte capacity",
             Self::Matrix(e) => return e.fmt(f),
@@ -214,6 +214,85 @@ impl Gemm {
         )
     }
 
+    /// Plan a packed BF16 product with B stored as N rows of K.
+    ///
+    /// For 1–16 rows, K from 4096 to 32768 in multiples of 128, and N
+    /// a positive multiple of 512. All bases must be 128-byte aligned in
+    /// user HBM. One reduction per column keeps the accumulator live until
+    /// the final BF16 store. Longer reductions and this layout are opt-in
+    /// because the dense views and HBM placement restrict reuse.
+    pub fn bf16_long_nk(
+        m: u32,
+        k: u32,
+        n: u32,
+        a: Bf16Matrix,
+        b: Bf16Matrix,
+        c: Bf16Matrix,
+    ) -> Result<Self, LayoutError> {
+        Self::packed_nk(
+            [m, k, n],
+            Input::Bf16,
+            [
+                (a.address, a.bytes, a.row_stride),
+                (b.address, b.bytes, b.row_stride),
+                (c.address, c.bytes, c.row_stride),
+            ],
+        )
+    }
+
+    /// As [Self::bf16_long_nk], with FP8-143 operands, independent
+    /// exponent biases and a single BF16 store. Channel scaling remains
+    /// separate. [Self::fp8_143] retains its existing geometry and K limit.
+    pub fn fp8_143_long_nk(
+        m: u32,
+        k: u32,
+        n: u32,
+        a: Fp8Matrix,
+        b: Fp8Matrix,
+        c: Bf16Matrix,
+    ) -> Result<Self, LayoutError> {
+        Self::packed_nk(
+            [m, k, n],
+            Input::Fp8_143 {
+                bias_a: a.bias,
+                bias_b: b.bias,
+            },
+            [
+                (a.address, a.bytes, a.row_stride),
+                (b.address, b.bytes, b.row_stride),
+                (c.address, c.bytes, c.row_stride),
+            ],
+        )
+    }
+
+    fn packed_nk(
+        [m, k, n]: [u32; 3],
+        input: Input,
+        views: [(u64, u64, u32); 3],
+    ) -> Result<Self, LayoutError> {
+        if !(1..=16).contains(&m) {
+            return Err(Error::Rows.into());
+        }
+        // A full K walk with no A repeat, including a final half-width
+        // N tile. Avoid a second store and intermediate BF16 rounding.
+        if !(4096..=32768).contains(&k) || !k.is_multiple_of(128) {
+            return Err(LayoutError::Reduction);
+        }
+        if n == 0 || !n.is_multiple_of(512) {
+            return Err(LayoutError::Columns);
+        }
+        if views.map(|(_, _, step)| step) != [k, k, n] {
+            return Err(LayoutError::Stride);
+        }
+        if views
+            .iter()
+            .any(|&(addr, _, _)| !addr.is_multiple_of(128) || !super::is_valid_user_hbm_va(addr))
+        {
+            return Err(Error::Address.into());
+        }
+        Self::checked([m, k, n], input, BLayout::Nk, false, views, 32768)
+    }
+
     /// Plan a contiguous row-major `C[m,n] = A[m,k] × B[k,n]` for either BF16
     /// or FP8-143 inputs with BF16 output.
     ///
@@ -295,6 +374,7 @@ impl Gemm {
                 (b.address, b.bytes, b.row_stride),
                 (c, capacity, ldc),
             ],
+            MAX_BF16_K,
         )
     }
 
@@ -320,6 +400,7 @@ impl Gemm {
                 (b.address, b.bytes, b.row_stride),
                 c,
             ],
+            MAX_FP8_K,
         )
     }
 
@@ -329,13 +410,14 @@ impl Gemm {
         b_layout: BLayout,
         fp32: bool,
         [(a, a_bytes, lda), (b, b_bytes, ldb), (c, c_bytes, ldc)]: [(u64, u64, u32); 3],
+        max_k: u32,
     ) -> Result<Self, LayoutError> {
         if !(1..=MAX_M).contains(&m) {
             return Err(Error::Rows.into());
         }
-        let (step, max_k) = match input {
-            Input::Bf16 => (64, MAX_BF16_K),
-            Input::Fp8_143 { .. } => (128, MAX_FP8_K),
+        let step = match input {
+            Input::Bf16 => 64,
+            Input::Fp8_143 { .. } => 128,
         };
         if !(step..=max_k).contains(&k) || !k.is_multiple_of(step) {
             return Err(LayoutError::Reduction);

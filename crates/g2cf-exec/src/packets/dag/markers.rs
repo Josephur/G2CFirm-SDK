@@ -192,6 +192,7 @@ impl Dag {
             compact: self.compact.clone(),
             stock_mme_wds: self.stock_mme_wds,
             short_mme_programs: self.short_mme_programs,
+            parallel: Default::default(),
             issued_mme_wds: self.issued_mme_wds,
             report: None,
             dispatch_map: Box::default(),
@@ -208,7 +209,7 @@ fn static_markers(old: &[u8], rel: u32, start: bool, end: bool) -> Result<Vec<u3
     stamp_ranks(old, rel, start, end, 0..1)
 }
 
-fn walk_static(old: &[u8], mut push: impl FnMut(u32, u32)) -> Result<()> {
+pub(super) fn walk_static(old: &[u8], mut push: impl FnMut(u32, u32)) -> Result<()> {
     if old.is_empty() || !old.len().is_multiple_of(CHUNK) {
         return Err(PacketError::Length);
     }

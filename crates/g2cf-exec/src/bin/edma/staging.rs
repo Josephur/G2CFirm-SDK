@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Compare direct, two-bank and second-weight-only placement with a fresh
-//! fill on every invocation. Rebuild only the winner and check a new input.
+//! fill on every invocation. With --after, compare two placements of the
+//! first SRAM reader instead. Rebuild only the winner and check new inputs.
 use super::*;
-use g2cf_exec::runtime::dag::{PreparedDag, WeightStaging};
+use g2cf_exec::runtime::dag::{PreparedDag, WeightSchedule, WeightStaging};
 use std::time::Duration;
 
 const ORDERS: [[usize; 3]; 6] = [
@@ -15,7 +16,15 @@ const ORDERS: [[usize; 3]; 6] = [
 ];
 const WARM: usize = ORDERS.len();
 const ROUNDS: usize = 5 * ORDERS.len();
-const LABEL: [&str; 3] = ["direct", "both", "second"];
+fn check_uses(uses: usize, after: Option<usize>) -> Result<()> {
+    if !(1..=63).contains(&uses) {
+        return Err("expected 1 to 63 uses of the second weight".into());
+    }
+    if after.is_some_and(|count| count == 0 || count >= uses) {
+        return Err("expected at least one direct and one staged use".into());
+    }
+    Ok(())
+}
 
 fn order(step: usize, reverse: bool) -> [usize; 3] {
     let i = step % ORDERS.len();
@@ -34,7 +43,29 @@ fn wins(direct: &[Duration; ROUNDS], times: &[Duration; ROUNDS]) -> usize {
     direct.iter().zip(times).filter(|(a, b)| b < a).count()
 }
 
+// Keep ties visible and preserve signed half-nanosecond medians.
+fn paired(immediate: &[Duration; ROUNDS], delayed: &[Duration; ROUNDS]) -> (i128, usize, usize) {
+    let mut gaps: [i128; ROUNDS] =
+        std::array::from_fn(|i| immediate[i].as_nanos() as i128 - delayed[i].as_nanos() as i128);
+    gaps.sort_unstable();
+    (
+        gaps[ROUNDS / 2 - 1] + gaps[ROUNDS / 2],
+        gaps.iter().filter(|&&g| g > 0).count(),
+        gaps.iter().filter(|&&g| g == 0).count(),
+    )
+}
+
+fn hex(bytes: &[u8; 48]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(96);
+    for b in bytes {
+        write!(s, "{b:02x}").expect("writing to a string");
+    }
+    s
+}
+
 struct Trial {
+    after: Option<usize>,
     data: Data,
     extra: Vec<[ResidentBuffer; 2]>,
     weights: [Vec<u8>; 2],
@@ -42,6 +73,14 @@ struct Trial {
 }
 
 impl Trial {
+    fn labels(&self) -> [&'static str; 3] {
+        if self.after.is_some() {
+            ["direct", "delayed", "immediate"]
+        } else {
+            ["direct", "both", "second"]
+        }
+    }
+
     fn graph(
         &self,
         b: &DagBinder<'_>,
@@ -69,7 +108,11 @@ impl Trial {
 
     fn validate(&self, s: &mut DagSession, p: &PreparedDag, arm: usize) -> Result<()> {
         s.verify_program(p)?;
-        let copies = [0, 2, 1][arm];
+        let copies = match arm {
+            0 => 0,
+            1 if self.after.is_none() => 2,
+            _ => 1,
+        };
         let issues = p.edma_issues()?;
         let bytes: u64 = issues.iter().map(|x| u64::from(x.bytes)).sum();
         if p.increments() != 1
@@ -92,7 +135,7 @@ impl Trial {
         step: usize,
         arm: usize,
         position: usize,
-    ) -> Result<Duration> {
+    ) -> Result<[Duration; 2]> {
         let d = &self.data;
         let empty = guarded(C);
         for i in 0..2 {
@@ -123,7 +166,7 @@ impl Trial {
         for i in 0..2 {
             check(s, d.x[i], &inputs(i, step, 0, false), "input")?;
             check(s, d.c[i], &inputs(i, step, 2 * i, i == 1), "product")?;
-            let copied = arm == 1 || (arm == 2 && i == 1);
+            let copied = arm != 0 && (i == 1 || (arm == 1 && self.after.is_none()));
             let bank = if copied {
                 &self.weights[i]
             } else {
@@ -137,7 +180,7 @@ impl Trial {
         }
         println!(
             "STAGE step={step} position={position} arm={} wall_ns={} drain_ns={} preflight_ns={} submit_ns={} counters_ns={} clear_ns={} exact guards",
-            LABEL[arm],
+            self.labels()[arm],
             profile.wall.as_nanos(),
             r.submit_to_drain.as_nanos(),
             run.host.preflight.as_nanos(),
@@ -145,7 +188,7 @@ impl Trial {
             run.host.counters.as_nanos(),
             run.host.clear_readback.as_nanos()
         );
-        Ok(profile.wall)
+        Ok([profile.wall, r.submit_to_drain])
     }
 
     fn compare(
@@ -162,42 +205,81 @@ impl Trial {
             [body(d.w[1])?, body(d.banks[1])?],
         ];
         let bind = |b: &DagBinder<'_>| self.graph(b, code, k);
+        let delayed = [self.after.unwrap_or_default()];
+        let (first, counts) = match self.after {
+            Some(_) => (&pairs[1..], &delayed[..]),
+            None => (&pairs[..], &[0, 0][..]),
+        };
         let plans = [
             s.prepare_long_pipeline(|b| b.stage_weights(bind(b)?, &[]))?,
-            s.prepare_edma_pipeline(|b| b.stage_weights(bind(b)?, &pairs))?,
+            s.prepare_edma_pipeline(|b| {
+                let nodes = b.stage_weights_after(bind(b)?, first, counts)?;
+                if let Some(after) = self.after {
+                    check_switch(&nodes, pairs[1], after, self.extra.len() + 1)?;
+                }
+                Ok(nodes)
+            })?,
             s.prepare_edma_pipeline(|b| b.stage_weights(bind(b)?, &pairs[1..]))?,
         ];
         for (arm, p) in plans.iter().enumerate() {
             self.validate(s, p, arm)?;
         }
+        let hashes = plans.each_ref().map(PreparedDag::command_sha384);
+        if hashes[1] == hashes[2] || hashes[1..].contains(&hashes[0]) {
+            return Err("calibration arms generated identical command pages".into());
+        }
         let mut times = [[Duration::ZERO; ROUNDS]; 3];
+        let mut drains = times;
         for step in 0..WARM + ROUNDS {
             for (pos, arm) in order(step, reverse).into_iter().enumerate() {
-                let elapsed = self.run(s, &plans[arm], step, arm, pos)?;
+                let [elapsed, drain] = self.run(s, &plans[arm], step, arm, pos)?;
                 if step >= WARM {
                     times[arm][step - WARM] = elapsed;
+                    drains[arm][step - WARM] = drain;
                 }
             }
         }
         for plan in plans {
+            s.verify_program(&plan)?;
             s.release(plan)?;
         }
-        let [direct, both, second] = times.map(median);
+        let [direct, one, two] = times.map(median);
+        if self.after.is_some() {
+            for (metric, data) in [("wall", &times), ("drain", &drains)] {
+                let (gap, wins, ties) = paired(&data[2], &data[1]);
+                println!(
+                    "PAIR immediate_minus_delayed={metric} median_ns_x2={gap} delayed_wins={wins} ties={ties}"
+                );
+            }
+        }
         let paired = [wins(&times[0], &times[1]), wins(&times[0], &times[2])];
         let mut choices = Vec::new();
         let mut arms = Vec::new();
-        for (i, (bindings, elapsed)) in [(&pairs[..], both), (&pairs[1..], second)]
-            .into_iter()
-            .enumerate()
+        for (i, (bindings, direct_uses, elapsed)) in
+            [(first, counts, one), (&pairs[1..], &[0][..], two)]
+                .into_iter()
+                .enumerate()
         {
             if 3 * paired[i] >= 2 * ROUNDS {
-                choices.push(WeightStaging { bindings, elapsed });
+                choices.push(WeightSchedule {
+                    measured: WeightStaging { bindings, elapsed },
+                    direct_uses,
+                });
                 arms.push(i + 1);
             }
         }
-        let winner = WeightStaging::fastest(direct, &choices)?.map_or(0, |i| arms[i]);
-        let plan = s.prepare_weight_staging(direct, &choices, bind)?;
+        let winner = WeightSchedule::fastest(direct, &choices)?.map_or(0, |i| arms[i]);
+        let plan = s.prepare_weight_schedule(direct, &choices, bind)?;
         self.validate(s, &plan, winner)?;
+        let rebuilt = plan.command_sha384();
+        if rebuilt != hashes[winner] {
+            return Err("rebuilt command pages do not match the measured winner".into());
+        }
+        let [direct_sha, first_sha, second_sha] = hashes.each_ref().map(hex);
+        println!(
+            "IMAGES direct={direct_sha} first={first_sha} second={second_sha} rebuilt={}",
+            hex(&rebuilt)
+        );
         // The first call after re-binding pays the initial counter check.
         // Verify a further steady-state call, outside the calibration data.
         for step in WARM + ROUNDS..WARM + ROUNDS + 2 {
@@ -211,31 +293,57 @@ impl Trial {
         if s.free_command_pages() != free {
             return Err("staging command pages leaked".into());
         }
+        let [_, a, b] = self.labels();
         println!(
-            "SELECT direct_ns={} both_ns={} second_ns={} both_wins={} second_wins={} selected={}",
+            "SELECT direct_ns={} {a}_ns={} {b}_ns={} {a}_wins={} {b}_wins={} selected={}",
             direct.as_nanos(),
-            both.as_nanos(),
-            second.as_nanos(),
+            one.as_nanos(),
+            two.as_nanos(),
             paired[0],
             paired[1],
-            LABEL[winner]
+            self.labels()[winner]
         );
         Ok(())
     }
 }
 
+// This fixture has one root copy, one other product and an independent add.
+// Check both the actual operand address and the data edge before lowering.
+fn check_switch(nodes: &[Node], pair: [Span; 2], after: usize, uses: usize) -> Result<()> {
+    let mut seen = 0;
+    for node in nodes.iter().skip(1) {
+        let mut staged = false;
+        if let Operation::Gemm(g) = node.op {
+            let addr = g.matrix_spans()[1];
+            if pair.iter().any(|s| addr == (s.address(), s.bytes())) {
+                staged = seen >= after;
+                if addr.0 != pair[usize::from(staged)].address() {
+                    return Err("incorrect B address at staging switch".into());
+                }
+                seen += 1;
+            }
+        }
+        if node.after.contains(&0) != staged {
+            return Err("unexpected dependency on root copy".into());
+        }
+    }
+    if seen != uses {
+        return Err("unexpected number of B readers".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn run(
     path: &str,
     uses: usize,
+    after: Option<usize>,
     spin: bool,
     reverse: bool,
     selective: bool,
 ) -> Result<()> {
     // One MME work descriptor for B0 and one per B1 use. Keep one completion
     // in every arm, including the direct 64-descriptor control.
-    if !(1..=63).contains(&uses) {
-        return Err("expected 1 to 63 uses of the second weight".into());
-    }
+    check_uses(uses, after)?;
     let text = std::fs::read(path)?;
     let kernel = BF16_ADD.authenticate(Kernel::binary(&text)?)?;
     let mut s = DagSession::open(DagConfig {
@@ -258,12 +366,16 @@ pub(crate) fn run(
         ]);
     }
     let trial = Trial {
+        after,
         data,
         extra,
         weights,
         poison,
     };
     println!("STAGING uses={uses} spin={spin} reverse={reverse} warmup={WARM} samples={ROUNDS}");
+    if let Some(count) = after {
+        println!("SWITCH direct_uses={count} sram_uses={}", uses - count);
+    }
     let result = trial.compare(&mut s, code, &kernel, reverse);
     let close = s.close();
     result?;
@@ -275,6 +387,21 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_switch_points_fail_before_open() {
+        for n in 1..=63 {
+            assert!(check_uses(n, None).is_ok());
+            for direct in [0, 1, 2, n - 1, n, n + 1, usize::MAX] {
+                assert_eq!(
+                    check_uses(n, Some(direct)).is_ok(),
+                    (1..n).contains(&direct)
+                );
+            }
+        }
+        assert!(check_uses(0, None).is_err());
+        assert!(check_uses(64, Some(1)).is_err());
+    }
 
     #[test]
     fn every_permutation_in_both_directions() {
@@ -301,9 +428,13 @@ mod tests {
         assert!(median(t) < median(direct));
         assert_eq!(wins(&direct, &t), 16);
         assert_eq!(wins(&direct, &direct), 0);
+        assert_eq!(paired(&direct, &t), (8, 16, 14));
+        assert_eq!(paired(&t, &direct), (-8, 0, 14));
+        assert_eq!(paired(&direct, &direct), (0, 0, 30));
         t[..15].fill(Duration::ZERO);
         t[15..].fill(Duration::from_nanos(8));
         assert_eq!(median(t), Duration::from_nanos(4));
+        assert_eq!(paired(&direct, &t), (2, 15, 0));
         assert_eq!(median([Duration::MAX; ROUNDS]), Duration::MAX);
     }
 }

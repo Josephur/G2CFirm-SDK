@@ -811,7 +811,7 @@ fn hazards_preserved_paths_64kib_crossings_and_negative_cases() {
     ));
 }
 
-fn pub_code() -> Span {
+pub(super) fn pub_code() -> Span {
     span(13 << 20, 65536)
 }
 

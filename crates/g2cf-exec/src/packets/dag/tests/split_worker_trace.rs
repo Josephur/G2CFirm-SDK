@@ -43,7 +43,8 @@ fn words_to_bytes(words: &[u32]) -> Vec<u8> {
 
 #[test]
 fn qualified_graphs_keep_their_complete_commands() {
-    let k = super::kernel(&[0; 256]);
+    // Preserve the exact 64 KiB commands used for the historical pilot.
+    let k = super::kernel(&[0; 256]).with_full_prefetch();
     let mut h = Arena::hbm(0x1001_6000_1000_0000, 64 << 20).unwrap();
     let mut s = Arena::sram(SRAM_BYTES).unwrap();
     let cmd = Arena::hbm(0x1001_6000_5000_0000, 2 << 20)
@@ -229,6 +230,14 @@ fn qualified_graphs_keep_their_complete_commands() {
             let ctx = (t.context.unwrap() - dag.storage.address()) as usize;
             flip(&mut dag, ctx + 15 * 4 + 2);
             flip(&mut dag, ctx + 17 * 4);
+            let fetch = base + 8 + 30 * 4;
+            assert_eq!(dag.image[fetch], 16);
+            dag.image[fetch] = 32;
+            assert_eq!(dag.split_queue_trace_pages().unwrap(), split_pages);
+            dag.image[fetch] = 16;
+            for invalid in [0, 1, 17, 33, 48, 64] {
+                replace(&mut dag, fetch, &[invalid]);
+            }
             // Substituting another static wait after the prefetch must fail.
             replace(&mut dag, base + 8 + 36 * 4, &qman_fence3());
             // Predicate, list offset, DMA length, WD handoff and padding.

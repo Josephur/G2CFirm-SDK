@@ -566,3 +566,132 @@ fn fixed_start_growth_keeps_the_complete_distinct_kernel_prefetch_in_one_list() 
         }
     }
 }
+
+#[test]
+fn entry_changes_preserve_worker_coverage_and_resident_checks() {
+    let a = kernel(&[0; 32]);
+    let b = kernel(&[0; 64]);
+    let layout = crate::tpc::KernelWindow::new(&[(0, &a), (4096, &b)]).unwrap();
+    let first = layout.entry(&a).unwrap();
+    let next = layout.entry(&b).unwrap();
+    let bindings = [(code(), &first)];
+    let node = |i: usize, height, first_tpc, cache| {
+        let k = if i == 0 { &first } else { &next };
+        Node {
+            op: Operation::Tpc(
+                k.launch(
+                    &[data(), code()],
+                    code(),
+                    &[i, i + 1].map(|j| Tensor::dense(matrix(j), &[128, 48]).unwrap()),
+                    &[0x3f80],
+                    IndexSpace {
+                        base: [0; 5],
+                        grid: [1, 48, 1, 1, 1],
+                        box_size: [1, height, 1, 1, 1],
+                        first_tpc,
+                    },
+                    cache,
+                )
+                .unwrap(),
+            ),
+            after: i.checked_sub(1).into_iter().collect(),
+        }
+    };
+    for plan in [
+        Dag::new_tpc_trains,
+        Dag::new_pipelined,
+        Dag::new_pipelined_short,
+        Dag::new_long_pipeline,
+    ] {
+        for (h0, h1, start, skip) in [
+            (48, 48, 0, true),
+            (2, 2, 11, true),
+            (2, 6, 0, true),
+            (3, 4, 0, true),
+            (3, 2, 0, false),
+            (48, 2, 0, false),
+        ] {
+            let mut nodes = [
+                node(0, h0, 0, Cache::Prefetch),
+                node(1, h1, start, Cache::Resident),
+            ];
+            assert!(matches!(
+                plan(&nodes, &[data()], commands(), &bindings, &pool()),
+                Err(PacketError::Job)
+            ));
+            nodes[1] = node(1, h1, start, Cache::Prefetch);
+            let d = plan(&nodes, &[data()], commands(), &bindings, &pool()).unwrap();
+            assert_eq!(d.tpc_train_lengths(), [2]);
+            let program = words(&d, 0);
+            let mut want = Vec::new();
+            for (i, n) in nodes.iter().enumerate() {
+                let Operation::Tpc(t) = &n.op else {
+                    unreachable!()
+                };
+                let first = if i == 1 && skip { 36 } else { 0 };
+                want.extend_from_slice(&t.program()[first..]);
+            }
+            assert_eq!(&program[..want.len()], want);
+            assert!(plan(&nodes, &[data()], commands(), &[(code(), &a)], &pool()).is_err());
+        }
+        let moved = [
+            node(0, 4, 0, Cache::Prefetch),
+            node(1, 4, 1, Cache::Prefetch),
+        ];
+        let d = plan(&moved, &[data()], commands(), &bindings, &pool()).unwrap();
+        assert!(d.tpc_train_lengths().is_empty());
+    }
+}
+
+#[test]
+fn growth_reuses_code_but_replays_the_entire_tensor_setup() {
+    let a = kernel(&[0; 32]);
+    let b = kernel(&[0; 64]);
+    let c = kernel(&[0; 96]);
+    let window = crate::tpc::KernelWindow::extended(&[(0, &a), (256, &b), (32768, &c)]).unwrap();
+    let a = window.entry(&a).unwrap();
+    let b = window.entry(&b).unwrap();
+    let c = window.entry(&c).unwrap();
+    let bindings = [(code(), &a)];
+    for (n, reload) in [(2, true), (8, false), (24, false)] {
+        let mut want = Vec::new();
+        let nodes = [(&a, n), (&b, 1), (&c, 8)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (k, count))| {
+                let t = k
+                    .launch(
+                        &[data(), code()],
+                        code(),
+                        &[i, i + 1].map(|j| Tensor::dense(matrix(j), &[128, 48]).unwrap()),
+                        &[0x3f80],
+                        IndexSpace {
+                            base: [0; 5],
+                            grid: [1, 48, 1, 1, 1],
+                            box_size: [1, 48 / count, 1, 1, 1],
+                            first_tpc: 0,
+                        },
+                        Cache::Prefetch,
+                    )
+                    .unwrap();
+                assert_eq!(t.program()[30], 16);
+                let prefix = if i == 0 || (i == 2 && reload) { 0 } else { 36 };
+                want.extend_from_slice(&t.program()[prefix..]);
+                Node {
+                    op: Operation::Tpc(t),
+                    after: i.checked_sub(1).into_iter().collect(),
+                }
+            })
+            .collect::<Vec<_>>();
+        for plan in [
+            Dag::new_tpc_trains,
+            Dag::new_pipelined,
+            Dag::new_pipelined_short,
+            Dag::new_long_pipeline,
+        ] {
+            let dag = plan(&nodes, &[data()], commands(), &bindings, &pool()).unwrap();
+            assert_eq!(dag.tpc_train_lengths(), [3]);
+            assert_eq!(words(&dag, 0)[..want.len()], want);
+        }
+    }
+}
