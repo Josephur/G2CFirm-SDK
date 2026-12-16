@@ -6,7 +6,7 @@ and Cargo. It has no external Rust dependencies.
 | Crate | Purpose |
 | --- | --- |
 | [g2cf-proto](crates/g2cf-proto) | `no_std` firmware ABI types, control blocks, register definitions and validation |
-| [g2cf-mme-desc](crates/g2cf-mme-desc) | `no_std` MME descriptor construction for BF16 and FP8 GEMMs |
+| [g2cf-mme-desc](crates/g2cf-mme-desc) | `no_std` MME descriptor construction for BF16, FP8 and native FP32 GEMMs |
 | [g2cf-exec](crates/g2cf-exec) | Direct-SCAL memory plans, command encoding and an opt-in Linux x86-64 runtime |
 
 ## Use from Cargo
@@ -32,6 +32,8 @@ cargo test --workspace --locked --offline
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo doc --workspace --no-deps --locked --offline
 cargo run --locked --offline -p g2cf-exec --example fp8_pipeline
+cargo run --locked --offline -p g2cf-exec --example dense_f32 -- offline
+cargo run --locked --offline -p g2cf-exec --example window_timeline
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- audit
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- image-sweep
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- axes-audit
@@ -59,6 +61,8 @@ They need no vendor installation or hardware.
 [Per-window timing](crates/g2cf-exec/README.md#timing-individual-windows)
 records each host submission and completion on a resident sequence. An
 optional trace joins queue coverage to those same windows in one run.
+Use the [offline report](crates/g2cf-exec/README.md#ranking-saved-queue-intervals)
+to rank dispatches and compare engine end markers in a saved worker trace.
 
 ### Native FP32 batches
 
@@ -400,7 +404,10 @@ physical transposed weight validation come from upstream revision
 `7b0c16b82eceac9996ba68d232181fabc5c4588b`. Native FP32 batches and
 their guarded example come from upstream revision
 `6ea97220ab1b6eabb487d88473804d3564eb3609`. The window timing APIs and
-example come from upstream `9d35654580bdb3290fffd55533b0aed66ba16b5a`. Image pins and hardware dependencies are unchanged.
+example come from upstream `9d35654580bdb3290fffd55533b0aed66ba16b5a`.
+The offline worker report comes from upstream revision
+`48592912406c0bebaedfb9d596de9b998ed67d0f`. Its SDK tests use synthetic
+inputs. Image pins and hardware dependencies are unchanged.
 The SDK ships their Rust implementation, tests and local C11 loader
 fixtures. Checks against matching firmware C headers and ARC executables
 run in the upstream tree. Firmware sources, binaries and vendor libraries

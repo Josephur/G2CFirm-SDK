@@ -359,6 +359,56 @@ comparing performance.
 cargo run --locked -p g2cf-exec --example window_timeline
 ```
 
+### Ranking saved queue intervals
+
+The optional [queue report](../../scripts/queue_report.py) uses the Python 3
+standard library. It reads one `write_workers_tsv` export at a time. Keep
+the device and host clock brackets, graph metadata and request ID with
+each file. Use the report from the same call that advanced your program.
+
+```rust
+use g2cf_exec::runtime::dag::{DagSession, PreparedDag};
+
+fn measure(
+    s: &mut DagSession,
+    programs: &[&PreparedDag],
+    out: &mut impl std::io::Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut plan = s.prepare_queue_trace(programs)?;
+    let measured = s.run_queue_timeline(&mut plan);
+    let released = s.release_queue_trace(plan);
+    let sample = measured?;
+    released?;
+    let trace = &sample.trace;
+    let capture = &trace.capture;
+    eprintln!("device {:?}, host ns {:?}", capture.device_ticks, capture.host_ns);
+    eprintln!("--workers {} --dispatches {} --span {}",
+        capture.queues.workers.len(), trace.dispatches.len(),
+        capture.queues.coverage.span_ticks);
+    trace.write_workers_tsv(out)?;
+    Ok(())
+}
+```
+
+From the workspace root, use a fresh file per capture. Supply the printed
+counts and tick span to detect incomplete exports. For example, the
+wrapping clock test has 54 workers, four marked dispatches and 20 ticks.
+
+```sh
+python3 scripts/queue_report.py workers.tsv --workers 54 --dispatches 4 --span 20
+python3 scripts/queue_report.py workers.tsv --json
+python3 -B scripts/check_queue_report.py
+```
+
+`exclusive` counts ticks covered only by one marked dispatch. Its sum
+plus shared and uncovered ticks equals the first-to-last marker span.
+`end_gap` compares the last rank timestamp of each participating engine
+in a dispatch. A single engine has no such comparison. The JSON output
+includes tied last ranks and tick offsets from the earliest marker.
+Queue intervals include waits and inactive ranks. End gaps may overlap
+other work. Neither identifies physical utilization or recoverable time.
+An export alone cannot prove freshness or completeness.
+
 ### Queue entry waits
 
 For a resident graph, `split_queue_trace_pages` checks eligibility and
