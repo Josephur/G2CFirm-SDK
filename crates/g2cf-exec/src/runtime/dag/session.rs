@@ -246,8 +246,12 @@ pub const MIN_HBM_BYTES: u64 = 1 << 20;
 pub const MAX_HBM_BYTES: u64 = HBM_APERTURE_BYTES - H6_BYTES;
 /// Minimum caller-selected shared HBM command/code capacity (256 KiB).
 pub const MIN_SHARED_BYTES: u64 = 256 << 10;
-/// Maximum caller-selected shared HBM command/code capacity (64 MiB).
+/// Portable shared HBM command/code limit, including all Compact MME profiles.
 pub const MAX_SHARED_BYTES: u64 = 64 << 20;
+/// Stock MME command/code limit. Request more than [MAX_SHARED_BYTES] only
+/// when needed. This requires a larger contiguous allocation in `hbm_shared`
+/// and leaves less space for other users of that pool. The default is 1 MiB.
+pub const MAX_STOCK_SHARED_BYTES: u64 = 96 << 20;
 
 static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -261,7 +265,10 @@ fn next_owner_id() -> u64 {
 /// reserves private 4 KiB-aligned H6 coefficient storage separately so user
 /// transfers can never access it. `shared_bytes` sizes the shared HBM pool for
 /// staged TPC kernel code windows and prepared DAG command pages; private
-/// setup and register-readback pages are reserved separately.
+/// setup and register-readback pages are reserved separately. Stock MME
+/// sessions accept up to [MAX_STOCK_SHARED_BYTES], including when only the
+/// NIC image changes. Compact MME sessions retain [MAX_SHARED_BYTES]. The
+/// SCAL pool must have room for the entire allocation including setup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DagConfig {
     pub hbm_bytes: u64,
@@ -278,8 +285,19 @@ impl Default for DagConfig {
 }
 
 impl DagConfig {
-    /// Validate alignment and checked capacity bounds offline.
+    /// Validate alignment and stock MME capacity bounds offline. For a
+    /// Compact, Reports or SRAM B MME use [Self::validate_compact].
     pub fn validate(self) -> Result<Self> {
+        self.check_capacity(MAX_STOCK_SHARED_BYTES)
+    }
+
+    /// Check the smaller shared limit and private HBM reserve for Compact MME.
+    pub fn validate_compact(self) -> Result<Self> {
+        self.total_hbm_bytes_compact()?;
+        Ok(self)
+    }
+
+    fn check_capacity(self, shared_limit: u64) -> Result<Self> {
         if self.hbm_bytes < MIN_HBM_BYTES
             || self.hbm_bytes > MAX_HBM_BYTES
             || !self.hbm_bytes.is_multiple_of(PAGE)
@@ -291,12 +309,12 @@ impl DagConfig {
             .into());
         }
         if self.shared_bytes < MIN_SHARED_BYTES
-            || self.shared_bytes > MAX_SHARED_BYTES
+            || self.shared_bytes > shared_limit
             || !self.shared_bytes.is_multiple_of(PAGE)
         {
             return Err(format!(
                 "invalid shared HBM capacity {} (must be 4 KiB aligned in {}..={})",
-                self.shared_bytes, MIN_SHARED_BYTES, MAX_SHARED_BYTES
+                self.shared_bytes, MIN_SHARED_BYTES, shared_limit
             )
             .into());
         }
@@ -320,7 +338,7 @@ impl DagConfig {
     }
 
     fn total_hbm_bytes_compact(self) -> Result<u64> {
-        self.validate()?;
+        self.check_capacity(MAX_SHARED_BYTES)?;
         self.hbm_bytes
             .checked_add(H6_BYTES + COMPACT_RESERVE_BYTES)
             .filter(|&total| total <= HBM_APERTURE_BYTES)
@@ -333,7 +351,7 @@ impl DagConfig {
     }
 
     fn total_shared_bytes_compact(self) -> Result<u64> {
-        self.validate()?;
+        self.check_capacity(MAX_SHARED_BYTES)?;
         self.shared_bytes
             .checked_add(COMPACT_SETUP_PAGES * PAGE)
             .ok_or_else(|| "compact shared capacity overflow".into())
@@ -2099,7 +2117,11 @@ impl DagSession {
         max_segment_bytes: u64,
         images: Images,
     ) -> Result<Self> {
-        config.validate()?;
+        if images.dag_mme().is_some() {
+            config.validate_compact()?;
+        } else {
+            config.validate()?;
+        }
         let plan = plan_hbm_segments(config.hbm_bytes, max_segment_bytes)?;
         Self::open_inner(config, Some(&plan), images)
     }
@@ -4000,6 +4022,86 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn stock_shared_capacity_is_explicit_and_bounded() {
+        assert_eq!(DagConfig::default().shared_bytes, 1 << 20);
+        assert_eq!(MAX_SHARED_BYTES, 64 << 20);
+        assert_eq!(MAX_STOCK_SHARED_BYTES, 96 << 20);
+        for shared_bytes in [64 << 20, MAX_SHARED_BYTES + PAGE, 80 << 20, 96 << 20] {
+            let cfg = DagConfig {
+                hbm_bytes: MIN_HBM_BYTES,
+                shared_bytes,
+            };
+            assert_eq!(cfg.validate().unwrap(), cfg);
+            assert_eq!(cfg.total_shared_bytes().unwrap(), shared_bytes + 2 * PAGE);
+            let compact = shared_bytes <= MAX_SHARED_BYTES;
+            assert_eq!(cfg.validate_compact().is_ok(), compact);
+            assert_eq!(cfg.total_shared_bytes_compact().is_ok(), compact);
+            assert_eq!(cfg.total_hbm_bytes_compact().is_ok(), compact);
+            if !compact {
+                // All three paths must refuse before SCAL or the device lease.
+                for images in [
+                    Images::DagCompactMme,
+                    Images::DagCompactReports,
+                    Images::DagCompactSramB,
+                ] {
+                    assert!(
+                        matches!(DagSession::open_inner(cfg, None, images), Err(e) if e.to_string().starts_with("invalid shared HBM capacity"))
+                    );
+                    assert!(
+                        matches!(DagSession::open_segmented_inner(cfg, PAGE, images), Err(e) if e.to_string().starts_with("invalid shared HBM capacity"))
+                    );
+                }
+            }
+        }
+        for shared_bytes in [
+            MAX_SHARED_BYTES + 1,
+            MAX_STOCK_SHARED_BYTES - 1,
+            MAX_STOCK_SHARED_BYTES + PAGE,
+            u64::MAX,
+        ] {
+            let bad = DagConfig {
+                hbm_bytes: MIN_HBM_BYTES,
+                shared_bytes,
+            };
+            assert!(bad.validate().is_err());
+            assert!(bad.validate_compact().is_err());
+        }
+    }
+
+    #[test]
+    fn stock_shared_command_and_code_edges() {
+        for bytes in [64_u64 << 20, 80 << 20, 96 << 20] {
+            for offset in 0..16 {
+                let available = Arena::hbm(SHARED_BASE + offset * PAGE, bytes)
+                    .unwrap()
+                    .backing();
+                let mut pool = SharedPool::new(available).unwrap();
+                let (code, pages) = pool.peek_code().unwrap();
+                assert!(code.address().is_multiple_of(KERNEL_BYTES));
+                assert_eq!(code.address(), available.address() + pages as u64 * PAGE);
+                pool.commit_code(code, pages).unwrap();
+                let (first, data) = pool.find_command_slot(pages - 1, false).unwrap();
+                assert_eq!(first, 0);
+                assert!(!data.overlaps(code));
+                pool.commit_command_slot(first, pages - 1, 1).unwrap();
+                let (last, end) = pool.find_command_slot(1, false).unwrap();
+                assert_eq!(last, pages - 1);
+                assert_eq!(end.address() + PAGE, code.address());
+                pool.commit_command_slot(last, 1, 2).unwrap();
+                assert!(pool.find_command_slot(1, true).is_none());
+                assert!(pool.peek_code().is_err());
+                assert!(pool.commit_command_slot(pages, 1, 3).is_err());
+                assert!(pool.release_command_slot(last, 1, 1).is_err());
+                pool.release_command_slot(last, 1, 2).unwrap();
+                assert_eq!(pool.find_command_slot(1, false), Some((last, end)));
+                pool.reset_command_slots();
+                assert_eq!(pool.free_command_pages(), pages);
+                assert!(!pool.is_slot_live(0, pages - 1, 1));
+            }
+        }
+    }
+
+    #[test]
     fn config_bounds_accept_large_hbm_and_reject_invalid() {
         assert!(DagConfig::default().validate().is_ok());
         assert!(
@@ -4065,7 +4167,7 @@ pub(super) mod tests {
             },
             DagConfig {
                 hbm_bytes: 64 << 20,
-                shared_bytes: MAX_SHARED_BYTES + PAGE,
+                shared_bytes: MAX_STOCK_SHARED_BYTES + PAGE,
             },
             DagConfig {
                 hbm_bytes: 64 << 20,

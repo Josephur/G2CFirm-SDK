@@ -46,11 +46,11 @@ pub use resident::resident_sweep;
 pub use session::{
     CompactSetupPolicy, DagBinder, DagConfig, DagSession, DeviceMarkers, Flight, FlightBank,
     FlightProfile, FlightQueue, FlightReport, HBM_APERTURE_BYTES, MAX_HBM_BYTES, MAX_SHARED_BYTES,
-    MIN_HBM_BYTES, MIN_SHARED_BYTES, PrefetchSession, PreparedDag, PreparedFlight,
-    PreparedPrefetch, PreparedQueueTrace, PreparedSplitQueueTrace, ProfiledRun, QueueCapture,
-    QueueProfile, ResidentBuffer, RunProfile, RunReport, SequenceProfile, SplitQueueCapture,
-    SplitQueueProfile, SplitWorkerInterval, StagedKernel, WeightPlacement, WeightSchedule,
-    WeightStaging, WindowTimeline, WindowTiming, WorkerInterval,
+    MAX_STOCK_SHARED_BYTES, MIN_HBM_BYTES, MIN_SHARED_BYTES, PrefetchSession, PreparedDag,
+    PreparedFlight, PreparedPrefetch, PreparedQueueTrace, PreparedSplitQueueTrace, ProfiledRun,
+    QueueCapture, QueueProfile, ResidentBuffer, RunProfile, RunReport, SequenceProfile,
+    SplitQueueCapture, SplitQueueProfile, SplitWorkerInterval, StagedKernel, WeightPlacement,
+    WeightSchedule, WeightStaging, WindowTimeline, WindowTiming, WorkerInterval,
 };
 pub use slices::chain_sweep;
 pub use sram_placement::{SramPlacement, sram_placement_sweep};

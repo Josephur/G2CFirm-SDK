@@ -239,6 +239,37 @@ The standalone fixtures accept `--dag ADD`, `--dag-resident ADD SPECIAL H6`
 or `--dag-slices PAIR`. Use a separate exclusive lease for each mode.
 Build the packed pair with `crates/g2cf-exec/tpc/build-pair.sh target/pair.bin`.
 
+### Shared memory sizing
+
+Set `DagConfig::shared_bytes` in 4 KiB units, starting at 256 KiB. The
+default is 1 MiB. Use the smallest arena that fits the programs you
+need to keep resident. The runtime reserves the entire request on open.
+
+| MME | Offline check | Maximum | Additional setup |
+| --- | --- | ---: | ---: |
+| Stock | `validate()` | `MAX_STOCK_SHARED_BYTES` (96 MiB) | 8 KiB |
+| Compact, Reports or SRAM B | `validate_compact()` | `MAX_SHARED_BYTES` (64 MiB) | 12 KiB |
+
+The MME selection determines the limit, including when a caller supplies
+an external NIC image. SCAL must provide one contiguous `hbm_shared`
+allocation for the request and setup pages, even with segmented global
+HBM. The whole mapping must fit ARC region 5. Offline validation cannot
+establish how much contiguous space is available on the device.
+
+Stage kernels before sizing the remaining command space. Each code window
+uses 64 KiB, with up to 60 KiB of initial alignment padding at the top.
+Inspect `total_command_pages()` and `free_command_pages()`. A single
+program can still fail to fit if free pages are fragmented. Increasing
+a request from 64 to 80 MiB adds 4,096 raw pages. This does not change
+completion credits, graph limits or the number of descriptors in a list.
+
+Four stock MME runs on one HL-225 with SCAL 1.24.2, stock NICs and
+verified H6 exercised every usable page at 64, 80 and 96 MiB. The last
+size also passed with stock SRAM and two global HBM segments. The fixture
+checked BF16 products, mixed FP32 chains across the old limit, exhaustion,
+reuse and stale handles. These runs measured capacity and correctness.
+External NIC combinations need their own integration checks.
+
 ## Resident Compact MME
 
 Use `DagSession::open_compact_mme` with [the combined override](mme-sram.json)

@@ -876,6 +876,13 @@ impl Session {
         }
     }
 
+    // As in packets::core_span, ARC recipe addresses must stay in one
+    // region. DAG shared storage uses HBM1 (region 5), including setup
+    // pages and kernel windows. Device::allocate checked the low-word alias.
+    fn dag_shared_mapping(start: u32, bytes: u64) -> bool {
+        start >> 28 == 5 && bytes != 0 && bytes <= 0x6000_0000 - u64::from(start)
+    }
+
     /// Acquire a SCAL session for [`dag::DagSession`] with an isolated
     /// private H6 and optional Compact reservation and one or more checked caller HBM data segments.
     ///
@@ -923,6 +930,9 @@ impl Session {
         let rx = Port::bind(&mut dev, c"pdma_rx0", c"pdma_rx_completion_queue0", 3)?;
         let staging = dev.allocate(c"host_shared", STAGING, PAGE)?;
         let shared = dev.allocate(c"hbm_shared", shared_bytes, PAGE)?;
+        if !Self::dag_shared_mapping(shared.info.core_address, shared.bytes) {
+            return Err("DAG shared allocation exceeds ARC HBM1".into());
+        }
         let shared_span = Arena::hbm(shared.info.device_address, shared.bytes)?.backing();
 
         let (_, pool) = dev.pool_info(c"global_hbm")?;
@@ -1222,6 +1232,27 @@ pub fn scheduler(boot_only: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dag_shared_region_includes_private_setup() {
+        let len = (96_u64 << 20) + 8192;
+        let start = 0x6000_0000 - len as u32;
+        for base in [0x5000_0000, 0x5200_0000, start] {
+            assert!(Session::dag_shared_mapping(base, len));
+        }
+        for base in [
+            0x4fff_f000,
+            start + 4096,
+            0x6000_0000,
+            0x9000_0000,
+            u32::MAX,
+        ] {
+            assert!(!Session::dag_shared_mapping(base, len));
+        }
+        for bytes in [0, len + 1, u64::MAX] {
+            assert!(!Session::dag_shared_mapping(start, bytes));
+        }
+    }
 
     #[test]
     fn close_preserves_the_primary_failure() {
