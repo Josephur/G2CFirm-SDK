@@ -52,6 +52,7 @@ mod dense_f32;
 mod encode;
 mod fp32;
 mod geometry;
+mod rows;
 pub use dense_f32::{DenseF32Batch, DenseF32Error};
 pub use encode::PairedReduction;
 pub use fp32::{BLayout, BatchError, Fp32Batch, Fp32Gemm, Fp32Matrix};
@@ -188,7 +189,7 @@ impl Gemm {
     pub fn with_b_address(mut self, address: u64) -> Result<Self, Error> {
         // New, packed-only geometries cannot be redirected to an
         // unqualified SRAM or sub-line destination after construction.
-        if (self.layout.tall_rows
+        if (self.layout.rows != rows::Rows::Standard
             || self.layout.repeat_n != 0
             || self.layout.k > MAX_FP8_K
             || (!self.layout.fp32 && self.layout.trans_b() && self.input == Input::Bf16))
@@ -253,6 +254,12 @@ impl Gemm {
         let col = tile % across * width;
         let rows = (self.m - first).min(height);
         let cols = (self.layout.n - col).min(width);
+        if self.layout.rows == rows::Rows::Split {
+            // Each engine uses its ordinary active plane. The halves
+            // have equal length and write disjoint dense rows of C.
+            let half = rows / 2;
+            return Ok(self.encode(first + engine * half, half, col, cols, 0, sob_lbw));
+        }
         Ok(self.encode(first, rows, col, cols, engine, sob_lbw))
     }
 }

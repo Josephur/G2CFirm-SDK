@@ -437,3 +437,169 @@ fn tall_fp32_stays_inside_its_contract() {
     .unwrap();
     assert!(quant.with_tall_rows().is_none());
 }
+
+#[test]
+fn row_programs_replay_through_nonzero_wait_and_replacement_on_both_engines() {
+    let auth = kernel(&[0; 32]);
+    let m = 1536u32;
+    let n = 4096u32;
+    let k = 256u32;
+    let half = Gemm::bf16_nk(
+        m,
+        k,
+        n,
+        Bf16Matrix::new(BASE + (64 << 20), u64::from(m * k * 2), k),
+        Bf16Matrix::new(BASE + (96 << 20), u64::from(n * k * 2), k),
+        Bf16Matrix::new(BASE + (160 << 20), u64::from(m * n * 2), n),
+    )
+    .unwrap()
+    .with_row_block(512)
+    .unwrap();
+    let byte = Fp32Gemm::fp8_143(
+        m,
+        n,
+        k,
+        BLayout::Kn,
+        Fp8Matrix::new(BASE + (64 << 20), u64::from(m * n), n, 7),
+        Fp8Matrix::new(BASE + (96 << 20), u64::from(n * k), k, 7),
+        Fp32Matrix::new(BASE + (160 << 20), u64::from(m * k * 4), k),
+    )
+    .unwrap()
+    .with_split_rows()
+    .unwrap();
+    let fp = dense_row_product(m, k, n, BLayout::Nk, 0)
+        .with_row_block(512)
+        .unwrap();
+    let split = dense_row_product(m, n, k, BLayout::Kn, 0)
+        .with_split_rows()
+        .unwrap();
+    for op in [
+        Operation::Gemm(half),
+        Operation::Fp32(byte),
+        Operation::Fp32(fp),
+        Operation::Fp32(split),
+    ] {
+        let nodes = [
+            Node {
+                op: add_from(&auth, 1, 0, Cache::Prefetch),
+                after: vec![],
+            },
+            Node { op, after: vec![0] },
+            Node {
+                op: add_from(&auth, 1, 2, Cache::Resident),
+                after: vec![1],
+            },
+        ];
+        let d = stock_rows(&nodes, &auth, 5);
+        assert_eq!(d.increments(), 1);
+        assert_eq!(d.issued_mme_wds, 3);
+        assert_eq!(d.stock_mme_wds, 3);
+        check_registers(&d, &nodes, &[]);
+        let Dispatch::Pipeline([a, b]) = d.dispatches[0] else {
+            panic!()
+        };
+        let contexts = read(&d, a.0.context.unwrap(), 27);
+        for (j, w) in contexts.chunks_exact(9).enumerate() {
+            let mut expect = mme_context(CMD_COMMIT);
+            if j == 0 {
+                expect[1] |= 1 << 24;
+                expect[2] = 32;
+            }
+            assert_eq!(w, expect);
+        }
+        let t = read(&d, b.0.context.unwrap(), 44);
+        assert_eq!(t[37] >> 16 & 3, 2);
+        assert_eq!(t[39], 3 << 16);
+    }
+}
+
+#[test]
+fn held_reloaded_and_sram_panels_keep_both_engines_and_the_final_wait() {
+    let auth = kernel(&[0; 32]);
+    let hot =
+        crate::arena::Arena::sram(crate::arena::SRAM_BYTES - crate::arena::SCAL_BARRIER_BYTES)
+            .unwrap()
+            .backing();
+    // Reuse a common B. Change A location, scratch repeat, per-engine
+    // layout and final clipping without resetting the register oracle.
+    let buffers = [data(), span(64 << 20, 680 << 20), hot];
+    let wide = 33 * 512u32;
+    for cols in [512, 8192] {
+        let mut nodes = vec![Node {
+            op: add_from(&auth, 1, 0, Cache::Prefetch),
+            after: vec![],
+        }];
+        let mut wds = 0;
+        for (i, (m, h, reuse)) in [
+            (256, 256, true),
+            (1024, 512, true),
+            (256, 256, false),
+            (1024, 256, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fp = |base, rows: u32| Fp8Matrix::new(base, u64::from(rows) * 4096, 4096, 7);
+            let a = if i == 2 {
+                hot.address()
+            } else {
+                BASE + (80 << 20)
+            };
+            let product = Gemm::fp8_143_panel_nk(
+                m,
+                4096,
+                wide,
+                fp(a, m),
+                fp(BASE + (136 << 20), wide),
+                Bf16Matrix::new(
+                    BASE + ((240 + i as u64 * 48) << 20),
+                    u64::from(m * wide) * 2,
+                    wide,
+                ),
+            )
+            .unwrap()
+            .with_panel_walk(h, cols, reuse)
+            .unwrap();
+            wds += product.tile_count();
+            nodes.push(Node {
+                op: Operation::Gemm(product),
+                after: vec![i],
+            });
+        }
+        nodes.push(Node {
+            op: add_from(&auth, 1, 2, Cache::Resident),
+            after: vec![4],
+        });
+        let build = |buf: &[Span]| {
+            Dag::new_with_capabilities(
+                &nodes,
+                buf,
+                commands(),
+                &[KernelBinding::from_authenticated(code(), &auth)],
+                &pool(),
+                None,
+                Signaling::Fused {
+                    table: None,
+                    depth: 5,
+                    policy: Fusion::WindowedTiled,
+                },
+            )
+        };
+        assert!(matches!(build(&buffers[..2]), Err(PacketError::Address)));
+        let d = build(&buffers).unwrap();
+        assert_eq!(d.stock_mme_wds, wds);
+        assert_eq!(d.issued_mme_wds, wds);
+        check_registers(&d, &nodes, &[]);
+        if cols == 8192 {
+            assert_eq!(d.increments(), 1);
+            let Dispatch::Pipeline([_, t]) = d.dispatches[0] else {
+                panic!()
+            };
+            let tc = read(&d, t.0.context.unwrap(), 44);
+            assert_eq!(tc[37] >> 16 & 3, 2);
+            assert_eq!(tc[39], wds << 16);
+        } else {
+            assert!(d.increments() > 4);
+        }
+    }
+}

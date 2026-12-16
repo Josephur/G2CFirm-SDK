@@ -93,7 +93,7 @@ pub(super) struct Layout {
     pub k: u32,
     pub n: u32,
     pub fp32: bool,
-    pub tall_rows: bool,
+    pub rows: super::rows::Rows,
     // Zero keeps the original tiling. Otherwise group that many complete
     // 1024-column walks per activation, reusing A in the scratch buffers.
     pub repeat_n: u8,
@@ -103,7 +103,7 @@ pub(super) struct Layout {
 
 impl Layout {
     pub const FIXED: Self = Self {
-        tall_rows: false,
+        rows: super::rows::Rows::Standard,
         repeat_n: 0,
         fp32: false,
         b_layout: BLayout::Kn,
@@ -125,8 +125,13 @@ impl Layout {
     // rows. Otherwise keep the original contiguous geometry or slice M
     // into short rows and bound A reuse to four N iterations.
     pub const fn tile_shape(self, m: u32) -> (u32, u32) {
-        if self.tall_rows {
-            return (256, 512);
+        use super::rows::Rows;
+        match self.rows {
+            Rows::Standard => {}
+            Rows::Tall => return (256, 512),
+            Rows::Block(h) => return (h as u32, 4 * N),
+            Rows::Split => return (512, 256),
+            Rows::Panel { height, width, .. } => return (height as u32, width as u32),
         }
         let [a, b, c] = self.strides;
         if !self.fp32 && !self.trans_b() && self.k == K && self.n == N && a == K && b == N && c == N
@@ -296,7 +301,7 @@ impl Gemm {
         {
             return None;
         }
-        self.layout.tall_rows = true;
+        self.layout.rows = super::rows::Rows::Tall;
         Some(self)
     }
 
@@ -432,7 +437,7 @@ impl Gemm {
             b,
             c,
             layout: Layout {
-                tall_rows: false,
+                rows: super::rows::Rows::Standard,
                 repeat_n: 0,
                 fp32: false,
                 b_layout: BLayout::Kn,
@@ -493,7 +498,7 @@ impl Gemm {
         )
     }
 
-    fn checked(
+    pub(super) fn checked(
         [m, k, n]: [u32; 3],
         input: Input,
         b_layout: BLayout,
@@ -537,7 +542,7 @@ impl Gemm {
             b,
             c,
             layout: Layout {
-                tall_rows: false,
+                rows: super::rows::Rows::Standard,
                 repeat_n: 0,
                 fp32,
                 b_layout,

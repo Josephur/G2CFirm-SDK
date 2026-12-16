@@ -119,7 +119,7 @@ impl Fp32Gemm {
         {
             return None;
         }
-        self.0.layout.tall_rows = true;
+        self.0.layout.rows = super::rows::Rows::Tall;
         Some(self)
     }
 

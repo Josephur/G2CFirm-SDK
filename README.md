@@ -140,8 +140,8 @@ This option excludes Compact MME, parallel GEMMs and compute eDMA.
 Stock windows also group complete BF16-input, FP32-output products
 of 2–64 tiles with one column tile per row block. Both B layouts
 qualify with dense, 128-byte-aligned HBM views and K and N multiples
-of 128 through 4096. The final tile gates all consumers. Other
-FP32 products keep the ordinary dispatch path.
+of 128 through 4096. The final tile gates all consumers. FP8-143 products with explicit split rows can also use these lists.
+Other FP32 products keep the ordinary dispatch path.
 
 On the same dense BF16 input views, `g.with_tall_rows().unwrap_or(g)`
 selects up to 256 rows per tile for an `Fp32Gemm` with M = 96–2048
@@ -157,6 +157,32 @@ and companions together. Account for **one** Compact zero route word
 for the pair. Both results share a completion. A short product may
 wait for a longer neighbor. This policy is separate from tiled lists,
 weight staging, flights and compute eDMA.
+
+### Dense row and column choices
+
+Use these options with stock MME and `prepare_tiled_windows`. Make the
+choice before computing dependencies, command space and credits. Use
+`tile_count()` on the chosen plan. Each activation completes K and
+writes its own output region once. The options change traffic and list
+boundaries. Keep the original plan where a shorter list costs more.
+
+| Operation | Input views | Choice |
+| --- | --- | --- |
+| Wide columns, short K | Dense BF16 A and transposed B in HBM. K 128–1024 by 128, N 512–4096 by 512 | `Gemm::bf16_nk` stores BF16. Use `Fp32Gemm::new` with `BLayout::Nk` for FP32 output. Both support `with_row_block(rows)` with 128, 256 or 512 rows for M ≥ 96 in steps of 32. |
+| Narrow columns | Dense BF16 or FP8-143 A and B in HBM, `BLayout::Kn`, K 256–4096 by 128, N = 256 | `Fp32Gemm::with_split_rows()` divides a block of up to 512 rows between both engines. Requires M divisible by 16. Both engines read B, which can cost more for small M. |
+| Long K | Dense BF16 or FP8-143, B stored as N rows of K. M 256–1024 by 256, K 4096–32768 by 128, N 512–32768 by 512 | `Gemm::bf16_panel_nk` and `Gemm::fp8_143_panel_nk` store BF16. `with_panel_walk(height, width, hold)` selects a height of 256 or 512 dividing M and a width of 512–8192 by 512. |
+
+Align all bases to 128 bytes and set both FP8-143 biases to 7. Use
+`hold = true` only for FP8-143 panels with K ≤ 5120. This reuses A in
+the matrix engines' own scratch buffers. With `false`, each column
+iteration reads A again. B and C stay in HBM.
+
+A 256-row panel can also read A from session-owned SRAM. Allocate the
+complete A view, bind the producer and every reader to that view, and
+preserve it through completion. The caller pays the allocation. Compare
+the complete producer and consumer sequence with the HBM version.
+Check output accuracy separately when changing formats. Each output
+format has its own rounding behavior.
 
 ### Device scheduling and program reuse
 
@@ -419,6 +445,8 @@ inputs. Image pins and hardware dependencies are unchanged.
 The stock MME shared allocation checks come from upstream revision
 `13acccf1c47f2fbe09faba28d13d7a31b9aabd04`. Load-time planning and the larger
 stock limit come from upstream `7767d412dc2549ee57232dd7540ba95bd999a0d5`.
+Dense row blocks, split planes and full-K matrix panels come from
+upstream `adeaebed03f5f505cfe235ac5dd26d6da6c0b650`.
 
 The SDK ships the Rust implementations, tests and local C11 loader
 fixtures. Checks against matching firmware C headers and ARC executables

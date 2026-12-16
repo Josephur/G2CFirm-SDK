@@ -139,7 +139,13 @@ impl Gemm {
         // MmeBrainsCtrl: master + slave on every brain, mask the N loop
         // on A when reusing it. Two-port A shuffle, both SB caches and RNE.
         let both = 0xc0;
-        let reuse = if loops == 1 {
+        // A full reduction need not fit the scratch buffer when each
+        // iteration fetches A again. Its column step is zero either way.
+        let reload = matches!(
+            self.layout.rows,
+            super::rows::Rows::Panel { hold: false, .. }
+        );
+        let reuse = if loops == 1 || reload {
             0
         } else if n_inner {
             1
@@ -275,7 +281,7 @@ impl Gemm {
         };
         d[CONV + 2] = dims(5, 5, 2) | dims(5, 5, 3) << 16;
         d[161] = dims(5, 5, 4);
-        d[163] = loops - 1; // repeatAMinus1
+        d[163] = if reload { 0 } else { loops - 1 }; // repeatAMinus1
         d[164] = self.bias;
         d[165] = 4 | (4 << 8) | (4 << 16); // AGU A/B/output rate limits
         Descriptor(d)

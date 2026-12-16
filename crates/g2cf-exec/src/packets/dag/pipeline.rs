@@ -29,14 +29,21 @@ pub(super) const T: usize = Group::Tpc as usize;
 fn packed_nk(g: &g2cf_mme_desc::Gemm) -> bool {
     let [m, k, n] = g.dimensions();
     g.b_layout() == g2cf_mme_desc::BLayout::Nk
-        && m <= 256
+        && (m <= 256 || g.is_panel())
         && (4096..=32768).contains(&k)
         && k.is_multiple_of(128)
         && n.is_multiple_of(512)
         && g.row_strides() == [k, k, n]
-        && g.matrix_spans().iter().all(|&(address, _)| {
-            address.is_multiple_of(128) && g2cf_proto::mme_indirect::is_valid_user_hbm_va(address)
-        })
+        && g.matrix_spans()
+            .iter()
+            .enumerate()
+            .all(|(i, &(address, _))| {
+                // The constructor also checks the whole A span. The caller
+                // grants only the usable SRAM range when the graph is bound.
+                address.is_multiple_of(128)
+                    && (g2cf_proto::mme_indirect::is_valid_user_hbm_va(address)
+                        || (i == 0 && g.is_panel() && m == 256))
+            })
 }
 
 // A stock window can keep a whole run of row tiles in its paired list.
@@ -48,7 +55,7 @@ fn stock_fp32_tiles(g: &g2cf_mme_desc::Fp32Gemm) -> Option<usize> {
     let count = g.tile_count() as usize;
     let b = if g.b_layout() == BLayout::Nk { k } else { n };
     ((2..=LONG_LIMIT).contains(&count)
-        && g.input() == Input::Bf16
+        && (g.input() == Input::Bf16 || g.splits_rows())
         && k <= 4096
         && n <= 4096
         && k.is_multiple_of(128)
@@ -341,6 +348,18 @@ impl Dag {
                         Operation::DenseF32(_) if tiled && partition.is_stock_only() => Some(1),
                         Operation::Fp32(g) if tiled && partition.is_stock_only() => {
                             stock_fp32_tiles(g)
+                        }
+                        // A short dense transposed BF16 product fits
+                        // one complete N walk per row tile on this path.
+                        Operation::Gemm(g)
+                            if tiled
+                                && partition.is_stock_only()
+                                && g.b_layout() == g2cf_mme_desc::BLayout::Nk
+                                && g.input() == g2cf_mme_desc::Input::Bf16
+                                && g.dimensions()[1] <= 1024
+                                && (2..=LONG_LIMIT).contains(&(g.tile_count() as usize)) =>
+                        {
+                            Some(g.tile_count() as usize)
                         }
                         Operation::Gemm(g) if tiled => mixed_tiles(g),
                         _ => None,
