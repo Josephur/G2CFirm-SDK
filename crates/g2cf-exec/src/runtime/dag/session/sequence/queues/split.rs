@@ -273,6 +273,7 @@ impl DagSession {
                 &plan.programs,
                 Some(&image.commands),
                 |i, s, g| plan.templates[i].replay(s, g),
+                |_| {},
             )?;
             let after = read_clock(&self.session)?;
             let clock = Bracket::new(&before, &after)?;

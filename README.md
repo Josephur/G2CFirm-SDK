@@ -54,6 +54,12 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Submission windows
+
+[Per-window timing](crates/g2cf-exec/README.md#timing-individual-windows)
+records each host submission and completion on a resident sequence. An
+optional trace joins queue coverage to those same windows in one run.
+
 ### Native FP32 batches
 
 [Dense FP32 batches](crates/g2cf-exec/README.md#native-fp32-batches)
@@ -393,7 +399,8 @@ stock FP32 list grouping come from upstream revision
 physical transposed weight validation come from upstream revision
 `7b0c16b82eceac9996ba68d232181fabc5c4588b`. Native FP32 batches and
 their guarded example come from upstream revision
-`6ea97220ab1b6eabb487d88473804d3564eb3609`. Image pins and hardware dependencies are unchanged.
+`6ea97220ab1b6eabb487d88473804d3564eb3609`. The window timing APIs and
+example come from upstream `9d35654580bdb3290fffd55533b0aed66ba16b5a`. Image pins and hardware dependencies are unchanged.
 The SDK ships their Rust implementation, tests and local C11 loader
 fixtures. Checks against matching firmware C headers and ARC executables
 run in the upstream tree. Firmware sources, binaries and vendor libraries

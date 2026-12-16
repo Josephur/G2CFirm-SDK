@@ -3,10 +3,12 @@
 use super::*;
 use crate::runtime::clock::{Bracket, read_clock};
 mod queues;
+mod timeline;
 pub use queues::{
     PreparedQueueTrace, PreparedSplitQueueTrace, QueueCapture, QueueProfile, SplitQueueCapture,
     SplitQueueProfile, SplitWorkerInterval, WorkerInterval,
 };
+pub use timeline::{WindowTimeline, WindowTiming};
 
 /// Rank-zero QMAN boundaries in 50 MHz ticks on the PSOC time base. An independent pair
 /// uses its earlier start or later end at a boundary. The end marker uses
@@ -71,7 +73,7 @@ impl DagSession {
     /// before switching programs. Check both ARC records and all SOBs at
     /// those boundaries, without an intermediate host window readback.
     pub fn run_sequence_streamed(&mut self, programs: &[&PreparedDag]) -> Result<SequenceProfile> {
-        self.profile_sequence_with::<true>(programs, None, |_, s, d| s.encode_graph(d))
+        self.profile_sequence_with::<true>(programs, None, |_, s, d| s.encode_graph(d), |_| {})
     }
 
     /// Profile the same checked sequence with rank-zero device markers.
@@ -137,7 +139,7 @@ impl DagSession {
         programs: &[&PreparedDag],
         marked: Option<&[Dag]>,
     ) -> Result<SequenceProfile> {
-        self.profile_sequence_with::<false>(programs, marked, |_, s, d| s.encode_graph(d))
+        self.profile_sequence_with::<false>(programs, marked, |_, s, d| s.encode_graph(d), |_| {})
     }
 
     fn profile_sequence_with<const STREAM: bool>(
@@ -145,6 +147,7 @@ impl DagSession {
         programs: &[&PreparedDag],
         marked: Option<&[Dag]>,
         mut encode: impl FnMut(usize, &Session, &Dag) -> Result<(Ccb, Vec<Ccb>)>,
+        mut observe: impl FnMut((u32, Timing)),
     ) -> Result<SequenceProfile> {
         let start = Instant::now();
         self.state.validate_sequence(programs)?;
@@ -157,9 +160,14 @@ impl DagSession {
         for (i, program) in programs.iter().enumerate() {
             let commands = marked.map_or(&program.graph, |m| &m[i]);
             let (report, drained, host) = self
-                .publish_and_check::<true, STREAM>(program, commands, prior, i > 0, |s, d| {
-                    encode(i, s, d)
-                })
+                .publish_and_check::<true, STREAM>(
+                    program,
+                    commands,
+                    prior,
+                    i > 0,
+                    |s, d| encode(i, s, d),
+                    &mut observe,
+                )
                 .inspect_err(|_| self.taint_and_restore())?;
             runs.push(ProfiledRun {
                 report,

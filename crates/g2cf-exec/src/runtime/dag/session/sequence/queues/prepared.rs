@@ -237,6 +237,26 @@ impl DagSession {
             .inspect_err(|_| self.taint_and_restore())
     }
 
+    /// Execute the marked sequence once, retaining both host publication
+    /// intervals and dispatch-level queue coverage. Match by program occurrence
+    /// and window. These clocks have different origins. Queue coverage includes
+    /// waits and cannot be added to host durations or interpreted as engine work.
+    /// Use [Self::run_window_timeline] for an unmarked control.
+    pub fn run_queue_timeline<'p>(
+        &mut self,
+        plan: &mut PreparedQueueTrace<'p>,
+    ) -> Result<WindowTimeline<AttributedQueues<'p>>> {
+        plan.validate(&self.state)?;
+        let locations = AttributedQueues::locations(&plan.programs)?;
+        let mut samples = timeline::samples_for(&plan.programs)?;
+        let capture = self.replay_queues(plan, |t| samples.push(t))?;
+        let windows = timeline::windows(&plan.programs, &capture.queues.profile, samples)
+            .inspect_err(|_| self.taint_and_restore())?;
+        let trace = AttributedQueues::from_capture(&plan.programs, locations, capture)
+            .inspect_err(|_| self.taint_and_restore())?;
+        Ok(WindowTimeline { trace, windows })
+    }
+
     /// Compile, upload and read back the same worker markers as
     /// [`Self::run_sequence_queues`] once, without running the sequence.
     /// Sum [`PreparedDag::resident_queue_trace_pages`] over all occurrences for the
@@ -282,6 +302,14 @@ impl DagSession {
         &mut self,
         plan: &mut PreparedQueueTrace<'_>,
     ) -> Result<QueueCapture> {
+        self.replay_queues(plan, |_| {})
+    }
+
+    fn replay_queues(
+        &mut self,
+        plan: &mut PreparedQueueTrace<'_>,
+        observe: impl FnMut((u32, Timing)),
+    ) -> Result<QueueCapture> {
         plan.validate(&self.state)?;
         // Registration and command capacity may have changed since binding.
         // A refusal here has not touched the device or dirtied marker pages.
@@ -293,6 +321,7 @@ impl DagSession {
                 &plan.programs,
                 Some(&image.commands),
                 |i, s, g| plan.templates[i].replay(s, g),
+                observe,
             )?;
             let after = read_clock(&self.session)?;
             let clock = Bracket::new(&before, &after)?;

@@ -50,7 +50,7 @@ pub use session::{
     PreparedPrefetch, PreparedQueueTrace, PreparedSplitQueueTrace, ProfiledRun, QueueCapture,
     QueueProfile, ResidentBuffer, RunProfile, RunReport, SequenceProfile, SplitQueueCapture,
     SplitQueueProfile, SplitWorkerInterval, StagedKernel, WeightPlacement, WeightSchedule,
-    WeightStaging, WorkerInterval,
+    WeightStaging, WindowTimeline, WindowTiming, WorkerInterval,
 };
 pub use slices::chain_sweep;
 pub use sram_placement::{SramPlacement, sram_placement_sweep};

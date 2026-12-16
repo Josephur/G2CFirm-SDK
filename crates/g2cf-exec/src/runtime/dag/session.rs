@@ -43,7 +43,7 @@ mod sequence;
 pub use sequence::{
     DeviceMarkers, PreparedQueueTrace, PreparedSplitQueueTrace, ProfiledRun, QueueCapture,
     QueueProfile, SequenceProfile, SplitQueueCapture, SplitQueueProfile, SplitWorkerInterval,
-    WorkerInterval,
+    WindowTimeline, WindowTiming, WorkerInterval,
 };
 
 const PAGE: u64 = 4096;
@@ -3464,6 +3464,7 @@ impl DagSession {
                 prior,
                 false,
                 Session::encode_graph,
+                |_| {},
             )
             .inspect_err(|_| self.taint_and_restore())?;
         self.state
@@ -3484,8 +3485,15 @@ impl DagSession {
         in_sequence: bool,
         encode: impl FnOnce(&Session, &Dag) -> Result<(Ccb, Vec<Ccb>)>,
     ) -> Result<(RunReport, Drained, RunProfile)> {
-        self.publish_and_check::<PROFILE, false>(program, commands, prior, in_sequence, encode)
-            .inspect_err(|_| self.taint_and_restore())
+        self.publish_and_check::<PROFILE, false>(
+            program,
+            commands,
+            prior,
+            in_sequence,
+            encode,
+            |_| {},
+        )
+        .inspect_err(|_| self.taint_and_restore())
     }
 
     // Only after the exact CG drain. Preserve cumulative thresholds on
@@ -3542,6 +3550,7 @@ impl DagSession {
         prior: Option<Drained>,
         in_sequence: bool,
         encode: impl FnOnce(&Session, &Dag) -> Result<(Ccb, Vec<Ccb>)>,
+        mut observe: impl FnMut((u32, Timing)),
     ) -> Result<(RunReport, Drained, RunProfile)> {
         let mut last = PROFILE.then(Instant::now);
         let mut elapsed = || {
@@ -3602,6 +3611,7 @@ impl DagSession {
                         profile.inter_window_gap += timing.submitted.duration_since(boundary);
                     }
                     previous = Some(timing.completed);
+                    observe((w.end, timing));
                 }
                 let current = self.session.compute.completion();
                 if depth != self.session.compute.state.sos_num
@@ -3636,6 +3646,9 @@ impl DagSession {
             )?;
             if let Some(boundary) = previous {
                 profile.inter_window_gap += timing.submitted.duration_since(boundary);
+            }
+            if PROFILE {
+                observe((program.graph.increments(), timing));
             }
             timing
         };

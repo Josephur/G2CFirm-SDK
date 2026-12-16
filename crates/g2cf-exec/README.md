@@ -332,6 +332,33 @@ at the end of the pool per occurrence, including repeats. The reported
 ticks on the tested HL-225. They include scheduling and waits. They do
 not measure per-engine utilization.
 
+### Timing individual windows
+
+Use `run_window_timeline(&programs)` for the original resident commands.
+It returns the sequence profile and a host record for every synchronous
+window. `submitted` and `completed` are offsets from `trace.started`.
+Their difference includes the doorbell and the completion check.
+`dispatches` is a half-open range in the program's `dispatch_map()`.
+`program` is the occurrence index, so repeated handles remain distinct.
+
+For a selected step use `run_queue_timeline(&mut plan)` with a plan
+from `prepare_queue_trace`. It returns the host records and per-dispatch
+queue coverage from that same execution. Release the plan after use.
+Each method executes once and advances state. Keep the caller's run, step
+and invocation IDs with the result. Host time and QMAN ticks have
+different origins. A queue may wait, and a gap between windows includes
+host checks. Neither establishes physical engine utilization.
+
+These paths are opt-in because of host bookkeeping, extra command pages
+for marked traces and marker readback. The [example](examples/window_timeline.rs)
+runs offline by default. Its `--live` option requires an exclusive stock
+full-SRAM session. Refill inputs and use ordinary, unmarked calls when
+comparing performance.
+
+```sh
+cargo run --locked -p g2cf-exec --example window_timeline
+```
+
 ### Queue entry waits
 
 For a resident graph, `split_queue_trace_pages` checks eligibility and
