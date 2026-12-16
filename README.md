@@ -119,9 +119,11 @@ packed list falls back individually. Subsequent eligible products
 can still share lists. Compare with `prepare_mixed_pipeline` when
 delaying independent work matters.
 
-Stock MME sessions can request up to 96 MiB in `DagConfig::shared_bytes`
-to keep more command pages and TPC kernels resident. The default remains
-1 MiB. Compact, Reports and SRAM B retain their 64 MiB limit. See
+Stock MME sessions can fit complete program sets to available shared
+HBM at open with `StockCommandPlan`. The maximum is 128 MiB including
+the two setup pages. Explicit `DagConfig::shared_bytes` requests exclude
+those pages. The default remains 1 MiB. Compact, Reports and SRAM B keep
+their 64 MiB request limit. See
 [shared memory sizing](crates/g2cf-exec/README.md#shared-memory-sizing)
 for alignment, setup costs and the conditions checked on hardware.
 
@@ -415,7 +417,8 @@ The offline worker report comes from upstream revision
 `48592912406c0bebaedfb9d596de9b998ed67d0f`. Its SDK tests use synthetic
 inputs. Image pins and hardware dependencies are unchanged.
 The stock MME shared allocation checks come from upstream revision
-`13acccf1c47f2fbe09faba28d13d7a31b9aabd04`.
+`13acccf1c47f2fbe09faba28d13d7a31b9aabd04`. Load-time planning and the larger
+stock limit come from upstream `7767d412dc2549ee57232dd7540ba95bd999a0d5`.
 
 The SDK ships the Rust implementations, tests and local C11 loader
 fixtures. Checks against matching firmware C headers and ARC executables

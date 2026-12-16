@@ -10,7 +10,7 @@ use g2cf_proto::{edma, mme_indirect as mme, sched, sched_loop, tpc_indirect as t
 
 mod adapter;
 pub(super) use adapter::TrustedDag;
-pub use adapter::{NicBinding, dag_preflight, open_dag};
+pub use adapter::{NicBinding, dag_preflight, open_dag, open_stock_dag_planned};
 
 /// This private constructor is only reached after explicit acknowledgement
 /// of the external firmware safety contract.

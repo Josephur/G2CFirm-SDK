@@ -6,7 +6,7 @@ use crate::{
         Device, Images, Result, check_libraries,
         collective::live_inventory,
         control::Mapping,
-        dag::{DagConfig, DagSession},
+        dag::{DagConfig, DagSession, StockCommandPlan},
         topology::{ArcStatus, ZeroNicKinds},
     },
 };
@@ -268,6 +268,29 @@ pub unsafe fn open_dag(
         Some(limit) => DagSession::open_segmented_inner(config, limit, images),
         None => DagSession::open_inner(config, None, images),
     }
+}
+
+/// Like [open_dag] with a stock MME, caller-selected NICs and automatic
+/// command sizing as in [DagSession::open_planned]. Order full plans by
+/// increasing shared size. Check [DagSession::shared_bytes] on success.
+///
+/// # Safety
+/// All firmware, ownership, discovery and retirement requirements of
+/// [open_dag] apply. The caller must confirm the selected NICs, keep the
+/// deployment protected and retire NIC work before the session drops.
+pub unsafe fn open_stock_dag_planned(
+    deployment: &Deployment<'_>,
+    hbm_bytes: u64,
+    plans: &[StockCommandPlan],
+    confirm: impl Fn(NicBinding<'_>) -> Result<()>,
+) -> Result<DagSession> {
+    let p = deployment.plan();
+    let trusted = TrustedDag {
+        deployment,
+        mme: profile(p.layout(), p.files())?,
+        confirm: &confirm,
+    };
+    DagSession::open_planned_inner(hbm_bytes, plans, Images::CustomDag(&trusted))
 }
 
 #[cfg(test)]

@@ -247,7 +247,7 @@ need to keep resident. The runtime reserves the entire request on open.
 
 | MME | Offline check | Maximum | Additional setup |
 | --- | --- | ---: | ---: |
-| Stock | `validate()` | `MAX_STOCK_SHARED_BYTES` (96 MiB) | 8 KiB |
+| Stock | `validate()` | `MAX_STOCK_SHARED_BYTES` (128 MiB minus 8 KiB) | 8 KiB |
 | Compact, Reports or SRAM B | `validate_compact()` | `MAX_SHARED_BYTES` (64 MiB) | 12 KiB |
 
 The MME selection determines the limit, including when a caller supplies
@@ -263,12 +263,52 @@ program can still fail to fit if free pages are fragmented. Increasing
 a request from 64 to 80 MiB adds 4,096 raw pages. This does not change
 completion credits, graph limits or the number of descriptors in a list.
 
-Four stock MME runs on one HL-225 with SCAL 1.24.2, stock NICs and
-verified H6 exercised every usable page at 64, 80 and 96 MiB. The last
-size also passed with stock SRAM and two global HBM segments. The fixture
-checked BF16 products, mixed FP32 chains across the old limit, exhaustion,
-reuse and stale handles. These runs measured capacity and correctness.
-External NIC combinations need their own integration checks.
+#### Choose a complete set at load time
+
+Size each candidate from the maximum simultaneously resident
+`CommandFootprint`. Count a shared program or code window once. Obtain
+counts from `session.command_footprint()` with matching encoding options,
+bindings and shapes, or use conservative estimates. Include temporary
+programs that coexist with retained work.
+
+```rust
+use g2cf_exec::runtime::dag::{CommandFootprint, DagSession, StockCommandPlan};
+
+fn open(hbm_bytes: u64, budget: u64) -> Result<(DagSession, bool), Box<dyn std::error::Error>> {
+    let required = CommandFootprint { command_pages: 640, kernel_windows: 3 };
+    let optional = CommandFootprint { command_pages: 128, kernel_windows: 0 };
+    let mut plan = StockCommandPlan::new(required, budget)?;
+    let mut offers = vec![plan];
+    if plan.try_include(optional)? {
+        offers.push(plan);
+    }
+    let session = DagSession::open_planned(hbm_bytes, &offers)?;
+    let use_optional = session.shared_bytes() > offers[0].shared_bytes();
+    Ok((session, use_optional))
+}
+```
+
+The byte budget covers the entire allocation, including setup. The
+planner reserves worst-case alignment once and enforces the stock limit.
+A refused group leaves the plan unchanged. Supply strictly increasing
+arena sizes. If two sets fit in the same minimum arena, offer the more
+useful one at that size. Each set must work independently.
+
+The runtime chooses the largest offered size that fits the current free
+bytes of `hbm_shared`. It leaves excess capacity free and returns an error
+if the smallest set cannot fit or the selected allocation fails. Use
+`open_stock_sram_planned` for the stock SRAM reservation, or
+`runtime::custom::open_stock_dag_planned` with a separately validated
+NIC image. Prepare only the selected programs. The session stays at that
+size until close.
+
+On one HL-225 with SCAL 1.24.2, stock MME and NICs and verified H6,
+11 runs exercised every usable page across 64, 80, 96, 120, 127 and 127.9921875 MiB
+requests. At the largest size, both SRAM profiles recovered all
+32,750 usable pages. The fixture checked BF16 products, mixed FP32
+chains across allocation boundaries, exhaustion, reuse and stale
+handles. The tests measure capacity and correctness. External NIC
+combinations need separate integration checks.
 
 ## Resident Compact MME
 

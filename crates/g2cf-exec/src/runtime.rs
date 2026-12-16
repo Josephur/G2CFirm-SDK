@@ -896,6 +896,7 @@ impl Session {
         hbm_bytes: u64,
         shared_bytes: u64,
         segment_plan: Option<&[u64]>,
+        plans: Option<&[dag::StockCommandPlan]>,
     ) -> Result<(Self, Span, Vec<Span>)> {
         const PAGE: u64 = 4096;
         let total_needed = private_bytes
@@ -929,6 +930,13 @@ impl Session {
         let tx = Port::bind(&mut dev, c"pdma_tx0", c"pdma_tx_completion_queue0", 6)?;
         let rx = Port::bind(&mut dev, c"pdma_rx0", c"pdma_rx_completion_queue0", 3)?;
         let staging = dev.allocate(c"host_shared", STAGING, PAGE)?;
+        let shared_bytes = match plans {
+            None => shared_bytes,
+            Some(plans) => {
+                let (_, pool) = dev.pool_info(c"hbm_shared")?;
+                dag::StockCommandPlan::select(plans, pool.free_size)?.allocation_bytes()
+            }
+        };
         let shared = dev.allocate(c"hbm_shared", shared_bytes, PAGE)?;
         if !Self::dag_shared_mapping(shared.info.core_address, shared.bytes) {
             return Err("DAG shared allocation exceeds ARC HBM1".into());
@@ -1235,7 +1243,7 @@ mod tests {
 
     #[test]
     fn dag_shared_region_includes_private_setup() {
-        let len = (96_u64 << 20) + 8192;
+        let len = dag::MAX_STOCK_SHARED_BYTES + 8192;
         let start = 0x6000_0000 - len as u32;
         for base in [0x5000_0000, 0x5200_0000, start] {
             assert!(Session::dag_shared_mapping(base, len));

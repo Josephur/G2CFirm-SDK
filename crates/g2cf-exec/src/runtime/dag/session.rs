@@ -32,6 +32,8 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod budget;
+pub use budget::{CommandFootprint, StockCommandPlan};
 mod flights;
 pub use flights::{Flight, FlightBank, FlightProfile, FlightQueue, FlightReport, PreparedFlight};
 mod prefetch;
@@ -251,7 +253,8 @@ pub const MAX_SHARED_BYTES: u64 = 64 << 20;
 /// Stock MME command/code limit. Request more than [MAX_SHARED_BYTES] only
 /// when needed. This requires a larger contiguous allocation in `hbm_shared`
 /// and leaves less space for other users of that pool. The default is 1 MiB.
-pub const MAX_STOCK_SHARED_BYTES: u64 = 96 << 20;
+/// The measured 128 MiB stock allocation includes the two private setup pages.
+pub const MAX_STOCK_SHARED_BYTES: u64 = (128 << 20) - SETUP_PAGES * PAGE;
 
 static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -2096,6 +2099,38 @@ impl DagSession {
         Self::open_inner(config, None, Images::StockSram)
     }
 
+    /// Like [Self::open], selecting one of the caller's complete stock MME
+    /// plans using the live free `hbm_shared` size. Supply plans in strictly
+    /// increasing order as for [StockCommandPlan::select]. After opening, use
+    /// [Self::shared_bytes] to identify the plan before staging its programs.
+    /// No reservation is made for a larger plan, and no allocation is retried.
+    pub fn open_planned(hbm_bytes: u64, plans: &[StockCommandPlan]) -> Result<Self> {
+        Self::open_planned_inner(hbm_bytes, plans, Images::Stock)
+    }
+
+    /// Like [Self::open_planned] with the stock SRAM barrier reservation of
+    /// [Self::open_stock_sram]. These plans cover shared HBM only.
+    pub fn open_stock_sram_planned(hbm_bytes: u64, plans: &[StockCommandPlan]) -> Result<Self> {
+        Self::open_planned_inner(hbm_bytes, plans, Images::StockSram)
+    }
+
+    pub(in crate::runtime) fn open_planned_inner(
+        hbm_bytes: u64,
+        plans: &[StockCommandPlan],
+        images: Images,
+    ) -> Result<Self> {
+        if images.dag_mme().is_some() {
+            return Err("automatic command sizing requires stock MME".into());
+        }
+        // Validate all choices and the largest request before opening a device.
+        let largest = StockCommandPlan::select(plans, u64::MAX)?;
+        let config = DagConfig {
+            hbm_bytes,
+            shared_bytes: largest.shared_bytes(),
+        };
+        Self::open_with_plans(config, None, images, Some(plans))
+    }
+
     /// Acquire an exclusive stock-SCAL 1.24.2 context with `config.hbm_bytes`
     /// partitioned across checked 4 KiB-aligned SCAL segments, each at most
     /// `max_segment_bytes`.
@@ -2289,6 +2324,15 @@ impl DagSession {
         segment_plan: Option<&[u64]>,
         images: Images,
     ) -> Result<Self> {
+        Self::open_with_plans(config, segment_plan, images, None)
+    }
+
+    fn open_with_plans(
+        config: DagConfig,
+        segment_plan: Option<&[u64]>,
+        images: Images,
+        plans: Option<&[StockCommandPlan]>,
+    ) -> Result<Self> {
         use crate::firmware::MmeImage;
         let compact = images.dag_mme().is_some();
         let (private_bytes, total_shared) = if compact {
@@ -2306,6 +2350,7 @@ impl DagSession {
             config.hbm_bytes,
             total_shared,
             segment_plan,
+            plans,
         )?;
         let shared = session.shared_span()?;
         // Both modes carry only verified idle evidence. A stock session
@@ -2487,6 +2532,23 @@ impl DagSession {
     /// Remaining unallocated bytes in the session's SRAM arena.
     pub fn sram_remaining(&self) -> u64 {
         self.state.sram.remaining()
+    }
+
+    /// Actual size of the command and kernel arena selected at open, in bytes.
+    /// This excludes private setup pages and remains constant after staging.
+    pub fn shared_bytes(&self) -> u64 {
+        self.state.shared.backing.bytes()
+    }
+
+    /// Count the command pages and staged code windows currently retained.
+    /// Measure after preparing the full resident set, before any releases.
+    /// Use [StockCommandPlan] to budget a fresh stock session. This count
+    /// excludes setup, alignment padding, buffers and free space.
+    pub fn command_footprint(&self) -> CommandFootprint {
+        CommandFootprint {
+            command_pages: self.total_command_pages() - self.free_command_pages(),
+            kernel_windows: self.state.staged_kernels.len(),
+        }
     }
 
     /// Free 4 KiB command pages currently available in the shared HBM pool.
@@ -4025,8 +4087,18 @@ pub(super) mod tests {
     fn stock_shared_capacity_is_explicit_and_bounded() {
         assert_eq!(DagConfig::default().shared_bytes, 1 << 20);
         assert_eq!(MAX_SHARED_BYTES, 64 << 20);
-        assert_eq!(MAX_STOCK_SHARED_BYTES, 96 << 20);
-        for shared_bytes in [64 << 20, MAX_SHARED_BYTES + PAGE, 80 << 20, 96 << 20] {
+        assert_eq!(MAX_STOCK_SHARED_BYTES + 2 * PAGE, 128 << 20);
+        for shared_bytes in [
+            64 << 20,
+            MAX_SHARED_BYTES + PAGE,
+            80 << 20,
+            96 << 20,
+            104 << 20,
+            112 << 20,
+            120 << 20,
+            127 << 20,
+            MAX_STOCK_SHARED_BYTES,
+        ] {
             let cfg = DagConfig {
                 hbm_bytes: MIN_HBM_BYTES,
                 shared_bytes,
@@ -4057,6 +4129,7 @@ pub(super) mod tests {
             MAX_SHARED_BYTES + 1,
             MAX_STOCK_SHARED_BYTES - 1,
             MAX_STOCK_SHARED_BYTES + PAGE,
+            128 << 20,
             u64::MAX,
         ] {
             let bad = DagConfig {
@@ -4070,7 +4143,16 @@ pub(super) mod tests {
 
     #[test]
     fn stock_shared_command_and_code_edges() {
-        for bytes in [64_u64 << 20, 80 << 20, 96 << 20] {
+        for bytes in [
+            64_u64 << 20,
+            80 << 20,
+            96 << 20,
+            104 << 20,
+            112 << 20,
+            120 << 20,
+            127 << 20,
+            MAX_STOCK_SHARED_BYTES,
+        ] {
             for offset in 0..16 {
                 let available = Arena::hbm(SHARED_BASE + offset * PAGE, bytes)
                     .unwrap()
