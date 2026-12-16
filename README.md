@@ -67,7 +67,8 @@ to rank dispatches and compare engine end markers in a saved worker trace.
 ### Native FP32 batches
 
 [Dense FP32 batches](crates/g2cf-exec/README.md#native-fp32-batches)
-use one MME work descriptor per engine for 1 to 256 packed products.
+use one MME work descriptor per engine for 1 to 256 packed products,
+or a multiple of 8 from 264 through 1024.
 A, B and C are FP32. Both input storage orders are available for each
 operand. Each of M, K and N must be 64 or 128. Callers choose
 `Operation::DenseF32` with stock `prepare_tiled_windows` and should add
@@ -160,24 +161,37 @@ weight staging, flights and compute eDMA.
 
 ### Dense row and column choices
 
-Use these options with stock MME and `prepare_tiled_windows`. Make the
-choice before computing dependencies, command space and credits. Use
-`tile_count()` on the chosen plan. Each activation completes K and
+Use these options with stock MME and `prepare_tiled_windows`. Other
+graph policies reject plans that report `requires_stock_tiling()`.
+These include row loops, products above 2,048 rows, walks wider
+than 8,192 columns and panels above 256 rows reading A from SRAM.
+Make the choice before computing dependencies, command space and
+credits. Use `tile_count()` on the chosen plan. Each activation completes K and
 writes its own output region once. The options change traffic and list
 boundaries. Keep the original plan where a shorter list costs more.
 
 | Operation | Input views | Choice |
 | --- | --- | --- |
-| Wide columns, short K | Dense BF16 A and transposed B in HBM. K 128–1024 by 128, N 512–4096 by 512 | `Gemm::bf16_nk` stores BF16. Use `Fp32Gemm::new` with `BLayout::Nk` for FP32 output. Both support `with_row_block(rows)` with 128, 256 or 512 rows for M ≥ 96 in steps of 32. |
-| Narrow columns | Dense BF16 or FP8-143 A and B in HBM, `BLayout::Kn`, K 256–4096 by 128, N = 256 | `Fp32Gemm::with_split_rows()` divides a block of up to 512 rows between both engines. Requires M divisible by 16. Both engines read B, which can cost more for small M. |
-| Long K | Dense BF16 or FP8-143, B stored as N rows of K. M 256–1024 by 256, K 4096–32768 by 128, N 512–32768 by 512 | `Gemm::bf16_panel_nk` and `Gemm::fp8_143_panel_nk` store BF16. `with_panel_walk(height, width, hold)` selects a height of 256 or 512 dividing M and a width of 512–8192 by 512. |
+| Wide columns, short K | Dense BF16 A and transposed B in HBM. K 128–1024 by 128, N 512–4096 by 512 | `Gemm::bf16_nk` stores BF16. Use `Fp32Gemm::new` with `BLayout::Nk` for FP32 output. Both support `with_row_block(rows)` with 128, 256 or 512 rows for M = 96–2048 in steps of 32. M may also be a multiple of 512 through 8192 with 512-row blocks. |
+| Narrow columns | Dense BF16 or FP8-143 A and B in HBM, `BLayout::Kn`, K 256–4096 by 128, N = 256 | `Fp32Gemm::with_split_rows()` divides a block of up to 512 rows between both engines. Requires M divisible by 16. Both engines read B, which can cost more for small M. The FP32 constructors select this mapping for M above 2048, in multiples of 512 through 8192. |
+| Long K | Dense BF16 or FP8-143, B stored as N rows of K. M 256–1024 by 256, K 4096–32768 by 128, N 512–32768 by 512 | `Gemm::bf16_panel_nk` and `Gemm::fp8_143_panel_nk` store BF16. `with_panel_walk(height, width, hold)` selects a height of 256 or 512 dividing M and a width of 512–32768 by 512. |
+
+For M a multiple of 512 from 1024 through 8192, `with_row_loop()` for
+wide columns and `with_split_loop(keep)` for narrow columns cover every
+row with one activation per engine. Each engine signals
+once after its last row block, and `tile_count()` becomes 1. The row
+loop normally reads B for every block. The split loop can retain B
+with `keep = true` when K × input bytes ≤ 4096. A shorter command
+list can save space without reducing elapsed time. Compare both
+versions on matching inputs before changing an existing schedule.
 
 Align all bases to 128 bytes and set both FP8-143 biases to 7. Use
 `hold = true` only for FP8-143 panels with K ≤ 5120. This reuses A in
 the matrix engines' own scratch buffers. With `false`, each column
 iteration reads A again. B and C stay in HBM.
 
-A 256-row panel can also read A from session-owned SRAM. Allocate the
+A panel of 256, 512 or 1024 rows can also read A from session-owned
+SRAM. A 768-row panel keeps A in HBM. Allocate the
 complete A view, bind the producer and every reader to that view, and
 preserve it through completion. The caller pays the allocation. Compare
 the complete producer and consumer sequence with the HBM version.
@@ -446,7 +460,9 @@ The stock MME shared allocation checks come from upstream revision
 `13acccf1c47f2fbe09faba28d13d7a31b9aabd04`. Load-time planning and the larger
 stock limit come from upstream `7767d412dc2549ee57232dd7540ba95bd999a0d5`.
 Dense row blocks, split planes and full-K matrix panels come from
-upstream `adeaebed03f5f505cfe235ac5dd26d6da6c0b650`.
+upstream `adeaebed03f5f505cfe235ac5dd26d6da6c0b650`. Stock row loops,
+wider panels and the larger native FP32 batches come from upstream
+`c6b85bc4ae4472020bc27debad3402ad9e46d2ae`.
 
 The SDK ships the Rust implementations, tests and local C11 loader
 fixtures. Checks against matching firmware C headers and ARC executables

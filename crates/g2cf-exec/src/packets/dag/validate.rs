@@ -239,7 +239,7 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
                 axes: if batches == 1 {
                     axes([(cols, 1), (rows, pitches[i])])
                 } else {
-                    // Dense stacks are bounded to 128×128×256 elements.
+                    // Dense stacks are bounded to 128×128×1024 elements.
                     axes([(cols, 1), (rows, pitches[i]), (batches, rows * cols)])
                 },
             })

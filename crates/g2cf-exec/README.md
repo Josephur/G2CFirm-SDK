@@ -151,6 +151,16 @@ K × N storage or `BLayout::Nk` for N × K storage. Outputs must be disjoint fro
 all other bindings. Members execute in order and both engines drain before
 the command page is reused.
 
+## Stock matrix walks
+
+Use `prepare_tiled_windows` for hardware row loops, products above
+2,048 rows, column walks wider than 8,192 and panels with more than
+256 rows reading A from SRAM. Call `requires_stock_tiling()` on a
+`Gemm` or `Fp32Gemm` plan to check for this restriction. Other graph
+policies reject these plans before emitting commands. A loop counts
+as one tile even when it covers several row blocks. Recompute the
+schedule from `tile_count()` after selecting the mapping.
+
 ## Native FP32 batches
 
 Use `g2cf_mme_desc::DenseF32Batch` for independent products with FP32
@@ -159,7 +169,8 @@ the whole batch. This is an explicit operation because the matrices must
 be packed together and the consumer waits for the last member.
 `Fp32Gemm` still accepts the existing lower-precision inputs.
 
-For `C[i] = A[i] × B[i]`, pass a count of 1 through 256 and a logical
+For `C[i] = A[i] × B[i]`, pass a count of 1 through 256, or a multiple
+of 8 from 264 through 1024, and a logical
 shape `[m, k, n]`. Each dimension can independently be 64 or 128. Use
 `Fp32Matrix::new(address, capacity_bytes, row_stride_elements)` for
 each entire stack. Allocate each stack in session-owned user HBM with

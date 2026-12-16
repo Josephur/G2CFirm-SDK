@@ -2302,6 +2302,7 @@ mod reduction_pipeline;
 mod reused_contexts;
 mod routed_pipeline;
 mod short_programs;
+mod stacks;
 mod tiled_mixed;
 mod wide;
 mod wide_compact;

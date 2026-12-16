@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Optional row mappings for dense full-K products.
-use super::{BLayout, Bf16Matrix, Error, Fp8Matrix, Fp32Gemm, Gemm, Input, LayoutError};
+use super::geometry::MAX_BLOCKED_M;
+use super::{BLayout, Bf16Matrix, Error, Fp8Matrix, Fp32Gemm, Gemm, Input, LayoutError, MAX_M};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rows {
@@ -8,6 +9,7 @@ pub(super) enum Rows {
     Tall,
     Block(u16),
     Split,
+    Loop(bool),
     Panel { height: u16, width: u16, hold: bool },
 }
 
@@ -22,6 +24,8 @@ impl Gemm {
     /// N dense rows of K. Use the FP32 variant to preserve score precision.
     /// Requires 128-byte aligned HBM, K in 128..=1024 in steps of 128,
     /// N in 512..=4096 in steps of 512 and packed leading dimensions.
+    /// M is 1..=2048, or a multiple of 512 through 8192. A taller plan
+    /// starts with 512-row blocks, one activation per block.
     pub fn bf16_nk(
         m: u32,
         k: u32,
@@ -57,9 +61,11 @@ impl Gemm {
     /// B. Each descriptor covers up to 128, 256 or 512 rows. Larger
     /// blocks can trade A reuse against output or B traffic. Recompute
     /// descriptor counts before budgeting lists. No extra stores.
+    /// Plans taller than [MAX_M] keep 512-row blocks.
     pub fn with_row_block(mut self, rows: u32) -> Option<Self> {
         let [m, k, n] = self.dimensions();
         if !matches!(rows, 128 | 256 | 512)
+            || (m > MAX_M && rows != 512)
             || m < 96
             || !m.is_multiple_of(32)
             || self.b_layout() != BLayout::Nk
@@ -88,6 +94,7 @@ impl Fp32Gemm {
     /// owns its local rows and uses a full-K reduction. Both read B.
     /// Requires dense aligned HBM, N=256, K=256..=4096 in steps of 128
     /// and M a multiple of 16. This changes the tile count and B traffic.
+    /// The FP32 constructors select this mapping for M above 2048.
     pub fn with_split_rows(mut self) -> Option<Self> {
         let [m, k, n] = self.dimensions();
         if !m.is_multiple_of(16)
@@ -124,8 +131,9 @@ impl Gemm {
     ///
     /// Use multiples of 256 rows up to 1024, K in 4096..=32768 by 128,
     /// and N in 512..=32768 by 512. Bases must be 128-byte aligned.
-    /// B and C reside in HBM. For M=256 only, A can occupy an owned
-    /// SRAM allocation. Preserve that allocation until the graph drains.
+    /// B and C reside in HBM. For M = 256, 512 or 1024, A can occupy an
+    /// owned SRAM allocation that holds all of A. Preserve that allocation
+    /// until the graph drains. M = 768 keeps A in HBM.
     ///
     /// The initial walk is 256 by 512. Choose [Self::with_panel_walk]
     /// before budgeting commands. On-chip storage costs caller memory
@@ -200,14 +208,15 @@ impl Gemm {
         ) {
             return Err(Error::Bias.into());
         }
-        // Output and weight stay in HBM. Only a dense 256-row panel
-        // may read A from SRAM. checked() validates the entire aperture
-        // and the session checks ownership of each live allocation.
+        // Output and weight stay in HBM. Only a dense 256-, 512- or
+        // 1024-row panel may read A from SRAM. checked() validates the
+        // entire aperture and the session checks ownership of each live
+        // allocation.
         if views.iter().any(|&(a, _, _)| !a.is_multiple_of(128))
             || views[1..]
                 .iter()
                 .any(|&(a, _, _)| !super::is_valid_user_hbm_va(a))
-            || (m != 256 && !super::is_valid_user_hbm_va(views[0].0))
+            || (!sram_panel_rows(m) && !super::is_valid_user_hbm_va(views[0].0))
         {
             return Err(Error::Address.into());
         }
@@ -220,6 +229,19 @@ impl Gemm {
         Ok(g)
     }
 
+    /// Whether the plan needs stock tiled windows when submitted as
+    /// part of a graph. These walks have only been qualified with that
+    /// completion policy. A raw descriptor still has the normal contract.
+    pub fn requires_stock_tiling(&self) -> bool {
+        match self.layout.rows {
+            Rows::Loop(_) => true,
+            Rows::Panel { width, .. } => {
+                width > 8192 || (self.m > 256 && !super::is_valid_user_hbm_va(self.a))
+            }
+            _ => self.m > MAX_M,
+        }
+    }
+
     /// Whether this is a dense long-reduction panel product.
     pub const fn is_panel(&self) -> bool {
         matches!(self.layout.rows, Rows::Panel { .. })
@@ -230,7 +252,8 @@ impl Gemm {
     /// column block clips to the remaining columns.
     ///
     /// Heights of 256 or 512 must divide M. Widths are multiples of 512
-    /// from 512 through 8192. Set `hold` to keep A in the matrix
+    /// from 512 through 32768. A width of N makes one column walk per row
+    /// block. Set `hold` to keep A in the matrix
     /// engine's input scratch buffers across the column loop.
     /// This requires FP8-143 inputs with K at most 5120. The hold mode
     /// is opt-in because its benefit depends on placement and width.
@@ -240,7 +263,7 @@ impl Gemm {
         if !self.is_panel()
             || !matches!(height, 256 | 512)
             || !self.m.is_multiple_of(height)
-            || !(512..=8192).contains(&width)
+            || !(512..=32768).contains(&width)
             || !width.is_multiple_of(512)
         {
             return None;
@@ -257,6 +280,70 @@ impl Gemm {
             width: width as u16,
             hold,
         };
+        Some(self)
+    }
+}
+
+/// Panel heights whose A operand may be read from SRAM.
+const fn sram_panel_rows(m: u32) -> bool {
+    matches!(m, 256 | 512 | 1024)
+}
+
+// Row loops issue one activation per engine for the whole height. The
+// conv loop counters are eight bits wide (Gaudi 2 `mme.h` MmeKernelSize),
+// so 16 steps of 512 rows stay far inside the encodable range.
+const fn loop_rows(m: u32) -> bool {
+    m >= 1024 && m <= MAX_BLOCKED_M && m.is_multiple_of(512)
+}
+
+impl Gemm {
+    /// Cover all rows of a [Self::with_row_block] plan with one
+    /// activation per engine. The MME repeats the 512-row block in a
+    /// hardware loop and signals once after the last block. B is read
+    /// for each block, as in the row-blocked plan.
+    ///
+    /// Requires the [Self::with_row_block] geometry with M a multiple of
+    /// 512 from 1024 through 8192. Returns `None` otherwise. This reduces
+    /// [Self::tile_count] to one, so budget lists from the returned plan.
+    pub fn with_row_loop(mut self) -> Option<Self> {
+        let [m, _, _] = self.dimensions();
+        self = self.with_row_block(512)?;
+        if !loop_rows(m) {
+            return None;
+        }
+        self.layout.rows = Rows::Loop(false);
+        Some(self)
+    }
+}
+
+impl Fp32Gemm {
+    /// See [Gemm::requires_stock_tiling].
+    pub fn requires_stock_tiling(&self) -> bool {
+        self.0.requires_stock_tiling()
+    }
+
+    /// As [Gemm::with_row_loop], preserving the direct FP32 store.
+    pub fn with_row_loop(self) -> Option<Self> {
+        self.0.with_row_loop().map(Self)
+    }
+
+    /// Cover all rows of a [Self::with_split_rows] plan with one
+    /// activation per engine. Engine 0 writes the first half of the rows
+    /// and engine 1 the second half, 256 rows per loop step. Each engine
+    /// signals once after its last step.
+    ///
+    /// Requires the [Self::with_split_rows] geometry with M a multiple of
+    /// 512 from 1024 through 8192. Set `keep` to hold B in the matrix
+    /// engine's input scratch buffers across the row loop. That requires
+    /// K × (input bytes) ≤ 4096, for example K ≤ 2048 for BF16. Returns
+    /// `None` otherwise. [Self::tile_count] becomes one.
+    pub fn with_split_loop(mut self, keep: bool) -> Option<Self> {
+        let [m, k, _] = self.dimensions();
+        self = self.with_split_rows()?;
+        if !loop_rows(m) || (keep && k * self.input().bytes() > 4096) {
+            return None;
+        }
+        self.0.layout.rows = Rows::Loop(keep);
         Some(self)
     }
 }

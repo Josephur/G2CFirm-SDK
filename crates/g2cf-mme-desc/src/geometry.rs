@@ -9,6 +9,9 @@ use core::fmt;
 pub const MAX_BF16_K: u32 = 8192;
 /// Maximum FP8 reduction encoded by the opt-in strided planner.
 pub const MAX_FP8_K: u32 = 8192;
+/// Tallest row-blocked plan. Heights above [MAX_M] are multiples of
+/// 512 and keep every physical activation at 512 rows.
+pub(super) const MAX_BLOCKED_M: u32 = 8192;
 
 /// Caller-owned row-major FP8-143 view. Capacity starts at the byte address.
 /// The MME applies the exponent bias directly, without a scale kernel.
@@ -131,6 +134,7 @@ impl Layout {
             Rows::Tall => return (256, 512),
             Rows::Block(h) => return (h as u32, 4 * N),
             Rows::Split => return (512, 256),
+            Rows::Loop(_) => return (m, self.n),
             Rows::Panel { height, width, .. } => return (height as u32, width as u32),
         }
         let [a, b, c] = self.strides;
@@ -506,7 +510,10 @@ impl Gemm {
         [(a, a_bytes, lda), (b, b_bytes, ldb), (c, c_bytes, ldc)]: [(u64, u64, u32); 3],
         max_k: u32,
     ) -> Result<Self, LayoutError> {
-        if !(1..=MAX_M).contains(&m) {
+        // Heights above MAX_M are accepted only as whole 512-row blocks
+        // of the two qualified row mappings selected below.
+        let extended = m > MAX_M;
+        if m == 0 || (extended && (m > MAX_BLOCKED_M || !m.is_multiple_of(512))) {
             return Err(Error::Rows.into());
         }
         let step = match input {
@@ -563,6 +570,24 @@ impl Gemm {
             matrix_end(address, bytes, alignment)?;
         }
         plan.check_spans()?;
+        if extended {
+            // Each physical descriptor is still a complete 512-row
+            // block. A larger stack only changes how many such tiles
+            // are issued. Never relax the ordinary or indirect ABI.
+            if plan
+                .matrix_spans()
+                .iter()
+                .any(|&(base, _)| !base.is_multiple_of(128) || !super::is_valid_user_hbm_va(base))
+            {
+                return Err(Error::Address.into());
+            }
+            let allowed = match (b_layout, fp32) {
+                (BLayout::Nk, _) => plan.with_row_block(512),
+                (BLayout::Kn, true) => super::Fp32Gemm(plan).with_split_rows().map(|g| g.0),
+                _ => None,
+            };
+            return allowed.ok_or(Error::Rows.into());
+        }
         Ok(plan)
     }
 

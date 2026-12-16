@@ -367,3 +367,51 @@ impl PairedReduction {
         Ok([first, last])
     }
 }
+
+impl Gemm {
+    /// One activation per engine for a whole row-looped plan. Each loop
+    /// step is an ordinary 512-row block (N×K B) or a 256-row split plane
+    /// (K×N B). Only the A and C tensors stack the steps: dimensions above
+    /// the stepped one are widened to the whole stack, B is unchanged.
+    /// The signal masks still fire once, after the final step.
+    pub(super) fn encode_loop(&self, engine: u32, sob: u32, keep: bool) -> Descriptor {
+        let [m, _, n] = self.dimensions();
+        let steps = m / 512;
+        if self.layout.trans_b() {
+            let mut d = self.encode(0, 512, 0, n, engine, sob).0;
+            // Loop 2 is a stack of dense A/C row blocks. B is a broadcast.
+            // Preserve the ordinary 512-row port split and inner A reuse.
+            for base in [TENSOR_A, TENSOR_C] {
+                let plane = d[base + 1];
+                for field in [2, 3, 4, 8, 9, 12, 13, 16, 17] {
+                    d[base + field] = plane * steps;
+                }
+            }
+            // MmeKernelSize dim 2 (eight bits), A and C advance along
+            // tensor dimension 2 by one 512-row plane per step.
+            d[CONV] |= (steps - 1) << 16;
+            d[CONV + 2] = dims(2, 5, 2) | dims(5, 5, 3) << 16;
+            Descriptor(d)
+        } else {
+            // Keep the initial 256 rows as one spatial ROI. Assign the
+            // entire first half to CP0 and the second half to CP1.
+            let mut d = self.encode(engine * (m / 2), 256, 0, n, 0, sob).0;
+            for base in [TENSOR_A, TENSOR_C] {
+                let plane = d[base + 1];
+                for field in [1, 2, 3, 4, 7, 8, 9, 12, 13, 15, 16, 17] {
+                    d[base + field] = plane * steps;
+                }
+            }
+            // N = 256 is a single column walk, so loop 0 is free. It
+            // advances A and C along dimension 1 by 256 rows per step.
+            d[CONV] = steps - 1;
+            if keep {
+                // MmeBrainsCtrl aguB.loopMask bit 0 and MmeSBRepeat
+                // repeatBMinus1: B stays in the scratch buffers.
+                d[BRAINS] |= 1 << 8;
+                d[163] = (steps - 1) << 8;
+            }
+            Descriptor(d)
+        }
+    }
+}

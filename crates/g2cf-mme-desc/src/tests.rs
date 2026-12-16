@@ -5,8 +5,10 @@ mod dense_f32;
 mod fp32;
 mod fp8;
 mod geometry;
+mod loops;
 mod packed_nk;
 mod repeated_nk;
+mod replay;
 mod rows;
 
 const FP8: Input = Input::Fp8_143 {

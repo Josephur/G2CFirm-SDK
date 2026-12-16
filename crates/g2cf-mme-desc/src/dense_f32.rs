@@ -20,7 +20,7 @@ pub enum DenseF32Error {
 impl fmt::Display for DenseF32Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Count => "expected 1 to 256 FP32 matrices per stack",
+            Self::Count => "expected 1 to 256 FP32 matrices, or a multiple of 8 up to 1024",
             Self::Shape => "each FP32 batch dimension M, K and N must be 64 or 128",
             Self::Stride => "FP32 batch requires tightly packed rows",
             Self::Address => "expected a 128-byte aligned stack inside user HBM",
@@ -62,9 +62,10 @@ pub struct DenseF32Batch {
 }
 
 impl DenseF32Batch {
-    /// Plan `C[i] = A[i] × B[i]` for 1..=256 members. Each of M, K and N
-    /// is 64 or 128. Store A as M×K, B as K×N (Kn) or N×K (Nk), C as M×N.
-    /// Stack consecutive row-major matrices without gaps or broadcasts.
+    /// Plan `C[i] = A[i] × B[i]` for 1..=256 members, or a multiple of 8
+    /// from 264 through 1024. Each of M, K and N is 64 or 128. Store A as
+    /// M×K, B as K×N (Kn) or N×K (Nk), C as M×N. Stack consecutive
+    /// row-major matrices without gaps or broadcasts.
     ///
     /// The three 128-byte aligned user HBM views must each cover their
     /// entire stack. A and B are read-only and may coincide. C must be
@@ -101,7 +102,10 @@ impl DenseF32Batch {
         transposed_a: bool,
         views: [Fp32Matrix; 3],
     ) -> Result<Self, DenseF32Error> {
-        if !(1..=256).contains(&count) {
+        // The third loop counts groups of four or eight members in eight
+        // bits (Gaudi 2 `mme.h` MmeKernelSize), at most 256 groups of four.
+        // Above the original limit admit only complete groups in both modes.
+        if count == 0 || count > 1024 || (count > 256 && !count.is_multiple_of(8)) {
             return Err(DenseF32Error::Count);
         }
         if !shape.into_iter().all(|v| matches!(v, 64 | 128)) {

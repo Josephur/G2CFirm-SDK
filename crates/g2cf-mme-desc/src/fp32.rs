@@ -40,6 +40,11 @@ impl Fp32Gemm {
     /// Plan `A[M,K] × B → C[M,N]`. The M and K limits of [Gemm::bf16]
     /// apply. All strides are in elements. For Nk, B has N rows of K.
     /// Physical allocation ownership and lifetime remain with the caller.
+    ///
+    /// M may also be a multiple of 512 from 2560 through 8192 when the
+    /// views are dense and 128-byte aligned in user HBM and the product
+    /// fits [Self::with_row_block] (Nk) or [Self::with_split_rows] (Kn).
+    /// The returned plan already uses that mapping.
     pub fn new(
         m: u32,
         k: u32,
@@ -62,6 +67,8 @@ impl Fp32Gemm {
 
     /// Full-K FP8-143 product with a direct FP32 store. The geometry,
     /// storage order and bias restrictions of [`Gemm::fp8_143`] apply.
+    /// Kn products that fit [Self::with_split_rows] may also use M a
+    /// multiple of 512 from 2560 through 8192, as in [Self::new].
     pub fn fp8_143(
         m: u32,
         k: u32,
@@ -106,7 +113,7 @@ impl Fp32Gemm {
         let [m, k, n] = self.dimensions();
         let b = if self.b_layout() == BLayout::Nk { k } else { n };
         if self.input() != Input::Bf16
-            || m < 96
+            || !(96..=super::MAX_M).contains(&m)
             || !m.is_multiple_of(32)
             || !(256..=4096).contains(&k)
             || !k.is_multiple_of(128)

@@ -214,7 +214,7 @@ fn panel(m: u32, k: u32, n: u32, fp: bool, a: u64) -> Result<Gemm, LayoutError> 
 }
 
 // Reconstruct all C lanes from the two CP descriptors. A full-width
-// block uses 64 bits per row, independent of the whole output width.
+// block uses 256 bits per row, independent of the whole output width.
 fn panel_coverage(g: Gemm, height: u32, width: u32, hold: bool) {
     let [m, k, n] = g.dimensions();
     let bytes = u64::from(g.input().bytes());
@@ -225,7 +225,7 @@ fn panel_coverage(g: Gemm, height: u32, width: u32, hold: bool) {
         let start = t % across * width;
         assert_eq!(row * n + start * height, end);
         let cols = width.min(n - start);
-        let mut coverage = [0u64; 512];
+        let mut coverage = [[0u64; 4]; 512];
         for engine in 0..2 {
             let desc = g.descriptor(t, engine, 0).unwrap();
             let d = desc.words();
@@ -253,14 +253,21 @@ fn panel_coverage(g: Gemm, height: u32, width: u32, hold: bool) {
                     for w in 0..walks {
                         let x = d[slot] + w * d[63];
                         assert!(x < cols && x.is_multiple_of(128));
-                        let bit = 1 << (x / 128);
-                        assert_eq!(*line & bit, 0);
-                        *line |= bit;
+                        let (word, bit) = ((x / 128 / 64) as usize, 1 << (x / 128 % 64));
+                        assert_eq!(line[word] & bit, 0);
+                        line[word] |= bit;
                     }
                 }
             }
         }
-        let full = u64::MAX >> (64 - cols / 128);
+        let full: [u64; 4] = core::array::from_fn(|w| {
+            let bits = (cols / 128).saturating_sub(64 * w as u32).min(64);
+            if bits == 64 {
+                u64::MAX
+            } else {
+                (1 << bits) - 1
+            }
+        });
         assert!(coverage[..height as usize].iter().all(|&r| r == full));
         end += height * cols;
     }
@@ -278,7 +285,7 @@ fn panel_bases_clipping_repeat_and_reload() {
         for fp in [false, true] {
             let g = panel(m, k, n, fp, A).unwrap();
             for height in [256, 512] {
-                for width in [512, 3 * 512, 8192] {
+                for width in [512, 3 * 512, 8192, 34 * 512, 32768] {
                     for hold in [false, true] {
                         let plan = g.with_panel_walk(height, width, hold);
                         if m % height != 0 || (hold && (!fp || k > 5120)) {
@@ -304,7 +311,8 @@ fn panel_rejects_unsafe_repeats_and_cross_aperture_views() {
         (256, 0),
         (256, 256),
         (256, 513),
-        (256, 8192 + 512),
+        (256, 32768 + 512),
+        (256, 65536),
         (512, 1024),
     ] {
         assert!(g.with_panel_walk(h, w, true).is_none());
@@ -329,7 +337,13 @@ fn panel_rejects_unsafe_repeats_and_cross_aperture_views() {
     }
     let error = Err(LayoutError::Matrix(Error::Address));
     let hot = SRAM_BASE_ADDR;
-    assert_eq!(panel(512, k, n, false, hot), error);
+    // Only 256-, 512- and 1024-row panels may read A from SRAM.
+    assert_eq!(panel(768, k, n, false, hot), error);
+    assert_eq!(panel(768, k, n, true, hot), error);
+    for rows in [256, 512, 1024] {
+        assert!(panel(rows, k, n, false, hot).is_ok());
+        assert_eq!(panel(rows, k, n, false, hot + SRAM_SIZE - 128), error);
+    }
     assert_eq!(panel(m, k, n, false, hot + SRAM_SIZE - 128), error);
     assert_eq!(panel(m, k, n, true, hot + 1), error);
     assert_eq!(g.with_b_address(hot), Err(Error::Address));
@@ -361,11 +375,16 @@ fn panel_rejects_unsafe_repeats_and_cross_aperture_views() {
         Err(LayoutError::Matrix(Error::Bias))
     );
     for fp in [true, false] {
-        let p = panel(m, k, n, fp, hot)
-            .unwrap()
-            .with_panel_walk(256, 8192, false)
-            .unwrap();
-        panel_coverage(p, 256, 8192, false);
-        assert!(p.with_tall_nk().is_none());
+        for (rows, width) in [(256, 8192), (512, 1024), (1024, 512)] {
+            let p = panel(rows, k, n, fp, hot)
+                .unwrap()
+                .with_panel_walk(256, width, false)
+                .unwrap();
+            assert_eq!(p.matrix_spans()[0].0, hot);
+            panel_coverage(p, 256, width, false);
+            assert!(p.with_tall_nk().is_none());
+            assert!(p.with_row_block(512).is_none());
+            assert!(p.with_row_loop().is_none());
+        }
     }
 }

@@ -66,7 +66,8 @@ mod tests;
 pub const K: u32 = 2048;
 /// Output width of [`Gemm::new`], in elements.
 pub const N: u32 = 1024;
-/// Largest supported GEMM height, in rows.
+/// Largest height of an ordinary GEMM plan, in rows. Row-blocked BF16
+/// N×K and split FP32 K×N plans also accept multiples of 512 through 8192.
 pub const MAX_M: u32 = G2CF_MME_MAX_ROWS_V2;
 /// Maximum rows in one activation per engine.
 pub const TILE_ROWS: u32 = 512;
@@ -126,7 +127,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Rows => "GEMM height must be in 1..=2048",
+            Self::Rows => "GEMM height must be in 1..=2048, or a multiple of 512 through 8192 for row-blocked plans",
             Self::Bias => "Gaudi 2 FP8-143 biases must be 3, 7, 11 or 15",
             Self::Address => "misaligned matrix or span outside user HBM and device SRAM",
             Self::Overlap => "GEMM output overlaps an input",
@@ -234,6 +235,9 @@ impl Gemm {
     /// patches the address before commit. Never commit it directly.
     pub fn descriptor(&self, tile: u32, engine: u32, sob_lbw: u32) -> Result<Descriptor, Error> {
         check_target(tile, self.tile_count(), engine, sob_lbw)?;
+        if let rows::Rows::Loop(keep) = self.layout.rows {
+            return Ok(self.encode_loop(engine, sob_lbw, keep));
+        }
         if self.layout.repeat_n != 0 {
             // Never mix a clipped plane into repeated full-width walks.
             // The half-width tail has a different port split and must

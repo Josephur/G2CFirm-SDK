@@ -68,9 +68,27 @@ fn bounds_apply_to_all_members_and_both_layouts() {
         DenseF32Batch::transposed_a(256, [128, 64, 128], Nk, a, b, c),
         Err(Stride)
     );
-    for count in [0, 257, u32::MAX] {
+    // Above 256 members only whole groups of eight, through 1024.
+    for count in [0, 257, 260, 263, 383, 769, 1020, 1025, 1032, 2048, u32::MAX] {
         assert_eq!(make(count, [128, 64, 128], Nk, [a, b, c]), Err(Count));
     }
+    let [x, y, z] = views([64, 64, 64], 1024, Kn);
+    for count in [264, 384, 768, 1016, 1024] {
+        let g = make(count, [64, 64, 64], Kn, [x, y, z]).unwrap();
+        assert_eq!((g.count(), g.tile_count()), (count, 1));
+        let last = g.member(count - 1).unwrap();
+        assert_eq!(
+            last[2].address + last[2].bytes,
+            C + 4 * 64 * 64 * u64::from(count)
+        );
+        assert_eq!(g.member(count), None);
+    }
+    // Capacity still covers the whole, larger stack.
+    let short = Fp32Matrix {
+        bytes: z.bytes - 1,
+        ..z
+    };
+    assert_eq!(make(1024, [64, 64, 64], Kn, [x, y, short]), Err(Capacity));
     for i in 0..3 {
         for bad in [0, 1, 63, 96, 129, u32::MAX] {
             let mut shape = [128, 64, 128];
@@ -162,11 +180,11 @@ fn bounds_apply_to_all_members_and_both_layouts() {
 fn every_stack_member_is_covered_exactly_once_before_the_final_signal() {
     for [m, k, n] in (0..8).map(|bits| core::array::from_fn(|i| 64 << ((bits >> i) & 1))) {
         for (at, layout) in [(false, Kn), (false, Nk), (true, Kn), (true, Nk)] {
-            for count in 1..=256 {
+            for count in (1..=256).chain((264..=1024).step_by(8)) {
                 let g = bind(count, [m, k, n], layout, at);
                 assert_eq!(g.transposes_a(), at);
                 assert_eq!(g.row_strides()[0], if at { m } else { k });
-                let mut seen = [false; 256];
+                let mut seen = [false; 1024];
                 for cp in 0..2 {
                     let sob = 0xfc10_0000 + cp * 0x40_0000;
                     let desc = g.descriptor(0, cp, sob).unwrap();
@@ -178,7 +196,7 @@ fn every_stack_member_is_covered_exactly_once_before_the_final_signal() {
                     assert_eq!(&w[80..85], &[0x1bf7f, sob, 0x8000_0001, sob, 0x8000_0001]);
                     let pairs = w[9] >> 19 & 1;
                     let groups = (w[158] >> 16) + 1;
-                    assert_eq!(w[158] & 0xffff, 0);
+                    assert_eq!(w[158] & 0xff00_ffff, 0, "eight-bit group count");
                     assert_eq!(w[10] >> 8 & 7, pairs & groups);
                     assert_eq!((w[160] >> 6) & 7, 2);
                     for core in 0..2 {

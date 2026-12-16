@@ -72,6 +72,49 @@ fn copy(auth: &Authenticated<'_>, src: Span, dst: Span, dims: [u32; 3]) -> Node 
     }
 }
 
+// Stacks above 256 members are whole groups of eight. They still use one
+// work descriptor and one completion, and rank-three edges cover them.
+#[test]
+fn stacks_beyond_256_members_keep_one_descriptor_and_whole_edges() {
+    let auth = copy_kernel();
+    let kernels = [KernelBinding::from_authenticated(code(), &auth)];
+    let buffers = [0, 1, 2, 3, 4].map(|i| span((64 + i * 64) << 20, 64 << 20));
+    let [src, a, b, c, dst] = buffers;
+    for count in [264, 384, 768, 1024] {
+        for (dims, layout) in [([64, 128, 64], BLayout::Kn), ([128, 64, 128], BLayout::Nk)] {
+            let [m, k, n] = dims;
+            let nodes = vec![
+                copy(&auth, src, a, [k, m, count]),
+                batch(count, dims, layout, [a, b, c]),
+                copy(&auth, c, dst, [n, m, count]),
+            ];
+            let nodes = Dag::with_tiled_dependencies(nodes, &buffers).unwrap();
+            assert_eq!(
+                (nodes[1].after.as_slice(), nodes[2].after.as_slice()),
+                (&[0][..], &[1][..])
+            );
+            let d = stock(&nodes, &buffers, &kernels).unwrap();
+            assert_eq!(
+                (d.issued_mme_wds, d.stock_mme_wds, d.increments()),
+                (1, 1, 1)
+            );
+            check_registers(&d, &nodes, &[]);
+            // The first half of the stack is a dense subview of one writer.
+            let mut partial = nodes.clone();
+            partial[2] = copy(&auth, c, dst, [n, m, count / 2]);
+            partial[2].after = vec![1];
+            let d = stock(&partial, &buffers, &kernels).unwrap();
+            assert_eq!(d.issued_mme_wds, 1);
+            let mut missing = nodes.clone();
+            missing[2].after.clear();
+            assert_eq!(
+                stock(&missing, &buffers, &kernels).err(),
+                Some(PacketError::Address)
+            );
+        }
+    }
+}
+
 #[test]
 fn rank_three_edges_cover_both_inputs_and_the_entire_result() {
     let auth = copy_kernel();

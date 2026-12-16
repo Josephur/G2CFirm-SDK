@@ -417,7 +417,16 @@ impl Dag {
             }
             _ => None,
         };
-        if stock_depth.is_none() && nodes.iter().any(|n| matches!(n.op, Operation::DenseF32(_))) {
+        // A loop can look like an ordinary one-tile product to other
+        // matchers. Admit it only under the measured stock list policy.
+        if stock_depth.is_none()
+            && nodes.iter().any(|n| match &n.op {
+                Operation::DenseF32(_) => true,
+                Operation::Gemm(g) => g.requires_stock_tiling(),
+                Operation::Fp32(g) => g.requires_stock_tiling(),
+                _ => false,
+            })
+        {
             return Err(PacketError::Sync);
         }
         // Use exactly the mixed policy for validation, order and signal
