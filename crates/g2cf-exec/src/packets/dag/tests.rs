@@ -2292,6 +2292,7 @@ mod planning;
 
 mod branches;
 mod capacity;
+mod dense_f32;
 mod fast_sync;
 mod long_runs;
 mod mixed_pipeline;

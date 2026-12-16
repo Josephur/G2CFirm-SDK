@@ -8,7 +8,7 @@ use crate::{
     packets::train::Train,
     tpc::{Authenticated, Cache, Element, Launch},
 };
-use g2cf_mme_desc::{BLayout, CMD_COMMIT, Fp32Gemm, Gemm, Input, PairedReduction};
+use g2cf_mme_desc::{BLayout, CMD_COMMIT, DenseF32Batch, Fp32Gemm, Gemm, Input, PairedReduction};
 
 mod branches;
 mod chains;
@@ -69,6 +69,9 @@ const RING: usize = 65536;
 pub enum Operation {
     Gemm(Gemm),
     Fp32(Fp32Gemm),
+    /// Native FP32 operands and store. One work descriptor per engine.
+    /// Only supported in stock tiled windows.
+    DenseF32(DenseF32Batch),
     /// Two ordered MME activations with a single final store and completion.
     Reduction(PairedReduction),
     Tpc(Launch),
@@ -360,6 +363,7 @@ impl Dag {
                 Operation::Fp32(g) => {
                     g.tile_count().checked_add(1).ok_or(PacketError::Length)? as usize
                 }
+                Operation::DenseF32(_) => 2,
                 // Four full programs, two contexts and three ECB chunks,
                 // plus up to 64 monitor gates per engine and one signal page.
                 Operation::Reduction(_) => {
@@ -413,6 +417,9 @@ impl Dag {
             }
             _ => None,
         };
+        if stock_depth.is_none() && nodes.iter().any(|n| matches!(n.op, Operation::DenseF32(_))) {
+            return Err(PacketError::Sync);
+        }
         // Use exactly the mixed policy for validation, order and signal
         // lowering. The optional second layout changes only list boundaries.
         let (signaling, balance) = match signaling {
@@ -1118,7 +1125,10 @@ impl Dag {
             let node = &plan.nodes[id];
             let next = match node.op {
                 Operation::Tpc(_) => Group::Tpc,
-                Operation::Gemm(_) | Operation::Fp32(_) | Operation::Reduction(_) => Group::Mme,
+                Operation::Gemm(_)
+                | Operation::Fp32(_)
+                | Operation::DenseF32(_)
+                | Operation::Reduction(_) => Group::Mme,
                 Operation::Edma(_) | Operation::CompactMme(_) => return Err(PacketError::Job),
             };
             if let Some(report) = &mut self.report {
@@ -1404,6 +1414,7 @@ impl Dag {
             Operation::Edma(_) => return Err(PacketError::Job),
             Operation::Gemm(g) => g.tile_count(),
             Operation::Fp32(g) => g.tile_count(),
+            Operation::DenseF32(g) => g.tile_count(),
             Operation::Reduction(plan) => {
                 let (job, d, s) = self.stage_reduction(*plan, &gates)?;
                 self.dispatches.push(Dispatch::Single(job, d, s));
@@ -1458,6 +1469,9 @@ impl Dag {
             }
             let desc = match op {
                 Operation::Gemm(g) => self.parallel.descriptor(g, tile, engine),
+                Operation::DenseF32(g) => g
+                    .descriptor(tile, engine as u32, 0)
+                    .map_err(|_| PacketError::Job),
                 Operation::Fp32(g) => g
                     .descriptor(tile, engine as u32, 0)
                     .map_err(|_| PacketError::Job),

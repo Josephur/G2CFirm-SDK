@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 //! Gaudi 2 HL-225 two-engine GEMM, with no allocation or runtime dependencies.
 //!
+//! [DenseF32Batch] uses native FP32 operands and a hardware batch loop.
 //! [Fp32Gemm] supports either B layout and a direct FP32 store.
 //! [Gemm::fp8_143] and [Fp32Gemm::fp8_143] accept strided FP8-143
 //! matrices, including transposed B and independent hardware biases.
@@ -47,9 +48,11 @@ use g2cf_proto::{
     },
 };
 
+mod dense_f32;
 mod encode;
 mod fp32;
 mod geometry;
+pub use dense_f32::{DenseF32Batch, DenseF32Error};
 pub use encode::PairedReduction;
 pub use fp32::{BLayout, BatchError, Fp32Batch, Fp32Gemm, Fp32Matrix};
 use geometry::Layout;
@@ -229,22 +232,7 @@ impl Gemm {
     /// Zero is a placeholder **only** for a work-distribution path that
     /// patches the address before commit. Never commit it directly.
     pub fn descriptor(&self, tile: u32, engine: u32, sob_lbw: u32) -> Result<Descriptor, Error> {
-        if tile >= self.tile_count() {
-            return Err(Error::Tile);
-        }
-        if engine > 1 {
-            return Err(Error::Engine);
-        }
-        // DCOREn_SYNC_MNGR_OBJS_SOB_OBJ_0, LBW low word, 8192 dwords per DCORE.
-        if sob_lbw != 0 {
-            let offset = sob_lbw.checked_sub(0xfc10_0000).ok_or(Error::Sob)?;
-            if offset % 4 != 0
-                || offset / 0x20_0000 >= 4
-                || offset % 0x20_0000 >= SM_SOB_COUNT_PER_DCORE * 4
-            {
-                return Err(Error::Sob);
-            }
-        }
+        check_target(tile, self.tile_count(), engine, sob_lbw)?;
         if self.layout.repeat_n != 0 {
             // Never mix a clipped plane into repeated full-width walks.
             // The half-width tail has a different port split and must
@@ -267,6 +255,26 @@ impl Gemm {
         let cols = (self.layout.n - col).min(width);
         Ok(self.encode(first, rows, col, cols, engine, sob_lbw))
     }
+}
+
+fn check_target(tile: u32, tiles: u32, engine: u32, sob_lbw: u32) -> Result<(), Error> {
+    if tile >= tiles {
+        return Err(Error::Tile);
+    }
+    if engine > 1 {
+        return Err(Error::Engine);
+    }
+    // DCOREn_SYNC_MNGR_OBJS_SOB_OBJ_0, LBW low word, 8192 dwords per DCORE.
+    if sob_lbw != 0 {
+        let offset = sob_lbw.checked_sub(0xfc10_0000).ok_or(Error::Sob)?;
+        if offset % 4 != 0
+            || offset / 0x20_0000 >= 4
+            || offset % 0x20_0000 >= SM_SOB_COUNT_PER_DCORE * 4
+        {
+            return Err(Error::Sob);
+        }
+    }
+    Ok(())
 }
 
 /// Host-order dwords for one engine. COut1 is disabled and its address is zero.

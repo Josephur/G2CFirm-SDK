@@ -338,6 +338,7 @@ impl Dag {
                     if !matches!(plan.nodes[id].op, Operation::CompactMme(_)) =>
                 {
                     let count = match &plan.nodes[id].op {
+                        Operation::DenseF32(_) if tiled && partition.is_stock_only() => Some(1),
                         Operation::Fp32(g) if tiled && partition.is_stock_only() => {
                             stock_fp32_tiles(g)
                         }
@@ -1055,6 +1056,7 @@ impl Dag {
                     Operation::Reduction(_) => 2,
                     Operation::CompactMme(train) => train.slots() as usize,
                     Operation::Fp32(g) => g.tile_count() as usize,
+                    Operation::DenseF32(g) => g.tile_count() as usize,
                     Operation::Gemm(g) => g.tile_count() as usize,
                     _ => 1,
                 };
@@ -1113,6 +1115,9 @@ impl Dag {
                     op if per_engine => {
                         let desc = match op {
                             Operation::Gemm(g) => self.parallel.descriptor(g, part as u32, cp)?,
+                            Operation::DenseF32(g) => g
+                                .descriptor(part as u32, cp as u32, 0)
+                                .map_err(|_| PacketError::Job)?,
                             Operation::Fp32(g) => g
                                 .descriptor(part as u32, cp as u32, 0)
                                 .map_err(|_| PacketError::Job)?,

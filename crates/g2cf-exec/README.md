@@ -151,6 +151,74 @@ K × N storage or `BLayout::Nk` for N × K storage. Outputs must be disjoint fro
 all other bindings. Members execute in order and both engines drain before
 the command page is reused.
 
+## Native FP32 batches
+
+Use `g2cf_mme_desc::DenseF32Batch` for independent products with FP32
+inputs **and** FP32 output. Each engine consumes one work descriptor for
+the whole batch. This is an explicit operation because the matrices must
+be packed together and the consumer waits for the last member.
+`Fp32Gemm` still accepts the existing lower-precision inputs.
+
+For `C[i] = A[i] × B[i]`, pass a count of 1 through 256 and a logical
+shape `[m, k, n]`. Each dimension can independently be 64 or 128. Use
+`Fp32Matrix::new(address, capacity_bytes, row_stride_elements)` for
+each entire stack. Allocate each stack in session-owned user HBM with
+a 128-byte aligned base, packed rows and no gaps between matrices.
+The read-only inputs may coincide for a Gram matrix. Keep C disjoint
+from both inputs, including across batch members.
+
+| Physical storage | Constructor or argument | Row stride |
+|---|---|---:|
+| A, M × K | `DenseF32Batch::new` | K |
+| A, K × M | `DenseF32Batch::transposed_a` | M |
+| B, K × N | `BLayout::Kn` | N |
+| B, N × K | `BLayout::Nk` | K |
+| C, M × N | Output view | N |
+
+With an open stock `DagSession` named `s` and three such views, the
+complete batch is one node.
+
+```rust
+use g2cf_exec::packets::dag::{Node, Operation};
+use g2cf_mme_desc::{BLayout, DenseF32Batch};
+
+let batch = DenseF32Batch::new(count, [m, k, n], BLayout::Kn, a, b, c)?;
+let nodes = vec![Node { op: Operation::DenseF32(batch), after: vec![] }];
+let program = s.prepare_tiled_windows(|bind| bind.with_tiled_dependencies(nodes))?;
+s.verify_program(&program)?;
+let report = s.run(&program)?;
+s.release(program)?;
+```
+
+Use stock tiled windows only. They exclude Compact MME, parallel GEMMs
+and compute eDMA. Handle the new `Operation::DenseF32` variant in any
+exhaustive matches. For a residual, append an FP32 TPC add before
+inferring dependencies. The product is stored first. Accumulation order
+and rounding can differ from a scalar CPU loop or a fused state update.
+
+The [example](examples/dense_f32.rs) defaults to offline checks on
+x86-64 Linux. From the workspace root, run
+
+```sh
+cargo run --locked --release -p g2cf-exec --example dense_f32 -- offline
+```
+
+The optional [add kernel](tpc/fp32-add.c) uses a pinned instruction
+image. To check its text offline with the qualified TPC compiler, run
+
+```sh
+tpc-clang -march=gaudi2 -O2 -x c++ -c crates/g2cf-exec/tpc/fp32-add.c -o target/fp32-add.o
+objcopy --only-section=.text -O binary target/fp32-add.o target/fp32-add.bin
+target/release/examples/dense_f32 check-add target/fp32-add.bin
+```
+
+All other modes require the stock preflight, an exclusive device lease
+and a separate process per run. Use `pilot` before `full` for products,
+then `chain-pilot target/fp32-add.bin` before `chain target/fp32-add.bin`
+for alternating TPC and MME operations. The paired comparisons use
+`forward` and `reverse` for products, or `add-forward` and `add-reverse`
+with the add text path for a dependent residual.
+
 ## Resident compute graphs
 
 Use `runtime::dag::DagSession` for repeated stock MME and TPC submissions.

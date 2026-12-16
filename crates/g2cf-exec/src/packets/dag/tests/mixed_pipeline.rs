@@ -140,6 +140,7 @@ fn check_job(
                 Operation::Fp32(g) => (first_tile..g.tile_count().min(first_tile + 64))
                     .map(|tile| g.descriptor(tile, cp as u32, 0).unwrap())
                     .collect(),
+                Operation::DenseF32(g) => vec![g.descriptor(0, cp as u32, 0).unwrap()],
                 Operation::Reduction(r) => r.descriptors(cp as u32).unwrap().to_vec(),
                 Operation::CompactMme(train) => train
                     .plans()
@@ -178,7 +179,10 @@ fn check_job(
                 assert_eq!(regs, *desc.words(), "cp {cp}, command {i}");
                 i += 2;
             }
-            reload = !matches!(node.op, Operation::Gemm(_) | Operation::Fp32(_));
+            reload = !matches!(
+                node.op,
+                Operation::Gemm(_) | Operation::Fp32(_) | Operation::DenseF32(_)
+            );
         }
         assert!(i < list.len());
         while i < list.len() {

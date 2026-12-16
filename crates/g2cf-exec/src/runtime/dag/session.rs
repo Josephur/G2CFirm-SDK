@@ -1575,6 +1575,7 @@ impl ResidentState {
                 }
                 Operation::Gemm(_)
                 | Operation::Fp32(_)
+                | Operation::DenseF32(_)
                 | Operation::Reduction(_)
                 | Operation::Edma(_) => {}
             }
@@ -2794,7 +2795,9 @@ impl DagSession {
     /// Dense, 128-byte aligned HBM products with BF16 inputs and FP32
     /// output can share one list when K and N are multiples of 128 up to
     /// 4096, with one column tile per row block and at most 64 tiles.
-    /// Other FP32 products keep the ordinary dispatch path.
+    /// Other [Operation::Fp32] products keep the ordinary dispatch path.
+    /// [Operation::DenseF32] uses a native hardware batch loop and counts
+    /// as one MME work descriptor per engine for the entire stack.
     pub fn prepare_tiled_windows(
         &mut self,
         bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,

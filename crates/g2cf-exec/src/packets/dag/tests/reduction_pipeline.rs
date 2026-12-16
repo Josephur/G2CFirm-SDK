@@ -537,6 +537,7 @@ fn audit_reduction_pipeline(d: &Dag, nodes: &[Node]) -> [u64; 2] {
 
         for &id in ids {
             match &nodes[id].op {
+                Operation::DenseF32(_) => panic!("unexpected native batch in reduction fixture"),
                 Operation::Edma(_) => panic!("unexpected eDMA work in two-group fixture"),
                 Operation::Tpc(_) => {
                     let wd = &dyn_contexts[1][tpc_wd_cursor];

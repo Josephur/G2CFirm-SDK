@@ -60,6 +60,7 @@ pub(super) fn stock_counts(op: &Operation) -> (u32, u32) {
     match op {
         Operation::Gemm(g) => (g.tile_count(), g.tile_count()),
         Operation::Fp32(g) => (g.tile_count(), g.tile_count()),
+        Operation::DenseF32(_) => (1, 1),
         Operation::Reduction(_) => (2, 1),
         Operation::Tpc(_) | Operation::CompactMme(_) | Operation::Edma(_) => (0, 0),
     }
@@ -76,6 +77,14 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
                 Input::Fp8_143 { .. } => Element::Fp8_143,
             },
             Element::Bf16,
+            g.b_layout(),
+        ),
+        Operation::DenseF32(g) => (
+            g.matrix_spans(),
+            g.dimensions(),
+            g.row_strides(),
+            Element::F32,
+            Element::F32,
             g.b_layout(),
         ),
         Operation::Fp32(g) => (
@@ -206,7 +215,12 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
     } else {
         (k, n)
     };
-    [(m, k), b, (m, n)]
+    let (a, batches) = match op {
+        Operation::DenseF32(g) if g.transposes_a() => ((k, m), g.count()),
+        Operation::DenseF32(g) => ((m, k), g.count()),
+        _ => ((m, k), 1),
+    };
+    [a, b, (m, n)]
         .into_iter()
         .enumerate()
         .map(|(i, (rows, cols))| {
@@ -216,13 +230,18 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
                 .find_map(|b| b.subspan(base.checked_sub(b.address())?, len).ok())
                 .ok_or(PacketError::Address)?;
             let kind = if i == 2 { output } else { input };
-            let elements = u64::from(rows) * u64::from(cols);
+            let elements = u64::from(rows) * u64::from(cols) * u64::from(batches);
             Ok(Access {
                 span,
                 write: i == 2,
                 kind,
                 dense: elements.checked_mul(kind.bytes()) == Some(span.bytes()),
-                axes: axes([(cols, 1), (rows, pitches[i])]),
+                axes: if batches == 1 {
+                    axes([(cols, 1), (rows, pitches[i])])
+                } else {
+                    // Dense stacks are bounded to 128×128×256 elements.
+                    axes([(cols, 1), (rows, pitches[i]), (batches, rows * cols)])
+                },
             })
         })
         .collect()
@@ -436,6 +455,7 @@ pub(super) fn order(
             }
             Operation::Gemm(_)
             | Operation::Fp32(_)
+            | Operation::DenseF32(_)
             | Operation::Reduction(_)
             | Operation::Edma(_) => {}
         }
@@ -661,6 +681,7 @@ pub(super) fn order(
                         .checked_add(1)
                         .ok_or(PacketError::Length)?;
                 }
+                Operation::DenseF32(_) => return Err(PacketError::Sync),
                 Operation::Tpc(_) | Operation::Edma(_) => {}
             }
             if runs.len() > COMPACT_MAX_RUNS as usize {

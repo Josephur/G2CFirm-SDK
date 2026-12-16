@@ -161,6 +161,7 @@ impl Dag {
                             return Err(PacketError::Sync);
                         }
                     }
+                    Operation::DenseF32(_) => return Err(PacketError::Sync),
                     Operation::Gemm(_) | Operation::Fp32(_) | Operation::Reduction(_) => {
                         let (edma_deps, non_edma_deps) =
                             partition_edma_deps(&nodes[id].after, &edmas);

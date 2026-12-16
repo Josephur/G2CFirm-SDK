@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+use super::*;
+use BLayout::{Kn, Nk};
+
+fn views([m, k, n]: [u32; 3], count: u32, layout: BLayout) -> [Fp32Matrix; 3] {
+    let ldb = if layout == Nk { k } else { n };
+    let view = |address, elements, stride| {
+        Fp32Matrix::new(address, 4 * u64::from(elements) * u64::from(count), stride)
+    };
+    [view(A, m * k, k), view(B, k * n, ldb), view(C, m * n, n)]
+}
+
+fn bind(count: u32, shape: [u32; 3], layout: BLayout, transpose: bool) -> DenseF32Batch {
+    let [mut a, b, c] = views(shape, count, layout);
+    if transpose {
+        a.row_stride = shape[0];
+        DenseF32Batch::transposed_a(count, shape, layout, a, b, c).unwrap()
+    } else {
+        DenseF32Batch::new(count, shape, layout, a, b, c).unwrap()
+    }
+}
+
+// Paired first-party offline register observations, SynapseAI 1.24.2.
+// Normalization and FNV-1a are shared with the unbatched geometry tests.
+#[test]
+fn matches_native_batch_registers() {
+    #[rustfmt::skip]
+    let observed = [
+        (1, [64, 64, 64], Kn, [0x32f4a90b0237ae6e, 0x7347dcaf7cdab8ee], [0x9b2f6d0506ee6ff2, 0xe08eb52dbeef7572]),
+        (1, [128, 128, 128], Kn, [0x7079e5684fde0873, 0x1881129fda4d3a73], [0x9e0eda91fe1aa2ee, 0xc38af6e4517a57ee]),
+        (5, [64, 128, 64], Nk, [0x4690765c4d984fb3, 0x83eee6c37cfa6a33], [0x8799c136c3a260cf, 0xae0b4d9629436ccf]),
+        (5, [64, 64, 128], Nk, [0xeefde0396b099118, 0x12a678f45ea7cbd8], [0xb14c39f0781f4e26, 0xaee5f2b56fa592a6]),
+        (9, [64, 64, 64], Kn, [0x208b026c52f0e612, 0xe93770944d106b92], [0xe62449f5830fb9ea, 0xa5e472431d9ab1ea]),
+        (9, [128, 128, 128], Kn, [0x6d50dd5e97648508, 0xc7bf5bba731d6b08], [0xee15a53f28897459, 0x5dd2fdae4f587459]),
+        (9, [128, 128, 128], Nk, [0x24a982d6cbc27626, 0x3f319653ec70c726], [0x2399a1df76e52f53, 0x68fb6a1914fc3b53]),
+        (48, [64, 64, 64], Kn, [0x1d186084b4ade6ac, 0xbd0506cd5a499eac], [0x2f1360751f097844, 0x17f1f05b1eda5ac4]),
+        (48, [64, 128, 64], Nk, [0xb3d920e6b19241ea, 0x026749274e0146ea], [0xd7977c8282460a92, 0x62e647afd96a1392]),
+        (48, [128, 64, 64], Kn, [0x3625efe74724e2b0, 0xd4ef3594c91144f0], [0x08ddcee8bd02057e, 0x3d8f5b0d448d2c7e]),
+        (48, [64, 64, 128], Nk, [0x717e3abf3e6d9701, 0x8cb02da17775f081], [0xff84e8d28fcd724f, 0xed991872cb999d0f]),
+        (48, [128, 128, 128], Kn, [0x837e81faccc2458e, 0xdf6a633f81664f8e], [0x10a502181fce5e3f, 0x429cacced998723f]),
+        (48, [128, 128, 128], Nk, [0xc423004a37cf0820, 0x7044417b4c752d20], [0xaf919d546c719dd5, 0xa2a47761d411a9d5]),
+        (256, [64, 64, 64], Kn, [0x3ea8cf9590eb1f3d, 0xfe68f7e32b76173d], [0xfef6ee7969b5e2e5, 0xe4e74a3166405ae5]),
+        (256, [128, 64, 64], Kn, [0x24185889b59bb10b, 0x603a9da78bfa340b], [0x6783a13c2b11851d, 0x75ed18322257435d]),
+        (256, [128, 128, 128], Nk, [0xa826d44fc84a4f28, 0xe9dd5b173daef228], [0x7123028d2b916635, 0x8e1bb3caccb31435]),
+    ];
+    for (count, shape, layout, normal, transposed) in observed {
+        for (at, hashes) in [(false, normal), (true, transposed)] {
+            let g = bind(count, shape, layout, at);
+            for (cp, expected) in hashes.into_iter().enumerate() {
+                assert_eq!(
+                    fingerprint(g.descriptor(0, cp as u32, 0).unwrap()),
+                    expected,
+                    "engine {cp}, {shape:?} {layout:?} × {count}, transpose A={at}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bounds_apply_to_all_members_and_both_layouts() {
+    use DenseF32Error::*;
+    let [a, b, c] = views([128, 64, 128], 256, Nk);
+    let make = |count, shape, layout, [x, y, z]: [Fp32Matrix; 3]| {
+        DenseF32Batch::new(count, shape, layout, x, y, z)
+    };
+    assert_eq!(
+        DenseF32Batch::transposed_a(256, [128, 64, 128], Nk, a, b, c),
+        Err(Stride)
+    );
+    for count in [0, 257, u32::MAX] {
+        assert_eq!(make(count, [128, 64, 128], Nk, [a, b, c]), Err(Count));
+    }
+    for i in 0..3 {
+        for bad in [0, 1, 63, 96, 129, u32::MAX] {
+            let mut shape = [128, 64, 128];
+            shape[i] = bad;
+            assert_eq!(make(1, shape, Nk, [a, b, c]), Err(Shape));
+        }
+        for (value, err) in [
+            (
+                Fp32Matrix {
+                    bytes: [a, b, c][i].bytes - 1,
+                    ..[a, b, c][i]
+                },
+                Capacity,
+            ),
+            (
+                Fp32Matrix {
+                    row_stride: [a, b, c][i].row_stride + 1,
+                    ..[a, b, c][i]
+                },
+                Stride,
+            ),
+            (
+                Fp32Matrix {
+                    address: A + 4,
+                    ..[a, b, c][i]
+                },
+                Address,
+            ),
+            (
+                Fp32Matrix {
+                    address: SRAM_BASE_ADDR,
+                    ..[a, b, c][i]
+                },
+                Address,
+            ),
+            (
+                Fp32Matrix {
+                    bytes: u64::MAX,
+                    ..[a, b, c][i]
+                },
+                Address,
+            ),
+        ] {
+            let mut parts = [a, b, c];
+            parts[i] = value;
+            assert_eq!(make(256, [128, 64, 128], Nk, parts), Err(err));
+        }
+    }
+    assert_eq!(make(256, [128, 64, 128], Kn, [a, b, c]), Err(Stride));
+    for x in [a, b] {
+        let end = x.address + x.bytes;
+        let out = |address| Fp32Matrix { address, ..c };
+        assert_eq!(
+            make(256, [128, 64, 128], Nk, [a, b, out(end - 128)]),
+            Err(Overlap)
+        );
+        assert!(make(256, [128, 64, 128], Nk, [a, b, out(end)]).is_ok());
+    }
+    let g = make(256, [128, 64, 128], Nk, [a, a, c]).unwrap();
+    assert_eq!(g.matrix_spans(), [(A, a.bytes), (A, a.bytes), (C, c.bytes)]);
+    assert_eq!(g.member(256), None);
+    let last = g.member(255).unwrap();
+    assert_eq!(last.map(|v| v.bytes), g.byte_steps());
+    assert_eq!(last[0].address + last[0].bytes, A + a.bytes);
+    assert_eq!(last[2].address + last[2].bytes, C + c.bytes);
+    // The exclusive end may lie exactly at the end of the HBM aperture.
+    let limit = 0x1001_6100_0000_0000;
+    let last_output = Fp32Matrix {
+        address: limit - c.bytes,
+        ..c
+    };
+    assert!(make(256, [128, 64, 128], Nk, [a, b, last_output]).is_ok());
+    let beyond = Fp32Matrix {
+        address: last_output.address + 128,
+        ..c
+    };
+    assert_eq!(make(256, [128, 64, 128], Nk, [a, b, beyond]), Err(Address));
+    assert_eq!(g.descriptor(1, 0, 0), Err(Error::Tile));
+    assert_eq!(g.descriptor(0, 2, 0), Err(Error::Engine));
+    for sob in [1, 0xfc10_0002, 0xfc10_8000, 0xfc90_0000] {
+        assert_eq!(g.descriptor(0, 1, sob), Err(Error::Sob));
+    }
+}
+
+// Walk the encoded batch axis on all four cores. In paired-port mode
+// each A/B/C port triple belongs to its own member. Otherwise the two
+// streams cover alternate rows and successive 64-column strips.
+#[test]
+fn every_stack_member_is_covered_exactly_once_before_the_final_signal() {
+    for [m, k, n] in (0..8).map(|bits| core::array::from_fn(|i| 64 << ((bits >> i) & 1))) {
+        for (at, layout) in [(false, Kn), (false, Nk), (true, Kn), (true, Nk)] {
+            for count in 1..=256 {
+                let g = bind(count, [m, k, n], layout, at);
+                assert_eq!(g.transposes_a(), at);
+                assert_eq!(g.row_strides()[0], if at { m } else { k });
+                let mut seen = [false; 256];
+                for cp in 0..2 {
+                    let sob = 0xfc10_0000 + cp * 0x40_0000;
+                    let desc = g.descriptor(0, cp, sob).unwrap();
+                    let w = desc.words();
+                    assert_eq!([address(w, 4), address(w, 6), address(w, 2)], [A, B, C]);
+                    assert_eq!(w[10] >> 24, 0xaa);
+                    assert_eq!(w[10] & 1, u32::from(!at));
+                    assert_eq!(w[10] >> 1 & 1, u32::from(layout == Nk));
+                    assert_eq!(&w[80..85], &[0x1bf7f, sob, 0x8000_0001, sob, 0x8000_0001]);
+                    let pairs = w[9] >> 19 & 1;
+                    let groups = (w[158] >> 16) + 1;
+                    assert_eq!(w[158] & 0xffff, 0);
+                    assert_eq!(w[10] >> 8 & 7, pairs & groups);
+                    assert_eq!((w[160] >> 6) & 7, 2);
+                    for core in 0..2 {
+                        for port in 0..=1 {
+                            let input = 85 + 5 * core;
+                            let output = 137 + 5 * core;
+                            let ports = [
+                                input + 40 * port,
+                                input + 20 + 10 * port,
+                                output + 10 * port,
+                            ];
+                            let rows = if pairs == 0 { port as u32 } else { 0 };
+                            assert_eq!(
+                                (w[ports[0]], w[ports[0] + 1]),
+                                if at { (64 * rows, 0) } else { (0, rows * k) }
+                            );
+                            assert_eq!((w[ports[2]], w[ports[2] + 1]), (0, rows * n));
+                            let column = 64 * rows;
+                            assert_eq!(
+                                (w[ports[1]], w[ports[1] + 1]),
+                                if layout == Nk {
+                                    (0, column * k)
+                                } else {
+                                    (column, 0)
+                                }
+                            );
+                            for step in 0..groups {
+                                let members = core::array::from_fn::<_, 3, _>(|i| {
+                                    let t = [14, 36, 58][i];
+                                    let plane = [m * k, k * n, m * n][i];
+                                    let offset = w[ports[i] + 2] + step * w[t + 7];
+                                    assert_eq!(w[t + 2], plane * count);
+                                    assert_eq!(offset % plane, 0);
+                                    assert!(offset < w[t + 12]);
+                                    offset / plane
+                                });
+                                let member = members[0];
+                                assert_eq!(members, [member; 3]);
+                                if member < count && (pairs != 0 || port == 0) {
+                                    assert!(!core::mem::replace(&mut seen[member as usize], true));
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(seen[..count as usize].iter().all(|&v| v));
+            }
+        }
+    }
+}

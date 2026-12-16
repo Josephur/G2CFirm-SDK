@@ -15,6 +15,25 @@ const AGU_IN: usize = 85;
 const AGU_OUT: usize = 137;
 const CONV: usize = 158;
 
+mod dense_f32;
+
+fn bases(d: &mut [u32; WORDS], [a, b, c]: [u64; 3]) {
+    // COut1 disabled. Both engines share the same COut0, A and B bases.
+    for (i, addr) in [c, a, b].into_iter().enumerate() {
+        d[2 + 2 * i] = addr as u32;
+        d[3 + 2 * i] = (addr >> 32) as u32;
+    }
+}
+
+fn signal(d: &mut [u32; WORDS], sob: u32) {
+    // MmeSyncObject: signal color 0 once after all loops. Slave sends
+    // the master a fence, master waits and adds one to the engine SOB.
+    let masks = 0x3f | (0x3f << 8);
+    let control = masks | (1 << 6) | (1 << 15) | (1 << 16);
+    let add_one = (1 << 31) | 1;
+    d[SYNC..SYNC + 5].copy_from_slice(&[control, sob, add_one, sob, add_one]);
+}
+
 /// MmeTensorDesc in fastest-changing-dimension-first order. Dimensions 2–4
 /// each have unit valid extent. The second plane in narrow walks is clipped.
 struct Tensor {
@@ -83,11 +102,7 @@ impl Gemm {
         let c = self.c
             + (u64::from(first) * u64::from(ldc) + u64::from(first_col))
                 * u64::from(self.layout.c_bytes());
-        // COut1 disabled. Both engines share the same COut0, A and B bases.
-        for (i, addr) in [c, a, b].into_iter().enumerate() {
-            d[2 + 2 * i] = addr as u32;
-            d[3 + 2 * i] = (addr >> 32) as u32;
-        }
+        bases(&mut d, [a, b, c]);
 
         // Rows per spatial walk depend on the port split. Short products
         // can repeat the 1024-column walk in the inner loop. The original
@@ -205,12 +220,7 @@ impl Gemm {
         }
         .write(&mut d, TENSOR_C, planes);
 
-        // MmeSyncObject: signal color 0 once after all loops. Slave sends
-        // the master a fence, master waits and adds one to the engine SOB.
-        let masks = 0x3f | (0x3f << 8);
-        let control = masks | (1 << 6) | (1 << 15) | (1 << 16);
-        let add_one = (1 << 31) | 1;
-        d[SYNC..SYNC + 5].copy_from_slice(&[control, sob, add_one, sob, add_one]);
+        signal(&mut d, sob);
 
         // MmeAguCoreDesc[port][side], five offsets per AGU. BF16 reads
         // adjacent 64-column chunks. FP8 reads even/odd rows of 128 columns.

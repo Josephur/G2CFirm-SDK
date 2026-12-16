@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Guarded native FP32 batch checks. The default mode stays offline.
+//! For mixed checks, build the pinned add text from tpc/fp32-add.c.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[path = "dense_f32/chain.rs"]
+mod chain;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[path = "dense_f32/live.rs"]
+mod live;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[path = "dense_f32/panels.rs"]
+mod panels;
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn main() -> panels::Result<()> {
+    use g2cf_exec::runtime::dag::{DagConfig, DagSession};
+    use std::io::Read;
+    const USAGE: &str = "usage: dense_f32 [offline | pilot | full | forward | reverse | {check-add | chain-pilot | chain | add-forward | add-reverse} add.bin]";
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mode = args.first().map(String::as_str).unwrap_or("offline");
+    let mut text = vec![];
+    let add = match (mode, args.len()) {
+        ("offline", 0 | 1) => {
+            panels::offline()?;
+            return chain::offline();
+        }
+        ("check-add" | "chain-pilot" | "chain" | "add-forward" | "add-reverse", 2) => {
+            std::fs::File::open(&args[1])?
+                .take(g2cf_exec::tpc::KERNEL_BYTES + 1)
+                .read_to_end(&mut text)?;
+            let auth = chain::authenticate(&text)?;
+            if mode == "check-add" {
+                return chain::offline();
+            }
+            Some(auth)
+        }
+        ("pilot" | "full" | "forward" | "reverse", 1) => None,
+        _ => return Err(USAGE.into()),
+    };
+    let mut s = DagSession::open(DagConfig {
+        hbm_bytes: 128 << 20,
+        shared_bytes: 64 << 20,
+    })?;
+    let result = match (mode, add.as_ref()) {
+        ("chain-pilot" | "chain", Some(auth)) => {
+            chain::run(&mut s, auth, mode == "chain-pilot", |_| Ok(()))
+        }
+        _ => live::run(&mut s, mode, add.as_ref(), |_| Ok(())),
+    };
+    s.close()?;
+    result?;
+    println!("PASS FP32 mode={mode}");
+    Ok(())
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+fn main() -> Result<(), &'static str> {
+    Err("the Direct-SCAL example targets x86-64 Linux")
+}

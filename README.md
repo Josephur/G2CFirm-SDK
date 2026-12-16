@@ -54,6 +54,16 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Native FP32 batches
+
+[Dense FP32 batches](crates/g2cf-exec/README.md#native-fp32-batches)
+use one MME work descriptor per engine for 1 to 256 packed products.
+A, B and C are FP32. Both input storage orders are available for each
+operand. Each of M, K and N must be 64 or 128. Callers choose
+`Operation::DenseF32` with stock `prepare_tiled_windows` and should add
+a case for it in exhaustive Rust matches. Existing product APIs and
+firmware profiles are unchanged.
+
 ### Packed weights and mixed compute lists
 
 For dense projections with B already stored as N rows of K, use
@@ -381,7 +391,9 @@ and the tiled fallback fix come from upstream revision
 stock FP32 list grouping come from upstream revision
 `936725213da6e10b7733e1f2ae60bfd1f1073860`. MME column reuse and
 physical transposed weight validation come from upstream revision
-`7b0c16b82eceac9996ba68d232181fabc5c4588b`. Image pins and hardware dependencies are unchanged.
+`7b0c16b82eceac9996ba68d232181fabc5c4588b`. Native FP32 batches and
+their guarded example come from upstream revision
+`6ea97220ab1b6eabb487d88473804d3564eb3609`. Image pins and hardware dependencies are unchanged.
 The SDK ships their Rust implementation, tests and local C11 loader
 fixtures. Checks against matching firmware C headers and ARC executables
 run in the upstream tree. Firmware sources, binaries and vendor libraries

@@ -8,7 +8,8 @@ fn ordinary_tiles(op: &Operation) -> Option<usize> {
     match op {
         Operation::Gemm(g) => Some(g.tile_count() as usize),
         Operation::Fp32(g) => Some(g.tile_count() as usize),
-        Operation::Edma(_)
+        Operation::DenseF32(_)
+        | Operation::Edma(_)
         | Operation::Reduction(_)
         | Operation::Tpc(_)
         | Operation::CompactMme(_) => None,

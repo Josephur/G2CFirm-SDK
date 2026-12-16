@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
 
+mod dense_f32;
 mod fp32;
 mod fp8;
 mod geometry;
