@@ -1,0 +1,7 @@
+input x bf16
+input weight bf16
+product = mul x weight
+total = sum product
+scale = const f32 0.0078125
+mean = mul total scale
+output mean

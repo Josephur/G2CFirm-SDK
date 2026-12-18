@@ -53,7 +53,9 @@ mod encode;
 mod fp32;
 mod geometry;
 mod rows;
-pub use dense_f32::{DenseF32Batch, DenseF32Error};
+pub use dense_f32::{
+    DenseF32Batch, DenseF32Error, DenseF32Selection, DenseF32SelectionError, KHalf,
+};
 pub use encode::PairedReduction;
 pub use fp32::{BLayout, BatchError, Fp32Batch, Fp32Gemm, Fp32Matrix};
 use geometry::Layout;

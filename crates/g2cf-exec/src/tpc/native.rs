@@ -38,6 +38,7 @@
 
 pub mod bf16;
 mod bind;
+pub mod compiler;
 pub mod quant;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use bind::pin;

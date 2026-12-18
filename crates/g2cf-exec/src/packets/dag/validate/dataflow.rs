@@ -16,10 +16,15 @@ impl Dag {
     /// dependencies explicitly. Each existing edge is kept in its original
     /// order. Only inferred edges already covered by a path may be omitted.
     ///
-    /// The input must be single assignment. All tensor effects must be
-    /// declared in the checked operations. A read with no earlier writer
-    /// refers to caller-initialized storage. This helper neither authorizes
-    /// a launch nor replaces normal verification in the DAG constructor.
+    /// The input must be single assignment, except for an ordered reuse:
+    /// a plain write may cover bytes that earlier operations read or wrote
+    /// when each of those views lies inside the write and its operation is
+    /// already an ancestor through explicit edges. Reuse edges are never
+    /// inferred. Later readers depend only on the newest writer. All tensor
+    /// effects must be declared in the checked operations. A read with no
+    /// earlier writer refers to caller-initialized storage. This helper
+    /// neither authorizes a launch nor replaces normal verification in the
+    /// DAG constructor.
     pub fn with_data_dependencies(nodes: Vec<Node>, buffers: &[Span]) -> Result<Vec<Node>> {
         Self::with_parallel_dependencies(nodes, &[], buffers)
     }
@@ -33,7 +38,7 @@ impl Dag {
         pairs: &[ParallelGemm],
         buffers: &[Span],
     ) -> Result<Vec<Node>> {
-        Self::infer_dependencies(nodes, pairs, buffers, false)
+        Self::infer_dependencies(nodes, pairs, buffers, false, &[])
     }
 
     /// Like [Self::with_data_dependencies] for [Self::new_tiled_mixed_pipeline].
@@ -41,7 +46,26 @@ impl Dag {
     /// share one compute credit. The actual dispatches must still fit
     /// the completion credits and command ring for each submission.
     pub fn with_tiled_dependencies(nodes: Vec<Node>, buffers: &[Span]) -> Result<Vec<Node>> {
-        Self::infer_dependencies(nodes, &[], buffers, true)
+        Self::infer_dependencies(nodes, &[], buffers, true, &[])
+    }
+
+    /// Like [Self::with_tiled_dependencies], but a plain write inside one of
+    /// the `reuse` spans may rewrite bytes that earlier operations read or
+    /// wrote. Each such earlier view must lie inside the new write and its
+    /// operation must already be an ancestor through explicit edges, for
+    /// example a write-after-read edge from the last reader of a scratch
+    /// slot to its next writer. These edges are never inferred. Prepare the
+    /// graph with [crate::runtime::dag::DagSession::prepare_tiled_windows_reusing]
+    /// and the same spans, so the DAG constructor admits the same rewrites.
+    pub fn with_tiled_reuse(
+        nodes: Vec<Node>,
+        buffers: &[Span],
+        reuse: &[Span],
+    ) -> Result<Vec<Node>> {
+        if !reuse.iter().all(|r| buffers.iter().any(|b| b.contains(*r))) {
+            return Err(PacketError::Address);
+        }
+        Self::infer_dependencies(nodes, &[], buffers, true, reuse)
     }
 
     fn infer_dependencies(
@@ -49,6 +73,7 @@ impl Dag {
         pairs: &[ParallelGemm],
         buffers: &[Span],
         tiled: bool,
+        reuse: &[Span],
     ) -> Result<Vec<Node>> {
         if nodes.is_empty() {
             return Err(PacketError::Empty);
@@ -82,16 +107,26 @@ impl Dag {
                 include(parent, &known, &mut covered);
             }
             let views = parallel.accesses(&node.op, buffers)?;
+            // An output update also waits for its seed. Only the tiled
+            // inference admits one, for the plain stock tiled windows.
+            let update = updates_output(&node.op);
+            if update {
+                if !tiled {
+                    return Err(PacketError::Job);
+                }
+                for view in views.iter().filter(|v| v.write) {
+                    check_seed(view, &previous)?;
+                }
+            }
             let mut inferred = Vec::new();
             // Newest first. Including a writer also covers all earlier
             // ancestors, so there is no duplicate or redundant wait.
             for (producer, old) in previous.iter().rev() {
                 for view in &views {
-                    if !old.span.overlaps(view.span) {
+                    // A plain write over earlier bytes is an ordered reuse.
+                    // Its ordering must already be explicit (checked below).
+                    if !old.span.overlaps(view.span) || view.write && !update {
                         continue;
-                    }
-                    if view.write {
-                        return Err(PacketError::Address);
                     }
                     if old.write && !covered[*producer] {
                         if node.after.len() + inferred.len() >= MAX_EDGES {
@@ -102,10 +137,17 @@ impl Dag {
                     }
                 }
             }
-            for view in views.iter().filter(|v| !v.write) {
-                check_read(view, &covered, &previous)?;
+            for view in &views {
+                if !view.write {
+                    check_read(view, &covered, &previous)?;
+                } else if !update {
+                    check_reuse(view, &views, &covered, &previous, reuse)?;
+                }
             }
             node.after.extend(inferred.into_iter().rev());
+            if !update {
+                retire(&views, &mut previous);
+            }
             previous.extend(views.into_iter().map(|v| (id, v)));
             known.push(covered);
         }

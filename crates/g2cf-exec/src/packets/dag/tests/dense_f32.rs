@@ -4,6 +4,9 @@ use super::{mixed_pipeline::check_registers, routed_pipeline::read, *};
 use crate::tpc::{KernelSpec, Operand};
 use g2cf_mme_desc::DenseF32Batch;
 
+mod reuse;
+mod updates;
+
 fn slot(i: u64) -> Span {
     span((64 + i * 16) << 20, 16 << 20)
 }

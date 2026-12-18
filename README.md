@@ -56,6 +56,35 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Shorter schedules for 512-row tiles
+
+These options are explicit. Existing graphs, defaults and image pins are
+unchanged.
+
+* [Output updates and K halves](crates/g2cf-exec/README.md#output-updates-and-k-halves)
+  let a native FP32 batch add to an earlier store in memory, or reduce over
+  half of K.
+* [Ordered reuse of scratch](crates/g2cf-exec/README.md#ordered-reuse-of-scratch)
+  lets a tiled graph rewrite declared storage, such as two SRAM slots used
+  in turn.
+* [Sparse counter checks](crates/g2cf-exec/README.md#sparse-counter-checks)
+  read only the counters a program signals. An unexpected signal on any
+  other counter is then reported later.
+* [Stock matrix walks](crates/g2cf-exec/README.md#stock-matrix-walks) accept
+  SRAM for A, B and C in row blocks, split rows and their loops.
+* `Launch::starts_list_after` shows where a new TPC list must begin.
+
+In trials on one HL-225, changes built on these options each cut the prompt
+time of one FP8 workload by 0.6–4.3% with identical outputs. Measure your
+own graph before choosing.
+
+### Programmable TPC compiler
+
+The [offline compiler](crates/g2cf-exec/tpc/README.md#programmable-compiler)
+turns a short text program of vector operations and reductions into packed
+TPC instructions with Cargo alone. Try it with `g2cf-tpc compile`, or use
+`tpc::native::compiler::Program` from Rust.
+
 ### Submission windows
 
 [Per-window timing](crates/g2cf-exec/README.md#timing-individual-windows)
@@ -172,9 +201,11 @@ boundaries. Keep the original plan where a shorter list costs more.
 
 | Operation | Input views | Choice |
 | --- | --- | --- |
-| Wide columns, short K | Dense BF16 A and transposed B in HBM. K 128–1024 by 128, N 512–4096 by 512 | `Gemm::bf16_nk` stores BF16. Use `Fp32Gemm::new` with `BLayout::Nk` for FP32 output. Both support `with_row_block(rows)` with 128, 256 or 512 rows for M = 96–2048 in steps of 32. M may also be a multiple of 512 through 8192 with 512-row blocks. |
-| Narrow columns | Dense BF16 or FP8-143 A and B in HBM, `BLayout::Kn`, K 256–4096 by 128, N = 256 | `Fp32Gemm::with_split_rows()` divides a block of up to 512 rows between both engines. Requires M divisible by 16. Both engines read B, which can cost more for small M. The FP32 constructors select this mapping for M above 2048, in multiples of 512 through 8192. |
-| Long K | Dense BF16 or FP8-143, B stored as N rows of K. M 256–1024 by 256, K 4096–32768 by 128, N 512–32768 by 512 | `Gemm::bf16_panel_nk` and `Gemm::fp8_143_panel_nk` store BF16. `with_panel_walk(height, width, hold)` selects a height of 256 or 512 dividing M and a width of 512–32768 by 512. |
+| Wide columns, short K | Dense BF16 A and transposed B. K 128–1024 by 128, N 512–4096 by 512 | `Gemm::bf16_nk` stores BF16. Use `Fp32Gemm::new` with `BLayout::Nk` for FP32 output. Both support `with_row_block(rows)` with 128, 256 or 512 rows for M = 96–2048 in steps of 32. M may also be a multiple of 512 through 8192 with 512-row blocks. |
+| Narrow columns | Dense BF16 or FP8-143 A and B, `BLayout::Kn`, K 256–4096 by 128, N = 256 | `Fp32Gemm::with_split_rows()` divides a block of up to 512 rows between both engines. Requires M divisible by 16. Both engines read B, which can cost more for small M. The FP32 constructors select this mapping for M above 2048, in multiples of 512 through 8192. |
+| Long K | Dense BF16 or FP8-143, B in HBM as N rows of K. M 256–1024 by 256, K 4096–32768 by 128, N 512–32768 by 512 | `Gemm::bf16_panel_nk` and `Gemm::fp8_143_panel_nk` store BF16. `with_panel_walk(height, width, hold)` selects a height of 256 or 512 dividing M and a width of 512–32768 by 512. |
+
+For the first two choices each of A, B and C can be in HBM or SRAM.
 
 For M a multiple of 512 from 1024 through 8192, `with_row_loop()` for
 wide columns and `with_split_loop(keep)` for narrow columns cover every
@@ -188,7 +219,7 @@ versions on matching inputs before changing an existing schedule.
 Align all bases to 128 bytes and set both FP8-143 biases to 7. Use
 `hold = true` only for FP8-143 panels with K ≤ 5120. This reuses A in
 the matrix engines' own scratch buffers. With `false`, each column
-iteration reads A again. B and C stay in HBM.
+iteration reads A again. A panel keeps B and C in HBM.
 
 A panel of 256, 512 or 1024 rows can also read A from session-owned
 SRAM. A 768-row panel keeps A in HBM. Allocate the
@@ -462,7 +493,11 @@ stock limit come from upstream `7767d412dc2549ee57232dd7540ba95bd999a0d5`.
 Dense row blocks, split planes and full-K matrix panels come from
 upstream `adeaebed03f5f505cfe235ac5dd26d6da6c0b650`. Stock row loops,
 wider panels and the larger native FP32 batches come from upstream
-`c6b85bc4ae4472020bc27debad3402ad9e46d2ae`.
+`c6b85bc4ae4472020bc27debad3402ad9e46d2ae`. The programmable TPC compiler
+comes from upstream `71de50abf76e3d0b3b56ba7714b2f7ce75e24c5b`. Output updates,
+K halves, ordered scratch reuse, sparse counter checks, SRAM operands in
+matrix walks and the TPC list query come from upstream
+`514ba5283a123df05545af8270e7673b4634454d`.
 
 The SDK ships the Rust implementations, tests and local C11 loader
 fixtures. Checks against matching firmware C headers and ARC executables

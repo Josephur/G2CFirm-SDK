@@ -335,12 +335,26 @@ fn taller_and_looped_plans_reject_unqualified_inputs() {
             256,
             512,
             Nk,
-            bf(hot, 1024, 256),
+            bf(hot + 64, 1024, 256),
             bf(B, 512, 256),
             f32m(C, 1024, 512),
         ),
     ] {
         assert!(g.unwrap().with_row_loop().is_none());
+    }
+    // Line-aligned device SRAM may hold any operand of a row loop.
+    let end = hot + SRAM_SIZE;
+    for (a, c) in [(hot, C), (A, hot), (A, end - 1024 * 512 * 4)] {
+        let g = Fp32Gemm::new(
+            1024,
+            256,
+            512,
+            Nk,
+            bf(a, 1024, 256),
+            bf(B, 512, 256),
+            f32m(c, 1024, 512),
+        );
+        assert_eq!(g.unwrap().with_row_loop().map(|g| g.tile_count()), Some(1));
     }
     let fp8_nk = Gemm::fp8_143(
         1024,
@@ -383,6 +397,26 @@ fn taller_and_looped_plans_reject_unqualified_inputs() {
             .with_split_loop(true)
             .is_some()
     );
+    // Both FP8 inputs may stay in line-aligned SRAM.
+    let sram = |a: u64, b: u64| {
+        Fp32Gemm::fp8_143(
+            1536,
+            4096,
+            256,
+            Kn,
+            Fp8Matrix::new(a, 1536 * 4096, 4096, 7),
+            Fp8Matrix::new(b, 4096 * 256, 256, 7),
+            f32m(C, 1536, 256),
+        )
+        .unwrap()
+        .with_split_loop(true)
+    };
+    let hot = SRAM_BASE_ADDR;
+    let held = sram(hot, hot + 1536 * 4096).unwrap();
+    assert_eq!(held.tile_count(), 1);
+    assert_eq!(replay_plan(&held.0), 3);
+    assert!(sram(hot + 64, B).is_none());
+    assert!(sram(A, hot + 64).is_none());
     let wide_b = Fp32Gemm::new(
         1024,
         256,

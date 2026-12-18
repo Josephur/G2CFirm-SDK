@@ -11,6 +11,67 @@ target/release/g2cf-tpc emit copy 1 target/copy-1.bin
 target/release/g2cf-tpc check copy 1 target/copy-1.bin
 ```
 
+## Programmable compiler
+
+Write a short text program of vector operations and compile it into packed
+Gaudi 2 instructions with Cargo alone. It needs no accelerator or vendor
+toolchain. [This example](examples/squared-distance.tpc) repeats the squared
+distance between two FP32 rows in every lane and also stores each component.
+
+```text
+input x f32
+input y f32
+delta = sub x y
+squares = mul delta delta
+distance = sum squares
+output distance
+output squares
+```
+
+```sh
+cargo build --locked -p g2cf-exec --bin g2cf-tpc
+src=crates/g2cf-exec/tpc/examples/squared-distance.tpc
+target/debug/g2cf-tpc compile "$src" 4 target/distance.bin
+target/debug/g2cf-tpc verify "$src" 4 target/distance.bin
+```
+
+Both commands print the tensor contract, schedule statistics and SHA-384.
+The number is the unroll width (1, 2, 4 or 8). `compile` creates a new file.
+`verify` recompiles the source and requires every byte to match. A digest
+identifies an image but does not authorize a launch. In Rust use
+`g2cf_exec::tpc::native::compiler::Program` with `parse`, `compile` and
+`verify`.
+
+Each line holds one statement and a hash starts a comment. Define inputs
+first, then expressions, then outputs. Each name has one definition, before
+its first use.
+
+| Statement | Result |
+|---|---|
+| `input x T` | Read one full vector per row from the next input tensor |
+| `v = const T literal` | A finite decimal value or unsigned word in every lane. BF16 rounds from FP32 to nearest even |
+| `v = add x y` | FP32, BF16 or wrapping U32 addition |
+| `v = mul x y` | FP32 or BF16 multiplication |
+| `v = sub x y` | FP32 subtraction |
+| `v = fma x y z` | FP32 x times y plus z with one rounding |
+| `v = neg x` | Flip each BF16 sign bit |
+| `v = and x y`, `or`, `xor` | U32 bitwise operations |
+| `v = bitcast T x` | The same 256 bytes with another lane type |
+| `v = sum x` | FP32 sum of one FP32 or BF16 row in all 64 lanes |
+| `output v` | Store to the next output tensor |
+
+Types are `f32`, `bf16` and `u32`. Tensor slots follow the order of the
+declarations, inputs first. Use up to 15 inputs and 16 tensors in total, with
+outputs disjoint from each other and from the inputs. Every row is 256 bytes
+per tensor. Each partition needs a whole multiple of the unroll width in
+rows. A program that runs out of registers or exceeds 32 KiB is refused.
+Sums can differ from a serial sum.
+
+`g2cf-direct --compiler-check` rebuilds the six [example programs](examples)
+at all four widths and compares them with 24 pinned SHA-384 digests, without
+a device. Those 24 images also matched the Rust references on one HL-225 for
+the tested inputs. Other programs are untested on a device.
+
 ## Historical compiler control
 
 For comparison the overlap benchmark retains its original 1,120-byte

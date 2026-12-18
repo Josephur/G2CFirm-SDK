@@ -1,0 +1,7 @@
+input x bf16
+input y bf16
+two = const bf16 2
+a = neg x
+b = mul a two
+z = add b y
+output z

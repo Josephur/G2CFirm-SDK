@@ -3,6 +3,7 @@
 //! Only the separate comparison mode reads compiler-generated fixtures.
 use super::*;
 pub mod bf16;
+pub mod compiler;
 pub mod quant;
 use crate::{
     golden::bf16,

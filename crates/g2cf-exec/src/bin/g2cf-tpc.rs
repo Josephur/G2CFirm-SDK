@@ -12,13 +12,41 @@ use std::{
     io::{Read, Write},
 };
 
-const USAGE: &str = "usage: g2cf-tpc emit|check copy|add|add-mul|xor-add 1|2|4|8 FILE";
+const USAGE: &str = "usage: g2cf-tpc emit|check copy|add|add-mul|xor-add 1|2|4|8 FILE
+       g2cf-tpc compile|verify SOURCE 1|2|4|8 FILE";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
     let [mode, kernel, width, path] = args.as_slice() else {
         return Err(USAGE.into());
     };
+    if matches!(mode.as_str(), "compile" | "verify") {
+        use g2cf_exec::tpc::native::compiler::Program;
+        let mut source = String::new();
+        fs::File::open(kernel)?
+            .take(65537)
+            .read_to_string(&mut source)?;
+        let program = Program::parse(&source)?;
+        let width = width.parse()?;
+        let (text, report) = if mode == "compile" {
+            let image = program.compile(width)?;
+            fs::File::create_new(path)?.write_all(&image.text)?;
+            (image.text, image.report)
+        } else {
+            let mut text = Vec::new();
+            fs::File::open(path)?.take(32769).read_to_end(&mut text)?;
+            let report = program.verify(width, &text)?;
+            (text, report)
+        };
+        println!("offline only, unroll {width}, {report:?}");
+        println!(
+            "inputs {:?}, outputs {:?}",
+            program.inputs(),
+            program.outputs()
+        );
+        digest(&text, path);
+        return Ok(());
+    }
     let kernel = match kernel.as_str() {
         "copy" => Pointwise::Bf16Copy,
         "add" => Pointwise::Bf16Add,
@@ -45,9 +73,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         fs::File::create_new(path)?.write_all(&text)?;
     }
     println!("{plan:?} {info:?}");
-    for byte in sha384(&text) {
+    digest(&text, path);
+    Ok(())
+}
+
+fn digest(text: &[u8], path: &str) {
+    for byte in sha384(text) {
         print!("{byte:02x}");
     }
     println!("  {path}");
-    Ok(())
 }

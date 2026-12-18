@@ -44,7 +44,7 @@ impl Inst {
             Lookup(_, a, d) => (reg(a), reg(d), 5),
             Alu(d, f) => {
                 let src = match f {
-                    Zero | Half | PosInf | NegInf | LaneId | ScaleLane(_) => 0,
+                    Literal(_) | Zero | Half | PosInf | NegInf | LaneId | ScaleLane(_) => 0,
                     Widen(a) | Interval(a) | FromFp8(a) | SignedNibbles(a) | UnsignedNibbles(a) => {
                         return (reg(a), pair(d), 4);
                     }
@@ -73,7 +73,10 @@ impl Inst {
                     | Index(a)
                     | AddOne16(a)
                     | Mantissa(a) => reg(a),
-                    Or32(a, b)
+                    BitsAnd(a, b)
+                    | BitsXor(a, b)
+                    | AddWord(a, b)
+                    | Or32(a, b)
                     | Add16(a, b)
                     | Add(a, b)
                     | Mul(a, b)

@@ -247,3 +247,119 @@ fn every_stack_member_is_covered_exactly_once_before_the_final_signal() {
         }
     }
 }
+
+// Every shape, layout and A storage over counts around the selection
+// envelope. A selection is explicit, single, geometry-preserving, and
+// never leaks through the ordinary descriptor.
+#[test]
+fn selections_are_explicit_single_and_bounded() {
+    use DenseF32SelectionError::{Count, Layout, Repeated};
+    for [m, k, n] in (0..8).map(|bits| core::array::from_fn(|i| 64 << ((bits >> i) & 1))) {
+        for (at, layout) in [(false, Kn), (false, Nk), (true, Kn), (true, Nk)] {
+            for count in [
+                1, 7, 8, 16, 24, 48, 64, 96, 184, 192, 193, 200, 256, 264, 376, 384, 392, 768, 1024,
+            ] {
+                let g = bind(count, [m, k, n], layout, at);
+                assert_eq!((g.selection(), g.adds_to_output()), (None, false));
+                let groups = count % 8 == 0 && count <= 192;
+                let halves = groups && at && layout == Kn && [m, k, n] == [128; 3];
+                let add = g.add_to_output();
+                assert_eq!(
+                    add.is_ok(),
+                    count % 8 == 0 && count <= 384,
+                    "{count} {:?}",
+                    [m, k, n]
+                );
+                for half in [KHalf::Lower, KHalf::Upper] {
+                    let sel = g.k_half(half);
+                    assert_eq!(sel.is_ok(), halves);
+                    if let Ok(s) = sel {
+                        assert_eq!(s.selection(), Some(DenseF32Selection::KHalf(half)));
+                        assert!(!s.adds_to_output());
+                        // One selection per plan, including a repeat.
+                        assert_eq!(s.add_to_output(), Err(Repeated));
+                        assert_eq!(s.k_half(KHalf::Lower), Err(Repeated));
+                        assert_eq!(s.k_half(KHalf::Upper), Err(Repeated));
+                    } else {
+                        assert_eq!(sel, Err(if groups { Layout } else { Count }));
+                    }
+                }
+                let Ok(add) = add else {
+                    assert_eq!(add, Err(Count));
+                    continue;
+                };
+                assert_eq!(add.selection(), Some(DenseF32Selection::AddToOutput));
+                assert!(add.adds_to_output());
+                assert_ne!(add, g);
+                assert_eq!(add.add_to_output(), Err(Repeated));
+                assert_eq!(add.k_half(KHalf::Lower), Err(Repeated));
+                for s in [Some(add), g.k_half(KHalf::Upper).ok()]
+                    .into_iter()
+                    .flatten()
+                {
+                    assert_eq!(
+                        (s.count(), s.dimensions(), s.b_layout(), s.transposes_a()),
+                        (g.count(), g.dimensions(), g.b_layout(), g.transposes_a())
+                    );
+                    assert_eq!(s.row_strides(), g.row_strides());
+                    assert_eq!(s.byte_steps(), g.byte_steps());
+                    assert_eq!(s.matrix_spans(), g.matrix_spans());
+                    assert_eq!(s.member(count - 1), g.member(count - 1));
+                    assert_eq!(s.tile_count(), 1);
+                    // The ordinary descriptor never encodes a selection.
+                    for cp in 0..2 {
+                        assert_eq!(s.descriptor(0, cp, 0), Err(Error::Tile));
+                    }
+                    assert_eq!(s.selected_descriptor(1, 0, 0), Err(Error::Tile));
+                    assert_eq!(s.selected_descriptor(0, 2, 0), Err(Error::Engine));
+                    assert_eq!(s.selected_descriptor(0, 0, 1), Err(Error::Sob));
+                }
+                for cp in 0..2 {
+                    assert_eq!(g.selected_descriptor(0, cp, 0), g.descriptor(0, cp, 0));
+                }
+            }
+        }
+    }
+}
+
+// The selected words, relative to the ordinary descriptor: Mme::Desc
+// axiUserData for an FP32 ADD on every write, or the input ROI starts and
+// spatial sizes of a K half. Everything else is bit-identical.
+#[test]
+fn selections_change_only_their_descriptor_fields() {
+    const ADD: u32 = 0x03f0_3c0f;
+    for [m, k, n] in (0..8).map(|bits| core::array::from_fn(|i| 64 << ((bits >> i) & 1))) {
+        for (at, layout) in [(false, Kn), (false, Nk), (true, Kn), (true, Nk)] {
+            for count in [8, 48, 192] {
+                let g = bind(count, [m, k, n], layout, at);
+                for cp in 0..2 {
+                    let sob = 0xfc10_0000 + cp * 0x40_0000;
+                    let plain = *g.descriptor(0, cp, sob).unwrap().words();
+                    assert_eq!((plain[165], plain[166]), (0x0004_0404, 0));
+                    let add = g.add_to_output().unwrap();
+                    let mut words = *add.selected_descriptor(0, cp, sob).unwrap().words();
+                    assert_eq!(words[166], ADD);
+                    words[166] = 0;
+                    assert_eq!(words, plain);
+                    for half in [KHalf::Lower, KHalf::Upper] {
+                        let Ok(s) = g.k_half(half) else { continue };
+                        let mut words = *s.selected_descriptor(0, cp, sob).unwrap().words();
+                        let first = half.first_row();
+                        for id in [86, 91, 106, 111, 116, 121, 126, 131] {
+                            assert_eq!((plain[id], words[id]), (0, 128 * first));
+                            words[id] = 0;
+                        }
+                        assert_eq!((plain[135], plain[136]), (127, 127));
+                        assert_eq!((words[135], words[136]), (63, 63));
+                        words[135..137].fill(127);
+                        assert_eq!(words, plain);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        (KHalf::Lower.first_row(), KHalf::Upper.first_row()),
+        (0, 64)
+    );
+}

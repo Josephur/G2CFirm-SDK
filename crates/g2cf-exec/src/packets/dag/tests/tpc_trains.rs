@@ -410,7 +410,7 @@ fn rotating_partial_rounds_require_a_separate_prefetch_even_across_a_list_bounda
         else {
             unreachable!()
         };
-        assert!(b.requires_fresh_list(a));
+        assert!(b.starts_list_after(a));
         assert!(matches!(b.program_after(a), Err(PacketError::Job)));
         nodes[split] = make(split, 23, Cache::Prefetch);
         let d = encode(&nodes, &k).unwrap();
@@ -468,7 +468,8 @@ fn growing_a_partial_round_requires_new_prefetch_even_with_fixed_origin() {
                 let (Operation::Tpc(a), Operation::Tpc(b)) = (&nodes[0].op, &nodes[1].op) else {
                     unreachable!()
                 };
-                assert_eq!(b.requires_fresh_list(a), grows);
+                // The public query agrees with every schedule built below.
+                assert_eq!(b.starts_list_after(a), grows);
                 if grows {
                     assert!(matches!(b.program_after(a), Err(PacketError::Job)));
                 } else if prior != next {

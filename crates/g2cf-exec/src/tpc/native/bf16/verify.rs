@@ -84,7 +84,7 @@ impl Raw {
                 (4, 96, 130..=137, 8, 0) => Some(Counter(d - 130)),
                 (4, 112, 130..=137, 4, 0) => Some(Column(d - 130, 0)),
                 (4, 127, 130..=137, 4, 0) if self.imm > 0 => Some(Column(d - 130, self.imm)),
-                (17, 130..=137, 0..40, 0..=2, 0) => Some(Load(a - 130, id as u8, d)),
+                (17, 130..=137, 0..40, 0..=14, 0) => Some(Load(a - 130, id as u8, d)),
                 (17, 130..=137, 0..40, 0..=2, sw) => {
                     let mode = match sw {
                         16 => Unpack::Half,
@@ -113,7 +113,7 @@ impl Raw {
                 field(m, 74, 7),
             ) {
                 (31, 0, 0, 0, 0) => None,
-                (11, r @ 130..=137, t @ 1..=3, v @ 0..40, 0) => Some(Store(r - 130, t, v)),
+                (11, r @ 130..=137, t @ 1..=15, v @ 0..40, 0) => Some(Store(r - 130, t, v)),
                 (11, r @ 130..=137, t @ 1..=3, v @ 0..40, sw) => {
                     let mode = match sw {
                         4 => Pack::WordToHalf,
@@ -173,6 +173,10 @@ impl Raw {
         }
         let key = (field(x, 45, 6), field(x, 75, 4), field(x, 85, 7));
         let f: Math = match (key, a, b) {
+            ((8, 0, 0), 127, 0) => Literal(self.imm),
+            ((16, 2, 0), 0..40, 0..40) => BitsAnd(a, b),
+            ((17, 2, 0), 0..40, 0..40) => BitsXor(a, b),
+            ((2, 2, 0), 0..40, 0..40) => AddWord(a, b),
             ((8, 1, 0), 112, 0) => Zero,
             ((8, 0, 0), 0..40, 0) => Copy(a),
             ((8, 0, 0), 42, 0) => LaneId,

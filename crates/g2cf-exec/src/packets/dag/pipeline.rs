@@ -1135,8 +1135,9 @@ impl Dag {
                     op if per_engine => {
                         let desc = match op {
                             Operation::Gemm(g) => self.parallel.descriptor(g, part as u32, cp)?,
+                            // Validated selections. Stock tiled windows only.
                             Operation::DenseF32(g) => g
-                                .descriptor(part as u32, cp as u32, 0)
+                                .selected_descriptor(part as u32, cp as u32, 0)
                                 .map_err(|_| PacketError::Job)?,
                             Operation::Fp32(g) => g
                                 .descriptor(part as u32, cp as u32, 0)

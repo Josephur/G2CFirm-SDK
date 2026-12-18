@@ -373,6 +373,8 @@ impl DagSession {
         f: impl FnOnce(&mut FlightQueue<'_, 'p>) -> Result<T>,
     ) -> Result<T> {
         self.state.check_healthy()?;
+        // Flights sample the other bank: start from fully verified words.
+        self.audit_sobs()?;
         self.state.clear_carried_idle();
         let mut queue = FlightQueue {
             owner: self,
@@ -547,7 +549,7 @@ impl<'p> FlightQueue<'_, 'p> {
         if self.pending.is_empty() {
             let (_, after, spent) =
                 self.owner
-                    .check_window::<PROFILE>([0; 4], true, &mut profile)?;
+                    .check_window::<PROFILE>([0; 4], true, false, &mut profile)?;
             let progress = self.progress;
             match (progress.before, after) {
                 (Some(a), Some(b)) => {

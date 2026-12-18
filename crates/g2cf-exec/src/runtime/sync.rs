@@ -8,6 +8,8 @@ pub(super) const SM: u32 = 2;
 pub(super) const SOB: u32 = 512;
 pub(super) const MON: u32 = 640;
 const BASE: u64 = 0x1000_007f_fc50_0000;
+/// [Resources::selected_counters] mask that reads every private SOB.
+pub(super) const ALL_SOBS: u8 = u8::MAX;
 
 impl Device {
     // Read-only verification. These two SM3 pools belong exclusively to
@@ -287,6 +289,19 @@ impl Resources {
         unsafe { std::array::from_fn(|i| self.objects.add(SOB as usize + i).read_volatile()) }
     }
 
+    /// Read only the words selected by `mask` (bit i selects SOB i).
+    /// Unselected words are reported as zero.
+    pub(super) fn selected_counters(&self, mask: u8) -> [u32; 8] {
+        std::array::from_fn(|i| {
+            if mask & (1 << i) == 0 {
+                0
+            } else {
+                // SAFETY: discovery requires exactly eight private short SOBs.
+                unsafe { self.objects.add(SOB as usize + i).read_volatile() }
+            }
+        })
+    }
+
     fn counters(&self) -> [u32; 3] {
         // SAFETY: the three short SOBs are in the named DCORE2 pool. SCAL
         // retains the mapped SM objects for the whole synchronous test.
@@ -408,6 +423,24 @@ mod tests {
                         .collect::<Vec<_>>()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn selected_counters_report_only_the_masked_private_words() {
+        // Nonzero neighbours on both sides would expose a wrong offset.
+        let mut objects = vec![u32::MAX; SOB as usize + 16];
+        let words: [u32; 8] = std::array::from_fn(|i| i as u32 + 1);
+        objects[SOB as usize..][..8].copy_from_slice(&words);
+        let sync = Resources {
+            pool: SyncPool::new(BASE, SOB, 8, MON, 24).unwrap(),
+            objects: objects.as_mut_ptr(),
+        };
+        assert_eq!(sync.all_counters(), words);
+        assert_eq!(sync.selected_counters(ALL_SOBS), words);
+        for mask in 0..=u8::MAX {
+            let expected = std::array::from_fn(|i| if mask & 1 << i == 0 { 0 } else { words[i] });
+            assert_eq!(sync.selected_counters(mask), expected, "{mask:#010b}");
         }
     }
 

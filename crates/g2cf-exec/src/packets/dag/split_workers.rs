@@ -179,6 +179,10 @@ fn check_dispatch_admissible(dispatch: &Dispatch) -> Result<&[(Job, u32, u32)]> 
 
 impl Dag {
     fn check_dag_admissible(&self) -> Result<()> {
+        // Replays of output updates are not qualified.
+        if self.updates_outputs {
+            return Err(PacketError::Job);
+        }
         if self.compact.is_some()
             || self.edma_bank_counter != 0
             || !self.tpc_train_lengths.is_empty()
@@ -475,6 +479,7 @@ impl Dag {
                 dispatch_map: Box::default(),
                 linear: Default::default(),
                 tpc_train_lengths: self.tpc_train_lengths.clone(),
+                updates_outputs: self.updates_outputs,
             },
             slots,
         ))

@@ -1,0 +1,8 @@
+# One 64-lane FP32 vector per input row.
+input x f32
+input y f32
+delta = sub x y
+squares = mul delta delta
+distance = sum squares
+output distance
+output squares

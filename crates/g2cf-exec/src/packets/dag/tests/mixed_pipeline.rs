@@ -140,7 +140,14 @@ fn check_job(
                 Operation::Fp32(g) => (first_tile..g.tile_count().min(first_tile + 64))
                     .map(|tile| g.descriptor(tile, cp as u32, 0).unwrap())
                     .collect(),
-                Operation::DenseF32(g) => vec![g.descriptor(0, cp as u32, 0).unwrap()],
+                Operation::DenseF32(g) => {
+                    let desc = g.selected_descriptor(0, cp as u32, 0).unwrap();
+                    // An ordinary batch encodes identically on both paths.
+                    if g.selection().is_none() {
+                        assert_eq!(g.descriptor(0, cp as u32, 0).unwrap(), desc);
+                    }
+                    vec![desc]
+                }
                 Operation::Reduction(r) => r.descriptors(cp as u32).unwrap().to_vec(),
                 Operation::CompactMme(train) => train
                     .plans()

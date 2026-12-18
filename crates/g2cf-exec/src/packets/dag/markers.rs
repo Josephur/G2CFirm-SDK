@@ -76,6 +76,10 @@ impl Dag {
 
     pub(crate) fn marked(&self, page: Span) -> Result<Self> {
         // Endpoint-only instrumentation currently covers MME and TPC.
+        // Replays of output updates are not qualified.
+        if self.updates_outputs {
+            return Err(PacketError::Job);
+        }
         if self.edma_counter != 0 || self.edma_bank_counter != 0 {
             return Err(PacketError::Job);
         }
@@ -198,6 +202,7 @@ impl Dag {
             dispatch_map: Box::default(),
             linear: Default::default(),
             tpc_train_lengths: self.tpc_train_lengths.clone(),
+            updates_outputs: self.updates_outputs,
         })
     }
 }

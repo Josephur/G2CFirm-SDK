@@ -196,6 +196,10 @@ impl Dag {
         storage: Span,
         packed: bool,
     ) -> Result<(Self, Vec<WorkerSlot>)> {
+        // Replays of output updates are not qualified.
+        if self.updates_outputs {
+            return Err(PacketError::Job);
+        }
         if !storage.address().is_multiple_of(PAGE as u64)
             || storage.bytes() != (self.worker_layout_pages(packed) * PAGE) as u64
             || storage.bytes() > u64::from(u32::MAX)
@@ -283,6 +287,7 @@ impl Dag {
                 dispatch_map: Box::default(),
                 linear: Default::default(),
                 tpc_train_lengths: self.tpc_train_lengths.clone(),
+                updates_outputs: self.updates_outputs,
             },
             slots,
         ))

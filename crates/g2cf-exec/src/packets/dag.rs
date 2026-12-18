@@ -71,6 +71,15 @@ pub enum Operation {
     Fp32(Fp32Gemm),
     /// Native FP32 operands and store. One work descriptor per engine.
     /// Only supported in stock tiled windows.
+    ///
+    /// A [DenseF32Batch::k_half] selection is an ordinary store of that
+    /// partial product. An [DenseF32Batch::add_to_output] selection updates
+    /// a seed, an earlier dense FP32 store in the same graph, which every
+    /// run rewrites first. The seed must contain the destination, have no
+    /// reader before the update, and precede it. Disjoint updates may share
+    /// one seed. No byte is updated twice. A graph with an update may contain
+    /// ordinary GEMMs, FP32 batches and TPC launches. It refuses marker, worker
+    /// and split queue trace images. Use [Dag::with_tiled_dependencies].
     DenseF32(DenseF32Batch),
     /// Two ordered MME activations with a single final store and completion.
     Reduction(PairedReduction),
@@ -222,6 +231,7 @@ pub struct Dag {
     report: Option<Box<ScheduleReport>>,
     dispatch_map: Box<[DispatchInfo]>,
     linear: dispatch_map::LinearGroups,
+    updates_outputs: bool,
 }
 
 impl Dag {
@@ -429,6 +439,22 @@ impl Dag {
         {
             return Err(PacketError::Sync);
         }
+        // Only stock lists with ordinary matrix and TPC neighbours.
+        // Unlike a reduction pair, each neighbour has one store per tile.
+        let updates_outputs = nodes.iter().any(|n| validate::updates_output(&n.op));
+        if updates_outputs
+            && nodes.iter().any(|n| {
+                !matches!(
+                    n.op,
+                    Operation::DenseF32(_)
+                        | Operation::Tpc(_)
+                        | Operation::Gemm(_)
+                        | Operation::Fp32(_)
+                )
+            })
+        {
+            return Err(PacketError::Job);
+        }
         // Use exactly the mixed policy for validation, order and signal
         // lowering. The optional second layout changes only list boundaries.
         let (signaling, balance) = match signaling {
@@ -549,6 +575,7 @@ impl Dag {
             validated.stock_mme_wds,
         );
         dag.parallel = graph.parallel.clone();
+        dag.updates_outputs = updates_outputs;
         dag.short_mme_programs = matches!(
             signaling,
             Signaling::Fused {
@@ -1252,7 +1279,15 @@ impl Dag {
             dispatch_map: Box::default(),
             linear: Default::default(),
             tpc_train_lengths: vec![],
+            updates_outputs: false,
         }
+    }
+
+    /// True if an operation adds to an output initialized earlier in this
+    /// graph. Each run executes the complete graph, seeds first. Replays of
+    /// marked, worker or split queue images are refused.
+    pub fn updates_outputs(&self) -> bool {
+        self.updates_outputs
     }
 
     /// True if any TPC node in this DAG uses an H6-requiring lookup kernel.
@@ -1478,8 +1513,9 @@ impl Dag {
             }
             let desc = match op {
                 Operation::Gemm(g) => self.parallel.descriptor(g, tile, engine),
+                // Validated selections. Stock tiled windows only.
                 Operation::DenseF32(g) => g
-                    .descriptor(tile, engine as u32, 0)
+                    .selected_descriptor(tile, engine as u32, 0)
                     .map_err(|_| PacketError::Job),
                 Operation::Fp32(g) => g
                     .descriptor(tile, engine as u32, 0)

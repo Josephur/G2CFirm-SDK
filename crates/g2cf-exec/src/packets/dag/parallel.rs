@@ -34,6 +34,8 @@ pub struct ParallelGemm {
 pub(crate) struct GraphNodes<'a> {
     pub(crate) nodes: &'a [Node],
     pub(super) parallel: Plan,
+    // Caller-declared scratch whose bytes may be rewritten in order.
+    pub(crate) reuse: &'a [Span],
 }
 
 impl<'a> GraphNodes<'a> {
@@ -41,6 +43,7 @@ impl<'a> GraphNodes<'a> {
         Self {
             nodes,
             parallel: Plan::default(),
+            reuse: &[],
         }
     }
 
@@ -48,7 +51,14 @@ impl<'a> GraphNodes<'a> {
         Ok(Self {
             nodes,
             parallel: Plan::new(nodes, pairs)?,
+            reuse: &[],
         })
+    }
+
+    /// Admit ordered rewrites inside these spans (see [Dag::with_tiled_reuse]).
+    pub(crate) fn reusing(mut self, reuse: &'a [Span]) -> Self {
+        self.reuse = reuse;
+        self
     }
 }
 

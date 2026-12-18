@@ -36,7 +36,8 @@ pub use compute::mixed::{
 pub use compute::mme::{MmeLayout, MmeOutput, MmeTrain, mme_check, mme_preflight, mme_train};
 pub use compute::mme::{compact_sram_b_check, compact_sram_b_offline};
 pub use compute::native::{
-    bf16 as native_bf16, native_bench, native_check, native_tpc, quant as native_quant,
+    bf16 as native_bf16, compiler as native_compiler, native_bench, native_check, native_tpc,
+    quant as native_quant,
 };
 pub use compute::special::{special_check, special_test};
 pub use compute::vlm::{dag_vlm_test, dag_vlm_train_test, dag_vlm_window_test, special_vlm_test};

@@ -32,13 +32,64 @@ impl fmt::Display for DenseF32Error {
 
 impl core::error::Error for DenseF32Error {}
 
+/// A rejected choice leaves the original bound stack unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DenseF32SelectionError {
+    Count,
+    Layout,
+    Repeated,
+}
+
+impl fmt::Display for DenseF32SelectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Count => "unsupported stack size for this FP32 selection",
+            Self::Layout => "a K half requires 128 cubed and K-major A and B",
+            Self::Repeated => "only one selection is allowed per FP32 batch",
+        })
+    }
+}
+
+impl core::error::Error for DenseF32SelectionError {}
+
+/// Half of the 128 physical K rows of every member, for [DenseF32Batch::k_half].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KHalf {
+    /// Physical K rows 0 through 63.
+    Lower,
+    /// Physical K rows 64 through 127.
+    Upper,
+}
+
+impl KHalf {
+    /// First physical K row read from each member.
+    pub const fn first_row(self) -> u32 {
+        match self {
+            Self::Lower => 0,
+            Self::Upper => 64,
+        }
+    }
+}
+
+/// An explicitly requested change to the ordinary product. A plan carries
+/// at most one, so an accumulating K half needs two separate operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenseF32Selection {
+    /// `C[i] = C[i] + A[i] × B[i]`. See [DenseF32Batch::add_to_output].
+    AddToOutput,
+    /// `C[i] = A[i] × B[i]` over one half of K. See [DenseF32Batch::k_half].
+    KHalf(KHalf),
+}
+
 /// A stack of independent full-K products in the Gaudi 2 ordinary FP32 mode
 /// (input and output type 0x0a). Accumulation order is device-specific.
 /// One work descriptor per engine covers the entire stack, including the
 /// final group when it has fewer members than active matrix lanes.
 ///
 /// Each input and the output are FP32. For BF16 or FP8 inputs with an
-/// FP32 store, see [crate::Fp32Gemm].
+/// FP32 store, see [crate::Fp32Gemm]. An explicit [DenseF32Selection]
+/// can instead add to an initialized C or reduce over one half of K.
 ///
 /// ```
 /// use g2cf_mme_desc::{BLayout, DenseF32Batch, Fp32Matrix};
@@ -59,6 +110,7 @@ pub struct DenseF32Batch {
     layout: BLayout,
     transposed_a: bool,
     bases: [u64; 3],
+    selection: Option<DenseF32Selection>,
 }
 
 impl DenseF32Batch {
@@ -117,6 +169,7 @@ impl DenseF32Batch {
             layout,
             transposed_a,
             bases: views.map(|v| v.address),
+            selection: None,
         };
         if views.map(|v| v.row_stride) != plan.row_strides() {
             return Err(DenseF32Error::Stride);
@@ -139,6 +192,60 @@ impl DenseF32Batch {
             return Err(DenseF32Error::Overlap);
         }
         Ok(plan)
+    }
+
+    /// Add each product to an initialized output.
+    /// `C[i] = C[i] + A[i] × B[i]`, one FP32 add per element in memory,
+    /// rounded to nearest even. On the tested device every sum matched a
+    /// separate TPC add bit for bit. Both differed from the host only where
+    /// the exact sum is subnormal. Rerunning the descriptor adds again, so the
+    /// output must be reinitialized first.
+    ///
+    /// Requires 8 to 384 members in complete groups of eight and no other
+    /// selection. Encode with [Self::selected_descriptor].
+    pub fn add_to_output(self) -> Result<Self, DenseF32SelectionError> {
+        self.select(DenseF32Selection::AddToOutput)
+    }
+
+    /// Reduce over 64 of the 128 physical K rows of every member, keeping
+    /// all strides, member steps and spans of the complete stack. Requires
+    /// K×M storage of A ([Self::transposed_a]), [BLayout::Kn], a 128×128×128
+    /// shape, 8 to 192 members in complete groups of eight and no other
+    /// selection. The result is the partial product of that half only. Encode
+    /// with [Self::selected_descriptor].
+    pub fn k_half(self, half: KHalf) -> Result<Self, DenseF32SelectionError> {
+        self.select(DenseF32Selection::KHalf(half))
+    }
+
+    // Keep the upper and lower K selection within the original bound.
+    fn select(mut self, selection: DenseF32Selection) -> Result<Self, DenseF32SelectionError> {
+        if self.selection.is_some() {
+            return Err(DenseF32SelectionError::Repeated);
+        }
+        let max = match selection {
+            DenseF32Selection::AddToOutput => 384,
+            DenseF32Selection::KHalf(_) => 192,
+        };
+        if !self.count.is_multiple_of(8) || self.count > max {
+            return Err(DenseF32SelectionError::Count);
+        }
+        if matches!(selection, DenseF32Selection::KHalf(_))
+            && (!self.transposed_a || self.layout != BLayout::Kn || self.shape != [128; 3])
+        {
+            return Err(DenseF32SelectionError::Layout);
+        }
+        self.selection = Some(selection);
+        Ok(self)
+    }
+
+    /// The explicit selection, if any. None for the ordinary product.
+    pub const fn selection(&self) -> Option<DenseF32Selection> {
+        self.selection
+    }
+
+    /// True after [Self::add_to_output].
+    pub const fn adds_to_output(&self) -> bool {
+        matches!(self.selection, Some(DenseF32Selection::AddToOutput))
     }
 
     pub const fn count(&self) -> u32 {
@@ -203,7 +310,24 @@ impl DenseF32Batch {
     }
 
     /// Tile zero covers every member. Same SOB contract as [crate::Gemm::descriptor].
+    /// Returns [Error::Tile] for a plan with a [Self::selection], so a caller expecting the
+    /// complete product never receives a partial or accumulating descriptor.
     pub fn descriptor(&self, tile: u32, engine: u32, sob_lbw: u32) -> Result<Descriptor, Error> {
+        if self.selection.is_some() {
+            // A selected stack has no ordinary full-product tile.
+            return Err(Error::Tile);
+        }
+        self.selected_descriptor(tile, engine, sob_lbw)
+    }
+
+    /// Like [Self::descriptor], also encoding any explicit [Self::selection].
+    /// Identical to [Self::descriptor] for the ordinary product.
+    pub fn selected_descriptor(
+        &self,
+        tile: u32,
+        engine: u32,
+        sob_lbw: u32,
+    ) -> Result<Descriptor, Error> {
         check_target(tile, self.tile_count(), engine, sob_lbw)?;
         Ok(self.encode_batch(engine, sob_lbw))
     }

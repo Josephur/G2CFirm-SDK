@@ -161,6 +161,12 @@ policies reject these plans before emitting commands. A loop counts
 as one tile even when it covers several row blocks. Recompute the
 schedule from `tile_count()` after selecting the mapping.
 
+For `Gemm::bf16_nk`, `with_row_block`, `with_row_loop`, `with_split_rows` and
+`with_split_loop`, each of A, B and C can be in HBM or SRAM, starting on
+a 128-byte line. Device runs used a BF16 output in SRAM from a row loop and
+an FP8 A in SRAM for a split loop, with identical results. Other SRAM
+placements are checked offline only.
+
 ## Native FP32 batches
 
 Use `g2cf_mme_desc::DenseF32Batch` for independent products with FP32
@@ -206,6 +212,40 @@ and compute eDMA. Handle the new `Operation::DenseF32` variant in any
 exhaustive matches. For a residual, append an FP32 TPC add before
 inferring dependencies. The product is stored first. Accumulation order
 and rounding can differ from a scalar CPU loop or a fused state update.
+
+### Output updates and K halves
+
+Two explicit selections change what a batch computes. Both need complete
+groups of eight. The add supports up to 384 members, the K half up to
+192, and a plan holds at most one. Encode a selected plan with
+`selected_descriptor`. Its `descriptor` refuses it, so code expecting the
+complete product never encodes a different one.
+
+- `batch.add_to_output()?` computes `C[i] = C[i] + A[i] × B[i]`. Memory
+  adds each FP32 result once, rounding to nearest even. The destination
+  must lie inside a single dense FP32 store earlier in the same graph.
+  The seed must have no reader before the update, and no byte may be updated
+  twice. Disjoint updates can share one seed. Later readers wait for every
+  overlapping update. On one HL-225 all 7,864,320 checked sums matched a
+  separate TPC add bit for bit. Both differed from the host only where the
+  exact sum is subnormal.
+- `batch.k_half(KHalf::Lower)?` or `KHalf::Upper` reduces over physical
+  K rows 0–63 or 64–127. It requires `DenseF32Batch::transposed_a`,
+  `BLayout::Kn` and a 128 × 128 × 128 shape. Strides, member steps and the
+  declared footprints of the whole stacks are unchanged.
+
+Use `prepare_tiled_windows` and `with_tiled_dependencies`. The other
+dependency helpers and policies refuse an update. A graph with an update
+may also contain ordinary GEMMs with BF16 or FP32 output and TPC
+launches. Paired reductions are excluded. Run the complete
+program with `run`, `run_sequence`, `run_streamed` or an unmarked sequence
+profile. Every run stores the seed again before adding. Marker, worker
+and split queue traces refuse such a program. A partial product is the
+caller's to combine. One operation cannot both select a half and add.
+
+To rewrite scratch storage within one graph, see
+[ordered reuse](#ordered-reuse-of-scratch). A
+rewrite can also start a new seed for later updates.
 
 The [example](examples/dense_f32.rs) defaults to offline checks on
 x86-64 Linux. From the workspace root, run
@@ -403,6 +443,52 @@ Each option adds to the preceding one. All retain Compact route fences.
 Record `window_increments()` and `command_pages()` too. Compare wall
 time on the intended workload. The number of eligible groups depends
 on the actual graph.
+
+The order of independent nodes also decides which lists can overlap.
+`Launch::starts_list_after(previous)` reports whether two TPC launches need
+separate lists, so you can plan node order around it.
+
+### Ordered reuse of scratch
+
+A stock tiled graph can rewrite storage that you declare as scratch. For
+example, a producer and a consumer can pass a long input through two SRAM
+slots in turn. All other bytes keep single assignment.
+
+```rust
+let program = s.prepare_tiled_windows_reusing(&[slot], |bind| {
+    bind.with_tiled_reuse(nodes, &[slot])
+})?;
+```
+
+- Add an `after` edge from each last reader of the old contents to the
+  operation that rewrites them. Every earlier reader and writer must be an
+  ancestor of the rewrite. These edges are never inferred, and a missing one
+  is refused.
+- The rewrite must contain each earlier read or write that it touches. It
+  cannot read the bytes it writes.
+- Later readers depend on the newest write. Their edges are inferred as
+  usual.
+- Each declared span must lie inside one data buffer of the session. Pass
+  the same spans to both calls, because preparation repeats every check.
+
+### Sparse counter checks
+
+By default every run reads all eight private SOBs after the drain. On one
+HL-225 host that read took a median of 9.39 µs per program. With many short
+programs you can opt in to fewer reads.
+
+```rust
+s.set_sob_audit_interval(std::num::NonZeroU32::new(64))?;
+```
+
+Each run then reads only the counters it signals and still requires their
+exact values. With an interval of 64 the reads fell to a mean of 0.71 µs per
+program. All eight are read at least once per interval and by `audit_sobs`.
+
+The mode is off by default because it reports an unexpected signal on any
+other counter late, at the next full read. Call `audit_sobs` before
+the host uses device results. It needs selective clearing, which is on by
+default. Flights always read every counter.
 
 ## Sequence measurements
 

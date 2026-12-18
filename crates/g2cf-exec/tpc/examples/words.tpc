@@ -1,0 +1,8 @@
+input x u32
+input y u32
+mask = const u32 4042260481
+a = xor x mask
+b = and y x
+c = or a b
+z = add c y
+output z

@@ -13,6 +13,10 @@ pub(in crate::tpc::native) enum Table {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tpc::native) enum Math {
+    Literal(u32),
+    BitsAnd(u8, u8),
+    BitsXor(u8, u8),
+    AddWord(u8, u8),
     Zero,
     Copy(u8),
     LaneId,
@@ -116,6 +120,7 @@ impl Math {
     fn immediate(self) -> u32 {
         use Math::*;
         match self {
+            Literal(bits) => bits,
             HighBit(_) => 0x80,
             MeanAcc(_, bits) => bits,
             DualGroup(..) | MergeOdd(..) | Group(_) => u32::MAX,
@@ -142,6 +147,11 @@ impl Math {
     fn fields(self) -> [u8; 5] {
         use Math::*;
         match self {
+            // Same long-immediate MOV as Half, with a full 32-bit lane.
+            Literal(_) => [8, LONG, 0, 0, 0],
+            BitsAnd(a, b) => [16, a, b, 2, 0],
+            BitsXor(a, b) => [17, a, b, 2, 0],
+            AddWord(a, b) => [2, a, b, 2, 0],
             Zero => [8, 0x70, 0, BF16, 0],
             Copy(a) => [8, a, 0, 0, 0],
             LaneId => [8, 0x2a, 0, 0, 0],

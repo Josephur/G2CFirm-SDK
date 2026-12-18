@@ -14,15 +14,20 @@ pub(super) enum Rows {
 }
 
 impl Gemm {
-    fn line_aligned_hbm(&self) -> bool {
-        self.matrix_spans()
-            .iter()
-            .all(|&(addr, _)| addr.is_multiple_of(128) && super::is_valid_user_hbm_va(addr))
+    // Every matrix starts on a 128-byte line. Construction has already
+    // kept each whole extent inside user HBM or inside device SRAM.
+    fn line_aligned(&self) -> bool {
+        self.matrix_spans().iter().all(|&(addr, _)| {
+            addr.is_multiple_of(128)
+                && (super::is_valid_user_hbm_va(addr)
+                    || (super::SRAM_BASE_ADDR..super::SRAM_BASE_ADDR + super::SRAM_SIZE)
+                        .contains(&addr))
+        })
     }
 
     /// BF16 A and B, full K, one rounded BF16 output. B is stored as
     /// N dense rows of K. Use the FP32 variant to preserve score precision.
-    /// Requires 128-byte aligned HBM, K in 128..=1024 in steps of 128,
+    /// Requires 128-byte aligned HBM or SRAM, K in 128..=1024 in steps of 128,
     /// N in 512..=4096 in steps of 512 and packed leading dimensions.
     /// M is 1..=2048, or a multiple of 512 through 8192. A taller plan
     /// starts with 512-row blocks, one activation per block.
@@ -51,7 +56,7 @@ impl Gemm {
         if g.row_strides() != [k, k, n] {
             return Err(LayoutError::Stride);
         }
-        if !g.line_aligned_hbm() {
+        if !g.line_aligned() {
             return Err(Error::Address.into());
         }
         Ok(g)
@@ -75,7 +80,7 @@ impl Gemm {
             || n > 4096
             || !n.is_multiple_of(512)
             || self.row_strides() != [k, k, n]
-            || !self.line_aligned_hbm()
+            || !self.line_aligned()
         {
             return None;
         }
@@ -92,7 +97,7 @@ impl Fp32Gemm {
 
     /// Divide narrow Kn output rows evenly between engines. Each plane
     /// owns its local rows and uses a full-K reduction. Both read B.
-    /// Requires dense aligned HBM, N=256, K=256..=4096 in steps of 128
+    /// Requires dense aligned HBM or SRAM, N=256, K=256..=4096 in steps of 128
     /// and M a multiple of 16. This changes the tile count and B traffic.
     /// The FP32 constructors select this mapping for M above 2048.
     pub fn with_split_rows(mut self) -> Option<Self> {
@@ -111,7 +116,7 @@ impl Fp32Gemm {
                     }
             )
             || self.row_strides() != [k, n, n]
-            || !self.0.line_aligned_hbm()
+            || !self.0.line_aligned()
         {
             return None;
         }

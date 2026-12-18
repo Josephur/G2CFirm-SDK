@@ -20,7 +20,10 @@ use crate::{
         },
         h6::{READBACK_BYTES, VerifiedH6},
     },
-    runtime::compute::mme::pair::{self, Pair, check_activation},
+    runtime::{
+        compute::mme::pair::{self, Pair, check_activation},
+        sync::ALL_SOBS,
+    },
     tpc::{Authenticated, Cache, Coefficients, H6_BYTES, IndexSpace, KERNEL_BYTES, Launch, Tensor},
 };
 use g2cf_mme_desc::Input;
@@ -28,6 +31,7 @@ use g2cf_proto::mme_indirect::{
     COMPACT_MAX_RUNS, COMPACT_RUN_BYTES, CTRL_FLAG_RESET_ON_DISPATCH_ECB, G2CF_HBM_WINDOW_MASK,
     G2CF_HBM_WINDOW_SIZE, G2CF_MME_CTRL_SIZE, G2cfMmeCtrlV1, MODE_PASSTHROUGH,
 };
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -491,6 +495,19 @@ fn check_sobs<const N: usize>(actual: [u32; 8], used: [u32; N]) -> Result<()> {
     Ok(())
 }
 
+// Bits of the private SOB words that one post-drain check reads. Every word
+// without an audit interval and on each run that completes one. A run in
+// between reads the words it signals. Unread words count as zero, so
+// [check_sobs] still requires the exact value of every word read.
+fn words_to_check(expected: [u32; 4], interval: Option<NonZeroU32>, unaudited: u32) -> u8 {
+    match interval {
+        Some(n) if unaudited.saturating_add(1) < n.get() => {
+            (0..4).fold(0, |mask, i| mask | u8::from(expected[i] != 0) << i)
+        }
+        _ => ALL_SOBS,
+    }
+}
+
 /// Host phase timings. The submission interval includes CCB finalization,
 /// ring copy and the graph's submit-to-drain time. The two MME subphases
 /// are included in `mme_setup`. Normal runs compile out extra clock reads.
@@ -671,6 +688,11 @@ impl PreparedDag {
 
     pub fn needs_h6(&self) -> bool {
         self.graph.needs_h6()
+    }
+
+    /// See [Dag::updates_outputs]. Run the complete program each time.
+    pub fn updates_outputs(&self) -> bool {
+        self.graph.updates_outputs()
     }
 
     /// Sum of referenced static MME program bytes for each processor in this
@@ -1930,6 +1952,17 @@ impl DagBinder<'_> {
         )?)
     }
 
+    /// Infer edges before [DagSession::prepare_tiled_windows_reusing] with
+    /// the same `reuse` spans. See [Dag::with_tiled_reuse].
+    pub fn with_tiled_reuse(&self, nodes: Vec<Node>, reuse: &[Span]) -> Result<Vec<Node>> {
+        self.state.check_healthy()?;
+        Ok(Dag::with_tiled_reuse(
+            nodes,
+            &self.state.data_buffers,
+            reuse,
+        )?)
+    }
+
     /// Infer every tensor edge of both products. See
     /// [Dag::with_parallel_dependencies] for required control edges.
     pub fn with_parallel_dependencies(
@@ -2050,6 +2083,10 @@ pub struct DagSession {
     active_compact_table: Option<(u64, u64)>,
     compact_setup: CompactSetupPolicy,
     selective_clear: bool,
+    // Opt-in sparse post-drain checks: the full eight-word audit interval
+    // and the number of checked runs since the last full read.
+    sob_audit: Option<NonZeroU32>,
+    unaudited: u32,
     session: Session,
     sync: Resources,
     state: ResidentState,
@@ -2264,6 +2301,9 @@ impl DagSession {
     /// an additional full snapshot after clearing any nonzero counters.
     pub fn set_selective_clear(&mut self, enabled: bool) -> Result<()> {
         self.state.check_healthy()?;
+        if !enabled && self.sob_audit.is_some() {
+            return Err("disable sparse SOB checks first".into());
+        }
         self.state.clear_carried_idle();
         self.selective_clear = enabled;
         Ok(())
@@ -2272,6 +2312,54 @@ impl DagSession {
     /// Whether the post-clear readback covers only the words changed by the host.
     pub fn selective_clear(&self) -> bool {
         self.selective_clear
+    }
+
+    /// Opt-in sparse post-drain checks. With `Some(n)`, an ordinary run
+    /// reads only the private SOB words it signals and requires their exact
+    /// values. The other words are expected to stay zero. A full eight-word
+    /// read covers them at least every `n` runs, on [Self::audit_sobs] and on
+    /// any run that needs a full entry check. Requires selective clearing.
+    ///
+    /// Off by default, because it reports an unexpected signal late: on an
+    /// unread word it surfaces at the next full read, up to `n` runs after
+    /// the one that caused it. Call [Self::audit_sobs] before the host relies
+    /// on device results. Flights always read every word. Passing `None`
+    /// audits any pending runs first.
+    pub fn set_sob_audit_interval(&mut self, interval: Option<NonZeroU32>) -> Result<()> {
+        self.state.check_healthy()?;
+        if interval.is_some() && !self.selective_clear {
+            return Err("sparse SOB checks require selective clearing".into());
+        }
+        if interval.is_none() {
+            self.audit_sobs()?;
+        }
+        self.sob_audit = interval;
+        Ok(())
+    }
+
+    /// Active sparse-check audit interval, if any.
+    pub fn sob_audit_interval(&self) -> Option<NonZeroU32> {
+        self.sob_audit
+    }
+
+    /// Read all eight private SOB words and require zero when any run since
+    /// the last full read was checked sparsely. A no-op otherwise. A failure
+    /// taints the session like a failed run.
+    pub fn audit_sobs(&mut self) -> Result<()> {
+        self.state.check_healthy()?;
+        if self.unaudited == 0 {
+            return Ok(());
+        }
+        check_sobs(self.sync.all_counters(), [0; 4])
+            .map_err(|e| format!("SOB audit after {} sparse runs: {e}", self.unaudited))
+            .inspect_err(|_| self.taint_and_restore())?;
+        self.unaudited = 0;
+        Ok(())
+    }
+
+    /// Runs checked sparsely since the last full eight-word read.
+    pub fn unaudited_runs(&self) -> u32 {
+        self.unaudited
     }
 
     /// Active bounded user-space spin-poll duration used before the blocking
@@ -2427,6 +2515,8 @@ impl DagSession {
             active_compact_table: None,
             compact_setup,
             selective_clear: true,
+            sob_audit: None,
+            unaudited: 0,
             session,
             sync,
             state,
@@ -2882,6 +2972,12 @@ impl DagSession {
     /// Other [Operation::Fp32] products keep the ordinary dispatch path.
     /// [Operation::DenseF32] uses a native hardware batch loop and counts
     /// as one MME work descriptor per engine for the entire stack.
+    ///
+    /// This is the only policy for a [g2cf_mme_desc::DenseF32Selection].
+    /// An output update needs its seed in the same graph. Infer its edge
+    /// with [DagBinder::with_tiled_dependencies]. Such a program runs only
+    /// as a whole, through [Self::run], [Self::run_sequence], [Self::run_streamed]
+    /// or the unmarked sequence profiles. Queue and marker traces refuse it.
     pub fn prepare_tiled_windows(
         &mut self,
         bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
@@ -2890,6 +2986,42 @@ impl DagSession {
             return Err("stock tiled windows require a stock MME owner".into());
         }
         self.prepare_optimized(Fusion::WindowedTiled, bind)
+    }
+
+    /// Like [Self::prepare_tiled_windows], for a graph that rewrites caller
+    /// scratch in order. Plain writes inside the `reuse` spans may cover
+    /// bytes that earlier operations read or wrote, when each of them is an
+    /// ancestor through explicit edges and lies inside the write. Infer data
+    /// edges with [DagBinder::with_tiled_reuse] and the same spans. Every
+    /// span must lie inside one owned data buffer. Other bytes keep single
+    /// assignment.
+    pub fn prepare_tiled_windows_reusing(
+        &mut self,
+        reuse: &[Span],
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        if self.mme.is_some() || self.has_compact_mme() {
+            return Err("stock tiled windows require a stock MME owner".into());
+        }
+        if !reuse
+            .iter()
+            .all(|r| self.state.data_buffers.iter().any(|b| b.contains(*r)))
+        {
+            return Err("reused spans must lie inside owned data buffers".into());
+        }
+        self.state.check_healthy()?;
+        self.session.dev.check_chain_pools()?;
+        self.state.clear_carried_idle();
+        let nodes = {
+            let binder = DagBinder { state: &self.state };
+            bind(&binder)?
+        };
+        let signaling = Signaling::Fused {
+            table: None,
+            depth: self.session.compute.state.sos_num,
+            policy: Fusion::WindowedTiled,
+        };
+        self.prepare_graph(&GraphNodes::plain(&nodes).reusing(reuse), signaling, None)
     }
 
     /// Prepare a mixed pipeline with explicit [ParallelGemm] companions.
@@ -3587,13 +3719,19 @@ impl DagSession {
         &mut self,
         expected: [u32; 4],
         final_window: bool,
+        sparse: bool,
         profile: &mut RunProfile,
     ) -> Result<([u32; 8], Option<[G2cfMmeCtrlV1; 2]>, Duration)> {
+        // A sparse check reads only the words this run signals. The next
+        // full read covers the others (see set_sob_audit_interval).
+        let interval = self.sob_audit.filter(|_| sparse && self.selective_clear);
+        let mask = words_to_check(expected, interval, self.unaudited);
+        let full = mask == ALL_SOBS;
         let mut sobs = [0; 8];
         let mut spent = Duration::ZERO;
         let mut check = |session: &Session| -> Result<Duration> {
             let start = PROFILE.then(Instant::now);
-            sobs = self.sync.all_counters();
+            sobs = self.sync.selected_counters(mask);
             check_sobs(sobs, expected)?;
             let counters = start.map_or(Duration::ZERO, |t| t.elapsed());
             profile.counters += counters;
@@ -3624,6 +3762,13 @@ impl DagSession {
             check(&self.session)?;
             None
         };
+        // A full read after the drain (and the clear above) covers every
+        // earlier sparse run. Count runs, not intermediate windows.
+        if full {
+            self.unaudited = 0;
+        } else if final_window {
+            self.unaudited = self.unaudited.saturating_add(1);
+        }
         Ok((sobs, cores, spent))
     }
 
@@ -3646,6 +3791,8 @@ impl DagSession {
         let mut profile = RunProfile::default();
         if prior.is_none() {
             check_sobs(self.sync.all_counters(), [0; 2])?;
+            // The full entry read also covers earlier sparse runs.
+            self.unaudited = 0;
         }
         profile.preflight = elapsed();
         let before_compute = self.session.counts()[0];
@@ -3709,9 +3856,11 @@ impl DagSession {
                 doorbell += timing.doorbell;
                 drained += timing.drained;
                 profile.submission += elapsed();
+                let sparse = self.sob_audit.is_some();
                 let (_, cores, spent) = self.check_window::<PROFILE>(
                     [w.counters[0], w.counters[1], w.edma, w.edma_bank],
                     false,
+                    sparse,
                     &mut profile,
                 )?;
                 match (mme_before, cores) {
@@ -3738,9 +3887,11 @@ impl DagSession {
         };
         profile.submission += elapsed();
         let [edma0, edma1] = program.edma_counters();
+        let sparse = self.sob_audit.is_some();
         let (sobs, mme_after, spent) = self.check_window::<PROFILE>(
             [program.counters()[0], program.counters()[1], edma0, edma1],
             true,
+            sparse,
             &mut profile,
         )?;
         let (mme_patched, mme_skipped, mme_passthrough) = match (mme_before, mme_after) {
@@ -4486,6 +4637,44 @@ pub(super) mod tests {
                 let mut bad = actual;
                 bad[i] ^= 1;
                 assert!(check_sobs(bad, used).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_checks_read_every_signaled_word_and_all_words_on_schedule() {
+        let every = |n| NonZeroU32::new(n);
+        for used in 0..16u8 {
+            let expected = std::array::from_fn(|i| u32::from(used >> i & 1) * (7 + i as u32));
+            // No interval and an interval of one read all eight words.
+            for unaudited in [0, 1, u32::MAX] {
+                assert_eq!(words_to_check(expected, None, unaudited), ALL_SOBS);
+                assert_eq!(words_to_check(expected, every(1), unaudited), ALL_SOBS);
+            }
+            // In between, exactly the words this run signals.
+            for unaudited in 0..3 {
+                assert_eq!(words_to_check(expected, every(4), unaudited), used);
+            }
+            for unaudited in [3, 4, u32::MAX] {
+                assert_eq!(words_to_check(expected, every(4), unaudited), ALL_SOBS);
+            }
+            // The run count saturates without skipping a full read.
+            assert_eq!(
+                words_to_check(expected, every(u32::MAX), u32::MAX),
+                ALL_SOBS
+            );
+
+            // A wrong value on a signaled word always fails. An unexpected
+            // signal on any other word waits for the next full read.
+            let mut actual = [0; 8];
+            actual[..4].copy_from_slice(&expected);
+            for word in 0..8 {
+                let mut bad = actual;
+                bad[word] ^= 1;
+                let read = |mask: u8| std::array::from_fn(|i| bad[i] * u32::from(mask >> i & 1));
+                let signaled = word < 4 && used >> word & 1 != 0;
+                assert_eq!(check_sobs(read(used), expected).is_err(), signaled);
+                assert!(check_sobs(read(ALL_SOBS), expected).is_err());
             }
         }
     }

@@ -450,6 +450,11 @@ impl Launch {
     pub fn small_vlm(&self) -> bool {
         self.small_vlm
     }
+    /// True when this launch cannot follow `previous` in one TPC list, so a
+    /// pipelined graph starts a new work batch before it.
+    pub fn starts_list_after(&self, previous: &Self) -> bool {
+        self.requires_fresh_list(previous)
+    }
 }
 
 impl Authenticated<'_> {

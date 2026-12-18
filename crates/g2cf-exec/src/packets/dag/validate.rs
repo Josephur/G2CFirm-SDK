@@ -247,6 +247,69 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
         .collect()
 }
 
+/// A native FP32 batch that adds to its initialized output.
+pub(super) fn updates_output(op: &Operation) -> bool {
+    matches!(op, Operation::DenseF32(g) if g.adds_to_output())
+}
+
+// The destination of an output update must lie inside a single earlier
+// dense FP32 store in the same graph, its seed. Nothing else may overlap
+// it yet: no reader of the seed, no other seed (a recomposed region) and
+// no earlier update. Disjoint updates can slice one seed. Returns the seed.
+pub(super) fn check_seed(v: &Access, previous: &[(usize, Access)]) -> Result<usize> {
+    let mut hits = previous.iter().filter(|(_, a)| v.span.overlaps(a.span));
+    let Some((id, old)) = hits.next() else {
+        return Err(PacketError::Address);
+    };
+    if hits.next().is_some()
+        || !old.write
+        || !old.dense
+        || !v.write
+        || !v.dense
+        || old.kind != Element::F32
+        || v.kind != Element::F32
+        || !old.span.contains(v.span)
+    {
+        return Err(PacketError::Address);
+    }
+    Ok(*id)
+}
+
+// Single assignment per byte: a plain write may not cover bytes that an
+// earlier operation of the same graph read or wrote. The only exception is
+// an ordered reuse inside a span the caller declared for it: each earlier
+// view of those bytes lies entirely inside this write and belongs to an
+// ancestor, so all of its reads and writes complete first. The operation
+// must not also read the bytes it rewrites.
+pub(super) fn check_reuse(
+    v: &Access,
+    own: &[Access],
+    ancestors: &[bool],
+    previous: &[(usize, Access)],
+    reuse: &[Span],
+) -> Result<()> {
+    let mut earlier = previous.iter().filter(|(_, old)| old.span.overlaps(v.span));
+    if earlier.clone().next().is_none() {
+        return Ok(());
+    }
+    if !reuse.iter().any(|r| r.contains(v.span))
+        || own.iter().any(|r| !r.write && r.span.overlaps(v.span))
+        || earlier.any(|(id, old)| !ancestors[*id] || !v.span.contains(old.span))
+    {
+        return Err(PacketError::Address);
+    }
+    Ok(())
+}
+
+// After an ordered reuse, later operations see only the new contents. Drop
+// the superseded views that lie inside the operation's plain writes.
+pub(super) fn retire(views: &[Access], previous: &mut Vec<(usize, Access)>) {
+    let writes: Vec<Span> = views.iter().filter(|v| v.write).map(|v| v.span).collect();
+    if !writes.is_empty() {
+        previous.retain(|(_, old)| !writes.iter().any(|w| w.overlaps(old.span)));
+    }
+}
+
 fn check_read(v: &Access, ancestors: &[bool], previous: &[(usize, Access)]) -> Result<()> {
     let mut writers: Vec<(usize, &Access)> = previous
         .iter()
@@ -460,13 +523,17 @@ pub(super) fn order(
             | Operation::Edma(_) => {}
         }
         let views = graph.parallel.accesses(&node.op, buffers)?;
+        let update = updates_output(&node.op);
         for v in &views {
-            if v.write {
-                // Single assignment per byte. No conflicting writers and no
-                // out-of-order or write-after-read hazards against earlier views.
-                if previous.iter().any(|(_, old)| v.span.overlaps(old.span)) {
+            if v.write && update {
+                // The only second write of a byte: a single update ordered
+                // after the store that initialized it in this graph.
+                if !parents[i][check_seed(v, &previous)?] {
                     return Err(PacketError::Address);
                 }
+            } else if v.write {
+                // Single assignment per byte, or an ordered reuse of it.
+                check_reuse(v, &views, &parents[i], &previous, graph.reuse)?;
             } else {
                 check_read(v, &parents[i], &previous)?;
             }
@@ -482,6 +549,9 @@ pub(super) fn order(
                     }
                 }
             }
+        }
+        if !update {
+            retire(&views, &mut previous);
         }
         previous.extend(views.into_iter().map(|v| (i, v)));
         done[i] = true;

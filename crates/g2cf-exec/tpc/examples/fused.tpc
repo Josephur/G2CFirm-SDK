@@ -1,0 +1,8 @@
+input x f32
+input y f32
+bias = const f32 -1
+a = fma x y bias
+b = add a x
+bits = bitcast u32 b
+output a
+output bits
