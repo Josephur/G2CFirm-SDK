@@ -47,7 +47,7 @@ pub use prefetch::{
 };
 mod sequence;
 pub use sequence::{
-    DeviceMarkers, PreparedQueueTrace, PreparedSplitQueueTrace, ProfiledRun, QueueCapture,
+    CoreSightRun, DeviceMarkers, PreparedQueueTrace, PreparedSplitQueueTrace, ProfiledRun, QueueCapture,
     QueueProfile, SequenceProfile, SplitQueueCapture, SplitQueueProfile, SplitWorkerInterval,
     WindowTimeline, WindowTiming, WorkerInterval,
 };
