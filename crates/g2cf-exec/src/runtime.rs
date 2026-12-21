@@ -17,6 +17,8 @@ pub use crate::scal::{install_signal_restore_hook, signal_restore_status};
 mod clock;
 pub mod collective;
 mod compute;
+mod peer;
+pub use peer::{probe_dmabuf, probe_p2p};
 #[cfg(all(test, target_env = "gnu", not(target_feature = "crt-static")))]
 #[path = "../tests/signal_restore/cases.rs"]
 mod signal_restore;
@@ -42,6 +44,7 @@ pub use compute::native::{
 pub use compute::special::{special_check, special_test};
 pub use compute::vlm::{dag_vlm_test, dag_vlm_train_test, dag_vlm_window_test, special_vlm_test};
 mod control;
+pub mod coresight;
 pub mod custom;
 pub mod dag;
 mod edma;

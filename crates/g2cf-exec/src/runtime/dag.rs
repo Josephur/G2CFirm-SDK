@@ -44,7 +44,7 @@ pub use fusion::{
 pub use large::large_sweep;
 pub use resident::resident_sweep;
 pub use session::{
-    CommandFootprint, CompactSetupPolicy, DagBinder, DagConfig, DagSession, DeviceMarkers, Flight,
+    CommandFootprint, CompactSetupPolicy, DagBinder, DagConfig, DagSession, CoreSightRun, DeviceMarkers, Flight,
     FlightBank, FlightProfile, FlightQueue, FlightReport, HBM_APERTURE_BYTES, MAX_HBM_BYTES,
     MAX_SHARED_BYTES, MAX_STOCK_SHARED_BYTES, MIN_HBM_BYTES, MIN_SHARED_BYTES, PrefetchSession,
     PreparedDag, PreparedFlight, PreparedPrefetch, PreparedQueueTrace, PreparedSplitQueueTrace,

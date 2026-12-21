@@ -134,6 +134,8 @@ gaudi-card run --owner dev/g2cf-direct --note 'Stock SCAL probe' --lease 10 --wa
 
 | Mode | What must pass |
 |---|---|
+| `--probe-p2p` | Read sysfs for PCI candidates and shared ancestry on Linux x86-64 |
+| `--probe-dmabuf` | Run discovery, then export and release a temporary 32 MiB dma-buf on accel0 |
 | `--probe` | Pools, stream ownership, SCAL mapping and completion group discovery |
 | `--copy` | 4 KiB HBM and 48 MiB SRAM byte comparisons after independent uploads and downloads |
 | `--canary` | BF16 M=16 HBM, exact BF16 output, complete destination guard check |
@@ -1007,8 +1009,9 @@ the built-in frame and its reference. This command is separate from
 The decoder is a fixed-function unit outside the 17 slots. Only the
 guarded register probe has been exercised on hardware. JPEG and
 postprocessing run in simulation. H.264, HEVC and VP9 support covers
-headers and register planning. `trace::activity::coresight` parses a
-separately obtained capture offline. It cannot acquire a physical trace.
+headers and register planning. `trace::activity::coresight` parses offline
+captures and supports opt-in live CoreSight common-clock hardware activity
+tracing via `runtime::coresight` and `g2cf-queue-trace --coresight`.
 
 ### Additional image digests
 

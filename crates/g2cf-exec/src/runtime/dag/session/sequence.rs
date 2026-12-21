@@ -2,7 +2,9 @@
 //! Host timings and optional QMAN publication boundaries on one device clock.
 use super::*;
 use crate::runtime::clock::{Bracket, read_clock};
+mod coresight;
 mod queues;
+pub use coresight::CoreSightRun;
 mod timeline;
 pub use queues::{
     PreparedQueueTrace, PreparedSplitQueueTrace, QueueCapture, QueueProfile, SplitQueueCapture,

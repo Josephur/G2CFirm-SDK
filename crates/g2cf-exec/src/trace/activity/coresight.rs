@@ -12,6 +12,7 @@
 //! a physical-work report or an idle-time claim.
 
 mod formatter;
+pub mod live;
 mod stm;
 
 use super::{ClockMap, Integrity, ReferenceClock, Result, SourceClock};

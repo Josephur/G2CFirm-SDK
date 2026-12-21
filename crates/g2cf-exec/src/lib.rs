@@ -3,6 +3,8 @@
 pub mod arena;
 pub mod collective;
 pub mod dec;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod dmabuf;
 pub mod firmware;
 pub mod golden;
 pub mod kernel;
