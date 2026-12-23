@@ -9,7 +9,7 @@
 //! or vendor library is accessed; no signal is ever sent to any non-app handler
 //! or external process; all temporary directories are removed on drop.
 
-use super::{Device, Images, set_errno};
+use super::{Device, Images, OPEN_ATTEMPTS, OPEN_PAUSE_SECS, set_errno};
 use crate::{runtime, scal};
 
 mod fixtures;
@@ -858,9 +858,9 @@ fn simulated_device_lifetime() {
             "close",
             "drop",
             "open",
-            "open-enomem",
             "open-code",
             "open-code-errno",
+            "open-code-enomem",
             "model",
             "init",
             "null",
@@ -873,30 +873,108 @@ fn simulated_device_lifetime() {
             "7",
             "8",
         ] {
-            let mut env = vec![
-                ("G2CF_SCENARIO", scenario),
-                ("G2CF_TEST_CLOBBER_ON_THUNK_API", "1"),
-                ("G2CF_TEST_CLOBBER_ON_SCAL_API", "1"),
-                ("G2CF_TEST_CLOBBER_ON_FINI", "1"),
-            ];
-            match scenario {
-                name if name.starts_with("open") => env.push(("G2CF_FAIL_OPEN", scenario)),
-                "model" => env.push(("G2CF_BAD_MODEL", "1")),
-                "init" | "both-errors" => env.push(("G2CF_FAIL_INIT", "1")),
-                "null" => env.push(("G2CF_NULL_HANDLE", "1")),
-                _ => (),
-            }
-            if matches!(scenario, "close-error" | "both-errors") {
-                env.push(("G2CF_FAIL_CLOSE", "1"));
-            }
             fs::write(fixture.trace_file(), b"").unwrap();
-            run_isolated_child("simulated_device_lifetime", &fixture, &env);
+            run_device_child("simulated_device_lifetime", &fixture, scenario);
         }
         return;
     }
+    device_child();
+}
 
+// Each child waits out the shipped pauses, so run them side by side.
+#[test]
+fn enomem_open_is_retried() {
+    if !is_child() {
+        std::thread::scope(|scope| {
+            for scenario in [
+                "enomem-once",
+                "open-enomem",
+                "open-enomem-then-code",
+                "open-enomem-then-unset",
+                "open-enomem-stop",
+                "open-enomem-blocked-stop",
+                "open-enomem-hook-panic",
+            ] {
+                scope.spawn(move || {
+                    let fixture = FixtureDir::build(scenario, FixtureKind::Full);
+                    run_device_child("enomem_open_is_retried", &fixture, scenario);
+                });
+            }
+        });
+        return;
+    }
+    device_child();
+}
+
+fn run_device_child(test_name: &str, fixture: &FixtureDir, scenario: &str) {
+    let mut env = vec![
+        ("G2CF_SCENARIO", scenario),
+        ("G2CF_TEST_CLOBBER_ON_THUNK_API", "1"),
+        ("G2CF_TEST_CLOBBER_ON_SCAL_API", "1"),
+        ("G2CF_TEST_CLOBBER_ON_FINI", "1"),
+    ];
+    match scenario {
+        name if name.starts_with("open") || name == "enomem-once" => {
+            env.push(("G2CF_FAIL_OPEN", scenario));
+        }
+        "model" => env.push(("G2CF_BAD_MODEL", "1")),
+        "init" | "both-errors" => env.push(("G2CF_FAIL_INIT", "1")),
+        "null" => env.push(("G2CF_NULL_HANDLE", "1")),
+        _ => (),
+    }
+    if matches!(scenario, "close-error" | "both-errors") {
+        env.push(("G2CF_FAIL_CLOSE", "1"));
+    }
+    run_isolated_child(test_name, fixture, &env);
+}
+
+unsafe extern "C" {
+    fn pthread_self() -> usize;
+    fn pthread_kill(thread: usize, signal: i32) -> i32;
+    fn pthread_sigmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
+    fn sigaddset(set: *mut [u64; 16], signal: i32) -> i32;
+}
+
+fn mask_sigterm(blocked: bool) {
+    let mut set = [0; 16];
+    // SAFETY: x86-64 glibc sigset_t is 128 bytes and an all-zero set is empty.
+    unsafe {
+        assert_eq!(sigaddset(&mut set, Probe::global().sigterm()), 0);
+        // SIG_BLOCK is 0 and SIG_UNBLOCK is 1.
+        let how = i32::from(!blocked);
+        assert_eq!(pthread_sigmask(how, &set, std::ptr::null_mut()), 0);
+    }
+}
+
+// Send one SIGTERM to the opening thread during its first pause, after the
+// hook has replaced the fixture's handler.
+fn stop_during_first_pause() {
+    // SAFETY: the opening thread outlives the pause that receives the signal.
+    let opener = unsafe { pthread_self() };
+    std::thread::spawn(move || {
+        let probe = Probe::global();
+        while HOOK_CALLS.load(Ordering::SeqCst) < 3 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let state = probe.snapshot(probe.sigterm());
+        assert_eq!(state.handler_kind, probe::KIND_APP_TERM_SIGINFO);
+        // SAFETY: the test application owns the active handler.
+        assert_eq!(unsafe { pthread_kill(opener, probe.sigterm()) }, 0);
+    });
+}
+
+fn device_child() {
     let scenario = std::env::var("G2CF_SCENARIO").unwrap();
-    let panic_at = scenario.parse::<u32>().unwrap_or_default();
+    let panic_at = match scenario.as_str() {
+        "open-enomem-hook-panic" => 3, // After the first device open.
+        name => name.parse::<u32>().unwrap_or_default(),
+    };
+    let opens = match scenario.as_str() {
+        "open-enomem" => OPEN_ATTEMPTS,
+        "enomem-once" | "open-enomem-then-code" | "open-enomem-then-unset" => 2,
+        _ => 1,
+    };
     let probe = Probe::global();
     probe.install_full_app_policy();
     PANIC_ON_CALL.store(panic_at, Ordering::SeqCst);
@@ -907,11 +985,20 @@ fn simulated_device_lifetime() {
     })
     .unwrap();
     let api = simulated_api();
+    match scenario.as_str() {
+        "open-enomem-stop" => stop_during_first_pause(),
+        "open-enomem-blocked-stop" => {
+            mask_sigterm(true);
+            probe.raise_self_if_app_owned(probe.sigterm());
+        }
+        _ => (),
+    }
+    let started = std::time::Instant::now();
     set_errno(13); // Stale EACCES left by an unrelated operation.
     let result = Device::initialize(api, Images::Stock).and_then(|dev| {
         assert!(panic_at == 0 || panic_at > 4);
         probe.assert_full_app_policy_intact("inside device owner");
-        assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 4);
+        assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 3 + opens);
         if scenario == "drop" {
             drop(dev);
             Ok(())
@@ -919,18 +1006,45 @@ fn simulated_device_lifetime() {
             dev.finish(Ok(()))
         }
     });
+    let waited = started.elapsed().as_secs();
+    let pauses = u64::from(opens - 1) * OPEN_PAUSE_SECS as u64;
+    assert!(waited >= pauses, "{waited} s for {opens} opens");
     let error = result.err().map(|e| e.to_string()).unwrap_or_default();
     match scenario.as_str() {
-        "close" | "drop" => assert!(error.is_empty(), "{error}"),
+        "close" | "drop" | "enomem-once" => assert!(error.is_empty(), "{error}"),
         "open" => assert_eq!(error, "hlthunk_open failed (-1)"),
         "open-code" => assert_eq!(error, "hlthunk_open failed (-16)"),
+        "open-code-enomem" => assert_eq!(
+            error,
+            format!(
+                "hlthunk_open failed (-16), last OS error = {}",
+                std::io::Error::from_raw_os_error(12)
+            )
+        ),
         "open-enomem" => assert_eq!(
+            error,
+            format!(
+                "hlthunk_open failed (-1), last OS error = {}, attempts = 6",
+                std::io::Error::from_raw_os_error(12)
+            )
+        ),
+        "open-enomem-stop" | "open-enomem-blocked-stop" | "open-enomem-hook-panic" => assert_eq!(
             error,
             format!(
                 "hlthunk_open failed (-1), last OS error = {}",
                 std::io::Error::from_raw_os_error(12)
             )
         ),
+        "open-enomem-then-code" => assert_eq!(
+            error,
+            format!(
+                "hlthunk_open failed (-16), last OS error = {}, attempts = 2",
+                std::io::Error::from_raw_os_error(2)
+            )
+        ),
+        "open-enomem-then-unset" => {
+            assert_eq!(error, "hlthunk_open failed (-1), attempts = 2");
+        }
         "open-code-errno" => assert_eq!(
             error,
             format!(
@@ -957,7 +1071,7 @@ fn simulated_device_lifetime() {
         .map(String::as_str)
         .filter(|e| !e.ends_with("tor"))
         .collect();
-    let mut expected = vec!["thunk:open"];
+    let mut expected = vec!["thunk:open"; opens as usize];
     if !open_failure && !matches!(scenario.as_str(), "model" | "3") {
         expected.push("scal:init");
         if !matches!(scenario.as_str(), "init" | "null" | "both-errors") {
@@ -979,6 +1093,12 @@ fn simulated_device_lifetime() {
         assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 4 + calls.len() as u32);
         runtime::signal_restore_status().unwrap();
         probe.assert_full_app_policy_intact("after device release");
+        if scenario == "open-enomem-blocked-stop" {
+            assert_eq!(probe.delivery().sigterm_count, 0);
+            mask_sigterm(false);
+        }
+        let stops = u32::from(scenario.ends_with("-stop"));
+        assert_eq!(probe.delivery().sigterm_count, stops);
     } else {
         assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), panic_at);
         assert!(runtime::signal_restore_status().is_err());

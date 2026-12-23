@@ -8,7 +8,7 @@ use super::{
     Group, Job, PacketError, Result, core_span, mme_context, mme_program, mme_program_after,
 };
 use crate::arena::Span;
-use g2cf_mme_desc::{CMD_COMMIT, Gemm, PairedReduction};
+use g2cf_mme_desc::{CMD_COMMIT, Descriptor, Gemm, PairedReduction};
 
 pub(crate) const MAX_WDS: usize = 64;
 /// A complete single-tile pass-through before a publisher-fenced train.
@@ -16,6 +16,31 @@ pub(crate) const MAX_WDS: usize = 64;
 pub(super) struct Lead<'a> {
     pub gates: &'a [Vec<u32>; 2],
     pub descriptors: [[u32; 182]; 2],
+}
+
+/// A checked matrix plan whose first tile can be a train descriptor.
+pub(crate) trait Activation {
+    fn tile_count(&self) -> u32;
+    fn descriptor(
+        &self,
+        tile: u32,
+        engine: u32,
+        sob: u32,
+    ) -> std::result::Result<Descriptor, g2cf_mme_desc::Error>;
+}
+
+impl Activation for Gemm {
+    fn tile_count(&self) -> u32 {
+        self.tile_count()
+    }
+    fn descriptor(
+        &self,
+        tile: u32,
+        engine: u32,
+        sob: u32,
+    ) -> std::result::Result<Descriptor, g2cf_mme_desc::Error> {
+        self.descriptor(tile, engine, sob)
+    }
 }
 
 pub(crate) struct Train {
@@ -35,7 +60,11 @@ fn seal(list: &mut Vec<u32>) -> u32 {
 
 impl Train {
     #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
-    pub fn new(commands: Span, plans: &[Gemm], timestamps: Option<Span>) -> Result<Self> {
+    pub fn new(
+        commands: Span,
+        plans: &[impl Activation],
+        timestamps: Option<Span>,
+    ) -> Result<Self> {
         Self::new_fenced(
             commands,
             plans,
@@ -51,7 +80,7 @@ impl Train {
     /// context (`ctxt_id = 1`).
     pub fn new_fenced(
         commands: Span,
-        plans: &[Gemm],
+        plans: &[impl Activation],
         timestamps: Option<Span>,
         gates: &[Vec<u32>; 2],
         wait_virt_tpc_sob: bool,
@@ -61,7 +90,7 @@ impl Train {
 
     pub(super) fn prefixed(
         commands: Span,
-        plans: &[Gemm],
+        plans: &[impl Activation],
         gates: &[Vec<u32>; 2],
         lead: &Lead<'_>,
     ) -> Result<Self> {
@@ -75,7 +104,7 @@ impl Train {
 
     fn routed(
         commands: Span,
-        plans: &[Gemm],
+        plans: &[impl Activation],
         timestamps: Option<Span>,
         gates: &[Vec<u32>; 2],
         wait_virt_tpc_sob: bool,
@@ -518,7 +547,7 @@ mod tests {
                 .unwrap()
             })
             .collect::<Vec<_>>();
-        assert!(Train::new(commands, &[], None).is_err());
+        assert!(Train::new(commands, &plans[..0], None).is_err());
         for n in 1..=MAX_WDS {
             let train = Train::new(commands, &plans[..n], None).unwrap();
             let words = train

@@ -113,6 +113,9 @@ fn encode_mme_stage(stage: &MmeStage, slot_span: Span) -> Result<(wire::MmeDesc,
             g.descriptor(0, engine, 0)
         }),
         MmeStage::Compact { train, .. } => {
+            if train.product().is_some() {
+                return Err("V5 programs do not support FP32 product tile trains yet".into());
+            }
             let plans = train.plans();
             if plans.len() == 1 {
                 let g = plans[0];

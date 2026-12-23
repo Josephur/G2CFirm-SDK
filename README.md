@@ -34,6 +34,7 @@ cargo doc --workspace --no-deps --locked --offline
 cargo run --locked --offline -p g2cf-exec --example fp8_pipeline
 cargo run --locked --offline -p g2cf-exec --example dense_f32 -- offline
 cargo run --locked --offline -p g2cf-exec --example window_timeline
+cargo run --locked --offline -p g2cf-exec --example compact_tiles -- offline
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- audit
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- image-sweep
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- axes-audit
@@ -55,6 +56,32 @@ use a C11 compiler (`cc` or `CC`) to build temporary test libraries.
 They need no vendor installation or hardware.
 
 ## Snapshots
+
+### Exact page counts, skipped tiles and device open retries
+
+Image pins are unchanged.
+
+* `Dag::tiled_window_pages` counts the command pages that a program of
+  `prepare_tiled_windows` or its reusing variant keeps, without a device.
+  Pass the depth from `DagSession::completion_depth`, 128 on stock SCAL.
+  The count is exact for the addresses in the nodes and an estimate for
+  placeholder addresses. Eight programs on one HL-225 kept exactly the
+  counted 36 pages, under a bound of 1,001. Nodes with kernels that need H6
+  are refused. See
+  [shared memory sizing](crates/g2cf-exec/README.md#shared-memory-sizing).
+* Tiled window programs now take the first free run that fits their real
+  size, so small programs fill small holes. One program still needs one
+  contiguous run.
+* `CompactTrain::from_fp32` skips empty tiles of a BF16 N×K product with
+  FP32 output. It needs the SRAM B image. See
+  [skipping empty tiles](crates/g2cf-exec/README.md#skipping-empty-tiles-of-an-fp32-product).
+* A device open that returns `-1` with `ENOMEM` is tried up to six times,
+  2 s apart. Other errors still fail at once. This was checked offline only.
+  See [device open errors](FIRMWARE.md#diagnose-a-failed-device-open).
+
+When upgrading, add `PacketError::Pitch` to exhaustive matches.
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/c3059239140db4969d766d813b5fa9b0f51983d6)
+corresponds to upstream revision `45f3774b`.
 
 ### Exact FP8-143 widths
 
@@ -574,6 +601,9 @@ bound and the larger arenas come from upstream revision
 
 Exact FP8-143 N×K widths and the BF16 hold check come from upstream
 revision `45f3774b00071ed354c74da230fe92c3cfbb729c`.
+
+The tiled window page count, FP32 tile trains and device open retries come
+from upstream revision `63cbdb259532ef9ef48b75f0b990ad05c915e7ec`.
 
 ## License
 

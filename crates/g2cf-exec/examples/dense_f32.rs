@@ -11,6 +11,9 @@ mod chain;
 #[path = "dense_f32/live.rs"]
 mod live;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[path = "dense_f32/pages.rs"]
+mod pages;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[path = "dense_f32/panels.rs"]
 mod panels;
 
@@ -18,7 +21,7 @@ mod panels;
 fn main() -> panels::Result<()> {
     use g2cf_exec::runtime::dag::{DagConfig, DagSession};
     use std::io::Read;
-    const USAGE: &str = "usage: dense_f32 [offline | pilot | full | forward | reverse | {check-add | chain-pilot | chain | add-forward | add-reverse} add.bin | arena add.bin MIB [--stock-sram] [--no-kernel | --planned | --choosing]]";
+    const USAGE: &str = "usage: dense_f32 [offline | pilot | full | forward | reverse | {check-add | chain-pilot | chain | add-forward | add-reverse | pages} add.bin | arena add.bin MIB [--stock-sram] [--no-kernel | --planned | --choosing]]";
     let args: Vec<_> = std::env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("offline");
     if mode == "arena" {
@@ -31,13 +34,18 @@ fn main() -> panels::Result<()> {
             arena::offline()?;
             return chain::offline();
         }
-        ("check-add" | "chain-pilot" | "chain" | "add-forward" | "add-reverse", 2) => {
+        ("check-add" | "chain-pilot" | "chain" | "add-forward" | "add-reverse" | "pages", 2) => {
             std::fs::File::open(&args[1])?
                 .take(g2cf_exec::tpc::KERNEL_BYTES + 1)
                 .read_to_end(&mut text)?;
             let auth = chain::authenticate(&text)?;
-            if mode == "check-add" {
-                return chain::offline();
+            match mode {
+                "check-add" => {
+                    chain::offline()?;
+                    return pages::offline(&auth);
+                }
+                "pages" => return pages::main(&auth),
+                _ => {}
             }
             Some(auth)
         }

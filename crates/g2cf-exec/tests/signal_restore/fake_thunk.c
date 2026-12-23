@@ -22,6 +22,7 @@ struct g2cf_time_sync_info {
 };
 
 static int g_fd_open = 0;
+static int g_open_calls = 0;
 
 static void fake_thunk_handler(int signo) {
     (void)signo;
@@ -75,14 +76,23 @@ int hlthunk_open(unsigned int device_type, const char *busid) {
         clobber_from_thunk();
     }
     const char *fail = getenv("G2CF_FAIL_OPEN");
+    if (g_open_calls++ > 0 && fail != NULL) {
+        if (strcmp(fail, "enomem-once") == 0) {
+            fail = NULL;
+        } else if (strcmp(fail, "open-enomem-then-code") == 0) {
+            fail = "open-code-errno";
+        } else if (strcmp(fail, "open-enomem-then-unset") == 0) {
+            fail = "open";
+        }
+    }
     if (fail != NULL) {
         /* Undo errno changes made by the fixture's own tracing and sigaction. */
         if (strcmp(fail, "open-code-errno") == 0) {
             errno = ENOENT;
             return -EBUSY;
         }
-        const int result = strcmp(fail, "open-code") == 0 ? -EBUSY : -1;
-        errno = strcmp(fail, "open-enomem") == 0 ? ENOMEM : entry_errno;
+        const int result = strncmp(fail, "open-code", 9) == 0 ? -EBUSY : -1;
+        errno = strstr(fail, "enomem") != NULL ? ENOMEM : entry_errno;
         return result;
     }
     if (device_type != FAKE_HLTHUNK_DEVICE_GAUDI2) {

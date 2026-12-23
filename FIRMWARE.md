@@ -458,17 +458,31 @@ The Direct runtime preserves the return value from `hlthunk_open`. The
 can also leave a more specific error in the calling thread's `errno`.
 The runtime clears stale state before the call and captures the OS error
 on failure before restoring signals or unloading libraries. For example,
-an open returning `-1` with `ENOMEM` can report
-`hlthunk_open failed (-1), last OS error = Cannot allocate memory (os error 12)`.
+an open returning `-1` with `ENOENT` reports
+`hlthunk_open failed (-1), last OS error = No such file or directory (os error 2)`.
 The library may have tried several devices. Treat the last OS error as
 context and keep the original return value for diagnosis. Without a
 positive OS error the message stays `hlthunk_open failed (-1)`.
 
-A failed open precedes SCAL initialization. The runtime keeps the same
-lease checks and makes no automatic retry. The offline fixture checks
+A failed open precedes SCAL initialization. The offline fixture checks
 that a restore hook setting `EINTR` cannot replace the captured error,
 and that a stale `EACCES` never appears when the open leaves `errno`
 untouched.
+
+The driver needs a free 2 MiB block of host memory for each context. Soon
+after a large process ends there may be none, even with gigabytes free.
+Only when the open returns `-1` with `ENOMEM`, the runtime repeats it up to
+five times, 2 s apart, and prints a line before each pause. Any other error
+is returned at once, including one that follows an `ENOMEM`. After more than
+one attempt the message ends with the count, for example
+`hlthunk_open failed (-1), last OS error = Cannot allocate memory (os error 12), attempts = 6`.
+
+The restore hook runs after every attempt, before the pause. A signal
+handled on the opening thread ends the pause, and the `ENOMEM` is returned
+without another attempt. A blocked SIGINT or SIGTERM is left pending and
+prevents the next pause. The runtime cannot see a stop handled on another
+thread or before the pause. That stop stays with the application, and the
+open can continue for up to the remaining pauses.
 
 ## Keep the stock scheduler and select an MME
 

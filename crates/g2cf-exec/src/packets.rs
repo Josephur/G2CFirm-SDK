@@ -41,6 +41,8 @@ pub enum PacketError {
     /// The program itself may be valid. Offer a larger run, or release
     /// prepared programs and try again.
     CommandSpace,
+    /// A row pitch exceeds the 65,536 elements the MME firmware accepts.
+    Pitch,
 }
 
 impl fmt::Display for PacketError {
@@ -54,6 +56,7 @@ impl fmt::Display for PacketError {
             Self::Sync => "invalid Sync Manager resource or threshold",
             Self::Empty => "empty command buffer",
             Self::CommandSpace => "insufficient free shared HBM command pages",
+            Self::Pitch => "row pitch exceeds the 65,536 element limit of Compact MME runs",
         })
     }
 }

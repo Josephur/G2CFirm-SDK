@@ -123,6 +123,17 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
                     return Err(PacketError::Address);
                 }
             }
+            if let Some(product) = t.product() {
+                let mut views = accesses(&Operation::Fp32(*product), buffers)?;
+                views.push(Access {
+                    span: routes,
+                    write: false,
+                    kind: Element::U32,
+                    dense: true,
+                    axes: axes([(t.slots(), 1)]),
+                });
+                return Ok(views);
+            }
             let kind = t.input_element();
             let [lda, ldb, ldc] = t.row_strides();
             let (b_rows, b_width) = if t.b_layout() == BLayout::Nk {

@@ -53,9 +53,9 @@ fn check_registers(d: &Dag, nodes: &[Node], job: (Job, u32, u32), m: usize, slot
         let list = read(d, start + u64::from(sc) * 256 * cp, 64 * sc as usize);
         let mut regs = [0xfedc_ba98; 182];
         let mut wanted = nodes.iter().flat_map(|node| match &node.op {
-            Operation::Gemm(g) => std::slice::from_ref(g),
-            Operation::CompactMme(train) => train.plans(),
-            _ => &[],
+            Operation::Gemm(g) => vec![compact::Template::Bf16(*g)],
+            Operation::CompactMme(train) => train.plans().to_vec(),
+            _ => vec![],
         });
         let mut i = 1;
         let mut wd = 0;

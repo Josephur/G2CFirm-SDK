@@ -3,14 +3,17 @@
 //! 32-slot virtual synchronization wrap and 64-work-descriptor list boundary.
 use super::panels::{PAD, Result};
 use g2cf_exec::{
-    arena::Arena,
+    arena::{Arena, Span},
     kernel::Kernel,
     packets::{
         PacketError,
-        dag::{Node, Operation},
+        dag::{Dag, Node, Operation},
     },
     runtime::dag::{DagSession, PreparedDag, ResidentBuffer, StagedKernel},
-    tpc::{Authenticated, Cache, Element, IndexSpace, KernelSpec, Operand, Tensor},
+    tpc::{
+        Authenticated, Cache, Element, IndexSpace, KERNEL_BYTES, KernelSpec, Launch, Operand,
+        Tensor,
+    },
 };
 use g2cf_mme_desc::{BLayout, DenseF32Batch, Fp32Matrix};
 
@@ -83,6 +86,66 @@ impl Chain {
         }
     }
 
+    fn spans(self, buf: Span) -> Result<Vec<Span>> {
+        (0..self.slots())
+            .map(|i| Ok(buf.subspan((i * self.pitch() + PAD) as u64, (self.words() * 4) as u64)?))
+            .collect()
+    }
+
+    /// The operations in order, before any data edge.
+    fn nodes(
+        self,
+        spans: &[Span],
+        launch: impl Fn(&[Tensor]) -> Result<Launch>,
+    ) -> Result<Vec<Node>> {
+        let w = self.width as u32;
+        let count = self.count as u32;
+        let tensor = |i: usize| Tensor::dense(spans[i], &[w, w, count]);
+        let mat = |i: usize| Fp32Matrix::new(spans[i].address(), spans[i].bytes(), w);
+        let mut nodes = vec![];
+        let mut previous = 0;
+        for step in 0..=self.depth {
+            let i = 3 + 2 * step;
+            let l = launch(&[tensor(previous)?, tensor(1)?, tensor(i)?])?;
+            nodes.push(Node {
+                op: Operation::Tpc(l),
+                after: vec![],
+            });
+            if step == self.depth {
+                break;
+            }
+            let binder = if step % 2 == 1 {
+                DenseF32Batch::transposed_a
+            } else {
+                DenseF32Batch::new
+            };
+            let layout = if (step / 2) % 2 == 0 {
+                BLayout::Kn
+            } else {
+                BLayout::Nk
+            };
+            let plan = binder(count, [w; 3], layout, mat(i), mat(2), mat(i + 1))?;
+            nodes.push(Node {
+                op: Operation::DenseF32(plan),
+                after: vec![],
+            });
+            previous = i + 1;
+        }
+        Ok(nodes)
+    }
+
+    /// The same operations on placeholder addresses, without a session.
+    pub(super) fn offline_nodes(self, auth: &Authenticated<'_>) -> Result<Vec<Node>> {
+        let mut hbm = Arena::hbm(0x1001_6000_8000_0000, 256 << 20)?;
+        let code = hbm.persistent(KERNEL_BYTES, KERNEL_BYTES)?;
+        let buf = hbm.persistent(self.space(), PAD as u64)?;
+        let nodes = self.nodes(&self.spans(buf)?, |tensors| {
+            let owned = [buf, code];
+            Ok(auth.launch(&owned, code, tensors, &[], self.grid(), Cache::Prefetch)?)
+        })?;
+        Ok(Dag::with_tiled_dependencies(nodes, &[buf])?)
+    }
+
     pub(super) fn bind(
         self,
         s: &mut DagSession,
@@ -90,50 +153,11 @@ impl Chain {
         staged: StagedKernel,
         auth: &Authenticated<'_>,
     ) -> Result<PreparedDag> {
-        let w = self.width as u32;
-        let count = self.count as u32;
-        let spans = (0..self.slots())
-            .map(|i| buf.subspan((i * self.pitch() + PAD) as u64, (self.words() * 4) as u64))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let tensor = |i: usize| Tensor::dense(spans[i], &[w, w, count]);
-        let mat = |i: usize| Fp32Matrix::new(spans[i].address(), spans[i].bytes(), w);
+        let spans = self.spans(buf.span())?;
         let p = s.prepare_tiled_windows(|b| {
-            let mut nodes = vec![];
-            let mut previous = 0;
-            for step in 0..=self.depth {
-                let i = 3 + 2 * step;
-                let l = b.tpc_launch(
-                    staged,
-                    auth,
-                    &[tensor(previous)?, tensor(1)?, tensor(i)?],
-                    &[],
-                    self.grid(),
-                    Cache::Prefetch,
-                )?;
-                nodes.push(Node {
-                    op: Operation::Tpc(l),
-                    after: vec![],
-                });
-                if step == self.depth {
-                    break;
-                }
-                let binder = if step % 2 == 1 {
-                    DenseF32Batch::transposed_a
-                } else {
-                    DenseF32Batch::new
-                };
-                let layout = if (step / 2) % 2 == 0 {
-                    BLayout::Kn
-                } else {
-                    BLayout::Nk
-                };
-                let plan = binder(count, [w; 3], layout, mat(i), mat(2), mat(i + 1))?;
-                nodes.push(Node {
-                    op: Operation::DenseF32(plan),
-                    after: vec![],
-                });
-                previous = i + 1;
-            }
+            let nodes = self.nodes(&spans, |tensors| {
+                b.tpc_launch(staged, auth, tensors, &[], self.grid(), Cache::Prefetch)
+            })?;
             let nodes = b.with_tiled_dependencies(nodes)?;
             if !nodes[0].after.is_empty()
                 || nodes

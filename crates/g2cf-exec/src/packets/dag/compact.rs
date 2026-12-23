@@ -2,13 +2,21 @@
 //! Checked Compact MME Mode 3 train definitions and DAG-level run-table plans.
 
 use super::{PacketError, Result};
-use crate::{arena::Span, packets::train::MAX_WDS, tpc::Element};
-use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp8Matrix, Gemm, Input};
+use crate::{
+    arena::{Arena, Span},
+    packets::train::{Activation, MAX_WDS},
+    tpc::Element,
+};
+use g2cf_mme_desc::{
+    BLayout, Bf16Matrix, Descriptor, Error as MatrixError, Fp8Matrix, Fp32Gemm, Fp32Matrix, Gemm,
+    Input,
+};
+use g2cf_proto::mem_map::SRAM_SIZE;
 use g2cf_proto::mme_indirect::{
     CAP_ALL, CAP_COMPACT_PITCHES, CAP_COMPACT_SRAM_B, COMPACT_FP8, COMPACT_MAX_RUNS,
     COMPACT_PITCHED, COMPACT_RUN_BYTES, COMPACT_SLOT_BYTES, COMPACT_TRANS_B, G2CF_HBM_WINDOW_MASK,
-    G2CF_HBM_WINDOW_SIZE, G2CF_MME_TABLE_MAX_ENTRIES, G2cfMmeCompactRun, G2cfMmeCtrlV1,
-    fp8_143_bias, is_valid_user_hbm_va, validate_compact_runs_with_caps,
+    G2CF_HBM_WINDOW_SIZE, G2CF_MME_MAX_DIM_V2, G2CF_MME_TABLE_MAX_ENTRIES, G2cfMmeCompactRun,
+    G2cfMmeCtrlV1, fp8_143_bias, is_valid_user_hbm_va, validate_compact_runs_with_caps,
 };
 
 // Offline construction can encode every supported wire layout. Preparation
@@ -42,6 +50,88 @@ pub(crate) fn share_hbm2_window(a: Span, b: Span) -> bool {
         && !a.overlaps(b)
 }
 
+/// Turn a checked matrix range back into a span of its aperture.
+fn matrix_span((address, bytes): (u64, u64)) -> Result<Span> {
+    let span = match Arena::hbm(address, bytes) {
+        Ok(arena) => arena.backing(),
+        Err(_) => {
+            let sram = Arena::sram(SRAM_SIZE)
+                .map_err(|_| PacketError::Address)?
+                .backing();
+            let offset = address
+                .checked_sub(sram.address())
+                .ok_or(PacketError::Address)?;
+            sram.subspan(offset, bytes)
+                .map_err(|_| PacketError::Address)?
+        }
+    };
+    Ok(span)
+}
+
+/// Static descriptor of one slot, always a single paired activation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Template {
+    Bf16(Gemm),
+    Fp32(Fp32Gemm),
+}
+
+impl Template {
+    fn row_strides(&self) -> [u32; 3] {
+        match self {
+            Self::Bf16(g) => g.row_strides(),
+            Self::Fp32(g) => g.row_strides(),
+        }
+    }
+
+    fn b_layout(&self) -> BLayout {
+        match self {
+            Self::Bf16(g) => g.b_layout(),
+            Self::Fp32(g) => g.b_layout(),
+        }
+    }
+
+    pub(crate) const fn tile_count(&self) -> u32 {
+        match self {
+            Self::Bf16(g) => g.tile_count(),
+            Self::Fp32(g) => g.tile_count(),
+        }
+    }
+
+    pub(crate) fn descriptor(
+        &self,
+        tile: u32,
+        engine: u32,
+        sob: u32,
+    ) -> std::result::Result<Descriptor, MatrixError> {
+        match self {
+            Self::Bf16(g) => g.descriptor(tile, engine, sob),
+            Self::Fp32(g) => g.descriptor(tile, engine, sob),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn matrix_spans(&self) -> [(u64, u64); 3] {
+        match self {
+            Self::Bf16(g) => g.matrix_spans(),
+            Self::Fp32(g) => g.matrix_spans(),
+        }
+    }
+}
+
+impl Activation for Template {
+    fn tile_count(&self) -> u32 {
+        self.tile_count()
+    }
+    fn descriptor(
+        &self,
+        tile: u32,
+        engine: u32,
+        sob: u32,
+    ) -> std::result::Result<Descriptor, MatrixError> {
+        self.descriptor(tile, engine, sob)
+    }
+}
+
 /// A checked, homogeneous routed Compact MME Mode 3 train (`1..=64` slots,
 /// `1..=65,536` strided weight matrices in `B`, `1..=64` template rows,
 /// single-tile full-K geometry such as `2048×1024` or `512×2048` in BF16 or
@@ -53,6 +143,10 @@ pub(crate) fn share_hbm2_window(a: Span, b: Span) -> bool {
 /// from `routes`, patches `B`, clips `A`/`C` `validElements[1]` to `m_rows`,
 /// applies the per-run hardware `FP8_BIAS`, or emits a null completion when
 /// `m_rows == 0`.
+///
+/// [`Self::from_fp32`] instead covers the tile grid of one FP32-output
+/// product. Its slots share A rows and C rows, so the slot heights do not
+/// stack.
 #[derive(Clone, Debug)]
 pub struct CompactTrain {
     k: u32,
@@ -68,7 +162,8 @@ pub struct CompactTrain {
     c: Span,
     routes: Span,
     runs: Vec<G2cfMmeCompactRun>,
-    plans: Vec<Gemm>,
+    plans: Vec<Template>,
+    product: Option<Fp32Gemm>,
 }
 
 impl CompactTrain {
@@ -252,7 +347,7 @@ impl CompactTrain {
                 if gemm.tile_count() != 1 {
                     return Err(PacketError::Job);
                 }
-                plans.push(gemm);
+                plans.push(Template::Bf16(gemm));
             }
         }
         Ok(Self {
@@ -270,6 +365,123 @@ impl CompactTrain {
             routes,
             runs: compact_runs,
             plans,
+            product: None,
+        })
+    }
+
+    /// Route the tiles of one FP32-output product, so that tiles without
+    /// work become null descriptors.
+    ///
+    /// The product needs BF16 inputs, B stored as N dense rows of K
+    /// ([`BLayout::Nk`]) and 1..=64 equal tiles of at most 64 rows. M must
+    /// be a multiple of the tile height and N of the tile width, see
+    /// [`Fp32Gemm::tile_shape`]. A and C may have wider row pitches of up to
+    /// 65,536 elements. Larger ones return [`PacketError::Pitch`].
+    ///
+    /// Slots follow the tiles of the product, columns first. With
+    /// [`Self::count`] column tiles, slot `s` covers row block `s / count`
+    /// and column tile `s % count`. Its route word is
+    /// `rows << 16 | s % count`, with `rows` in `1..=`[`Self::rows`] counted
+    /// from the top of the block, or `0` to leave its output bytes
+    /// untouched. The column tile in the word selects B, so a word with
+    /// another tile stores that tile's product in this slot. The host may
+    /// rewrite the words between runs.
+    ///
+    /// The runs use pitched views, which the session accepts only from an
+    /// MME image reporting `CAP_COMPACT_PITCHES`, such as the one behind
+    /// `DagSession::open_compact_mme_sram_b`.
+    pub fn from_fp32(product: Fp32Gemm, routes: Span) -> Result<Self> {
+        let [m, k, n] = product.dimensions();
+        let [lda, ldb, ldc] = product.row_strides();
+        if lda.max(ldc) > G2CF_MME_MAX_DIM_V2 {
+            return Err(PacketError::Pitch);
+        }
+        let [height, width] = product.tile_shape();
+        let (rows, width) = (height.min(m), width.min(n));
+        let slots = product.tile_count();
+        if product.input() != Input::Bf16
+            || product.b_layout() != BLayout::Nk
+            || ldb != k
+            || rows > MAX_COMPACT_ROWS
+            || !m.is_multiple_of(rows)
+            || !n.is_multiple_of(width)
+            || slots > MAX_WDS as u32
+        {
+            return Err(PacketError::Job);
+        }
+        let [a, b, c] = product.matrix_spans();
+        let (a, b, c) = (matrix_span(a)?, matrix_span(b)?, matrix_span(c)?);
+        if routes.bytes() != u64::from(slots) * COMPACT_SLOT_BYTES as u64
+            || !routes.address().is_multiple_of(COMPACT_SLOT_BYTES as u64)
+            || !in_single_hbm2_window(routes.address(), routes.bytes())
+            || !Span::disjoint(&[a, b, c, routes])
+        {
+            return Err(PacketError::Address);
+        }
+        // N is at most the C pitch and K at most 8192, so B stays below 4 GiB.
+        let count = n / width;
+        let stride_bytes = width * k * 2;
+        // The firmware uses the B geometry only to bound the bank. A dense
+        // N×K tile covers the same bytes as a dense K×N matrix, the storage
+        // order the run format defines for BF16. The static descriptors
+        // carry the real order.
+        let run = G2cfMmeCompactRun {
+            b: [b.address(); 2],
+            end: slots,
+            count,
+            stride_bytes,
+            k,
+            n: width,
+            max_rows: rows,
+            flags: COMPACT_PITCHED,
+            fp8_bias: 0,
+            reserved: [lda, width, ldc, 0],
+        };
+        validate_compact_runs_with_caps(&[run], slots, KNOWN_CAPS).map_err(|_| PacketError::Job)?;
+        let extent = |pitch: u32, columns: u32, bytes: u64| {
+            (u64::from(rows - 1) * u64::from(pitch) + u64::from(columns)) * bytes
+        };
+        let mut plans = Vec::with_capacity(slots as usize);
+        for slot in 0..slots {
+            let first = u64::from(slot / count * rows);
+            let column = u64::from(slot % count * width);
+            let src = a.address() + first * u64::from(lda) * 2;
+            let dst = c.address() + (first * u64::from(ldc) + column) * 4;
+            // This bounds C with two-byte elements. The product above and
+            // the template below check the complete FP32 extent.
+            run.validate_template_with_caps([src; 2], [dst; 2], rows, KNOWN_CAPS)
+                .map_err(|_| PacketError::Address)?;
+            let tile = Fp32Gemm::new(
+                rows,
+                k,
+                width,
+                BLayout::Nk,
+                Bf16Matrix::new(src, extent(lda, k, 2), lda),
+                Bf16Matrix::new(b.address(), u64::from(stride_bytes), k),
+                Fp32Matrix::new(dst, extent(ldc, width, 4), ldc),
+            )
+            .map_err(|_| PacketError::Job)?;
+            if tile.tile_count() != 1 {
+                return Err(PacketError::Job);
+            }
+            plans.push(Template::Fp32(tile));
+        }
+        Ok(Self {
+            k,
+            n: width,
+            rows,
+            slots,
+            input_width: 2,
+            a,
+            b,
+            b_accessed: b,
+            count,
+            stride_bytes,
+            c,
+            routes,
+            runs: vec![run],
+            plans,
+            product: Some(product),
         })
     }
 
@@ -300,6 +512,7 @@ impl CompactTrain {
         self.k
     }
 
+    /// Output columns of one slot.
     pub const fn n(&self) -> u32 {
         self.n
     }
@@ -322,6 +535,7 @@ impl CompactTrain {
         self.plans[0].b_layout()
     }
 
+    /// Selectable B matrices, or column tiles in a [`Self::from_fp32`] train.
     pub const fn count(&self) -> u32 {
         self.count
     }
@@ -366,8 +580,13 @@ impl CompactTrain {
         &self.runs
     }
 
-    pub(crate) fn plans(&self) -> &[Gemm] {
+    pub(crate) fn plans(&self) -> &[Template] {
         &self.plans
+    }
+
+    /// The whole product behind a [`Self::from_fp32`] train.
+    pub(crate) const fn product(&self) -> Option<&Fp32Gemm> {
+        self.product.as_ref()
     }
 }
 

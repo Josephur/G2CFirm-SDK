@@ -24,9 +24,10 @@ const REENTRY: &str = "recursive SCAL load from signal restore hook";
 ///
 /// The hook runs synchronously on the calling thread after each library
 /// open attempt and library close. The high-level runtime also invokes it
-/// after device open, SCAL initialization, destruction and descriptor close,
-/// including errors and repeated sessions. Direct calls through raw function
-/// pointers in [`super::Api`] remain the caller's responsibility.
+/// after each device open attempt, SCAL initialization, destruction and
+/// descriptor close, including errors and repeated sessions. Direct calls
+/// through raw function pointers in [`super::Api`] remain the caller's
+/// responsibility.
 ///
 /// Register once per linked SDK instance. Registration does not invoke the
 /// hook. A second registration fails and leaves the original hook in place.

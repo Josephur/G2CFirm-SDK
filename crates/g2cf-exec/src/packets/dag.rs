@@ -50,6 +50,7 @@ mod validate;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use validate::{Access, accesses, flight_accesses, graph_accesses};
 mod wide_compact;
+mod window_pages;
 mod windows;
 use fast_sync::Signals;
 use windows::{Partition, Window};
@@ -162,10 +163,6 @@ pub(crate) enum Fusion {
     BalancedMixed,
     MixedThroughput,
     TiledMixed,
-    #[cfg_attr(
-        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
-        expect(dead_code)
-    )]
     WindowedTiled,
     ReusedContexts,
     ShortPrograms,
@@ -197,6 +194,18 @@ pub(crate) enum Signaling {
         expect(dead_code)
     )]
     CompactWindowed(Span, WindowPolicy),
+}
+
+impl Signaling {
+    /// Stock tiled windows below a completion group of `depth` credits.
+    /// The owning session and the offline page count both encode with this.
+    pub(crate) fn tiled_windows(depth: u32) -> Self {
+        Self::Fused {
+            table: None,
+            depth,
+            policy: Fusion::WindowedTiled,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -393,6 +402,11 @@ impl Dag {
     /// again once the program is prepared, so the sum over all programs is
     /// sufficient but not tight. Only the program being prepared needs its
     /// whole bound.
+    ///
+    /// For a program of [`DagSession::prepare_tiled_windows`] or its reusing
+    /// variant, [Self::tiled_window_pages] gives the pages it really keeps.
+    ///
+    /// [`DagSession::prepare_tiled_windows`]: crate::runtime::dag::DagSession::prepare_tiled_windows
     ///
     /// The bound covers one command image. A prefetch plan prepares two to
     /// four, and its refill also holds the copies: add an [Operation::Edma]

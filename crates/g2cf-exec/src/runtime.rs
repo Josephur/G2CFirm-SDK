@@ -458,6 +458,53 @@ fn set_errno(value: std::ffi::c_int) {
     unsafe { *__errno_location() = value };
 }
 
+// The driver needs a free 2 MiB host block for each context. After a large
+// unload there can be none for a few seconds. In issue #87 an open one second
+// after the first failure still failed and one a few seconds later worked.
+// Five pauses cover 10 s. Each failed attempt logs a kernel allocation
+// report, so use few attempts.
+const OPEN_ATTEMPTS: u32 = 6;
+const OPEN_PAUSE_SECS: i64 = 2;
+const ENOMEM: i32 = 12;
+
+/// Wait before the next open attempt. Return false when a stop request may be
+/// waiting. A handled signal ends the pause, unlike in [std::thread::sleep].
+/// A blocked SIGINT or SIGTERM stays pending for its owner.
+fn pause_before_reopen(attempts: u32) -> bool {
+    #[repr(C)]
+    struct Timespec {
+        seconds: i64,
+        nanoseconds: i64,
+    }
+    // Linux glibc and musl both use 1024 bits for sigset_t.
+    type SigSet = [u64; 16];
+    unsafe extern "C" {
+        fn sigpending(set: *mut SigSet) -> std::ffi::c_int;
+        fn sigismember(set: *const SigSet, signal: std::ffi::c_int) -> std::ffi::c_int;
+        fn nanosleep(wait: *const Timespec, left: *mut Timespec) -> std::ffi::c_int;
+    }
+    const SIGINT: std::ffi::c_int = 2;
+    const SIGTERM: std::ffi::c_int = 15;
+    let mut set: SigSet = [0; 16];
+    // SAFETY: set has the full libc size and only receives the pending mask.
+    let stop = unsafe {
+        sigpending(&mut set) == 0
+            && (sigismember(&set, SIGINT) == 1 || sigismember(&set, SIGTERM) == 1)
+    };
+    if stop {
+        return false;
+    }
+    eprintln!(
+        "hlthunk_open attempt {attempts} of {OPEN_ATTEMPTS} found no host memory, next in {OPEN_PAUSE_SECS} s"
+    );
+    let wait = Timespec {
+        seconds: OPEN_PAUSE_SECS,
+        nanoseconds: 0,
+    };
+    // SAFETY: wait is a valid LP64 timespec and the remaining time is unused.
+    unsafe { nanosleep(&wait, ptr::null_mut()) == 0 }
+}
+
 struct Device {
     api: Api,
     fd: i32,
@@ -502,19 +549,38 @@ impl Device {
     // Only open() can admit a real API. Tests exercise the same cleanup
     // path in a child process using local, verified fixture functions.
     fn initialize(api: Api, images: Images) -> Result<Self> {
-        // Some failures leave errno untouched. Discard stale state, then
-        // snapshot the calling thread's error before any application hook.
-        set_errno(0);
-        // SAFETY: a single device lease is held. NULL selects the first Gaudi 2.
-        let fd = unsafe { (api.hlthunk_open)(scal::HLTHUNK_DEVICE_GAUDI2, ptr::null()) };
-        let open_error = (fd < 0).then(std::io::Error::last_os_error);
-        let restored = scal::restore_signals();
-        if let Some(error) = open_error {
-            if error.raw_os_error().is_some_and(|code| code > 0) {
-                return Err(format!("hlthunk_open failed ({fd}), last OS error = {error}").into());
+        let mut attempts = 0;
+        let (fd, restored) = loop {
+            attempts += 1;
+            // Some failures leave errno untouched. Discard stale state, then
+            // snapshot the calling thread's error before any application hook.
+            set_errno(0);
+            // SAFETY: a single device lease is held. NULL selects the first Gaudi 2.
+            let fd = unsafe { (api.hlthunk_open)(scal::HLTHUNK_DEVICE_GAUDI2, ptr::null()) };
+            let open_error = (fd < 0).then(std::io::Error::last_os_error);
+            // Restore before any pause so a stop reaches the application.
+            let restored = scal::restore_signals();
+            let Some(error) = open_error else {
+                break (fd, restored);
+            };
+            let code = error.raw_os_error().unwrap_or(0);
+            if fd == -1
+                && code == ENOMEM
+                && attempts < OPEN_ATTEMPTS
+                && restored.is_ok()
+                && pause_before_reopen(attempts)
+            {
+                continue;
             }
-            return Err(format!("hlthunk_open failed ({fd})").into());
-        }
+            let mut message = format!("hlthunk_open failed ({fd})");
+            if code > 0 {
+                message.push_str(&format!(", last OS error = {error}"));
+            }
+            if attempts > 1 {
+                message.push_str(&format!(", attempts = {attempts}"));
+            }
+            return Err(message.into());
+        };
         let mut dev = Self {
             api,
             fd,

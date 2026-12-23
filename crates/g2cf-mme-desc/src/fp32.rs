@@ -137,6 +137,13 @@ impl Fp32Gemm {
         self.0.m.div_ceil(self.0.layout.tile_shape(self.0.m).0)
     }
 
+    /// Rows and columns of one full tile. The last tile in either direction
+    /// may be smaller. Tiles advance across columns first, then rows.
+    pub const fn tile_shape(&self) -> [u32; 2] {
+        let (rows, columns) = self.0.layout.tile_shape(self.0.m);
+        [rows, columns]
+    }
+
     /// Rebind B and check its full extent as in [Gemm::with_b_address].
     pub fn with_b_address(self, address: u64) -> Result<Self, Error> {
         self.0.with_b_address(address).map(Self)

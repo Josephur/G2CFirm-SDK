@@ -61,10 +61,10 @@ fn policies() -> Vec<Signaling> {
     all
 }
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -72,20 +72,22 @@ impl Rng {
     }
 }
 
-struct Graphs {
-    state: ResidentState,
-    rng: Rng,
+pub(super) struct Graphs {
+    pub(super) state: ResidentState,
+    pub(super) rng: Rng,
     kernel: StagedKernel,
-    weights: ResidentBuffer,
+    pub(super) weights: ResidentBuffer,
     // Trains in one graph need consecutive route words.
     routes: ResidentBuffer,
     routed: u64,
     ordered: bool,
-    nodes: Vec<Node>,
+    /// Draws unused space ahead of each buffer, to vary addresses alone.
+    pub(super) gaps: Option<Rng>,
+    pub(super) nodes: Vec<Node>,
 }
 
 impl Graphs {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         let mut state = make_compact_state(HBM_BASE, 512 << 20, 8 << 20);
         let kernel = stage_offline(&mut state, &table_free_kernel());
         // Large enough for every B below. All products only read it.
@@ -100,11 +102,18 @@ impl Graphs {
             routed: 0,
             // Some policies only take independent work.
             ordered: seed.is_multiple_of(2),
+            gaps: None,
             nodes: Vec::new(),
         }
     }
 
-    fn hbm(&mut self, bytes: u64) -> Span {
+    pub(super) fn hbm(&mut self, bytes: u64) -> Span {
+        if let Some(rng) = &mut self.gaps {
+            let bytes = (1 + rng.below(8192) as u64) * CACHE_LINE;
+            self.state
+                .alloc_data(Memory::Hbm, bytes, CACHE_LINE)
+                .unwrap();
+        }
         self.state
             .alloc_data(Memory::Hbm, bytes, PAGE)
             .unwrap()
@@ -112,7 +121,7 @@ impl Graphs {
     }
 
     // Any subset of earlier nodes is a valid set of extra control edges.
-    fn after(&mut self) -> Vec<usize> {
+    pub(super) fn after(&mut self) -> Vec<usize> {
         let keep = if self.ordered {
             [0, 1, 4][self.rng.below(3)]
         } else {
@@ -123,7 +132,7 @@ impl Graphs {
             .collect()
     }
 
-    fn push(&mut self, op: Operation, after: Vec<usize>) -> usize {
+    pub(super) fn push(&mut self, op: Operation, after: Vec<usize>) -> usize {
         self.nodes.push(Node { op, after });
         self.nodes.len() - 1
     }
@@ -166,7 +175,7 @@ impl Graphs {
         )
     }
 
-    fn add(&mut self, kind: usize) {
+    pub(super) fn add(&mut self, kind: usize) {
         let after = self.after();
         match kind {
             // One tile up to dozens, with short edges in M and N.

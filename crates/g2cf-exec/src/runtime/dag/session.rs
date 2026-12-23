@@ -1635,7 +1635,7 @@ impl ResidentState {
         } else {
             Dag::page_count(nodes)?
         };
-        let (first_page, slot_span) = self
+        let (mut first_page, mut slot_span) = self
             .shared
             .find_command_slot(max_pages, matches!(signaling, Signaling::Fused { .. }))
             .ok_or(packets::PacketError::CommandSpace)?;
@@ -1688,28 +1688,52 @@ impl ResidentState {
             None
         };
 
-        let mut graph = Dag::compile(
-            input,
-            &self.data_buffers,
-            slot_span,
-            &used_kernels,
-            pool,
-            h6,
-            match (compact.map(|c| c.table_pool), signaling) {
-                (Some(_), Signaling::Chains) => return Err("expected stock chains".into()),
-                (Some(table), Signaling::Fused { depth, policy, .. }) => Signaling::Fused {
-                    table: Some(table),
-                    depth,
-                    policy,
-                },
-                (Some(table), Signaling::Windowed(policy)) => {
-                    Signaling::CompactWindowed(table, policy)
-                }
-                (Some(table), Signaling::Grouped) => Signaling::CompactGrouped(table),
-                (Some(table), _) => Signaling::Compact(table),
-                (None, _) => signaling,
+        let lowering = match (compact.map(|c| c.table_pool), signaling) {
+            (Some(_), Signaling::Chains) => return Err("expected stock chains".into()),
+            (Some(table), Signaling::Fused { depth, policy, .. }) => Signaling::Fused {
+                table: Some(table),
+                depth,
+                policy,
             },
-        )?;
+            (Some(table), Signaling::Windowed(policy)) => Signaling::CompactWindowed(table, policy),
+            (Some(table), Signaling::Grouped) => Signaling::CompactGrouped(table),
+            (Some(table), _) => Signaling::Compact(table),
+            (None, _) => signaling,
+        };
+        let compile = |slot| {
+            Dag::compile(
+                input,
+                &self.data_buffers,
+                slot,
+                &used_kernels,
+                pool,
+                h6,
+                lowering,
+            )
+        };
+        let mut graph = compile(slot_span)?;
+        // The bound picks a run far longer than a windowed image needs.
+        // Encode again in the first run that fits the image, so that small
+        // programs fill small holes and long runs stay whole. The size does
+        // not depend on the address. Without a hole below there is no
+        // second pass.
+        if matches!(
+            signaling,
+            Signaling::Fused {
+                policy: Fusion::WindowedTiled,
+                ..
+            }
+        ) {
+            let pages = graph.image().1.len() / PAGE as usize;
+            if let Some((first, span)) = self
+                .shared
+                .find_command_slot(pages, false)
+                .filter(|&(first, _)| first < first_page)
+            {
+                graph = compile(span)?;
+                (first_page, slot_span) = (first, span);
+            }
+        }
         let mut shared_table_id = None;
         if let Some(c) = compact {
             let plan = graph.compact_plan().ok_or("missing Compact MME plan")?;
@@ -2735,6 +2759,12 @@ impl DagSession {
         self.state.shared.total_command_pages()
     }
 
+    /// Credits in the compute completion group of this session. Pass this
+    /// value to [Dag::tiled_window_pages] to count for the open device.
+    pub fn completion_depth(&self) -> u32 {
+        self.session.compute.state.sos_num
+    }
+
     /// Explicitly restore both MME ARCs to `MODE_PASSTHROUGH` (`mode == 0`)
     /// and original `ARC_REGION6_HBM2` windows while idle.
     pub fn restore_mme_passthrough(&mut self) -> Result<()> {
@@ -3061,14 +3091,19 @@ impl DagSession {
     /// with [DagBinder::with_tiled_dependencies]. Such a program runs only
     /// as a whole, through [Self::run], [Self::run_sequence], [Self::run_streamed]
     /// or the unmarked sequence profiles. Queue and marker traces refuse it.
+    ///
+    /// The program keeps exactly [Dag::tiled_window_pages] command pages and
+    /// needs no more during preparation. It takes the first contiguous free
+    /// run of that size. If none exists the call fails with
+    /// [`PacketError::CommandSpace`], even when more pages are free in shorter
+    /// runs. No page is taken and the session stays usable.
+    ///
+    /// [`PacketError::CommandSpace`]: crate::packets::PacketError::CommandSpace
     pub fn prepare_tiled_windows(
         &mut self,
         bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
     ) -> Result<PreparedDag> {
-        if self.mme.is_some() || self.has_compact_mme() {
-            return Err("stock tiled windows require a stock MME owner".into());
-        }
-        self.prepare_optimized(Fusion::WindowedTiled, bind)
+        self.prepare_tiled_windows_reusing(&[], bind)
     }
 
     /// Like [Self::prepare_tiled_windows], for a graph that rewrites caller
@@ -3099,11 +3134,7 @@ impl DagSession {
             let binder = DagBinder { state: &self.state };
             bind(&binder)?
         };
-        let signaling = Signaling::Fused {
-            table: None,
-            depth: self.session.compute.state.sos_num,
-            policy: Fusion::WindowedTiled,
-        };
+        let signaling = Signaling::tiled_windows(self.completion_depth());
         self.prepare_graph(&GraphNodes::plain(&nodes).reusing(reuse), signaling, None)
     }
 
@@ -4069,6 +4100,7 @@ impl DagSession {
 pub(super) mod tests {
     mod capacity;
     mod page_bound;
+    mod window_pages;
     use super::*;
     use crate::{
         kernel::Kernel,

@@ -271,6 +271,9 @@ then `chain-pilot target/fp32-add.bin` before `chain target/fp32-add.bin`
 for alternating TPC and MME operations. The paired comparisons use
 `forward` and `reverse` for products, or `add-forward` and `add-reverse`
 with the add text path for a dependent residual.
+`pages target/fp32-add.bin` compares offline page counts with the pages a
+session keeps and places programs in a fragmented command arena.
+`check-add` prints the same counts without a device.
 
 ## Resident compute graphs
 
@@ -323,6 +326,16 @@ command image under any policy. Add `Dag::TPC_NODE_PAGES` for each kernel
 that needs H6. Put the totals in a `CommandFootprint` and use its
 `shared_bytes()`. The sum is sufficient but can be much larger than the
 pages kept after preparation.
+
+For programs of `prepare_tiled_windows` and
+`prepare_tiled_windows_reusing`, call
+`Dag::tiled_window_pages(&nodes, &reuse, depth)` instead. It runs the
+session's own encoder and returns the pages the program keeps. The stock
+depth is 128, and an open session reports it as `completion_depth()`. The
+count is exact for the addresses in the nodes. With placeholder addresses
+it is an estimate, not a bound, so keep the sizes, order and alignment of
+the real allocations. Nodes with kernels that need H6 are refused: use the
+bound for those programs.
 
 If a program does not fit, preparation returns an error that downcasts to
 `PacketError::CommandSpace` and leaves the session unchanged. Release
@@ -409,6 +422,28 @@ shared memory separately for kernel windows and command pages.
 
 The included `tpc/build-route.sh` builds the generic publisher. Use
 `--dag-compact-preflight` before the guarded `--dag-compact` fixture.
+
+### Skipping empty tiles of an FP32 product
+
+`CompactTrain::from_fp32(product, routes)` turns each tile of a checked
+`Fp32Gemm` into a slot. For slot `s`, the host writes
+`rows << 16 | s % count()` for a live tile or `0` for an empty one, and may
+rewrite the words between runs. Empty tiles and clipped rows keep their
+output bytes.
+
+* Inputs are BF16 with dense `BLayout::Nk` B. The output is FP32.
+* One train covers 1–64 equal tiles of at most 64 rows. See
+  `Fp32Gemm::tile_shape`. Split taller products by rows.
+* A and C pitches reach 65,536 elements. Larger ones return
+  `PacketError::Pitch`.
+* Only the image behind `DagSession::open_compact_mme_sram_b` accepts these
+  runs. V5 programs refuse them.
+
+On one HL-225, a 256 × 128 × 65,536 product took 37.6 µs with 8 of 64
+tiles live, 79.7 µs with all live, and 78.9 µs as a packed stock list. Keep
+the stock list when most tiles have work. All 60 output comparisons matched
+on every byte. A or C in SRAM and routes written by a TPC are untested. The
+`compact_tiles` example checks the plans offline.
 
 ## Compact completion reports
 
