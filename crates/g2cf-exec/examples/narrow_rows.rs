@@ -2,7 +2,8 @@
 //! Row mappings of dense products with 128 to 512 output columns. The
 //! default mode only builds the plans. Live modes compare each mapping
 //! with an integer reference and, on arbitrary bit patterns, with the
-//! ordinary 64-row plan.
+//! ordinary 64-row plan. The list modes compare shared lists of row tiles
+//! with one dispatch per tile.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[path = "narrow_rows/live.rs"]
 mod live;
@@ -19,7 +20,12 @@ fn main() -> plans::Result<()> {
         ["check"] => live::run(0, false),
         ["forward"] => live::run(40, false),
         ["reverse"] => live::run(40, true),
-        _ => Err("usage: narrow_rows [offline | check | forward | reverse]".into()),
+        ["lists"] => live::run_lists(false),
+        ["lists-reverse"] => live::run_lists(true),
+        _ => Err(
+            "usage: narrow_rows [offline | check | forward | reverse | lists | lists-reverse]"
+                .into(),
+        ),
     }
 }
 

@@ -56,6 +56,26 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Exact FP8-143 widths
+
+Image pins are unchanged.
+
+* `fp8_143_long_nk`, `with_repeated_nk`, `with_tall_nk` and
+  `fp8_143_panel_nk` now take K from 128 and N in steps of 128, as the BF16
+  walks do. FP8 weights at such widths need no zero padding. Repeated and
+  panel walks need both exponent biases at 7. On one HL-225 the exact width
+  finished sooner in 3,176 of 3,384 pairs. Gains were small at N = 5376.
+* By default, tiled graphs also group aligned, dense `Gemm::fp8_143` N×K
+  products of up to 256 rows, or of more than 64 tiles. Recompute credits
+  and command pages before upgrading an existing schedule.
+* `with_panel_walk` with `hold = true` returns `None` for every BF16 panel
+  again. The previous snapshot accepted K up to 2560, which has not run on
+  a card.
+
+The previous snapshot listed `Gemm::bf16_nk` at N = 128 or 256 in shared
+lists as untested. All 608 device calls have since matched separate
+dispatches.
+
 ### Exact matrix widths, short FP8 lists and larger command arenas
 
 Image pins are unchanged. Two defaults change the encoded plan, with
@@ -72,8 +92,7 @@ exact outputs:
 New options and limits:
 
 * `bf16_long_nk`, `with_repeated_nk`, `with_tall_nk` and `bf16_panel_nk`
-  take K from 128 and N in steps of 128, without zero padding. The FP8-143
-  versions keep K from 4096 and N in steps of 512. In `with_panel_walk`
+  take K from 128 and N in steps of 128, without zero padding. In `with_panel_walk`
   the *width* is still a multiple of 512. For N = 3840 pass 4096: the last
   block clips. A width of 3840 returns `None`, which `unwrap_or` hides.
 * `Gemm::bf16_nk` takes N = 128 and 256. `with_tall_rows`,
@@ -95,8 +114,7 @@ of `PacketError::Length`. The text is still "insufficient free shared HBM
 command pages".
 
 The changes were checked on hardware separately. `CommandSpace` was
-checked offline only. `Gemm::bf16_nk` at N = 128 or 256 with several
-row-block tiles in one shared list has not run on a card.
+checked offline only.
 The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/30f60847e14f221e4fa8cd3a0f1ef3adbfc1660a)
 corresponds to upstream revision `bb5a934`.
 
@@ -153,7 +171,7 @@ firmware profiles are unchanged.
 For dense projections with B already stored as N rows of K, use
 `Gemm::bf16_long_nk` or `Gemm::fp8_143_long_nk`. Both accept 1–256
 rows and K up to 32768 in steps of 128. BF16 takes K from 128 and N in
-steps of 128. FP8-143 takes K from 4096 and N in steps of 512. Use 128-byte-aligned user HBM addresses with element strides
+steps of 128, and so does FP8-143. Use 128-byte-aligned user HBM addresses with element strides
 K, K and N. Each output traverses K before one final BF16 conversion.
 FP8-143 exponent biases are independent. Channel scaling remains a
 separate operation. The original constructors keep their limits.
@@ -248,7 +266,7 @@ boundaries. Keep the original plan where a shorter list costs more.
 | --- | --- | --- |
 | Wide columns, short K | Dense BF16 A and transposed B. K 128–1024 by 128, N 128, 256 or 512–4096 by 512 | `Gemm::bf16_nk` stores BF16. Use `Fp32Gemm::new` with `BLayout::Nk` for FP32 output. Both support `with_row_block(rows)` with 128, 256 or 512 rows for M = 96–2048 in steps of 32. M may also be a multiple of 512 through 8192 with 512-row blocks. |
 | Narrow columns | Dense BF16 or FP8-143 A and B, `BLayout::Kn`, K 256–4096 by 128, N = 128 or 256 | `Fp32Gemm::with_split_rows()` divides a block of up to 512 rows between both engines. Requires M divisible by 16. Both engines read B, which can cost more for small M. The FP32 constructors select this mapping for M above 2048, in multiples of 512 through 8192. |
-| Long K | Dense BF16 or FP8-143, B in HBM as N rows of K. M 256–1024 by 256. BF16: K 128–32768 and N 128–262144 by 128. FP8-143: K 4096–32768 by 128, N 512–32768 by 512 | `Gemm::bf16_panel_nk` and `Gemm::fp8_143_panel_nk` store BF16. `with_panel_walk(height, width, hold)` selects a height of 256 or 512 dividing M and a width of 512–32768 by 512. |
+| Long K | Dense BF16 or FP8-143, B in HBM as N rows of K. M 256–1024 by 256. K 128–32768 and N 128–262144, both by 128 | `Gemm::bf16_panel_nk` and `Gemm::fp8_143_panel_nk` store BF16. `with_panel_walk(height, width, hold)` selects a height of 256 or 512 dividing M and a width of 512–32768 by 512. |
 
 For the first two choices each of A, B and C can be in HBM or SRAM.
 
@@ -553,6 +571,9 @@ Exact N×K widths, 128-column and 128-row plans, short FP8-143 lists,
 `PacketError::CommandSpace`, plan selection at open, the command page
 bound and the larger arenas come from upstream revision
 `9ad4f6868af2d8f989b0a306c48bdb2c3e23be49`.
+
+Exact FP8-143 N×K widths and the BF16 hold check come from upstream
+revision `45f3774b00071ed354c74da230fe92c3cfbb729c`.
 
 ## License
 

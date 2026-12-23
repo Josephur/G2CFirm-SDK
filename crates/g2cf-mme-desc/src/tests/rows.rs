@@ -334,10 +334,7 @@ fn panel_rejects_unsafe_repeats_and_cross_aperture_views() {
         (m, k, 262144 + 128),
     ] {
         assert!(panel(mm, kk, nn, false, A).is_err());
-    }
-    // FP8-143 keeps its qualified range.
-    for (kk, nn) in [(3968, n), (k, n + 128), (k, 32768 + 512)] {
-        assert!(panel(m, kk, nn, true, A).is_err());
+        assert!(panel(mm, kk, nn, true, A).is_err());
     }
     let error = Err(LayoutError::Matrix(Error::Address));
     let hot = SRAM_BASE_ADDR;

@@ -34,15 +34,13 @@ fn packed_nk(g: &g2cf_mme_desc::Gemm) -> bool {
             // Short products that Gemm::bf16_nk also builds keep their
             // existing list boundaries outside the stock windows.
             g2cf_mme_desc::Input::Bf16 => {
-                (128..=32768).contains(&k)
-                    && n.is_multiple_of(128)
-                    && (g.is_panel() || k > 1024 || n > 4096 || !n.is_multiple_of(512))
+                g.is_panel() || k > 1024 || n > 4096 || !n.is_multiple_of(512)
             }
-            g2cf_mme_desc::Input::Fp8_143 { .. } => {
-                (4096..=32768).contains(&k) && n.is_multiple_of(512)
-            }
+            g2cf_mme_desc::Input::Fp8_143 { .. } => true,
         }
+        && (128..=32768).contains(&k)
         && k.is_multiple_of(128)
+        && n.is_multiple_of(128)
         && g.row_strides() == [k, k, n]
         && g.matrix_spans()
             .iter()
@@ -198,7 +196,7 @@ impl Dag {
     /// to 64 rows and 2–64 tiles, for BF16 with K×N weights and for
     /// FP8-143 with N×K weights. Packed N×K products in the long
     /// reduction geometry (BF16 or FP8-143, up to 256 rows) also group
-    /// tiles. A wider one of these uses consecutive 64-tile lists and one
+    /// tiles, including equal products from [`g2cf_mme_desc::Gemm::fp8_143`]. A wider one of these uses consecutive 64-tile lists and one
     /// final list of up to 64. Its complete sequence and any outgoing
     /// signal must fit one completion window.
     /// Each physical tile still occupies one MME slot.

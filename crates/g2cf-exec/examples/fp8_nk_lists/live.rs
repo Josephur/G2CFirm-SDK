@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use super::cases::{Data, Result};
+use super::cases::{Data, ROWS, Result, fp8};
 use g2cf_exec::{
     kernel::Kernel,
     packets::dag::{Node, Operation},
@@ -9,7 +9,6 @@ use g2cf_exec::{
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp8Matrix, Gemm};
 
 const PAD: usize = 4096;
-const MAX_ROWS: usize = 256;
 const CHUNK: usize = 32 << 20;
 
 /// Which work shares the graph with the product.
@@ -21,11 +20,25 @@ enum Graph {
     Four,
     /// Four products in sequence, then a TPC copy of the last output.
     Chain,
+    /// One product, then a TPC copy of its output.
+    Tail,
 }
 impl Graph {
     fn products(self) -> usize {
-        if self == Self::One { 1 } else { 4 }
+        if matches!(self, Self::One | Self::Tail) {
+            1
+        } else {
+            4
+        }
     }
+    fn copies(self) -> bool {
+        matches!(self, Self::Chain | Self::Tail)
+    }
+}
+
+/// First A row of product `i`. Tall products share some of the rows.
+fn first_row(m: usize, i: usize) -> usize {
+    i * m.min((ROWS - m) / 3)
 }
 
 /// How the tiles are dispatched.
@@ -71,6 +84,30 @@ fn cases(mode: &str) -> Vec<Case> {
                 case(128, 63 * 4096 + 128, [7, 7], &[1, 4], &[One]),
             ]
         }
+        // More than 64 rows, and more tiles than one list holds.
+        "tall-check" => vec![
+            case(2048, 2560, [7, 7], &[65, 100, 128, 200, 256], &all),
+            case(1536, 1536, [7, 7], &[65, 128, 256], &all),
+            case(128, 640, [7, 7], &[65, 128, 256], &all),
+            case(3840, 3840, [7, 7], &[128, 256], &all),
+            case(4096, 1152, [7, 7], &[1, 65, 256], &all),
+            case(2048, 2560, [11, 7], &[128], &all),
+            case(1536, 17 * 1024, [7, 7], &[256], &[One, Tail]),
+            case(128, 64 * 4096 + 128, [7, 7], &[1, 4], &[One, Tail]),
+        ],
+        "tall-forward" | "tall-reverse" => {
+            let mut v = vec![
+                case(2048, 2560, [7, 7], &[128, 256], &all),
+                case(1536, 1536, [7, 7], &[128, 256], &all),
+                case(3840, 3840, [7, 7], &[128, 256], &all),
+                case(1536, 17 * 1024, [7, 7], &[256], &[One, Tail]),
+                case(128, 64 * 4096 + 128, [7, 7], &[1], &[One, Tail]),
+            ];
+            if mode == "tall-reverse" {
+                v.reverse();
+            }
+            v
+        }
         _ => {
             let mut v = vec![
                 case(2048, 12288, [7, 7], &[1, 4, 16, 64], &all),
@@ -84,22 +121,6 @@ fn cases(mode: &str) -> Vec<Case> {
             v
         }
     }
-}
-
-/// Exact FP8-143 bytes of BF16 values with up to four significant bits.
-fn fp8(bf16: &[u8], bias: u8) -> Vec<u8> {
-    bf16.chunks_exact(2)
-        .map(|x| {
-            let v = u16::from_le_bytes([x[0], x[1]]);
-            let sign = (v >> 8) as u8 & 0x80;
-            if v & 0x7fff == 0 {
-                return sign;
-            }
-            let exponent = i32::from(v >> 7 & 0xff) - 127 + i32::from(bias);
-            assert!(v & 0xf == 0 && (1..15).contains(&exponent));
-            sign | (exponent as u8) << 3 | (v >> 4 & 7) as u8
-        })
-        .collect()
 }
 
 fn product([m, k, n]: [usize; 3], bias: [u8; 2], [a, b, c]: [u64; 3]) -> Result<Gemm> {
@@ -144,7 +165,7 @@ fn nodes(
     let mut nodes = vec![];
     for i in 0..graph.products() {
         let at = [
-            x.a.address() + (128 + i * m * k) as u64,
+            x.a.address() + (128 + first_row(m, i) * k) as u64,
             x.b.address() + 128,
             x.c.address() + slot(m, n, i) as u64,
         ];
@@ -152,12 +173,12 @@ fn nodes(
             op: Operation::Gemm(product([m, k, n], case.bias, at)?),
             after: i
                 .checked_sub(1)
-                .filter(|_| graph == Graph::Chain)
+                .filter(|_| graph.copies())
                 .into_iter()
                 .collect(),
         });
     }
-    if graph == Graph::Chain {
+    if graph.copies() {
         // Adding zero copies the output, including the last tile.
         let lines = m * n / 128;
         let last = graph.products() - 1;
@@ -217,12 +238,13 @@ fn compare(s: &mut DagSession, b: ResidentBuffer, at: u64, want: &[u8], what: &s
 }
 
 fn sweep(s: &mut DagSession, mode: &str, kernel: &Kernels<'_>) -> Result<()> {
-    let timed = matches!(mode, "forward" | "reverse");
+    let timed = mode.ends_with("forward") || mode.ends_with("reverse");
+    let reverse = mode.ends_with("reverse");
     let list = cases(mode);
     let largest = |f: &dyn Fn(&Case) -> usize| list.iter().map(f).max().unwrap() as u64;
     let rows = |c: &Case| c.rows.iter().max().copied().unwrap();
     let bytes = [
-        largest(&|c| MAX_ROWS * c.k + 2 * PAD),
+        largest(&|c| ROWS * c.k + 2 * PAD),
         largest(&|c| c.n * c.k + 2 * PAD),
         largest(&|c| slot(rows(c), c.n, 4) + PAD),
         largest(&|c| 2 * rows(c) * c.n + 2 * PAD),
@@ -243,7 +265,7 @@ fn sweep(s: &mut DagSession, mode: &str, kernel: &Kernels<'_>) -> Result<()> {
         let (k, n) = (case.k, case.n);
         let d = Data::new(k, n, 0x1f35 + k as u32 + n as u32);
         let step = CHUNK / (2 * k);
-        let mut inputs = vec![(x.a, 128, fp8(&d.a(MAX_ROWS, k), case.bias[0]))];
+        let mut inputs = vec![(x.a, 128, fp8(&d.a(ROWS, k), case.bias[0]))];
         for j in (0..n).step_by(step) {
             let part = fp8(&d.b(j, step.min(n - j), k), case.bias[1]);
             inputs.push((x.b, (128 + j * k) as u64, part));
@@ -252,7 +274,9 @@ fn sweep(s: &mut DagSession, mode: &str, kernel: &Kernels<'_>) -> Result<()> {
             s.upload_range(*b, *at, v)?;
             compare(s, *b, *at, v, "input upload")?;
         }
-        let most = rows(case) * case.graphs.iter().map(|g| g.products()).max().unwrap();
+        let last = case.graphs.iter().map(|g| g.products() - 1).max().unwrap();
+        let ends = case.rows.iter().map(|&m| first_row(m, last) + m);
+        let most = ends.max().unwrap();
         let full = d.c(most, n);
         for &m in &case.rows {
             let block = 2 * m * n;
@@ -261,15 +285,17 @@ fn sweep(s: &mut DagSession, mode: &str, kernel: &Kernels<'_>) -> Result<()> {
                 let mut want = pattern(slot(m, n, count) + PAD);
                 let active: Vec<_> = (0..count).map(|i| (slot(m, n, i), block)).collect();
                 for (i, &(at, len)) in active.iter().enumerate() {
-                    want[at..at + len].copy_from_slice(&full[i * block..][..block]);
+                    let first = first_row(m, i) * 2 * n;
+                    want[at..at + len].copy_from_slice(&full[first..][..block]);
                 }
                 let mut copy = pattern(block + 2 * PAD);
-                copy[PAD..PAD + block].copy_from_slice(&full[(count - 1) * block..][..block]);
+                copy[PAD..PAD + block]
+                    .copy_from_slice(&full[first_row(m, count - 1) * 2 * n..][..block]);
                 let mut arms = vec![Arm::Separate, Arm::Packed];
                 if !timed {
                     arms.push(Arm::Windows);
                 }
-                if mode == "reverse" {
+                if reverse {
                     arms.reverse();
                 }
                 let mut programs: Vec<(Arm, PreparedDag)> = vec![];
@@ -297,6 +323,11 @@ fn sweep(s: &mut DagSession, mode: &str, kernel: &Kernels<'_>) -> Result<()> {
                 for (arm, p) in &programs {
                     let expected = match arm {
                         Arm::Separate => p.increments() >= wds,
+                        // One list per 64 tiles, then the copy's signals.
+                        _ if tiles > 64 => {
+                            let extra = p.increments() - tiles.div_ceil(64);
+                            (extra != 0) == graph.copies() && extra <= 3
+                        }
                         _ => p.increments() == wds.div_ceil(64 / tiles * tiles),
                     };
                     if !expected {
@@ -310,7 +341,7 @@ fn sweep(s: &mut DagSession, mode: &str, kernel: &Kernels<'_>) -> Result<()> {
                 for round in 0..if timed { 14 } else { 1 } {
                     let len = programs.len();
                     for pos in 0..len {
-                        let flip = (round % 2 == 1) != (mode == "reverse");
+                        let flip = (round % 2 == 1) != reverse;
                         let (arm, p) = &programs[if flip { len - 1 - pos } else { pos }];
                         refill(s, x.c, &want, &active)?;
                         refill(s, x.y, &copy, &[(PAD, block)])?;
@@ -329,7 +360,7 @@ fn sweep(s: &mut DagSession, mode: &str, kernel: &Kernels<'_>) -> Result<()> {
                         }
                         let what = format!("{arm:?} {graph:?} {m} {k} {n}");
                         compare(s, x.c, 0, &want, &what)?;
-                        if graph == Graph::Chain {
+                        if graph.copies() {
                             compare(s, x.y, 0, &copy, &what)?;
                         }
                         calls += 1;
@@ -417,12 +448,12 @@ pub fn offline() -> Result<()> {
         }
     }
     let mut plans = 0;
-    for mode in ["pilot", "check", "forward", "reverse"] {
+    for mode in ["pilot", "check", "forward", "tall-check", "tall-forward"] {
         for case in cases(mode) {
             for &m in &case.rows {
                 let at = [0, 1 << 30, 2 << 30].map(|x| 0x1001_6000_0000_0000 + x);
                 let g = product([m, case.k, case.n], case.bias, at)?;
-                assert!((2..=64).contains(&g.tile_count()));
+                assert!(g.tile_count() > 1);
                 plans += case.graphs.len();
             }
         }

@@ -164,10 +164,13 @@ fn fp8_nk_consumer_waits_for_the_last_of_2_to_64_tiles() {
 
 #[test]
 fn fp8_nk_beyond_the_limits_keeps_one_dispatch_per_tile() {
-    // 65 tiles, and 65 rows in two row tiles.
+    // N inside a cache line misses the packed walks, which also take 65
+    // tiles or more than 64 rows. So does a base inside a line.
+    let shifted = fp8(65, 2048, 12288, 64, [7, 7]);
     for g in [
         fp8(1, 128, 64 * 4096 + 1, 0, [7, 7]),
-        fp8(65, 2048, 12288, 0, [7, 7]),
+        fp8(65, 2048, 12288 - 1, 0, [7, 7]),
+        shifted,
     ] {
         let nodes = gemms(&[g], false);
         let old = build(&nodes, Fusion::MixedPipeline, 0).unwrap();
@@ -188,6 +191,37 @@ fn fp8_nk_beyond_the_limits_keeps_one_dispatch_per_tile() {
     assert_eq!(d.dispatch_nodes(0), Some(&[0, 1][..]));
     assert_eq!(d.dispatch_nodes(1), Some(&[2][..]));
     check_registers(&d, &nodes, &[]);
+}
+
+#[test]
+fn fp8_nk_on_whole_lines_packs_more_rows_and_more_tiles() {
+    for (m, k, n, tiles) in [
+        (65, 2048, 12288, 24),
+        (128, 2048, 2560, 6),
+        (200, 1536, 1536, 8),
+        (256, 3840, 3840, 16),
+        (256, 4096, 640, 4),
+        // Three and two lists for one product.
+        (256, 3840, 32768 + 128, 132),
+        (1, 128, 64 * 4096 + 128, 65),
+    ] {
+        let g = fp8(m, k, n, 0, [7, 7]);
+        assert_eq!(g.tile_count(), tiles);
+        let nodes = gemms(&[g], false);
+        for (policy, depth) in [
+            (Fusion::TiledMixed, 0),
+            (Fusion::TiledMixed, 128),
+            (Fusion::WindowedTiled, 5),
+        ] {
+            let d = build(&nodes, policy, depth).unwrap();
+            assert_eq!(d.increments(), tiles.div_ceil(64));
+            assert_eq!((d.issued_mme_wds, d.stock_mme_wds), (tiles, tiles));
+            check_registers(&d, &nodes, &[]);
+            let old = build(&nodes, Fusion::MixedPipeline, 0).unwrap();
+            assert_eq!(old.increments(), tiles);
+            assert!(d.image().1.len() <= old.image().1.len());
+        }
+    }
 }
 
 #[test]

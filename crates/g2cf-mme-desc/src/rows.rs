@@ -169,7 +169,7 @@ impl Gemm {
         )
     }
     /// As [Self::bf16_panel_nk] with two FP8-143 inputs at exponent
-    /// bias 7, K in 4096..=32768 by 128 and N in 512..=32768 by 512.
+    /// bias 7 and the same limits on M, K and N.
     /// The output remains BF16. For a sufficiently short K,
     /// [Self::with_panel_walk] can reuse A without allocating SRAM.
     pub fn fp8_143_panel_nk(
@@ -202,12 +202,8 @@ impl Gemm {
         if !(256..=1024).contains(&m) || !m.is_multiple_of(256) {
             return Err(Error::Rows.into());
         }
-        packed_columns(input, k, n)?;
-        let max_n = match input {
-            Input::Bf16 => 262_144,
-            Input::Fp8_143 { .. } => 32768,
-        };
-        if n > max_n {
+        packed_columns(k, n)?;
+        if n > 262_144 {
             return Err(LayoutError::Columns);
         }
         if views.map(|(_, _, s)| s) != [k, k, n] {
@@ -266,9 +262,11 @@ impl Gemm {
     /// activation consumes the entire reduction dimension. The final
     /// column block clips to the remaining columns.
     ///
-    /// Heights of 256 or 512 must divide M. Widths are multiples of 512
-    /// from 512 through 32768. A width of N makes one column walk per row
-    /// block. Set `hold` to keep A in the matrix
+    /// Heights of 256 or 512 must divide M. `width` is a multiple of 512
+    /// from 512 through 32768, even when N is not. Any other width returns
+    /// `None`. Round N up for one column walk per row block, for example
+    /// `n.next_multiple_of(512)` = 4096 at N = 3840. The walk still writes
+    /// exactly N columns. Set `hold` to keep A in the matrix
     /// engine's input scratch buffers across the column loop.
     /// This requires FP8-143 inputs with K at most 5120. The hold mode
     /// is opt-in because its benefit depends on placement and width.
@@ -287,7 +285,8 @@ impl Gemm {
         // repeat to the largest qualified footprint, in 128-byte lines.
         const MAX_LINES: u32 = 2560;
         let lines = 64 * (self.layout.k / 128) * self.input.bytes();
-        if hold && lines > MAX_LINES {
+        // Short BF16 panels would fit too, but have not run on a device.
+        if hold && (self.input == Input::Bf16 || lines > MAX_LINES) {
             return None;
         }
         self.layout.rows = Rows::Panel {

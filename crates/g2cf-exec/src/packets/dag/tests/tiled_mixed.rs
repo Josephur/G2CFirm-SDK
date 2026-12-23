@@ -296,7 +296,6 @@ fn tiled_mixed_preserves_unqualified_product_layouts() {
         Operation::Gemm(fp8(m, BLayout::Nk, [k + 128, k, n])),
         Operation::Gemm(fp8(m, BLayout::Nk, [k, k + 128, n])),
         Operation::Gemm(fp8(m, BLayout::Nk, [k, k, n + 64])),
-        Operation::Gemm(fp8(65, BLayout::Nk, [k, k, n])),
         Operation::Fp32(fp32),
         Operation::Gemm(wide(65, 64, n, 0)),
     ] {

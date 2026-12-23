@@ -150,17 +150,13 @@ impl Layout {
     }
 }
 
-/// K and N accepted by the long, tall, repeated and panel N×K walks.
-/// FP8-143 keeps the narrower range it was qualified with.
-pub(super) fn packed_columns(input: Input, k: u32, n: u32) -> Result<(), LayoutError> {
-    let (min_k, n_step) = match input {
-        Input::Bf16 => (128, 128),
-        Input::Fp8_143 { .. } => (4096, 512),
-    };
-    if !(min_k..=32768).contains(&k) || !k.is_multiple_of(128) {
+/// K and N accepted by the long, tall, repeated and panel N×K walks, in
+/// elements for BF16 and FP8-143. A 128-element FP8 step is one full line.
+pub(super) fn packed_columns(k: u32, n: u32) -> Result<(), LayoutError> {
+    if !(128..=32768).contains(&k) || !k.is_multiple_of(128) {
         return Err(LayoutError::Reduction);
     }
-    if n == 0 || !n.is_multiple_of(n_step) {
+    if n == 0 || !n.is_multiple_of(128) {
         return Err(LayoutError::Columns);
     }
     Ok(())
@@ -278,8 +274,9 @@ impl Gemm {
     }
 
     /// As [Self::bf16_long_nk], with FP8-143 operands, independent
-    /// exponent biases and a single BF16 store. K starts at 4096 and N is
-    /// a multiple of 512. Channel scaling remains separate. [Self::fp8_143] retains its existing geometry and K limit.
+    /// exponent biases and a single BF16 store. M, K and N have the same
+    /// limits. Channel scaling remains separate. [Self::fp8_143] retains
+    /// its existing geometry and K limit.
     pub fn fp8_143_long_nk(
         m: u32,
         k: u32,
@@ -312,7 +309,7 @@ impl Gemm {
         if !matches!(m, 128 | 256)
             || self.layout.fp32
             || !self.layout.trans_b()
-            || packed_columns(self.input, k, n).is_err()
+            || packed_columns(k, n).is_err()
             || self.layout.strides != [k, k, n]
             || self
                 .matrix_spans()
@@ -345,7 +342,7 @@ impl Gemm {
             || m > 16
             || self.layout.fp32
             || !self.layout.trans_b()
-            || packed_columns(self.input, k, n).is_err()
+            || packed_columns(k, n).is_err()
             || n < 2 * N
             || self.row_strides() != [k, k, n]
             || !matches!(
@@ -385,7 +382,7 @@ impl Gemm {
         }
         // A full K walk, including a partial final N tile. Avoid a second
         // store and intermediate BF16 rounding.
-        packed_columns(input, k, n)?;
+        packed_columns(k, n)?;
         if views.map(|(_, _, step)| step) != [k, k, n] {
             return Err(LayoutError::Stride);
         }

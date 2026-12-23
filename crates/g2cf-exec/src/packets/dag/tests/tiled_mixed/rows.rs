@@ -668,14 +668,23 @@ fn short_k_and_partial_columns_share_packed_lists() {
         };
         (at(40, m, k), at(64, n, k), at(2200, m, n))
     };
-    let long = |m, k, n| {
+    let quant = |v: Bf16Matrix| Fp8Matrix::new(v.address, v.bytes / 2, v.row_stride, 7);
+    let long = |fp8, m, k, n| {
         let (a, b, c) = views(m, k, n);
-        Gemm::bf16_long_nk(m, k, n, a, b, c).unwrap()
+        if fp8 {
+            Gemm::fp8_143_long_nk(m, k, n, quant(a), quant(b), c).unwrap()
+        } else {
+            Gemm::bf16_long_nk(m, k, n, a, b, c).unwrap()
+        }
     };
-    let panel = |m, k, n, width| {
+    let panel = |fp8, m, k, n, width| {
         let (a, b, c) = views(m, k, n);
-        let g = Gemm::bf16_panel_nk(m, k, n, a, b, c).unwrap();
-        g.with_panel_walk(512, width, false).unwrap()
+        let g = if fp8 {
+            Gemm::fp8_143_panel_nk(m, k, n, quant(a), quant(b), c)
+        } else {
+            Gemm::bf16_panel_nk(m, k, n, a, b, c)
+        };
+        g.unwrap().with_panel_walk(512, width, false).unwrap()
     };
     let check = |g: Gemm, tiled_mixed: bool, starts: &[u32]| {
         let nodes = [
@@ -728,26 +737,30 @@ fn short_k_and_partial_columns_share_packed_lists() {
             check_registers(&d, &nodes, &[]);
         }
     };
-    for mixed in [false, true] {
+    for (mixed, fp8) in [(false, false), (true, false), (false, true), (true, true)] {
         for (g, count) in [
-            (long(16, 3840, 15360), 15),
-            (long(1, 4096, 3840), 4),
-            (long(16, 2560, 2560).with_repeated_nk(32768).unwrap(), 2),
-            (long(3, 1536, 4096 + 128), 2),
-            (long(128, 2560, 640).with_tall_nk().unwrap(), 2),
-            (panel(512, 3840, 4096 + 256, 512), 9),
+            (long(fp8, 16, 3840, 15360), 15),
+            (long(fp8, 1, 4096, 3840), 4),
+            (
+                long(fp8, 16, 2560, 2560).with_repeated_nk(32768).unwrap(),
+                2,
+            ),
+            (long(fp8, 3, 1536, 4096 + 128), 2),
+            (long(fp8, 128, 2560, 640).with_tall_nk().unwrap(), 2),
+            (panel(fp8, 512, 3840, 4096 + 256, 512), 9),
         ] {
             assert_eq!(g.tile_count(), count);
             check(g, mixed, &[0]);
         }
-        let wide = long(1, 3840, 262144);
+        let wide = long(fp8, 1, 3840, 262144);
         assert_eq!(wide.tile_count(), 256);
         check(wide, mixed, &[0, 64, 128, 192]);
     }
     // Products that bf16_nk also builds keep one dispatch per tile here.
     let (a, b, c) = views(128, 1024, 512);
     let g = Gemm::bf16_nk(128, 1024, 512, a, b, c).unwrap();
-    assert_eq!(g, long(128, 1024, 512));
+    assert_eq!(g, long(false, 128, 1024, 512));
     check(g, false, &[0]);
     check(g, true, &[0, 1]);
+    check(long(true, 128, 1024, 512), true, &[0]);
 }

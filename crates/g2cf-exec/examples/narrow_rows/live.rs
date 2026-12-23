@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::plans::{Arm, Case, PRODUCTS, Result, cases};
 use g2cf_exec::{
-    packets::dag::Node,
+    packets::dag::{Node, Operation},
     runtime::dag::{DagConfig, DagSession, PreparedDag, ResidentBuffer},
 };
 use g2cf_mme_desc::BLayout;
@@ -323,6 +323,133 @@ fn sweep(s: &mut DagSession, rounds: usize, reverse: bool) -> Result<()> {
     }
     println!("PASS rounds={rounds} reverse={reverse} calls={calls} values={values}");
     Ok(())
+}
+
+/// Row tiles of `Gemm::bf16_nk` in shared lists against one dispatch per
+/// tile, on operands with full mantissas. Each graph has equal products on shared inputs.
+fn lists(s: &mut DagSession, reverse: bool) -> Result<()> {
+    let pool = s.alloc_hbm(64 << 20)?;
+    let place = |mib: u64| Placement {
+        buffer: pool,
+        offset: mib << 20,
+    };
+    let at = [place(0), place(8), place(16)];
+    let mut shapes = vec![];
+    for n in [128, 256] {
+        for k in [128, 1024] {
+            for (m, arm) in [
+                (128, Arm::Std),
+                (192, Arm::Std),
+                (192, Arm::Block(128)),
+                (256, Arm::Std),
+                (256, Arm::Block(128)),
+                (1024, Arm::Block(128)),
+                (1024, Arm::Block(256)),
+            ] {
+                shapes.push(([m, k, n], arm));
+            }
+        }
+    }
+    if reverse {
+        shapes.reverse();
+    }
+    let mut calls = 0;
+    for (id, (shape, arm)) in shapes.into_iter().enumerate() {
+        let case = Case {
+            shape,
+            layout: BLayout::Nk,
+            fp8: false,
+            fp32: false,
+            sram: [false; 3],
+            arms: &[],
+        };
+        let [m, _, n] = shape;
+        let active = (2 * m * n) as usize;
+        let slot = active + 128;
+        for (p, v) in at
+            .iter()
+            .zip(&arbitrary(&case, 0x113_0001 + 977 * id as u32))
+        {
+            let mut image = vec![0x7e; v.len() + 2 * PAD];
+            image[PAD..PAD + v.len()].copy_from_slice(v);
+            s.upload_range(p.buffer, p.offset, &image)?;
+            check(s, p, &image, "input")?;
+        }
+        let base = [0, 1, 2].map(|i| at[i].buffer.address() + at[i].offset + PAD as u64);
+        for chained in [false, true] {
+            let mut nodes = vec![];
+            for i in 0..PRODUCTS as usize {
+                for op in case.product(arm, [base[0], base[1], base[2] + (i * slot) as u64])? {
+                    let after = (i > 0 && chained).then(|| i - 1).into_iter().collect();
+                    nodes.push(Node { op, after });
+                }
+            }
+            let tiles: u32 = nodes
+                .iter()
+                .map(|n| match &n.op {
+                    Operation::Gemm(g) => g.tile_count(),
+                    _ => 0,
+                })
+                .sum();
+            let bind = |b: &g2cf_exec::runtime::dag::DagBinder<'_>| {
+                b.with_tiled_dependencies(nodes.clone())
+            };
+            // Products above 256 rows share lists in stock windows only.
+            let mut programs = vec![
+                ("Separate", tiles, s.prepare_mixed_pipeline(bind)?),
+                ("Windows", 1, s.prepare_tiled_windows(bind)?),
+            ];
+            if m <= 256 {
+                programs.push(("Packed", 1, s.prepare_tiled_mixed_pipeline(bind)?));
+            }
+            if reverse {
+                programs.reverse();
+            }
+            let mut first: Option<Vec<u8>> = None;
+            for (name, credits, program) in programs {
+                s.verify_program(&program)?;
+                if program.increments() != credits {
+                    let got = program.increments();
+                    return Err(format!("{shape:?} {arm:?} {name}: {got} credits").into());
+                }
+                let b = Bound {
+                    arm,
+                    program,
+                    descriptors: tiles,
+                    slot,
+                    active,
+                };
+                // Two poisons, so an unwritten byte cannot match twice.
+                for poison in [0x5a, 0xa5] {
+                    let filled = image(&b, &vec![poison; active]);
+                    s.upload_range(at[2].buffer, at[2].offset, &filled)?;
+                    call(s, &b)?;
+                    let got = s.download_range(at[2].buffer, at[2].offset, filled.len() as u64)?;
+                    if got != image(&b, &got[PAD..PAD + active]) {
+                        return Err(format!("{shape:?} {arm:?} {name}: guards differ").into());
+                    }
+                    if first.get_or_insert_with(|| got.clone()) != &got {
+                        return Err(format!("{shape:?} {arm:?} {name}: outputs differ").into());
+                    }
+                    calls += 1;
+                }
+                println!("LIST {shape:?} {arm:?} chained={chained} {name} {tiles} {credits}");
+                s.release(b.program)?;
+            }
+        }
+    }
+    println!("PASS lists reverse={reverse} calls={calls}");
+    Ok(())
+}
+
+pub fn run_lists(reverse: bool) -> Result<()> {
+    let mut s = DagSession::open(DagConfig {
+        hbm_bytes: 128 << 20,
+        shared_bytes: 32 << 20,
+    })?;
+    let result = lists(&mut s, reverse);
+    s.close()?;
+    result
 }
 
 pub fn run(rounds: usize, reverse: bool) -> Result<()> {

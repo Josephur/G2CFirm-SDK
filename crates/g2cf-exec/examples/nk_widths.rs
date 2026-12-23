@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Guarded packed BF16 N×K products with K below 4096 and partial final
+//! Guarded packed BF16 and FP8-143 N×K products with K below 4096 and partial final
 //! tiles, against the same product padded with zeros to K >= 4096 and N a
 //! multiple of 512. The default mode stays offline.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -11,16 +11,19 @@ mod live;
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 fn main() -> cases::Result<()> {
-    let mode = std::env::args().nth(1).unwrap_or("offline".into());
+    let mut args = std::env::args().skip(1).peekable();
+    let fp8 = args.next_if(|a| a == "fp8").is_some();
+    let mode = args.next().unwrap_or("offline".into());
     if mode == "offline" {
         return cases::offline();
     }
     if !["pilot", "tails", "listed", "wide", "forward", "reverse"].contains(&mode.as_str()) {
         return Err(
-            "usage: nk_widths [offline | pilot | tails | listed | wide | forward | reverse]".into(),
+            "usage: nk_widths [fp8] [offline | pilot | tails | listed | wide | forward | reverse]"
+                .into(),
         );
     }
-    live::run(&mode)
+    live::run(&mode, fp8)
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]

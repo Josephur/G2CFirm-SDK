@@ -14,9 +14,13 @@ fn main() -> cases::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] | ["offline"] => live::offline(),
-        [mode @ ("pilot" | "check" | "forward" | "reverse"), add] => live::run(mode, add),
+        [
+            mode @ ("pilot" | "check" | "forward" | "reverse" | "tall-check" | "tall-forward"
+            | "tall-reverse"),
+            add,
+        ] => live::run(mode, add),
         _ => Err(
-            "usage: fp8_nk_lists [offline | pilot ADD | check ADD | forward ADD | reverse ADD]"
+            "usage: fp8_nk_lists [offline | [tall-]check ADD | [tall-]forward ADD | [tall-]reverse ADD | pilot ADD]"
                 .into(),
         ),
     }
