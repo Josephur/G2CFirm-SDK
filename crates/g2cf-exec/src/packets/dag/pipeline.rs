@@ -30,9 +30,19 @@ fn packed_nk(g: &g2cf_mme_desc::Gemm) -> bool {
     let [m, k, n] = g.dimensions();
     g.b_layout() == g2cf_mme_desc::BLayout::Nk
         && (m <= 256 || g.is_panel())
-        && (4096..=32768).contains(&k)
+        && match g.input() {
+            // Short products that Gemm::bf16_nk also builds keep their
+            // existing list boundaries outside the stock windows.
+            g2cf_mme_desc::Input::Bf16 => {
+                (128..=32768).contains(&k)
+                    && n.is_multiple_of(128)
+                    && (g.is_panel() || k > 1024 || n > 4096 || !n.is_multiple_of(512))
+            }
+            g2cf_mme_desc::Input::Fp8_143 { .. } => {
+                (4096..=32768).contains(&k) && n.is_multiple_of(512)
+            }
+        }
         && k.is_multiple_of(128)
-        && n.is_multiple_of(512)
         && g.row_strides() == [k, k, n]
         && g.matrix_spans()
             .iter()
@@ -71,18 +81,21 @@ fn stock_fp32_tiles(g: &g2cf_mme_desc::Fp32Gemm) -> Option<usize> {
 
 // Eligibility is identical for both cutting passes. A wider transposed
 // product is an indivisible sequence of complete lists, handled separately.
+// Both formats encode one descriptor per column tile, and each descriptor
+// signals once after its last loop, whichever way B is stored.
 fn mixed_tiles(g: &g2cf_mme_desc::Gemm) -> Option<usize> {
+    use g2cf_mme_desc::{BLayout, Input};
     let [m, k, n] = g.dimensions();
     let count = g.tile_count() as usize;
     if !(2..=LONG_LIMIT).contains(&count) {
         return None;
     }
-    (packed_nk(g)
-        || (m <= 64
-            && g.input() == g2cf_mme_desc::Input::Bf16
-            && g.b_layout() == g2cf_mme_desc::BLayout::Kn
-            && g.row_strides() == [k, n, n]))
-    .then_some(count)
+    let dense = match (g.input(), g.b_layout()) {
+        (Input::Bf16, BLayout::Kn) => Some([k, n, n]),
+        (Input::Fp8_143 { .. }, BLayout::Nk) => Some([k, k, n]),
+        _ => None,
+    };
+    (packed_nk(g) || (m <= 64 && dense == Some(g.row_strides()))).then_some(count)
 }
 
 impl Dag {
@@ -181,12 +194,13 @@ impl Dag {
         )
     }
 
-    /// Like [Self::new_mixed_pipeline], but group dense BF16 products
-    /// with K×N weights, up to 64 rows and 2–64 tiles. Packed N×K
-    /// products in the long reduction geometry (BF16 or FP8-143, up
-    /// to 256 rows) also group tiles. A wider N×K product uses consecutive
-    /// 64-tile lists and one final list of up to 64. Its complete sequence
-    /// and any outgoing signal must fit one completion window.
+    /// Like [Self::new_mixed_pipeline], but group dense products of up
+    /// to 64 rows and 2–64 tiles, for BF16 with K×N weights and for
+    /// FP8-143 with N×K weights. Packed N×K products in the long
+    /// reduction geometry (BF16 or FP8-143, up to 256 rows) also group
+    /// tiles. A wider one of these uses consecutive 64-tile lists and one
+    /// final list of up to 64. Its complete sequence and any outgoing
+    /// signal must fit one completion window.
     /// Each physical tile still occupies one MME slot.
     pub fn new_tiled_mixed_pipeline(
         nodes: &[Node],
@@ -1209,7 +1223,7 @@ impl Dag {
         let base = self
             .storage
             .subspan(offset as u64, bytes as u64)
-            .map_err(|_| PacketError::Length)?
+            .map_err(|_| PacketError::CommandSpace)?
             .address();
         if !base.is_multiple_of(PAGE as u64)
             || !core_span(base as u32, bytes_u32)

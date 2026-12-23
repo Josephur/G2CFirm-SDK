@@ -355,7 +355,7 @@ fn full_width_descriptors_and_scalars_fit_only_in_checked_multi_page_storage() {
     assert!(required > 2 * PAGE as u64);
     assert_eq!(d.image().0.bytes(), required);
     assert_eq!(plan(required).unwrap().image, d.image);
-    assert!(matches!(plan(required - 1), Err(PacketError::Length)));
+    assert!(matches!(plan(required - 1), Err(PacketError::CommandSpace)));
     let (marked, workers) = d.worker_markers(span(8 << 20, 8192)).unwrap();
     assert_eq!(workers.len(), 24);
     assert_eq!(marked.tpc_train_lengths(), [8]);

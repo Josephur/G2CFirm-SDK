@@ -419,9 +419,10 @@ pub(super) fn order(
     if n == 0 {
         return Err(PacketError::Empty);
     }
-    // Up to eight TPC WDs can share one page. Each encoder also verifies
-    // its actual command footprint before writing the image.
-    if n > limit || n.div_ceil(tpc_train::SLOTS) as u64 > commands.bytes() / PAGE as u64 {
+    // Shared lists can hold dozens of nodes per page, so the node count
+    // says little about the footprint. Each encoder checks its own pages
+    // against `commands` and reports PacketError::CommandSpace.
+    if n > limit {
         return Err(PacketError::Length);
     }
     for &KernelBinding {

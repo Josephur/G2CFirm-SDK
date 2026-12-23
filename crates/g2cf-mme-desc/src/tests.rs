@@ -6,10 +6,13 @@ mod fp32;
 mod fp8;
 mod geometry;
 mod loops;
+mod narrow;
+mod nk_widths;
 mod packed_nk;
 mod repeated_nk;
 mod replay;
 mod rows;
+mod short_rows;
 
 const FP8: Input = Input::Fp8_143 {
     bias_a: 7,

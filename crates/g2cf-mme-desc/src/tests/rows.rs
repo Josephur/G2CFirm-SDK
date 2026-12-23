@@ -328,12 +328,16 @@ fn panel_rejects_unsafe_repeats_and_cross_aperture_views() {
         (128, k, n),
         (m + 1, k, n),
         (1280, k, n),
-        (m, 3968, n),
+        (m, 64, n),
         (m, k + 1, n),
-        (m, k, n + 128),
-        (m, k, 32768 + 512),
+        (m, k, n + 64),
+        (m, k, 262144 + 128),
     ] {
         assert!(panel(mm, kk, nn, false, A).is_err());
+    }
+    // FP8-143 keeps its qualified range.
+    for (kk, nn) in [(3968, n), (k, n + 128), (k, 32768 + 512)] {
+        assert!(panel(m, kk, nn, true, A).is_err());
     }
     let error = Err(LayoutError::Matrix(Error::Address));
     let hot = SRAM_BASE_ADDR;

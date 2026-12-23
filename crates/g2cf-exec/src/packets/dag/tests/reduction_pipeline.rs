@@ -1202,7 +1202,7 @@ fn negative_gates_fail_closed() {
     let short_cmd = span(0, good.image().0.bytes() - PAGE as u64);
     assert!(matches!(
         Dag::new_reduction_pipeline(&ok_nodes, &[a.arena], short_cmd, &[(code(), &k)], &pool()),
-        Err(PacketError::Length)
+        Err(PacketError::CommandSpace)
     ));
 
     // 6. TPC partial-round active-box growth still forces a fresh list even around Reduction!

@@ -6,7 +6,7 @@ use crate::{
         Device, Images, Result, check_libraries,
         collective::live_inventory,
         control::Mapping,
-        dag::{DagConfig, DagSession, StockCommandPlan},
+        dag::{DagCandidate, DagConfig, DagSession, PoolFree, StockCommandPlan},
         topology::{ArcStatus, ZeroNicKinds},
     },
 };
@@ -268,6 +268,27 @@ pub unsafe fn open_dag(
         Some(limit) => DagSession::open_segmented_inner(config, limit, images),
         None => DagSession::open_inner(config, None, images),
     }
+}
+
+/// Like [open_dag], sized by the first candidate that fits the measured free
+/// pools as in [DagSession::open_choosing]. The limits of the selected MME
+/// image apply to every candidate. `confirm` runs before the choice.
+///
+/// # Safety
+/// All firmware, ownership, discovery and retirement requirements of
+/// [open_dag] apply.
+pub unsafe fn open_dag_choosing(
+    deployment: &Deployment<'_>,
+    candidates: &[DagCandidate],
+    confirm: impl Fn(NicBinding<'_>) -> Result<()>,
+) -> Result<(DagSession, usize, PoolFree)> {
+    let p = deployment.plan();
+    let trusted = TrustedDag {
+        deployment,
+        mme: profile(p.layout(), p.files())?,
+        confirm: &confirm,
+    };
+    DagSession::open_choosing_inner(candidates, Images::CustomDag(&trusted))
 }
 
 /// Like [open_dag] with a stock MME, caller-selected NICs and automatic

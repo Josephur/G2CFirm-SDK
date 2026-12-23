@@ -66,6 +66,9 @@ const STAGING: u64 = 8 << 20;
 const MME_SRAM_B: &str = "bbd277507535dece55d1e35405271544efadf85b8a5c35acad4599891294a713";
 const CONFIG: &[u8] = include_bytes!("../full-sram.json");
 const STOCK_SRAM_CONFIG: &[u8] = include_bytes!("../stock-sram.json");
+// The same patches with `hbm_shared` raised from 128 to 224 MiB.
+const WIDE_CONFIG: &[u8] = include_bytes!("../full-sram-wide.json");
+const STOCK_SRAM_WIDE_CONFIG: &[u8] = include_bytes!("../stock-sram-wide.json");
 
 fn check(action: &str, status: i32) -> Result<()> {
     if status == scal::SCAL_SUCCESS {
@@ -221,6 +224,37 @@ fn check_stock_override(
     Ok(())
 }
 
+/// The variant of a stock override with the larger `hbm_shared` pool.
+fn wide_override(images: Images) -> Option<&'static [u8]> {
+    match images {
+        Images::Stock => Some(WIDE_CONFIG),
+        Images::StockSram => Some(STOCK_SRAM_WIDE_CONFIG),
+        _ => None,
+    }
+}
+
+fn read_override() -> Result<Option<Vec<u8>>> {
+    match env::var_os("SCAL_CFG_OVERRIDE_PATH") {
+        Some(path) => Ok(Some(fs::read(path)?)),
+        None => Ok(None),
+    }
+}
+
+/// Refuse a fixed arena that the selected override can never supply, before
+/// any device open. The live pool is still checked at allocation.
+fn check_stock_arena(images: Images, shared_bytes: u64, cfg: Option<&[u8]>) -> Result<()> {
+    if shared_bytes <= dag::MAX_STOCK_SHARED_BYTES
+        || wide_override(images).is_some_and(|wide| cfg == Some(wide))
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "shared HBM capacity {shared_bytes} exceeds {} and needs the full-sram-wide.json or stock-sram-wide.json SCAL override",
+        dag::MAX_STOCK_SHARED_BYTES
+    )
+    .into())
+}
+
 fn validate_environment(images: Images) -> Result<()> {
     let image: Option<(&[u8], &str, &[&str])> = match images {
         Images::CustomProgram(trusted) => return trusted.check(),
@@ -322,10 +356,10 @@ fn validate_environment(images: Images) -> Result<()> {
     };
     let bin_set = env::var_os("HABANA_SCAL_BIN_PATH").is_some();
     let debug_set = env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some();
-    let cfg = match env::var_os("SCAL_CFG_OVERRIDE_PATH") {
-        Some(path) => Some(fs::read(path)?),
-        None => None,
-    };
+    let cfg = read_override()?;
+    let expected = wide_override(images)
+        .filter(|&wide| cfg.as_deref() == Some(wide))
+        .unwrap_or(expected);
     check_stock_override(bin_set, debug_set, cfg.as_deref(), expected, name)
 }
 
@@ -794,6 +828,9 @@ impl Port {
     }
 }
 
+/// A session with its private span and caller HBM segments.
+type AcquiredDag = (Session, Span, Vec<Span>);
+
 struct Session {
     compute: Port,
     tx: Port,
@@ -903,7 +940,7 @@ impl Session {
         plans: Option<&[dag::StockCommandPlan]>,
     ) -> Result<(Self, Span, Vec<Span>)> {
         const PAGE: u64 = 4096;
-        let total_needed = private_bytes
+        private_bytes
             .checked_add(hbm_bytes)
             .ok_or("HBM capacity overflow")?;
         if let Some(sizes) = segment_plan {
@@ -920,7 +957,58 @@ impl Session {
                 return Err("invalid HBM segment plan".into());
             }
         }
-        let mut dev = Device::open(images)?;
+        let dev = Device::open(images)?;
+        Self::acquire_dag_on(
+            dev,
+            images,
+            private_bytes,
+            hbm_bytes,
+            shared_bytes,
+            segment_plan,
+            plans,
+        )
+    }
+
+    /// Like [Self::acquire_dag] for the first of several validated requests
+    /// that fits. Opens the device once and reads both free sizes before any
+    /// session allocation, including stream rings and staging.
+    fn acquire_dag_choosing(
+        images: Images,
+        requests: &[dag::Request],
+    ) -> Result<(AcquiredDag, usize, dag::PoolFree)> {
+        let dev = Device::open(images)?;
+        let free = dag::PoolFree {
+            global_hbm: dev.pool_info(c"global_hbm")?.1.free_size,
+            hbm_shared: dev.pool_info(c"hbm_shared")?.1.free_size,
+        };
+        let index = dag::first_fit(requests, free)?;
+        let chosen = &requests[index];
+        let acquired = Self::acquire_dag_on(
+            dev,
+            images,
+            chosen.private_bytes,
+            chosen.hbm_bytes,
+            chosen.need.hbm_shared,
+            chosen.segments.as_deref(),
+            None,
+        )?;
+        Ok((acquired, index, free))
+    }
+
+    /// Allocate checked sizes on a freshly opened device.
+    fn acquire_dag_on(
+        mut dev: Device,
+        images: Images,
+        private_bytes: u64,
+        hbm_bytes: u64,
+        shared_bytes: u64,
+        segment_plan: Option<&[u64]>,
+        plans: Option<&[dag::StockCommandPlan]>,
+    ) -> Result<(Self, Span, Vec<Span>)> {
+        const PAGE: u64 = 4096;
+        let total_needed = private_bytes
+            .checked_add(hbm_bytes)
+            .ok_or("HBM capacity overflow")?;
         // SAFETY: the call returns the available SRAM of this initialized instance.
         let bytes = u64::from(unsafe { (dev.api.scal_get_sram_size)(dev.scal) });
         let sram = Arena::sram(bytes)?.backing();
@@ -1252,6 +1340,12 @@ mod tests {
         for base in [0x5000_0000, 0x5200_0000, start] {
             assert!(Session::dag_shared_mapping(base, len));
         }
+        // The wide pool follows the 32 MiB binary pool and ends the region.
+        let wide = dag::MAX_STOCK_WIDE_SHARED_BYTES + 8192;
+        assert_eq!(wide, (256 - 32) << 20);
+        assert!(Session::dag_shared_mapping(0x5200_0000, wide));
+        assert!(!Session::dag_shared_mapping(0x5200_0000, wide + 4096));
+        assert!(!Session::dag_shared_mapping(0x5200_1000, wide));
         for base in [
             0x4fff_f000,
             start + 4096,
@@ -1341,6 +1435,58 @@ mod tests {
             expected_sram_bytes(Images::StockSram),
             SRAM_BYTES - crate::arena::SCAL_BARRIER_BYTES
         );
+    }
+
+    #[test]
+    fn wide_overrides_only_enlarge_the_shared_pool() {
+        const POOLS: &str = "/gaudi2/memory/control_cores_memory_pools";
+        for (base, wide) in [
+            (CONFIG, WIDE_CONFIG),
+            (STOCK_SRAM_CONFIG, STOCK_SRAM_WIDE_CONFIG),
+        ] {
+            let base = std::str::from_utf8(base).unwrap().trim_end();
+            let wide = std::str::from_utf8(wide).unwrap();
+            let added = wide
+                .strip_prefix(base.strip_suffix("\n]").unwrap())
+                .unwrap();
+            let ops: Vec<_> = added.lines().map(str::trim).collect();
+            // Every pool is compared first, so a changed layout fails closed.
+            assert_eq!(ops.len(), 4);
+            assert_eq!(ops[0], ",");
+            assert!(ops[1].starts_with(&format!(r#"{{"op":"test","path":"{POOLS}","value":["#)));
+            assert!(ops[1].contains(r#"{"name":"hbm_shared","region_base":5,"size":128,"type":"HBM"},{"name":"hbm_binary","region_base":0,"size":32,"type":"HBM"}]"#));
+            assert_eq!(
+                ops[2],
+                format!(r#"{{"op":"replace","path":"{POOLS}/2/size","value":224}}"#)
+            );
+            assert_eq!(ops[3], "]");
+        }
+    }
+
+    #[test]
+    fn large_arenas_need_the_matching_wide_override() {
+        let limit = dag::MAX_STOCK_SHARED_BYTES;
+        for (images, base, wide, other) in [
+            (Images::Stock, CONFIG, WIDE_CONFIG, STOCK_SRAM_WIDE_CONFIG),
+            (
+                Images::StockSram,
+                STOCK_SRAM_CONFIG,
+                STOCK_SRAM_WIDE_CONFIG,
+                WIDE_CONFIG,
+            ),
+        ] {
+            for cfg in [None, Some(base), Some(wide), Some(other)] {
+                check_stock_arena(images, limit, cfg).unwrap();
+                for bytes in [limit + 4096, dag::MAX_STOCK_WIDE_SHARED_BYTES] {
+                    let allowed = check_stock_arena(images, bytes, cfg).is_ok();
+                    assert_eq!(allowed, cfg == Some(wide));
+                }
+            }
+        }
+        for images in [Images::DagCompactMme, Images::Rot, Images::Scheduler] {
+            assert!(wide_override(images).is_none());
+            assert!(check_stock_arena(images, limit + 4096, Some(WIDE_CONFIG)).is_err());
+        }
     }
 
     #[test]

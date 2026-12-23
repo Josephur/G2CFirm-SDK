@@ -198,7 +198,7 @@ impl Dag {
         let span = self
             .storage
             .subspan(offset as u64, bytes as u64)
-            .map_err(|_| PacketError::Length)?;
+            .map_err(|_| PacketError::CommandSpace)?;
         let base = span.address();
         let job = Job {
             group: Group::Tpc,

@@ -3,7 +3,7 @@ use super::*;
 
 // One run per WD, up to 64 WDs per train. All trains share read-only
 // matrices but have distinct outputs and consecutive route words.
-fn table_nodes(state: &mut ResidentState, records: u32) -> Vec<Node> {
+pub(super) fn table_nodes(state: &mut ResidentState, records: u32) -> Vec<Node> {
     let a = state.alloc_data(Memory::Hbm, 64 * 128, PAGE).unwrap();
     let b = state.alloc_data(Memory::Hbm, 64 * 128, PAGE).unwrap();
     let c = state
@@ -509,4 +509,101 @@ fn table_sharing_rejects_any_differing_table_or_config_byte() {
         state.release_prepared(other).unwrap();
     }
     state.release_prepared(base).unwrap();
+}
+
+#[test]
+fn a_full_command_arena_is_reported_as_such_and_a_retry_fits_after_a_release() {
+    use packets::PacketError;
+
+    let mut state = make_state(16 << 20, MIN_SHARED_BYTES);
+    let total = state.shared.total_command_pages();
+    let matrix = |b: ResidentBuffer| Bf16Matrix::new(b.address(), 8192, 64);
+    let [a, b] = [0; 2].map(|_| state.alloc_data(Memory::Hbm, 8192, PAGE).unwrap());
+    let nodes: Vec<_> = (0..256)
+        .map(|_| {
+            let c = state.alloc_data(Memory::Hbm, 8192, PAGE).unwrap();
+            Node {
+                op: Operation::Gemm(
+                    Gemm::bf16(64, 64, 64, matrix(a), matrix(b), matrix(c)).unwrap(),
+                ),
+                after: vec![],
+            }
+        })
+        .collect();
+    let fused = Signaling::Fused {
+        table: None,
+        depth: 128,
+        policy: Fusion::WindowedTiled,
+    };
+    let (_, pages, graph) = state.plan_dag(&nodes, &sync_pool(), fused).unwrap();
+    // The bound does not fit even the empty arena, but the image does.
+    assert!(pages > 2 && pages < total && total < Dag::page_count(&nodes).unwrap());
+    let image = graph.image().1.to_vec();
+    // Leave runs of no pages, one page and one page too few.
+    for free in [0, 1, pages - 1] {
+        let fill = total - free;
+        state.shared.commit_command_slot(0, fill, 1000).unwrap();
+        let owners = state.shared.page_owner.clone();
+        let next = state.next_slot_id;
+        let error = state.plan_dag(&nodes, &sync_pool(), fused).err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<PacketError>(),
+            Some(&PacketError::CommandSpace),
+            "{free} pages"
+        );
+        assert_eq!(
+            error.to_string(),
+            "insufficient free shared HBM command pages"
+        );
+        assert_eq!(state.shared.page_owner, owners);
+        assert_eq!(state.next_slot_id, next);
+        state.check_healthy().unwrap();
+        state.shared.release_command_slot(0, fill, 1000).unwrap();
+    }
+    // The strict path without a shorter run reports the same error.
+    let error = state
+        .plan_dag(&nodes, &sync_pool(), Signaling::PerNode)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.downcast_ref::<PacketError>(),
+        Some(&PacketError::CommandSpace)
+    );
+
+    // Fill the arena with real programs, release one and retry.
+    let mut live = Vec::new();
+    let error = loop {
+        match state.plan_dag(&nodes, &sync_pool(), fused) {
+            Ok((first, pages, graph)) => {
+                live.push(state.commit_prepared(first, pages, graph).unwrap());
+            }
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(live.len(), total / pages);
+    assert_eq!(
+        error.downcast_ref::<PacketError>(),
+        Some(&PacketError::CommandSpace)
+    );
+    let old = live.remove(0);
+    let first = old.first_page;
+    state.release_prepared(old).unwrap();
+    let (at, count, graph) = state.plan_dag(&nodes, &sync_pool(), fused).unwrap();
+    assert_eq!((at, count), (first, pages));
+    assert_eq!(graph.image().1.len(), image.len());
+    live.push(state.commit_prepared(at, count, graph).unwrap());
+    for p in &live {
+        state.validate_prepared(p).unwrap();
+    }
+
+    // An invalid graph keeps its own error in the full arena.
+    // Only a graph without any free page is refused before validation.
+    let mut wide = nodes[..70].to_vec();
+    wide[69].after = (0..69).collect();
+    state.release_prepared(live.pop().unwrap()).unwrap();
+    let error = state.plan_dag(&wide, &sync_pool(), fused).err().unwrap();
+    assert_eq!(
+        error.downcast_ref::<PacketError>(),
+        Some(&PacketError::Length)
+    );
 }

@@ -138,6 +138,17 @@ pub(super) fn a_reads(d: &[u32; WORDS], mut f: impl FnMut(Access)) {
     replay(d, TENSOR_A, &agus[..used], d[135], d[8] & 0x3f, 0, &mut f);
 }
 
+/// Every unclipped B read of the AGUs selected by `MmeHeader.aguReadsB`.
+pub(super) fn b_reads(d: &[u32; WORDS], mut f: impl FnMut(Access)) {
+    let reads = d[10] >> 16 & 0x1f;
+    let agus: Vec<_> = (0..10)
+        .filter(|i| reads >> (i / 2) & 1 == 1)
+        .map(|i| 85 + 5 * i)
+        .collect();
+    let mask = d[8] >> 8 & 0x3f;
+    replay(d, TENSOR_B, &agus, d[136], mask, 1, &mut f);
+}
+
 /// One bit per 128-column line of a dense output.
 pub(super) struct Lines {
     lines: usize,

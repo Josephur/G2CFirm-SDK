@@ -107,7 +107,11 @@ impl Gemm {
         // Rows per spatial walk depend on the port split. Short products
         // can repeat the 1024-column walk in the inner loop. The original
         // tall geometry repeats narrower walks in the second loop.
+        // A short row block fills both A ports of the wide routing with 64
+        // interleaved rows each (Gaudi 2 `gaudi2_geo_attr.cpp`, 4xW: 128 rows).
+        let short = self.layout.rows == super::rows::Rows::Short;
         let (capacity, split) = match rows {
+            _ if short => (128, 1),
             1..=64 if cols <= 512 => (rows, 2),
             1..=64 => (rows, 1),
             65..=128 => (128, 2),
@@ -115,7 +119,7 @@ impl Gemm {
             _ => (512, 4),
         };
         let wide = split == 1;
-        let n_inner = rows <= 64;
+        let n_inner = short || rows <= 64;
         let per_port = capacity.div_ceil(2 * split);
         let padded = per_port * 2 * split;
         let row_step = if split == 4 { 2 } else { 1 };
@@ -123,8 +127,9 @@ impl Gemm {
 
         // A single 256-column plane is sufficient for the narrowest
         // products. The other engine walks the clipped second plane and
-        // still executes the normal completion protocol.
-        let planes = if cols <= 256 { 2 } else { 1 };
+        // still executes the normal completion protocol. In a 512-row
+        // block each engine owns alternate rows, so both stay active.
+        let planes = if cols <= 256 && split != 4 { 2 } else { 1 };
         let n_step = N / split / planes;
         let loops = cols.div_ceil(n_step);
         let engine_col = if split == 4 || planes == 2 {
@@ -141,10 +146,13 @@ impl Gemm {
         let both = 0xc0;
         // A full reduction need not fit the scratch buffer when each
         // iteration fetches A again. Its column step is zero either way.
-        let reload = matches!(
-            self.layout.rows,
-            super::rows::Rows::Panel { hold: false, .. }
-        );
+        // Each port of a short row block holds 2048 lines of FP8 A, within
+        // the qualified repeat footprint. The 4096 lines of BF16 A are not.
+        let reload = match self.layout.rows {
+            super::rows::Rows::Panel { hold, .. } => !hold,
+            super::rows::Rows::Short => self.input == Input::Bf16,
+            _ => false,
+        };
         let reuse = if loops == 1 || reload {
             0
         } else if n_inner {
@@ -402,7 +410,7 @@ impl Gemm {
                     d[base + field] = plane * steps;
                 }
             }
-            // N = 256 is a single column walk, so loop 0 is free. It
+            // N = 128 or 256 is a single column walk, so loop 0 is free. It
             // advances A and C along dimension 1 by 256 rows per step.
             d[CONV] = steps - 1;
             if keep {

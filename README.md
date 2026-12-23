@@ -56,6 +56,50 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Exact matrix widths, short FP8 lists and larger command arenas
+
+Image pins are unchanged. Two defaults change the encoded plan, with
+exact outputs:
+
+* `Fp32Gemm::new` and `Fp32Gemm::fp8_143` use one 128-row activation for
+  dense K×N products with M = 128, K = 4096 and N = 1024 or 2048. On one
+  HL-225 each product took 41–77% less time in a chain of 16.
+  `tile_count()` is then 1, so recompute budgets. `without_short_rows()`
+  returns to 64-row tiles. B must be 128-byte aligned in `with_b_address`.
+* Tiled mixed and tiled window builders group dense FP8-143 N×K products
+  of up to 64 rows and 2–64 tiles at any K, as they do for BF16 K×N.
+
+New options and limits:
+
+* `bf16_long_nk`, `with_repeated_nk`, `with_tall_nk` and `bf16_panel_nk`
+  take K from 128 and N in steps of 128, without zero padding. The FP8-143
+  versions keep K from 4096 and N in steps of 512. In `with_panel_walk`
+  the *width* is still a multiple of 512. For N = 3840 pass 4096: the last
+  block clips. A width of 3840 returns `None`, which `unwrap_or` hides.
+* `Gemm::bf16_nk` takes N = 128 and 256. `with_tall_rows`,
+  `with_split_rows` and `with_split_loop` take N = 128, and tall rows also
+  accept SRAM.
+* `Dag::command_pages_upper_bound` bounds the pages of a node list before
+  the card is opened. `CommandFootprint::shared_bytes` turns a total into
+  an arena size.
+* Compact, Reports and SRAM B sessions accept arenas up to
+  `MAX_COMPACT_SHARED_BYTES`, 128 MiB with setup. Stock sessions reach
+  224 MiB with an optional SCAL override. See
+  [shared memory sizing](crates/g2cf-exec/README.md#shared-memory-sizing).
+* `DagSession::open_choosing` and `open_compact_mme_reports_choosing` open
+  the first of several complete sizes that fits the measured free pools.
+
+When upgrading, add `PacketError::CommandSpace` to exhaustive matches. A
+program that does not fit the free command pages now returns it instead
+of `PacketError::Length`. The text is still "insufficient free shared HBM
+command pages".
+
+The changes were checked on hardware separately. `CommandSpace` was
+checked offline only. `Gemm::bf16_nk` at N = 128 or 256 with several
+row-block tiles in one shared list has not run on a card.
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/30f60847e14f221e4fa8cd3a0f1ef3adbfc1660a)
+corresponds to upstream revision `bb5a934`.
+
 ### Shorter schedules for 512-row tiles
 
 These options are explicit. Existing graphs, defaults and image pins are
@@ -108,8 +152,8 @@ firmware profiles are unchanged.
 
 For dense projections with B already stored as N rows of K, use
 `Gemm::bf16_long_nk` or `Gemm::fp8_143_long_nk`. Both accept 1–256
-rows, K from 4096 to 32768 in steps of 128, and positive N divisible
-by 512. Use 128-byte-aligned user HBM addresses with element strides
+rows and K up to 32768 in steps of 128. BF16 takes K from 128 and N in
+steps of 128. FP8-143 takes K from 4096 and N in steps of 512. Use 128-byte-aligned user HBM addresses with element strides
 K, K and N. Each output traverses K before one final BF16 conversion.
 FP8-143 exponent biases are independent. Channel scaling remains a
 separate operation. The original constructors keep their limits.
@@ -117,8 +161,8 @@ separate operation. The original constructors keep their limits.
 For 1–16 rows, `g.with_repeated_nk(32768).unwrap_or(g)` can reuse A
 in the MME scratch buffers while computing consecutive columns.
 It accepts column limits from 2,048 to 32,768 in steps of 1,024.
-N must be at least 2,048. The final 512 columns, when present, use
-their own descriptor. Allow up to 2,176 lines of A per port, computed
+N must be at least 2,048. The final N mod 1,024 columns, when present,
+use their own descriptor. Allow up to 2,176 lines of A per port, computed
 as `ceil(M / 2) * K * input_bytes / 128`. FP8-143 requires bias 7 on
 both inputs. This leaves the user SRAM allocation unchanged.
 
@@ -136,7 +180,8 @@ storage and route tables after choosing the geometry.
 
 `DagSession::prepare_tiled_mixed_pipeline` groups eligible tiles. A
 dense BF16 product with K×N weights can occupy one list of 2–64
-tiles for up to 64 rows. Packed N×K products in the long geometry
+tiles for up to 64 rows, as can a dense FP8-143 product with N×K
+weights. Packed N×K products in the long geometry
 can span consecutive lists of up to 64 tiles in one completion
 window. Consumers wait for the entire product. The wider row range
 also applies to existing dense FP8-143 products with matching
@@ -151,9 +196,9 @@ delaying independent work matters.
 
 Stock MME sessions can fit complete program sets to available shared
 HBM at open with `StockCommandPlan`. The maximum is 128 MiB including
-the two setup pages. Explicit `DagConfig::shared_bytes` requests exclude
-those pages. The default remains 1 MiB. Compact, Reports and SRAM B keep
-their 64 MiB request limit. See
+the two setup pages, or 224 MiB with a wide SCAL override. Explicit `DagConfig::shared_bytes` requests exclude
+those pages. The default remains 1 MiB. Compact, Reports and SRAM B
+accept 128 MiB including three setup pages. See
 [shared memory sizing](crates/g2cf-exec/README.md#shared-memory-sizing)
 for alignment, setup costs and the conditions checked on hardware.
 
@@ -173,9 +218,9 @@ qualify with dense, 128-byte-aligned HBM views and K and N multiples
 of 128 through 4096. The final tile gates all consumers. FP8-143 products with explicit split rows can also use these lists.
 Other FP32 products keep the ordinary dispatch path.
 
-On the same dense BF16 input views, `g.with_tall_rows().unwrap_or(g)`
+On dense BF16 input views in HBM or SRAM, `g.with_tall_rows().unwrap_or(g)`
 selects up to 256 rows per tile for an `Fp32Gemm` with M = 96–2048
-in steps of 32, K = 256–4096 in steps of 128 and N = 256 or 512.
+in steps of 32, K = 256–4096 in steps of 128 and N = 128, 256 or 512.
 This changes the number of descriptors. Plan from `tile_count()`
 and measure on the intended workload before opting in.
 
@@ -201,9 +246,9 @@ boundaries. Keep the original plan where a shorter list costs more.
 
 | Operation | Input views | Choice |
 | --- | --- | --- |
-| Wide columns, short K | Dense BF16 A and transposed B. K 128–1024 by 128, N 512–4096 by 512 | `Gemm::bf16_nk` stores BF16. Use `Fp32Gemm::new` with `BLayout::Nk` for FP32 output. Both support `with_row_block(rows)` with 128, 256 or 512 rows for M = 96–2048 in steps of 32. M may also be a multiple of 512 through 8192 with 512-row blocks. |
-| Narrow columns | Dense BF16 or FP8-143 A and B, `BLayout::Kn`, K 256–4096 by 128, N = 256 | `Fp32Gemm::with_split_rows()` divides a block of up to 512 rows between both engines. Requires M divisible by 16. Both engines read B, which can cost more for small M. The FP32 constructors select this mapping for M above 2048, in multiples of 512 through 8192. |
-| Long K | Dense BF16 or FP8-143, B in HBM as N rows of K. M 256–1024 by 256, K 4096–32768 by 128, N 512–32768 by 512 | `Gemm::bf16_panel_nk` and `Gemm::fp8_143_panel_nk` store BF16. `with_panel_walk(height, width, hold)` selects a height of 256 or 512 dividing M and a width of 512–32768 by 512. |
+| Wide columns, short K | Dense BF16 A and transposed B. K 128–1024 by 128, N 128, 256 or 512–4096 by 512 | `Gemm::bf16_nk` stores BF16. Use `Fp32Gemm::new` with `BLayout::Nk` for FP32 output. Both support `with_row_block(rows)` with 128, 256 or 512 rows for M = 96–2048 in steps of 32. M may also be a multiple of 512 through 8192 with 512-row blocks. |
+| Narrow columns | Dense BF16 or FP8-143 A and B, `BLayout::Kn`, K 256–4096 by 128, N = 128 or 256 | `Fp32Gemm::with_split_rows()` divides a block of up to 512 rows between both engines. Requires M divisible by 16. Both engines read B, which can cost more for small M. The FP32 constructors select this mapping for M above 2048, in multiples of 512 through 8192. |
+| Long K | Dense BF16 or FP8-143, B in HBM as N rows of K. M 256–1024 by 256. BF16: K 128–32768 and N 128–262144 by 128. FP8-143: K 4096–32768 by 128, N 512–32768 by 512 | `Gemm::bf16_panel_nk` and `Gemm::fp8_143_panel_nk` store BF16. `with_panel_walk(height, width, hold)` selects a height of 256 or 512 dividing M and a width of 512–32768 by 512. |
 
 For the first two choices each of A, B and C can be in HBM or SRAM.
 
@@ -503,6 +548,11 @@ The SDK ships the Rust implementations, tests and local C11 loader
 fixtures. Checks against matching firmware C headers and ARC executables
 run in the upstream tree. Firmware sources, binaries and vendor libraries
 are distributed separately.
+
+Exact N×K widths, 128-column and 128-row plans, short FP8-143 lists,
+`PacketError::CommandSpace`, plan selection at open, the command page
+bound and the larger arenas come from upstream revision
+`9ad4f6868af2d8f989b0a306c48bdb2c3e23be49`.
 
 ## License
 

@@ -301,7 +301,8 @@ need to keep resident. The runtime reserves the entire request on open.
 | MME | Offline check | Maximum | Additional setup |
 | --- | --- | ---: | ---: |
 | Stock | `validate()` | `MAX_STOCK_SHARED_BYTES` (128 MiB minus 8 KiB) | 8 KiB |
-| Compact, Reports or SRAM B | `validate_compact()` | `MAX_SHARED_BYTES` (64 MiB) | 12 KiB |
+| Stock with a wide SCAL override | `validate_wide()` | `MAX_STOCK_WIDE_SHARED_BYTES` (224 MiB minus 8 KiB) | 8 KiB |
+| Compact, Reports or SRAM B | `validate_compact()` | `MAX_COMPACT_SHARED_BYTES` (128 MiB minus 12 KiB) | 12 KiB |
 
 The MME selection determines the limit, including when a caller supplies
 an external NIC image. SCAL must provide one contiguous `hbm_shared`
@@ -315,6 +316,34 @@ Inspect `total_command_pages()` and `free_command_pages()`. A single
 program can still fail to fit if free pages are fragmented. Increasing
 a request from 64 to 80 MiB adds 4,096 raw pages. This does not change
 completion credits, graph limits or the number of descriptors in a list.
+
+To size programs before opening the card, bind their nodes to placeholder
+`Arena` spans and call `Dag::command_pages_upper_bound`. It covers one
+command image under any policy. Add `Dag::TPC_NODE_PAGES` for each kernel
+that needs H6. Put the totals in a `CommandFootprint` and use its
+`shared_bytes()`. The sum is sufficient but can be much larger than the
+pages kept after preparation.
+
+If a program does not fit, preparation returns an error that downcasts to
+`PacketError::CommandSpace` and leaves the session unchanged. Release
+prepared programs and try again.
+
+For a stock arena above 128 MiB, point `SCAL_CFG_OVERRIDE_PATH` at
+[`full-sram-wide.json`](full-sram-wide.json), or at
+[`stock-sram-wide.json`](stock-sram-wide.json) for the stock SRAM openers.
+The file must match exactly. These are optional because every session then
+has 96 MiB less `global_hbm`. A fixed request above 128 MiB without the
+file fails before the device opens. Build larger plans with
+`StockCommandPlan::new_wide`. SCAL's own 32 MiB pool shares the 256 MiB
+ARC window, so 224 MiB is the most a session can address.
+
+To choose the data size at open as well, offer complete `DagCandidate`s,
+largest first, to `DagSession::open_choosing`,
+`open_compact_mme_reports_choosing` or `runtime::custom::open_dag_choosing`.
+The runtime opens the device once, reads both free pools and allocates the
+first candidate that fits. It returns the session, the index and the
+measured sizes. If none fits, the error lists those sizes. A failed
+allocation is an error, and nothing smaller is tried.
 
 #### Choose a complete set at load time
 

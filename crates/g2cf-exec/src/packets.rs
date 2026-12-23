@@ -37,6 +37,10 @@ pub enum PacketError {
     Job,
     Sync,
     Empty,
+    /// The encoded image does not fit the free command run it was offered.
+    /// The program itself may be valid. Offer a larger run, or release
+    /// prepared programs and try again.
+    CommandSpace,
 }
 
 impl fmt::Display for PacketError {
@@ -49,6 +53,7 @@ impl fmt::Display for PacketError {
             Self::Job => "unsupported job or engine group combination",
             Self::Sync => "invalid Sync Manager resource or threshold",
             Self::Empty => "empty command buffer",
+            Self::CommandSpace => "insufficient free shared HBM command pages",
         })
     }
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Size a fresh stock MME command arena from the programs that will coexist.
+//! Size a fresh command arena from the programs that will coexist.
 
 use super::*;
 
@@ -14,6 +14,27 @@ pub struct CommandFootprint {
 }
 
 impl CommandFootprint {
+    /// Smallest legal [DagConfig::shared_bytes] that holds this footprint at
+    /// any page-aligned pool base, for a stock or a Compact MME session.
+    /// Check the config with [DagConfig::validate], [DagConfig::validate_wide]
+    /// or [DagConfig::validate_compact], which apply the limit of each kind.
+    ///
+    /// ```
+    /// use g2cf_exec::runtime::dag::{CommandFootprint, DagConfig};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// // Page bounds from Dag::command_pages_upper_bound, one per program.
+    /// let bounds = [9_000, 9_500, 1_200];
+    /// let need = CommandFootprint { command_pages: bounds.iter().sum(), kernel_windows: 3 };
+    /// let cfg = DagConfig { shared_bytes: need.shared_bytes()?, ..DagConfig::default() };
+    /// cfg.validate_compact()?;
+    /// assert!(cfg.shared_bytes > 64 << 20);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn shared_bytes(self) -> Result<u64> {
+        self.bytes()
+    }
+
     fn bytes(self) -> Result<u64> {
         let pages = u64::try_from(self.command_pages)?;
         let kernels = u64::try_from(self.kernel_windows)?;
@@ -66,10 +87,35 @@ impl StockCommandPlan {
     /// [MAX_STOCK_SHARED_BYTES] independently caps the usable arena.
     /// The mandatory set must fit even at worst-case code alignment.
     pub fn new(required: CommandFootprint, pool_budget: u64) -> Result<Self> {
+        Self::with_limit(required, pool_budget, MAX_STOCK_SHARED_BYTES)
+    }
+
+    /// Like [Self::new], capped at [MAX_STOCK_WIDE_SHARED_BYTES] for sessions
+    /// that may run with a wide SCAL override. Offer smaller plans as well to
+    /// open on the default pool, where [Self::select] skips the larger ones.
+    ///
+    /// ```
+    /// use g2cf_exec::runtime::dag::{CommandFootprint, StockCommandPlan};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let pages = |command_pages| CommandFootprint { command_pages, kernel_windows: 0 };
+    /// let small = StockCommandPlan::new_wide(pages(30_000), u64::MAX)?;
+    /// let mut large = small;
+    /// assert!(large.try_include(pages(25_500))?);
+    /// let offers = [small, large];
+    /// assert_eq!(StockCommandPlan::select(&offers, 128 << 20)?, small);
+    /// assert_eq!(StockCommandPlan::select(&offers, 224 << 20)?, large);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn new_wide(required: CommandFootprint, pool_budget: u64) -> Result<Self> {
+        Self::with_limit(required, pool_budget, MAX_STOCK_WIDE_SHARED_BYTES)
+    }
+
+    fn with_limit(required: CommandFootprint, pool_budget: u64, max: u64) -> Result<Self> {
         let limit = pool_budget
             .checked_sub(SETUP_PAGES * PAGE)
             .ok_or("stock budget cannot fit setup pages")?
-            .min(MAX_STOCK_SHARED_BYTES);
+            .min(max);
         let shared_bytes = required.bytes()?;
         if shared_bytes > limit {
             return Err("mandatory stock commands exceed shared budget".into());
@@ -202,6 +248,29 @@ mod tests {
     }
 
     #[test]
+    fn one_footprint_sizes_a_stock_or_a_compact_arena() {
+        assert_eq!(counts(0, 0).shared_bytes().unwrap(), MIN_SHARED_BYTES);
+        let demand = counts(20_000, 3);
+        let shared_bytes = demand.shared_bytes().unwrap();
+        let plan = StockCommandPlan::new(demand, u64::MAX).unwrap();
+        assert_eq!(shared_bytes, plan.shared_bytes());
+        assert!(shared_bytes > MAX_SHARED_BYTES);
+        let config = |pages| DagConfig {
+            hbm_bytes: MIN_HBM_BYTES,
+            shared_bytes: counts(pages, 0).shared_bytes().unwrap(),
+        };
+        // One page less than stock, which has one setup page fewer.
+        let limit = (MAX_COMPACT_SHARED_BYTES / PAGE) as usize;
+        config(limit).validate_compact().unwrap();
+        assert!(config(limit + 1).validate_compact().is_err());
+        config(limit + 1).validate().unwrap();
+        assert!(config(limit + 2).validate().is_err());
+        for bad in [counts(usize::MAX, 0), counts(0, usize::MAX)] {
+            assert!(bad.shared_bytes().is_err());
+        }
+    }
+
+    #[test]
     fn only_whole_ordered_plans_are_admitted() {
         let a = StockCommandPlan::new(counts(128, 0), u64::MAX).unwrap();
         let mut b = a;
@@ -257,6 +326,31 @@ mod tests {
                 .to_string(),
             bad.validate().unwrap_err().to_string()
         );
+    }
+
+    #[test]
+    fn wide_plans_reach_the_larger_limit_and_fall_back() {
+        let pages = (MAX_STOCK_SHARED_BYTES / PAGE) as usize;
+        let wide_pages = (MAX_STOCK_WIDE_SHARED_BYTES / PAGE) as usize;
+        let small = StockCommandPlan::new(counts(pages, 0), u64::MAX).unwrap();
+        assert!(StockCommandPlan::new(counts(pages + 1, 0), u64::MAX).is_err());
+        let mut wide = StockCommandPlan::new_wide(counts(pages, 0), u64::MAX).unwrap();
+        assert_eq!(wide.shared_bytes(), small.shared_bytes());
+        assert!(wide.try_include(counts(wide_pages - pages, 0)).unwrap());
+        assert_eq!(wide.shared_bytes(), MAX_STOCK_WIDE_SHARED_BYTES);
+        assert!(!wide.try_include(counts(1, 0)).unwrap());
+        assert!(StockCommandPlan::new_wide(counts(wide_pages + 1, 0), u64::MAX).is_err());
+        assert!(StockCommandPlan::new_wide(counts(pages + 1, 0), 128 << 20).is_err());
+
+        let offers = [small, wide];
+        for (free, plan) in [
+            (128 << 20, small),
+            ((224 << 20) - PAGE, small),
+            (224 << 20, wide),
+        ] {
+            assert_eq!(StockCommandPlan::select(&offers, free).unwrap(), plan);
+        }
+        assert!(StockCommandPlan::select(&[wide], 128 << 20).is_err());
     }
 
     #[test]

@@ -26,7 +26,7 @@ mod tpc_trains;
 pub use crate::packets::dag::MmeContextDmaStats;
 pub use crate::runtime::submit::{MAX_COMPLETION_SPIN, StreamStats};
 pub use compact::{
-    AlternatingConfig, capacity_sweep, compact_alternating_sweep, compact_branch_sweep,
+    AlternatingConfig, ArenaImage, capacity_sweep, compact_alternating_sweep, compact_arena_check, compact_branch_sweep,
     compact_fast_sync_sweep, compact_fusion_sweep, compact_independent_sweep,
     compact_mixed_links_sweep, compact_mixed_pipeline_sweep, compact_pipeline_sweep,
     compact_planned_sweep, compact_planned_sync_sweep, compact_profiles_sweep,
@@ -46,13 +46,16 @@ pub use resident::resident_sweep;
 pub use session::{
     CommandFootprint, CompactSetupPolicy, DagBinder, DagConfig, DagSession, CoreSightRun, DeviceMarkers, Flight,
     FlightBank, FlightProfile, FlightQueue, FlightReport, HBM_APERTURE_BYTES, MAX_HBM_BYTES,
-    MAX_SHARED_BYTES, MAX_STOCK_SHARED_BYTES, MIN_HBM_BYTES, MIN_SHARED_BYTES, PrefetchSession,
+    MAX_COMPACT_SHARED_BYTES, MAX_SHARED_BYTES, MAX_STOCK_SHARED_BYTES,
+    MAX_STOCK_WIDE_SHARED_BYTES, MIN_HBM_BYTES, MIN_SHARED_BYTES, PrefetchSession,
     PreparedDag, PreparedFlight, PreparedPrefetch, PreparedQueueTrace, PreparedSplitQueueTrace,
     ProfiledRun, QueueCapture, QueueProfile, ResidentBuffer, RunProfile, RunReport,
     SequenceProfile, SplitQueueCapture, SplitQueueProfile, SplitWorkerInterval, StagedKernel,
     StockCommandPlan, WeightPlacement, WeightSchedule, WeightStaging, WindowTimeline, WindowTiming,
     WorkerInterval,
 };
+pub use session::{DagCandidate, PoolFree};
+pub(super) use session::{Request, first_fit};
 pub use slices::chain_sweep;
 pub use sram_placement::{SramPlacement, sram_placement_sweep};
 pub use tpc_trains::{

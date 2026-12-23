@@ -38,6 +38,9 @@ use std::time::{Duration, Instant};
 
 mod budget;
 pub use budget::{CommandFootprint, StockCommandPlan};
+mod choice;
+pub(in crate::runtime) use choice::{Request, first_fit};
+pub use choice::{DagCandidate, PoolFree};
 mod flights;
 pub use flights::{Flight, FlightBank, FlightProfile, FlightQueue, FlightReport, PreparedFlight};
 mod prefetch;
@@ -252,13 +255,42 @@ pub const MIN_HBM_BYTES: u64 = 1 << 20;
 pub const MAX_HBM_BYTES: u64 = HBM_APERTURE_BYTES - H6_BYTES;
 /// Minimum caller-selected shared HBM command/code capacity (256 KiB).
 pub const MIN_SHARED_BYTES: u64 = 256 << 10;
-/// Portable shared HBM command/code limit, including all Compact MME profiles.
+/// Shared HBM command/code size accepted by every session, stock or Compact.
+/// Each kind has a larger limit of its own, [MAX_STOCK_SHARED_BYTES] and
+/// [MAX_COMPACT_SHARED_BYTES].
 pub const MAX_SHARED_BYTES: u64 = 64 << 20;
 /// Stock MME command/code limit. Request more than [MAX_SHARED_BYTES] only
 /// when needed. This requires a larger contiguous allocation in `hbm_shared`
 /// and leaves less space for other users of that pool. The default is 1 MiB.
 /// The measured 128 MiB stock allocation includes the two private setup pages.
+///
+/// This is the whole `hbm_shared` pool of the default SCAL 1.24.2
+/// configuration, which `full-sram.json` and `stock-sram.json` keep. It is
+/// not a hardware limit. See [MAX_STOCK_WIDE_SHARED_BYTES] for more.
 pub const MAX_STOCK_SHARED_BYTES: u64 = (128 << 20) - SETUP_PAGES * PAGE;
+/// Largest stock MME command/code arena, 224 MiB with the two setup pages.
+///
+/// ARCs reach shared HBM through one 256 MiB window (region 5,
+/// `0x5000_0000..0x6000_0000`). SCAL places its 32 MiB `hbm_binary` pool at
+/// the start of that window and `hbm_shared` directly after it, so 224 MiB is
+/// all that remains. A 256 MiB arena cannot be addressed.
+///
+/// Sizes above [MAX_STOCK_SHARED_BYTES] need `SCAL_CFG_OVERRIDE_PATH` to
+/// select `full-sram-wide.json` for [DagSession::open] and its variants, or
+/// `stock-sram-wide.json` for [DagSession::open_stock_sram] and its variants.
+/// They raise the pool to 224 MiB and are otherwise identical. They stay
+/// optional because every session then has 96 MiB less `global_hbm`, whatever
+/// arena it requests. Compact and custom images do not accept them.
+pub const MAX_STOCK_WIDE_SHARED_BYTES: u64 = (224 << 20) - SETUP_PAGES * PAGE;
+/// Compact, Reports and SRAM B MME command/code limit, one page below the
+/// stock limit for a third private setup page. The whole allocation is again
+/// 128 MiB, all of the `hbm_shared` pool in the pinned SCAL configurations.
+///
+/// The pool sets this limit, not the firmware. The MME ARCs reach commands
+/// through their 256 MiB HBM1 window (region 5, `0x5000_0000..0x6000_0000`)
+/// and use full 32-bit addresses in it. Only the run tables and route words
+/// use the separate HBM2 window.
+pub const MAX_COMPACT_SHARED_BYTES: u64 = (128 << 20) - COMPACT_SETUP_PAGES * PAGE;
 
 static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -274,8 +306,14 @@ fn next_owner_id() -> u64 {
 /// staged TPC kernel code windows and prepared DAG command pages; private
 /// setup and register-readback pages are reserved separately. Stock MME
 /// sessions accept up to [MAX_STOCK_SHARED_BYTES], including when only the
-/// NIC image changes. Compact MME sessions retain [MAX_SHARED_BYTES]. The
-/// SCAL pool must have room for the entire allocation including setup.
+/// NIC image changes. Compact, Reports and SRAM B sessions accept up to
+/// [MAX_COMPACT_SHARED_BYTES]. The SCAL pool must have room for the entire
+/// allocation including setup, in one contiguous piece inside ARC region 5.
+/// Other users of `hbm_shared` lose whatever a session takes.
+///
+/// To choose a size before opening, add up
+/// [Dag::command_pages_upper_bound] over the programs that will coexist and
+/// pass the total to [CommandFootprint::shared_bytes].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DagConfig {
     pub hbm_bytes: u64,
@@ -298,7 +336,14 @@ impl DagConfig {
         self.check_capacity(MAX_STOCK_SHARED_BYTES)
     }
 
-    /// Check the smaller shared limit and private HBM reserve for Compact MME.
+    /// Like [Self::validate] with the [MAX_STOCK_WIDE_SHARED_BYTES] limit of
+    /// the wide SCAL overrides. This does not check which one is selected.
+    pub fn validate_wide(self) -> Result<Self> {
+        self.check_capacity(MAX_STOCK_WIDE_SHARED_BYTES)
+    }
+
+    /// Check the Compact shared limit, [MAX_COMPACT_SHARED_BYTES], and the
+    /// private HBM reserve.
     pub fn validate_compact(self) -> Result<Self> {
         self.total_hbm_bytes_compact()?;
         Ok(self)
@@ -345,7 +390,7 @@ impl DagConfig {
     }
 
     fn total_hbm_bytes_compact(self) -> Result<u64> {
-        self.check_capacity(MAX_SHARED_BYTES)?;
+        self.check_capacity(MAX_COMPACT_SHARED_BYTES)?;
         self.hbm_bytes
             .checked_add(H6_BYTES + COMPACT_RESERVE_BYTES)
             .filter(|&total| total <= HBM_APERTURE_BYTES)
@@ -353,12 +398,12 @@ impl DagConfig {
     }
 
     fn total_shared_bytes(self) -> Result<u64> {
-        self.validate()?;
+        self.validate_wide()?;
         Ok(self.shared_bytes + SETUP_PAGES * PAGE)
     }
 
     fn total_shared_bytes_compact(self) -> Result<u64> {
-        self.check_capacity(MAX_SHARED_BYTES)?;
+        self.check_capacity(MAX_COMPACT_SHARED_BYTES)?;
         self.shared_bytes
             .checked_add(COMPACT_SETUP_PAGES * PAGE)
             .ok_or_else(|| "compact shared capacity overflow".into())
@@ -1593,7 +1638,7 @@ impl ResidentState {
         let (first_page, slot_span) = self
             .shared
             .find_command_slot(max_pages, matches!(signaling, Signaling::Fused { .. }))
-            .ok_or("insufficient free shared HBM command pages")?;
+            .ok_or(packets::PacketError::CommandSpace)?;
 
         // Pass only staged kernels actually referenced by TPC nodes in this
         // graph so table-free DAGs work even if an H6 kernel was staged before
@@ -2064,6 +2109,27 @@ impl DagBinder<'_> {
 /// borrow the owner through drain. Command reuse, H6 reinstallation and
 /// teardown are unavailable while work is in flight.
 ///
+/// Every `prepare` method needs one contiguous free run of command pages.
+/// If the program does not fit, the error downcasts to
+/// [packets::PacketError::CommandSpace] and nothing was uploaded or
+/// reserved. Release prepared programs and call again. Without anything
+/// left to release, the program is too large for this arena.
+///
+/// ```no_run
+/// use g2cf_exec::{packets::{PacketError, dag::Node}, runtime::dag::{DagSession, PreparedDag}};
+/// # type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+/// fn prepare(s: &mut DagSession, nodes: &[Node], old: &mut Vec<PreparedDag>) -> Result<PreparedDag> {
+///     loop {
+///         match s.prepare_tiled_windows(|_| Ok(nodes.to_vec())) {
+///             Err(e) if e.downcast_ref() == Some(&PacketError::CommandSpace) => {
+///                 s.release(old.pop().ok_or(e)?)?;
+///             }
+///             result => return result,
+///         }
+///     }
+/// }
+/// ```
+///
 /// All openers load SCAL, which can replace application shutdown handlers
 /// and SIGPIPE handling even if initialization fails. Services should
 /// register [crate::runtime::install_signal_restore_hook] before preflight
@@ -2141,6 +2207,8 @@ impl DagSession {
     /// increasing order as for [StockCommandPlan::select]. After opening, use
     /// [Self::shared_bytes] to identify the plan before staging its programs.
     /// No reservation is made for a larger plan, and no allocation is retried.
+    /// Offers above [MAX_STOCK_SHARED_BYTES] are skipped unless a wide SCAL
+    /// override is selected, so one list serves both pool sizes.
     pub fn open_planned(hbm_bytes: u64, plans: &[StockCommandPlan]) -> Result<Self> {
         Self::open_planned_inner(hbm_bytes, plans, Images::Stock)
     }
@@ -2192,7 +2260,7 @@ impl DagSession {
         if images.dag_mme().is_some() {
             config.validate_compact()?;
         } else {
-            config.validate()?;
+            config.validate_wide()?;
         }
         let plan = plan_hbm_segments(config.hbm_bytes, max_segment_bytes)?;
         Self::open_inner(config, Some(&plan), images)
@@ -2421,7 +2489,6 @@ impl DagSession {
         images: Images,
         plans: Option<&[StockCommandPlan]>,
     ) -> Result<Self> {
-        use crate::firmware::MmeImage;
         let compact = images.dag_mme().is_some();
         let (private_bytes, total_shared) = if compact {
             let total = config.total_hbm_bytes_compact()?;
@@ -2430,9 +2497,14 @@ impl DagSession {
                 config.total_shared_bytes_compact()?,
             )
         } else {
-            (H6_BYTES, config.total_shared_bytes()?)
+            let total = config.total_shared_bytes()?;
+            // Plans instead fall back to a smaller size on a smaller pool.
+            if plans.is_none() && config.shared_bytes > MAX_STOCK_SHARED_BYTES {
+                check_stock_arena(images, config.shared_bytes, read_override()?.as_deref())?;
+            }
+            (H6_BYTES, total)
         };
-        let (mut session, private, user_segments) = Session::acquire_dag(
+        let acquired = Session::acquire_dag(
             images,
             private_bytes,
             config.hbm_bytes,
@@ -2440,6 +2512,16 @@ impl DagSession {
             segment_plan,
             plans,
         )?;
+        Self::from_acquired(acquired, images)
+    }
+
+    /// Finish setup on the storage just acquired for `images`.
+    fn from_acquired(
+        (mut session, private, user_segments): AcquiredDag,
+        images: Images,
+    ) -> Result<Self> {
+        use crate::firmware::MmeImage;
+        let compact = images.dag_mme().is_some();
         let shared = session.shared_span()?;
         // Both modes carry only verified idle evidence. A stock session
         // has no MME pair, so only the zero-SOB snapshot is applicable.
@@ -2632,8 +2714,9 @@ impl DagSession {
 
     /// Count the command pages and staged code windows currently retained.
     /// Measure after preparing the full resident set, before any releases.
-    /// Use [StockCommandPlan] to budget a fresh stock session. This count
-    /// excludes setup, alignment padding, buffers and free space.
+    /// Use [StockCommandPlan] to budget a fresh stock session, or
+    /// [CommandFootprint::shared_bytes] for either kind. This count excludes
+    /// setup, alignment padding, buffers and free space.
     pub fn command_footprint(&self) -> CommandFootprint {
         CommandFootprint {
             command_pages: self.total_command_pages() - self.free_command_pages(),
@@ -3985,6 +4068,7 @@ impl DagSession {
 #[cfg(test)]
 pub(super) mod tests {
     mod capacity;
+    mod page_bound;
     use super::*;
     use crate::{
         kernel::Kernel,
@@ -4122,6 +4206,27 @@ pub(super) mod tests {
             DagBinder { state: &self.0 }
         }
 
+        /// Pages kept by a program under the given policy, or under the
+        /// windowed policy without one. Keeps nothing allocated.
+        pub(in crate::runtime::dag) fn pages_with(
+            &self,
+            nodes: &[Node],
+            policy: Option<Fusion>,
+        ) -> Result<usize> {
+            let signaling = match policy {
+                Some(policy) => Signaling::Fused {
+                    table: None,
+                    depth: 128,
+                    policy,
+                },
+                None => Signaling::Windowed(WindowPolicy {
+                    depth: 128,
+                    pair_relays: false,
+                }),
+            };
+            Ok(self.0.plan_dag(nodes, &sync_pool(), signaling)?.1)
+        }
+
         pub(in crate::runtime::dag) fn prepare_mixed(
             &mut self,
             nodes: &[Node],
@@ -4239,6 +4344,7 @@ pub(super) mod tests {
         assert_eq!(DagConfig::default().shared_bytes, 1 << 20);
         assert_eq!(MAX_SHARED_BYTES, 64 << 20);
         assert_eq!(MAX_STOCK_SHARED_BYTES + 2 * PAGE, 128 << 20);
+        assert_eq!(MAX_COMPACT_SHARED_BYTES + 3 * PAGE, 128 << 20);
         for shared_bytes in [
             64 << 20,
             MAX_SHARED_BYTES + PAGE,
@@ -4248,6 +4354,7 @@ pub(super) mod tests {
             112 << 20,
             120 << 20,
             127 << 20,
+            MAX_COMPACT_SHARED_BYTES,
             MAX_STOCK_SHARED_BYTES,
         ] {
             let cfg = DagConfig {
@@ -4256,7 +4363,7 @@ pub(super) mod tests {
             };
             assert_eq!(cfg.validate().unwrap(), cfg);
             assert_eq!(cfg.total_shared_bytes().unwrap(), shared_bytes + 2 * PAGE);
-            let compact = shared_bytes <= MAX_SHARED_BYTES;
+            let compact = shared_bytes <= MAX_COMPACT_SHARED_BYTES;
             assert_eq!(cfg.validate_compact().is_ok(), compact);
             assert_eq!(cfg.total_shared_bytes_compact().is_ok(), compact);
             assert_eq!(cfg.total_hbm_bytes_compact().is_ok(), compact);
@@ -4293,6 +4400,51 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn wide_stock_capacity_is_separate_and_bounded() {
+        assert_eq!(MAX_STOCK_WIDE_SHARED_BYTES + 2 * PAGE, 224 << 20);
+        let config = |shared_bytes| DagConfig {
+            hbm_bytes: MIN_HBM_BYTES,
+            shared_bytes,
+        };
+        for shared_bytes in [MIN_SHARED_BYTES, MAX_STOCK_SHARED_BYTES] {
+            config(shared_bytes).validate().unwrap();
+            config(shared_bytes).validate_wide().unwrap();
+        }
+        for shared_bytes in [
+            MAX_STOCK_SHARED_BYTES + PAGE,
+            128 << 20,
+            MAX_STOCK_WIDE_SHARED_BYTES,
+        ] {
+            let cfg = config(shared_bytes);
+            assert!(cfg.validate().is_err());
+            assert!(cfg.validate_compact().is_err());
+            assert_eq!(cfg.validate_wide().unwrap(), cfg);
+            assert_eq!(cfg.total_shared_bytes().unwrap(), shared_bytes + 2 * PAGE);
+        }
+        for shared_bytes in [
+            MAX_STOCK_WIDE_SHARED_BYTES - 1,
+            MAX_STOCK_WIDE_SHARED_BYTES + PAGE,
+            224 << 20,
+            256 << 20,
+            u64::MAX,
+        ] {
+            let cfg = config(shared_bytes);
+            assert!(cfg.validate_wide().is_err());
+            // Both stock paths refuse before SCAL or the device lease.
+            for images in [Images::Stock, Images::StockSram] {
+                for result in [
+                    DagSession::open_inner(cfg, None, images),
+                    DagSession::open_segmented_inner(cfg, PAGE, images),
+                ] {
+                    assert!(
+                        matches!(result, Err(e) if e.to_string().starts_with("invalid shared HBM capacity"))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stock_shared_command_and_code_edges() {
         for bytes in [
             64_u64 << 20,
@@ -4303,6 +4455,9 @@ pub(super) mod tests {
             120 << 20,
             127 << 20,
             MAX_STOCK_SHARED_BYTES,
+            128 << 20,
+            192 << 20,
+            MAX_STOCK_WIDE_SHARED_BYTES,
         ] {
             for offset in 0..16 {
                 let available = Arena::hbm(SHARED_BASE + offset * PAGE, bytes)

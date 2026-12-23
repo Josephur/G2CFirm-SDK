@@ -272,7 +272,10 @@ impl Train {
         let ecb = base as u32 + programs.len() as u32 * 4;
         programs.extend(dynamic);
         let len = programs.len() as u32 * 4;
-        if !core_span(base as u32, len) || commands.bytes() < u64::from(len) {
+        if commands.bytes() < u64::from(len) {
+            return Err(PacketError::CommandSpace);
+        }
+        if !core_span(base as u32, len) {
             return Err(PacketError::Address);
         }
         let job = Job {
@@ -476,7 +479,7 @@ impl Train {
             }
             let page_bytes = u32::try_from(pages * 4096).map_err(|_| PacketError::Length)?;
             if commands.bytes() < u64::from(page_bytes) {
-                return Err(PacketError::Length);
+                return Err(PacketError::CommandSpace);
             }
             if !core_span(base as u32, page_bytes) {
                 return Err(PacketError::Address);

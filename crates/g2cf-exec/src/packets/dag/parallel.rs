@@ -229,5 +229,6 @@ impl Dag {
                 policy: Fusion::MixedPipeline,
             },
         )
+        .inspect(|dag| dag.check_page_bound(nodes))
     }
 }

@@ -110,7 +110,7 @@ fn large_windowed_graph_keeps_transitive_edges_page_and_ring_checks() {
     ));
     assert!(matches!(
         encode(&nodes, 2 * n - 1, windowed(128)),
-        Err(PacketError::Length)
+        Err(PacketError::CommandSpace)
     ));
     for signaling in [
         Signaling::Compact(table()),
@@ -283,7 +283,10 @@ fn tiled_dependencies_bound_logical_nodes_and_check_the_actual_single_ring() {
                 Some(PacketError::Completion)
             );
         }
-        assert_eq!(encode(&nodes, 1, tiled).err(), Some(PacketError::Length));
+        assert_eq!(
+            encode(&nodes, 1, tiled).err(),
+            Some(PacketError::CommandSpace)
+        );
     }
     let mut over = chain(4097);
     over[0].after.push(usize::MAX);
@@ -540,5 +543,135 @@ fn stock_tiled_windows_cover_releases_after_two_tile_dependencies() {
                     .collect::<Vec<_>>()
             );
         }
+    }
+}
+
+#[test]
+fn a_short_command_run_is_not_an_invalid_length() {
+    // Products and launches alternate, so the image is smaller than the bound.
+    let k = kernel(&[0; 32]);
+    let mixed: Vec<_> = (0..96)
+        .map(|i| match i % 3 {
+            2 => Node {
+                op: add_from(&k, i - 1, 100 + i, Cache::Prefetch),
+                after: vec![],
+            },
+            _ => product(200, 201, i, vec![]),
+        })
+        .collect();
+    let mixed = Dag::with_data_dependencies(mixed, &[span(16 << 20, 72 << 20)]).unwrap();
+    // Far more than eight nodes share a page here.
+    let products: Vec<_> = (0..128).map(|i| product(0, 1, 2 + i, vec![])).collect();
+    let fused = |policy| Signaling::Fused {
+        table: None,
+        depth: 128,
+        policy,
+    };
+    for nodes in [&mixed, &products] {
+        let bound = Dag::page_count(nodes).unwrap();
+        for policy in [
+            Fusion::Chains,
+            Fusion::Trains,
+            Fusion::Independent,
+            Fusion::Planned,
+            Fusion::PlannedFastSync,
+            Fusion::WidePairs,
+            Fusion::LongRuns,
+            Fusion::ShortPrograms,
+            Fusion::Pipelined,
+            Fusion::PipelinedShort,
+            Fusion::LongPipeline,
+            Fusion::MixedThroughput,
+            Fusion::TiledMixed,
+            Fusion::WindowedTiled,
+            Fusion::FastSync,
+        ] {
+            let full = encode(nodes, bound, fused(policy)).unwrap();
+            let used = full.image.len() / PAGE;
+            assert!(used <= bound);
+            if matches!(policy, Fusion::WindowedTiled) {
+                assert!(used < bound);
+            }
+            for pages in [used, (used + 1).min(bound)] {
+                let d = encode(nodes, pages, fused(policy)).unwrap();
+                assert_eq!(d.image, full.image);
+            }
+            for pages in [used - 1, used / 2, used / 4, 1] {
+                if (1..used).contains(&pages) {
+                    assert_eq!(
+                        encode(nodes, pages, fused(policy)).err(),
+                        Some(PacketError::CommandSpace),
+                        "policy {} in {pages} of {used} pages",
+                        policy as u8
+                    );
+                }
+            }
+        }
+    }
+    let used = encode(&products, 256, stock_windows(128)).unwrap();
+    assert!(used.image.len() / PAGE < products.len() / 8);
+
+    // A program that is invalid by itself keeps its error in any run.
+    let mut wide = chain(70);
+    wide[69].after = (0..69).collect();
+    let mut cyclic = products.clone();
+    cyclic[0].after = vec![0];
+    for pages in [1, 64, 512] {
+        for (bad, error) in [
+            (&wide, PacketError::Length),
+            (&chain(4097), PacketError::Length),
+            (&cyclic, PacketError::Job),
+        ] {
+            assert_eq!(
+                encode(bad, pages, stock_windows(128)).err(),
+                Some(error),
+                "{pages} pages"
+            );
+        }
+    }
+    // An overlong page program is invalid even with no page left for it.
+    let mut empty = Dag::empty(span(0, PAGE as u64), false, None, 0);
+    empty.image.resize(PAGE, 0);
+    let words = vec![0; CONTEXT / 4 + 1];
+    assert_eq!(
+        empty.stage_page(Group::Mme, &words, false, None).err(),
+        Some(PacketError::Length)
+    );
+    assert_eq!(
+        empty.stage_page(Group::Mme, &words[..8], false, None).err(),
+        Some(PacketError::CommandSpace)
+    );
+}
+
+#[test]
+fn a_routed_list_with_a_matrix_lead_reports_a_short_command_run() {
+    // The lead, the TPC writer and the routed train share one dispatch.
+    let mut nodes: Vec<_> = (0..64).map(|i| product(0, 1, 40 + i, vec![])).collect();
+    nodes.push(long_runs::route_writer(8, 64, (0..63).collect()));
+    nodes.push(long_runs::compact_train(8, 64, 9, vec![64]));
+    let run = |pages: usize| {
+        Dag::new_with_capabilities(
+            &nodes,
+            &[data()],
+            span(0, (pages * PAGE) as u64),
+            &[
+                KernelBinding::from_authenticated(code(), &kernel(&[0; 32])),
+                KernelBinding::from_authenticated(long_runs::pub_code(), &kernel(&[0; 64])),
+            ],
+            &pool(),
+            None,
+            Signaling::Fused {
+                table: Some(table()),
+                depth: 128,
+                policy: Fusion::LongRuns,
+            },
+        )
+    };
+    let full = run(Dag::page_count(&nodes).unwrap()).unwrap();
+    assert!(matches!(full.dispatches[1], Dispatch::Prefixed(_)));
+    let used = full.image.len() / PAGE;
+    assert_eq!(run(used).unwrap().image, full.image);
+    for pages in 1..used {
+        assert_eq!(run(pages).err(), Some(PacketError::CommandSpace), "{pages}");
     }
 }

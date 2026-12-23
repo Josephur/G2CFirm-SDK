@@ -336,6 +336,56 @@ fn stock_fp32_rows_decline_other_formats_and_column_cuts() {
 }
 
 #[test]
+fn short_fp32_rows_join_one_list_in_both_formats() {
+    let auth = kernel(&[0; 32]);
+    let (m, k) = (128u32, 4096u32);
+    for n in [1024u32, 2048] {
+        for fp8 in [false, true] {
+            let g = if fp8 {
+                Fp32Gemm::fp8_143(
+                    m,
+                    k,
+                    n,
+                    BLayout::Kn,
+                    Fp8Matrix::new(BASE + (64 << 20), u64::from(m * k), k, 7),
+                    Fp8Matrix::new(BASE + (96 << 20), u64::from(k * n), n, 7),
+                    Fp32Matrix::new(BASE + (160 << 20), u64::from(m * n) * 4, n),
+                )
+                .unwrap()
+            } else {
+                dense_row_product(m, k, n, BLayout::Kn, 0)
+            };
+            assert!(g.is_short_rows());
+            let tiles = g.without_short_rows();
+            for (plan, wds) in [(g, 1), (tiles, 2 * n / 1024)] {
+                let nodes = [
+                    Node {
+                        op: add_from(&auth, 1, 0, Cache::Prefetch),
+                        after: vec![],
+                    },
+                    Node {
+                        op: Operation::Fp32(plan),
+                        after: vec![0],
+                    },
+                    Node {
+                        op: add_from(&auth, 1, 2, Cache::Resident),
+                        after: vec![1],
+                    },
+                ];
+                let d = stock_rows(&nodes, &auth, 128);
+                assert_eq!(d.issued_mme_wds, wds);
+                // FP8 tiles and column cuts still need separate dispatches.
+                let packed = wds == 1 || (!fp8 && n == 1024);
+                assert_eq!(d.increments() == 1, packed);
+                if packed {
+                    check_registers(&d, &nodes, &[]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn tall_fp32_rows_check_both_engine_bases_and_signal_the_final_tile() {
     let auth = kernel(&[0; 32]);
     for m in [96u32, 128, 160, 224, 256, 288, 384, 768, 1536, 2048] {
@@ -402,7 +452,7 @@ fn tall_fp32_stays_inside_its_contract() {
     for (m, k, n, off) in [
         (64, 256, 512, 0),
         (97, 256, 512, 0),
-        (128, 256, 128, 0),
+        (128, 256, 192, 0),
         (128, 256, 1024, 0),
         (128, 128, 256, 0),
         (128, 256, 256, 4),
@@ -413,6 +463,10 @@ fn tall_fp32_stays_inside_its_contract() {
                 .with_tall_rows()
                 .is_none()
         );
+    }
+    for n in [128, 256, 512] {
+        let g = dense_row_product(128, 256, n, BLayout::Kn, 0);
+        assert_eq!(g.with_tall_rows().map(|g| g.tile_count()), Some(1));
     }
     let pitched = Fp32Gemm::new(
         128,
@@ -602,4 +656,98 @@ fn held_reloaded_and_sram_panels_keep_both_engines_and_the_final_wait() {
             assert!(d.increments() > 4);
         }
     }
+}
+
+#[test]
+fn short_k_and_partial_columns_share_packed_lists() {
+    let auth = kernel(&[0; 32]);
+    let views = |m: u32, k: u32, n: u32| {
+        let at = |mib: u64, r, c| {
+            let bytes = 2 * u64::from(r) * u64::from(c);
+            Bf16Matrix::new(BASE + (mib << 20), bytes, c)
+        };
+        (at(40, m, k), at(64, n, k), at(2200, m, n))
+    };
+    let long = |m, k, n| {
+        let (a, b, c) = views(m, k, n);
+        Gemm::bf16_long_nk(m, k, n, a, b, c).unwrap()
+    };
+    let panel = |m, k, n, width| {
+        let (a, b, c) = views(m, k, n);
+        let g = Gemm::bf16_panel_nk(m, k, n, a, b, c).unwrap();
+        g.with_panel_walk(512, width, false).unwrap()
+    };
+    let check = |g: Gemm, tiled_mixed: bool, starts: &[u32]| {
+        let nodes = [
+            Node {
+                op: add_from(&auth, 1, 0, Cache::Prefetch),
+                after: vec![],
+            },
+            Node {
+                op: Operation::Gemm(g),
+                after: vec![0],
+            },
+            Node {
+                op: add_from(&auth, 1, 2, Cache::Resident),
+                after: vec![1],
+            },
+        ];
+        let d = Dag::new_with_capabilities(
+            &nodes,
+            &[data(), span(32 << 20, 2600 << 20)],
+            commands(),
+            &[KernelBinding::from_authenticated(code(), &auth)],
+            &pool(),
+            None,
+            Signaling::Fused {
+                table: None,
+                depth: 128,
+                policy: if tiled_mixed {
+                    Fusion::TiledMixed
+                } else {
+                    Fusion::WindowedTiled
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (d.stock_mme_wds, d.issued_mme_wds),
+            (g.tile_count(), g.tile_count())
+        );
+        let map = d.dispatch_map().unwrap();
+        let tiles: Vec<_> = (0..map.len())
+            .filter(|&i| d.dispatch_nodes(i).is_some_and(|ids| ids.contains(&1)))
+            .filter_map(|i| match map[i] {
+                DispatchInfo::Work { tile, .. } => Some(tile),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tiles, starts, "{g:?}");
+        // The replay reads packed lists. Unpacked tiles use the older form.
+        if starts.len() == g.tile_count().div_ceil(64) as usize {
+            check_registers(&d, &nodes, &[]);
+        }
+    };
+    for mixed in [false, true] {
+        for (g, count) in [
+            (long(16, 3840, 15360), 15),
+            (long(1, 4096, 3840), 4),
+            (long(16, 2560, 2560).with_repeated_nk(32768).unwrap(), 2),
+            (long(3, 1536, 4096 + 128), 2),
+            (long(128, 2560, 640).with_tall_nk().unwrap(), 2),
+            (panel(512, 3840, 4096 + 256, 512), 9),
+        ] {
+            assert_eq!(g.tile_count(), count);
+            check(g, mixed, &[0]);
+        }
+        let wide = long(1, 3840, 262144);
+        assert_eq!(wide.tile_count(), 256);
+        check(wide, mixed, &[0, 64, 128, 192]);
+    }
+    // Products that bf16_nk also builds keep one dispatch per tile here.
+    let (a, b, c) = views(128, 1024, 512);
+    let g = Gemm::bf16_nk(128, 1024, 512, a, b, c).unwrap();
+    assert_eq!(g, long(128, 1024, 512));
+    check(g, false, &[0]);
+    check(g, true, &[0, 1]);
 }

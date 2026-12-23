@@ -49,10 +49,10 @@ const ADD: KernelSpec<'static> = KernelSpec {
 };
 
 #[derive(Clone, Copy)]
-struct Chain {
-    width: usize,
-    count: usize,
-    depth: usize,
+pub(super) struct Chain {
+    pub(super) width: usize,
+    pub(super) count: usize,
+    pub(super) depth: usize,
 }
 
 impl Chain {
@@ -68,7 +68,7 @@ impl Chain {
         4 + 2 * self.depth
     }
 
-    fn space(self) -> u64 {
+    pub(super) fn space(self) -> u64 {
         (self.slots() * self.pitch()) as u64
     }
 
@@ -83,7 +83,7 @@ impl Chain {
         }
     }
 
-    fn bind(
+    pub(super) fn bind(
         self,
         s: &mut DagSession,
         buf: ResidentBuffer,
@@ -214,7 +214,7 @@ impl Chain {
         Ok(())
     }
 
-    fn trial(
+    pub(super) fn trial(
         self,
         s: &mut DagSession,
         buf: ResidentBuffer,

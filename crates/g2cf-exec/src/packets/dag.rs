@@ -284,6 +284,7 @@ impl Dag {
             None,
             signaling,
         )
+        .inspect(|dag| dag.check_page_bound(nodes))
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
@@ -356,11 +357,68 @@ impl Dag {
             verified_table,
             signaling,
         )
+        .inspect(|dag| dag.check_page_bound(graph.nodes))
     }
 
-    /// Upper bound on 4 KiB command pages needed to compile `nodes`.
+    // An owning session never offers the encoder more than this bound.
+    // Direct callers may, so a debug build checks the bound itself there.
+    fn check_page_bound(&self, nodes: &[Node]) {
+        debug_assert!(
+            Self::command_pages_upper_bound(nodes).is_ok_and(|n| self.image.len() <= n * PAGE),
+            "command page bound is too small"
+        );
+    }
+
     #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     pub(crate) fn page_count(nodes: &[Node]) -> Result<usize> {
+        Self::command_pages_upper_bound(nodes)
+    }
+
+    /// Command pages to reserve for one TPC node, whatever its predecessors.
+    /// Use it for a kernel that needs H6. Such a launch can only be bound by
+    /// an owning session, so it cannot be part of an offline node list.
+    pub const TPC_NODE_PAGES: usize = 3;
+
+    /// Upper bound on the 4 KiB command pages that preparing `nodes` as one
+    /// program can use, under any policy. Opens no device and reads no memory,
+    /// so a caller can size a command arena or drop optional programs first.
+    ///
+    /// Bind the nodes to placeholder [Arena] spans of the final shapes. The
+    /// result depends on the operations and the length of each `after` list,
+    /// not on addresses. Add [Self::TPC_NODE_PAGES] per kernel that needs H6.
+    ///
+    /// A free run of this many contiguous pages is always enough: the owning
+    /// session never offers the encoder more. Packed, tiled, windowed and
+    /// chained programs usually keep far fewer pages. Unused pages are free
+    /// again once the program is prepared, so the sum over all programs is
+    /// sufficient but not tight. Only the program being prepared needs its
+    /// whole bound.
+    ///
+    /// The bound covers one command image. A prefetch plan prepares two to
+    /// four, and its refill also holds the copies: add an [Operation::Edma]
+    /// node per copy. Kernel windows, Compact run tables and trace scratch
+    /// are separate. An empty list or a node beyond the encoder's limits is
+    /// an error. Success does not prove that the graph is valid.
+    ///
+    /// ```
+    /// use g2cf_exec::{arena::Arena, packets::dag::{Dag, Node, Operation}};
+    /// use g2cf_mme_desc::{Gemm, Input};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// // Placeholder addresses. No allocation exists yet.
+    /// let mut hbm = Arena::hbm(0x1001_6000_8000_0000, 64 << 20)?;
+    /// let a = hbm.persistent(64 * 1024 * 2, 128)?;
+    /// let b = hbm.persistent(1024 * 512 * 2, 128)?;
+    /// let c = hbm.persistent(64 * 512 * 2, 128)?;
+    /// let product = Gemm::contiguous(
+    ///     64, 1024, 512, Input::Bf16, a.address(), b.address(), c.address(),
+    /// )?;
+    /// let nodes = [Node { op: Operation::Gemm(product), after: vec![] }];
+    /// let pages = Dag::command_pages_upper_bound(&nodes)?;
+    /// assert_eq!(pages, product.tile_count() as usize + 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn command_pages_upper_bound(nodes: &[Node]) -> Result<usize> {
         if nodes.is_empty() {
             return Err(PacketError::Empty);
         }
@@ -1493,7 +1551,7 @@ impl Dag {
         let space = self
             .storage
             .subspan(offset as u64, bytes as u64)
-            .map_err(|_| PacketError::Length)?;
+            .map_err(|_| PacketError::CommandSpace)?;
         let encoded = Train::reduction(space, plan, gates)?;
         let (job, d, s) = encoded.dispatch();
         self.image.resize(offset + bytes, 0);
@@ -1575,7 +1633,7 @@ impl Dag {
         let span = self
             .storage
             .subspan(offset as u64, (pages * PAGE) as u64)
-            .map_err(|_| PacketError::Length)?;
+            .map_err(|_| PacketError::CommandSpace)?;
         let encoded = Train::new_fenced(span, train.plans(), None, gates, wait_virt_tpc_sob)?;
         self.image.resize(offset + pages * PAGE, 0);
         self.image[offset..offset + encoded.image.len()].copy_from_slice(&encoded.image);
@@ -1593,14 +1651,14 @@ impl Dag {
         paired: bool,
         context: Option<&[u32]>,
     ) -> Result<Job> {
+        if std::mem::size_of_val(words) > CONTEXT {
+            return Err(PacketError::Length);
+        }
         let offset = self.image.len();
         let span = self
             .storage
             .subspan(offset as u64, PAGE as u64)
-            .map_err(|_| PacketError::Length)?;
-        if std::mem::size_of_val(words) > CONTEXT {
-            return Err(PacketError::Length);
-        }
+            .map_err(|_| PacketError::CommandSpace)?;
         let base = span.address();
         let bytes = std::mem::size_of_val(words) as u32 / if paired { 2 } else { 1 };
         let job = Job {

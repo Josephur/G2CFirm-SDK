@@ -368,7 +368,7 @@ fn pipeline_preserves_data_hazards_and_rejects_short_command_space() {
     let short = span(0, d.image().0.bytes() - PAGE as u64);
     assert!(matches!(
         Dag::new_pipelined(&nodes, &[data()], short, &[(code(), &k)], &pool()),
-        Err(PacketError::Length)
+        Err(PacketError::CommandSpace)
     ));
     nodes[40].after.clear();
     assert!(matches!(compile(&nodes, &k), Err(PacketError::Address)));
@@ -1179,7 +1179,7 @@ fn long_pipeline_64kib_crossing_256mib_guard_and_tight_command_space() {
     let short_cmd = span(0, d.image().0.bytes() - PAGE as u64);
     assert!(matches!(
         Dag::new_long_pipeline(&nodes, &[arena], short_cmd, &[], &pool()),
-        Err(PacketError::Length)
+        Err(PacketError::CommandSpace)
     ));
 
     // Also verify > 64 KiB job-internal offsets (CP1 STATIC_DESC_V2 addr_offset >= 65536,

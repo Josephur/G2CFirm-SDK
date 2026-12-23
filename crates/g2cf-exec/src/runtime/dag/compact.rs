@@ -29,8 +29,8 @@ use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm, Input};
 use g2cf_proto::mme_indirect::G2cfMmeCompactSlot;
 pub use reduction::reduction_sweep;
 pub use route_slice::{
-    AlternatingConfig, capacity_sweep, compact_alternating_sweep, compact_branch_sweep,
-    compact_fast_sync_sweep, compact_fusion_sweep, compact_independent_sweep,
+    AlternatingConfig, ArenaImage, capacity_sweep, compact_alternating_sweep, compact_arena_check,
+    compact_branch_sweep, compact_fast_sync_sweep, compact_fusion_sweep, compact_independent_sweep,
     compact_mixed_links_sweep, compact_mixed_pipeline_sweep, compact_pipeline_sweep,
     compact_planned_sweep, compact_planned_sync_sweep, compact_profiles_sweep,
     compact_reused_contexts_sweep, compact_routed_pipeline_sweep, compact_setup_sweep,

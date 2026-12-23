@@ -3,12 +3,14 @@
 use super::*;
 use std::ops::Range;
 mod alternating;
+mod arena;
 mod capacity;
 mod mixed;
 mod profiles;
 mod replay;
 mod setup;
 pub use alternating::{AlternatingConfig, compact_alternating_sweep};
+pub use arena::ArenaImage;
 pub use profiles::compact_profiles_sweep;
 mod snapshots;
 pub use mixed::compact_mixed_links_sweep;
@@ -238,6 +240,13 @@ pub fn capacity_sweep(path: &Path, reverse: bool) -> Result<()> {
     sweep(path, Sweep::Capacity(reverse))
 }
 
+/// Fill one Compact command arena, `mib` MiB with setup pages, and run routed
+/// graphs from the bottom, across each 16 MiB mark from 64 MiB and at the top.
+pub fn compact_arena_check(path: &Path, image: ArenaImage, mib: u64) -> Result<()> {
+    arena::shared_bytes(mib)?;
+    sweep(path, Sweep::Arena(image, mib))
+}
+
 /// Compare independent matrix and TPC branches around routed trains.
 pub fn compact_wide_sweep(path: &Path, reverse: bool, smoke: bool) -> Result<()> {
     sweep(
@@ -344,6 +353,7 @@ enum PairTrial {
 }
 
 enum Sweep {
+    Arena(ArenaImage, u64),
     Capacity(bool),
     Wide {
         reverse: bool,
@@ -378,9 +388,14 @@ fn sweep(path: &Path, mode: Sweep) -> Result<()> {
         } else {
             64 << 20
         },
-        shared_bytes: 48 << 20,
+        shared_bytes: match mode {
+            Sweep::Arena(_, mib) => arena::shared_bytes(mib)?,
+            _ => 48 << 20,
+        },
     };
-    let mut s = if large
+    let mut s = if let Sweep::Arena(image, _) = mode {
+        image.open(config)?
+    } else if large
         || matches!(
             mode,
             Sweep::Reports(_) | Sweep::Stream(_) | Sweep::Setup { .. }
@@ -452,6 +467,7 @@ fn sweep(path: &Path, mode: Sweep) -> Result<()> {
             return capacity::pairs::compare(s, data, free, reverse, smoke, trial);
         }
         Sweep::Capacity(reverse) => return capacity::compare(s, data, free, reverse),
+        Sweep::Arena(image, _) => return arena::check(s, data, free, image),
         Sweep::Stream(reverse) => return snapshots::compare(s, data, free, Some(reverse), true),
         Sweep::Snapshots => return snapshots::compare(s, data, free, None, false),
         Sweep::Reports(reverse) => return snapshots::compare(s, data, free, Some(reverse), false),

@@ -807,7 +807,7 @@ fn hazards_preserved_paths_64kib_crossings_and_negative_cases() {
     let tiny = span(0, 8 * PAGE as u64);
     assert!(matches!(
         Dag::new_long_runs(&nodes64, &[data()], tiny, &[], &pool()),
-        Err(PacketError::Length)
+        Err(PacketError::CommandSpace)
     ));
 }
 

@@ -390,7 +390,7 @@ impl Dag {
         let span = self
             .storage
             .subspan(off as u64, size as u64)
-            .map_err(|_| PacketError::Length)?;
+            .map_err(|_| PacketError::CommandSpace)?;
         let job = Job {
             group: Group::Edma,
             program: span.address(),

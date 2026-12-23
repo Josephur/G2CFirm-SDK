@@ -134,6 +134,7 @@ impl Layout {
             Rows::Tall => return (256, 512),
             Rows::Block(h) => return (h as u32, 4 * N),
             Rows::Split => return (512, 256),
+            Rows::Short => return (128, self.n),
             Rows::Loop(_) => return (m, self.n),
             Rows::Panel { height, width, .. } => return (height as u32, width as u32),
         }
@@ -147,6 +148,22 @@ impl Layout {
             (64, N)
         }
     }
+}
+
+/// K and N accepted by the long, tall, repeated and panel N×K walks.
+/// FP8-143 keeps the narrower range it was qualified with.
+pub(super) fn packed_columns(input: Input, k: u32, n: u32) -> Result<(), LayoutError> {
+    let (min_k, n_step) = match input {
+        Input::Bf16 => (128, 128),
+        Input::Fp8_143 { .. } => (4096, 512),
+    };
+    if !(min_k..=32768).contains(&k) || !k.is_multiple_of(128) {
+        return Err(LayoutError::Reduction);
+    }
+    if n == 0 || !n.is_multiple_of(n_step) {
+        return Err(LayoutError::Columns);
+    }
+    Ok(())
 }
 
 impl Gemm {
@@ -235,8 +252,9 @@ impl Gemm {
 
     /// Plan a packed BF16 product with B stored as N rows of K.
     ///
-    /// For 1–256 rows, K from 4096 to 32768 in multiples of 128, and N
-    /// a positive multiple of 512. All bases must be 128-byte aligned in
+    /// For 1–256 rows, K from 128 to 32768 and N a positive number, both
+    /// in multiples of 128. The final tile clips to the remaining columns
+    /// and writes nothing past them. All bases must be 128-byte aligned in
     /// user HBM. One reduction per column keeps the accumulator live until
     /// the final BF16 store. Longer reductions and this layout are opt-in
     /// because the dense views and HBM placement restrict reuse.
@@ -260,8 +278,8 @@ impl Gemm {
     }
 
     /// As [Self::bf16_long_nk], with FP8-143 operands, independent
-    /// exponent biases and a single BF16 store. Channel scaling remains
-    /// separate. [Self::fp8_143] retains its existing geometry and K limit.
+    /// exponent biases and a single BF16 store. K starts at 4096 and N is
+    /// a multiple of 512. Channel scaling remains separate. [Self::fp8_143] retains its existing geometry and K limit.
     pub fn fp8_143_long_nk(
         m: u32,
         k: u32,
@@ -294,9 +312,7 @@ impl Gemm {
         if !matches!(m, 128 | 256)
             || self.layout.fp32
             || !self.layout.trans_b()
-            || !(4096..=32768).contains(&k)
-            || !k.is_multiple_of(128)
-            || !n.is_multiple_of(512)
+            || packed_columns(self.input, k, n).is_err()
             || self.layout.strides != [k, k, n]
             || self
                 .matrix_spans()
@@ -311,12 +327,12 @@ impl Gemm {
 
     /// Group adjacent output columns while keeping A in the MME scratch
     /// buffers. Each descriptor still reduces the entire K dimension and
-    /// writes BF16 once. A final 512 columns use their own two-port walk.
+    /// writes BF16 once. The final N mod 1024 columns use their own walk.
     ///
     /// `max_columns` is a multiple of 1024 from 2048 through 32768. Requires
-    /// 1–16 rows, dense 128-byte aligned HBM views in [`BLayout::Nk`], K a
-    /// multiple of 128 from 4096 through 32768, and N a multiple of 512
-    /// of at least 2048. A port can hold at most 2176 qualified lines
+    /// 1–16 rows, dense 128-byte aligned HBM views in [`BLayout::Nk`], N of
+    /// at least 2048, and the K and N of [Self::bf16_long_nk] or
+    /// [Self::fp8_143_long_nk]. A port can hold at most 2176 qualified lines
     /// of A. FP8-143 has been qualified with both exponent biases set to 7.
     ///
     /// This changes descriptor, completion and route counts. Build the
@@ -329,10 +345,8 @@ impl Gemm {
             || m > 16
             || self.layout.fp32
             || !self.layout.trans_b()
-            || !(4096..=32768).contains(&k)
-            || !k.is_multiple_of(128)
+            || packed_columns(self.input, k, n).is_err()
             || n < 2 * N
-            || !n.is_multiple_of(N / 2)
             || self.row_strides() != [k, k, n]
             || !matches!(
                 self.input,
@@ -369,14 +383,9 @@ impl Gemm {
         if !(1..=256).contains(&m) {
             return Err(Error::Rows.into());
         }
-        // A full K walk with no A repeat, including a final half-width
-        // N tile. Avoid a second store and intermediate BF16 rounding.
-        if !(4096..=32768).contains(&k) || !k.is_multiple_of(128) {
-            return Err(LayoutError::Reduction);
-        }
-        if n == 0 || !n.is_multiple_of(512) {
-            return Err(LayoutError::Columns);
-        }
+        // A full K walk, including a partial final N tile. Avoid a second
+        // store and intermediate BF16 rounding.
+        packed_columns(input, k, n)?;
         if views.map(|(_, _, step)| step) != [k, k, n] {
             return Err(LayoutError::Stride);
         }

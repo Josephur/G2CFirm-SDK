@@ -45,6 +45,10 @@ impl Fp32Gemm {
     /// views are dense and 128-byte aligned in user HBM and the product
     /// fits [Self::with_row_block] (Nk) or [Self::with_split_rows] (Kn).
     /// The returned plan already uses that mapping.
+    ///
+    /// Dense Kn products of 128 × 4096 by 1024 or 2048 use one 128-row
+    /// activation. See [Self::is_short_rows] for the conditions and
+    /// [Self::without_short_rows] for the earlier 64-row tiles.
     pub fn new(
         m: u32,
         k: u32,
@@ -62,13 +66,14 @@ impl Fp32Gemm {
             layout,
             true,
         )
-        .map(Self)
+        .map(|g| Self(g).or_short_rows())
     }
 
     /// Full-K FP8-143 product with a direct FP32 store. The geometry,
     /// storage order and bias restrictions of [`Gemm::fp8_143`] apply.
     /// Kn products that fit [Self::with_split_rows] may also use M a
-    /// multiple of 512 from 2560 through 8192, as in [Self::new].
+    /// multiple of 512 from 2560 through 8192, as in [Self::new]. The
+    /// 128-row activation described there also applies.
     pub fn fp8_143(
         m: u32,
         k: u32,
@@ -86,7 +91,7 @@ impl Fp32Gemm {
             (c.address, c.bytes, c.row_stride),
             true,
         )
-        .map(Self)
+        .map(|g| Self(g).or_short_rows())
     }
 
     pub const fn input(&self) -> Input {
@@ -105,9 +110,9 @@ impl Fp32Gemm {
     /// Try a 256-row tile for a dense BF16 product with a direct FP32
     /// store. Both engines clip the last block to the remaining rows.
     ///
-    /// Requires 128-byte aligned HBM matrices in either B layout.
+    /// Requires 128-byte aligned HBM or SRAM matrices in either B layout.
     /// M must be a multiple of 32 from 96 through 2048, K a multiple
-    /// of 128 from 256 through 4096, and N either 256 or 512.
+    /// of 128 from 256 through 4096, and N 128, 256 or 512.
     /// Opt in before budgeting lists, since this changes [Self::tile_count].
     pub fn with_tall_rows(mut self) -> Option<Self> {
         let [m, k, n] = self.dimensions();
@@ -117,12 +122,9 @@ impl Fp32Gemm {
             || !m.is_multiple_of(32)
             || !(256..=4096).contains(&k)
             || !k.is_multiple_of(128)
-            || !matches!(n, 256 | 512)
+            || !matches!(n, 128 | 256 | 512)
             || self.row_strides() != [k, b, n]
-            || self
-                .matrix_spans()
-                .iter()
-                .any(|&(a, _)| !a.is_multiple_of(128) || !super::is_valid_user_hbm_va(a))
+            || !self.0.line_aligned()
         {
             return None;
         }

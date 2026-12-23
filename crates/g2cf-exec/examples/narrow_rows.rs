@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Row mappings of dense products with 128 to 512 output columns. The
+//! default mode only builds the plans. Live modes compare each mapping
+//! with an integer reference and, on arbitrary bit patterns, with the
+//! ordinary 64-row plan.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[path = "narrow_rows/live.rs"]
+mod live;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[path = "narrow_rows/plans.rs"]
+mod plans;
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn main() -> plans::Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        [] | ["offline"] => plans::offline(),
+        ["check"] => live::run(0, false),
+        ["forward"] => live::run(40, false),
+        ["reverse"] => live::run(40, true),
+        _ => Err("usage: narrow_rows [offline | check | forward | reverse]".into()),
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+fn main() -> Result<(), &'static str> {
+    Err("the Direct-SCAL example targets x86-64 Linux")
+}

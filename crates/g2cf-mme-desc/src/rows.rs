@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Optional row mappings for dense full-K products.
-use super::geometry::MAX_BLOCKED_M;
+use super::geometry::{MAX_BLOCKED_M, packed_columns};
 use super::{BLayout, Bf16Matrix, Error, Fp8Matrix, Fp32Gemm, Gemm, Input, LayoutError, MAX_M};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,14 +9,20 @@ pub(super) enum Rows {
     Tall,
     Block(u16),
     Split,
+    Short,
     Loop(bool),
     Panel { height: u16, width: u16, hold: bool },
+}
+
+// Output widths of the dense short-K N×K walks.
+const fn block_columns(n: u32) -> bool {
+    matches!(n, 128 | 256) || (n <= 4096 && n.is_multiple_of(512))
 }
 
 impl Gemm {
     // Every matrix starts on a 128-byte line. Construction has already
     // kept each whole extent inside user HBM or inside device SRAM.
-    fn line_aligned(&self) -> bool {
+    pub(super) fn line_aligned(&self) -> bool {
         self.matrix_spans().iter().all(|&(addr, _)| {
             addr.is_multiple_of(128)
                 && (super::is_valid_user_hbm_va(addr)
@@ -28,7 +34,8 @@ impl Gemm {
     /// BF16 A and B, full K, one rounded BF16 output. B is stored as
     /// N dense rows of K. Use the FP32 variant to preserve score precision.
     /// Requires 128-byte aligned HBM or SRAM, K in 128..=1024 in steps of 128,
-    /// N in 512..=4096 in steps of 512 and packed leading dimensions.
+    /// N of 128, 256 or 512..=4096 in steps of 512 and packed leading
+    /// dimensions.
     /// M is 1..=2048, or a multiple of 512 through 8192. A taller plan
     /// starts with 512-row blocks, one activation per block.
     pub fn bf16_nk(
@@ -50,7 +57,7 @@ impl Gemm {
         if k > 1024 || !k.is_multiple_of(128) {
             return Err(LayoutError::Reduction);
         }
-        if n > 4096 || !n.is_multiple_of(512) {
+        if !block_columns(n) {
             return Err(LayoutError::Columns);
         }
         if g.row_strides() != [k, k, n] {
@@ -64,7 +71,8 @@ impl Gemm {
 
     /// Reuse each dense BF16 A block across all N columns on transposed
     /// B. Each descriptor covers up to 128, 256 or 512 rows. Larger
-    /// blocks can trade A reuse against output or B traffic. Recompute
+    /// blocks can trade A reuse against output or B traffic. At N = 128
+    /// or 256 only blocks above 256 rows use both engines. Recompute
     /// descriptor counts before budgeting lists. No extra stores.
     /// Plans taller than [MAX_M] keep 512-row blocks.
     pub fn with_row_block(mut self, rows: u32) -> Option<Self> {
@@ -77,8 +85,7 @@ impl Gemm {
             || self.input() != Input::Bf16
             || k > 1024
             || !k.is_multiple_of(128)
-            || n > 4096
-            || !n.is_multiple_of(512)
+            || !block_columns(n)
             || self.row_strides() != [k, k, n]
             || !self.line_aligned()
         {
@@ -97,13 +104,13 @@ impl Fp32Gemm {
 
     /// Divide narrow Kn output rows evenly between engines. Each plane
     /// owns its local rows and uses a full-K reduction. Both read B.
-    /// Requires dense aligned HBM or SRAM, N=256, K=256..=4096 in steps of 128
+    /// Requires dense aligned HBM or SRAM, N=128 or 256, K=256..=4096 in steps of 128
     /// and M a multiple of 16. This changes the tile count and B traffic.
     /// The FP32 constructors select this mapping for M above 2048.
     pub fn with_split_rows(mut self) -> Option<Self> {
         let [m, k, n] = self.dimensions();
         if !m.is_multiple_of(16)
-            || n != 256
+            || !matches!(n, 128 | 256)
             || !(256..=4096).contains(&k)
             || !k.is_multiple_of(128)
             || self.b_layout() != BLayout::Kn
@@ -134,8 +141,8 @@ impl Gemm {
     /// Dense BF16 A, B and C with one rounded store per complete
     /// reduction. Supply A as `[M,K]`, B as `[N,K]` and C as `[M,N]`.
     ///
-    /// Use multiples of 256 rows up to 1024, K in 4096..=32768 by 128,
-    /// and N in 512..=32768 by 512. Bases must be 128-byte aligned.
+    /// Use multiples of 256 rows up to 1024, K in 128..=32768 by 128,
+    /// and N in 128..=262144 by 128. Bases must be 128-byte aligned.
     /// B and C reside in HBM. For M = 256, 512 or 1024, A can occupy an
     /// owned SRAM allocation that holds all of A. Preserve that allocation
     /// until the graph drains. M = 768 keeps A in HBM.
@@ -162,7 +169,8 @@ impl Gemm {
         )
     }
     /// As [Self::bf16_panel_nk] with two FP8-143 inputs at exponent
-    /// bias 7. The output remains BF16. For a sufficiently short K,
+    /// bias 7, K in 4096..=32768 by 128 and N in 512..=32768 by 512.
+    /// The output remains BF16. For a sufficiently short K,
     /// [Self::with_panel_walk] can reuse A without allocating SRAM.
     pub fn fp8_143_panel_nk(
         m: u32,
@@ -194,10 +202,12 @@ impl Gemm {
         if !(256..=1024).contains(&m) || !m.is_multiple_of(256) {
             return Err(Error::Rows.into());
         }
-        if !(4096..=32768).contains(&k) || !k.is_multiple_of(128) {
-            return Err(LayoutError::Reduction);
-        }
-        if !(512..=32768).contains(&n) || !n.is_multiple_of(512) {
+        packed_columns(input, k, n)?;
+        let max_n = match input {
+            Input::Bf16 => 262_144,
+            Input::Fp8_143 { .. } => 32768,
+        };
+        if n > max_n {
             return Err(LayoutError::Columns);
         }
         if views.map(|(_, _, s)| s) != [k, k, n] {
@@ -350,5 +360,52 @@ impl Fp32Gemm {
         }
         self.0.layout.rows = Rows::Loop(keep);
         Some(self)
+    }
+}
+
+impl Fp32Gemm {
+    // The FP32 constructors apply this mapping wherever it was qualified.
+    pub(super) fn or_short_rows(mut self) -> Self {
+        let [m, k, n] = self.dimensions();
+        if (m, k) == (128, 4096)
+            && matches!(n, 1024 | 2048)
+            && self.b_layout() == BLayout::Kn
+            && matches!(
+                self.input(),
+                Input::Bf16
+                    | Input::Fp8_143 {
+                        bias_a: 7,
+                        bias_b: 7
+                    }
+            )
+            && self.row_strides() == [k, n, n]
+            && self.0.line_aligned()
+            && super::is_valid_user_hbm_va(self.0.c)
+        {
+            self.0.layout.rows = Rows::Short;
+        }
+        self
+    }
+
+    /// True for the single 128-row activation that [Self::new] and
+    /// [Self::fp8_143] select for dense K×N products with M = 128, K = 4096
+    /// and N = 1024 or 2048. Requires 128-byte aligned views, C in user HBM
+    /// and FP8-143 biases of 7. [Self::tile_count] is then one.
+    ///
+    /// Both cores of an engine exchange 64 rows of A, so B is read once
+    /// instead of once per 64 rows. This remains slower per multiply than
+    /// 256 or more rows, which share each read of B among more outputs.
+    pub const fn is_short_rows(&self) -> bool {
+        matches!(self.0.layout.rows, Rows::Short)
+    }
+
+    /// Opt out of [Self::is_short_rows] and return to tiles of 64 rows by
+    /// 1024 columns. Any other plan is returned unchanged. Recompute
+    /// [Self::tile_count] before budgeting lists.
+    pub const fn without_short_rows(mut self) -> Self {
+        if self.is_short_rows() {
+            self.0.layout.rows = Rows::Standard;
+        }
+        self
     }
 }

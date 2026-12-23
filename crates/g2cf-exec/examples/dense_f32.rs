@@ -2,6 +2,9 @@
 //! Guarded native FP32 batch checks. The default mode stays offline.
 //! For mixed checks, build the pinned add text from tpc/fp32-add.c.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[path = "dense_f32/arena.rs"]
+mod arena;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[path = "dense_f32/chain.rs"]
 mod chain;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -15,13 +18,17 @@ mod panels;
 fn main() -> panels::Result<()> {
     use g2cf_exec::runtime::dag::{DagConfig, DagSession};
     use std::io::Read;
-    const USAGE: &str = "usage: dense_f32 [offline | pilot | full | forward | reverse | {check-add | chain-pilot | chain | add-forward | add-reverse} add.bin]";
+    const USAGE: &str = "usage: dense_f32 [offline | pilot | full | forward | reverse | {check-add | chain-pilot | chain | add-forward | add-reverse} add.bin | arena add.bin MIB [--stock-sram] [--no-kernel | --planned | --choosing]]";
     let args: Vec<_> = std::env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("offline");
+    if mode == "arena" {
+        return arena::main(&args[1..]);
+    }
     let mut text = vec![];
     let add = match (mode, args.len()) {
         ("offline", 0 | 1) => {
             panels::offline()?;
+            arena::offline()?;
             return chain::offline();
         }
         ("check-add" | "chain-pilot" | "chain" | "add-forward" | "add-reverse", 2) => {

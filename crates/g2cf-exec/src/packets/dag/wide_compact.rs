@@ -236,15 +236,15 @@ impl Dag {
                     .storage
                     .bytes()
                     .checked_sub(offset as u64)
-                    .ok_or(PacketError::Length)?;
+                    .ok_or(PacketError::CommandSpace)?;
                 let span = self
                     .storage
                     .subspan(offset as u64, remaining)
-                    .map_err(|_| PacketError::Length)?;
+                    .map_err(|_| PacketError::CommandSpace)?;
                 let list = Train::prefixed(span, train.plans(), &routed, &prefix)?;
                 let bytes = list.image.len().next_multiple_of(PAGE);
                 if bytes as u64 > remaining {
-                    return Err(PacketError::Length);
+                    return Err(PacketError::CommandSpace);
                 }
                 self.image.extend_from_slice(&list.image);
                 self.image.resize(offset + bytes, 0);

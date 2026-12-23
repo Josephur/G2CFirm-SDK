@@ -192,11 +192,13 @@ impl Gemm {
     pub fn with_b_address(mut self, address: u64) -> Result<Self, Error> {
         // New, packed-only geometries cannot be redirected to an
         // unqualified SRAM or sub-line destination after construction.
+        // Short row blocks have been qualified with B in either memory.
+        let short = self.layout.rows == rows::Rows::Short;
         if (self.layout.rows != rows::Rows::Standard
             || self.layout.repeat_n != 0
             || self.layout.k > MAX_FP8_K
             || (!self.layout.fp32 && self.layout.trans_b() && self.input == Input::Bf16))
-            && (!address.is_multiple_of(128) || !is_valid_user_hbm_va(address))
+            && (!address.is_multiple_of(128) || !(short || is_valid_user_hbm_va(address)))
         {
             return Err(Error::Address);
         }
@@ -242,13 +244,13 @@ impl Gemm {
         }
         if self.layout.repeat_n != 0 {
             // Never mix a clipped plane into repeated full-width walks.
-            // The half-width tail has a different port split and must
+            // The partial tail can have a different port split and must
             // reset the repeat count on both engines.
             let width = u32::from(self.layout.repeat_n) * N;
             let full = self.layout.n / N * N;
             let col = (tile * width).min(full);
             let cols = if col == full {
-                N / 2
+                self.layout.n - full
             } else {
                 (full - col).min(width)
             };

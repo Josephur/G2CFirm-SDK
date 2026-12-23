@@ -268,15 +268,15 @@ fn tiled_mixed_preserves_unqualified_product_layouts() {
     let a16 = Bf16Matrix::new(a, 16384, k);
     let c16 = Bf16Matrix::new(c, 1 << 20, n);
     let pitched = Gemm::bf16(m, k, n, a16, Bf16Matrix::new(b, 4 << 20, n + 64), c16).unwrap();
-    let fp8 = |layout, stride| {
+    let fp8 = |m, layout, [lda, ldb, ldc]: [u32; 3]| {
         Gemm::fp8_143(
             m,
             k,
             n,
             layout,
-            Fp8Matrix::new(a, 16384, k, 7),
-            Fp8Matrix::new(b, 4 << 20, stride, 7),
-            c16,
+            Fp8Matrix::new(a, 16384, lda, 7),
+            Fp8Matrix::new(b, 4 << 20, ldb, 7),
+            Bf16Matrix::new(c, 2 << 20, ldc),
         )
         .unwrap()
     };
@@ -292,8 +292,11 @@ fn tiled_mixed_preserves_unqualified_product_layouts() {
     .unwrap();
     for op in [
         Operation::Gemm(pitched),
-        Operation::Gemm(fp8(BLayout::Kn, n)),
-        Operation::Gemm(fp8(BLayout::Nk, k)),
+        Operation::Gemm(fp8(m, BLayout::Kn, [k, n, n])),
+        Operation::Gemm(fp8(m, BLayout::Nk, [k + 128, k, n])),
+        Operation::Gemm(fp8(m, BLayout::Nk, [k, k + 128, n])),
+        Operation::Gemm(fp8(m, BLayout::Nk, [k, k, n + 64])),
+        Operation::Gemm(fp8(65, BLayout::Nk, [k, k, n])),
         Operation::Fp32(fp32),
         Operation::Gemm(wide(65, 64, n, 0)),
     ] {
@@ -432,4 +435,5 @@ fn tiled_mixed_multi_list_nk_preserves_compact_slots_and_window_budget() {
     }
 }
 
+mod fp8_rows;
 mod rows;

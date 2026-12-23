@@ -87,10 +87,10 @@ fn packed_nk_boundaries_and_view_checks_do_not_expand_other_constructors() {
                 Err(LayoutError::Matrix(Error::Rows))
             );
         }
-        for k in [0, 3968, 4128, 8321, 32896] {
+        for k in [0, if fp8 { 3968 } else { 64 }, 4128, 8321, 32896] {
             assert_eq!(plan(1, k, 512, fp8), Err(LayoutError::Reduction));
         }
-        for n in [0, 128, 513] {
+        for n in [0, if fp8 { 128 } else { 64 }, 513] {
             assert_eq!(plan(1, 8192, n, fp8), Err(LayoutError::Columns));
         }
     }

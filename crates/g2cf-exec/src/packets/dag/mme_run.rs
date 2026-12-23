@@ -224,15 +224,15 @@ impl Dag {
                 .storage
                 .bytes()
                 .checked_sub(offset as u64)
-                .ok_or(PacketError::Length)?;
+                .ok_or(PacketError::CommandSpace)?;
             let span = self
                 .storage
                 .subspan(offset as u64, remaining)
-                .map_err(|_| PacketError::Length)?;
+                .map_err(|_| PacketError::CommandSpace)?;
             let train = Train::stock_short(span, tiles.len(), gates, descriptor)?;
             let pages = train.image.len().div_ceil(PAGE);
             if (pages * PAGE) as u64 > remaining {
-                return Err(PacketError::Length);
+                return Err(PacketError::CommandSpace);
             }
             (train, pages)
         } else {
@@ -240,7 +240,7 @@ impl Dag {
             let span = self
                 .storage
                 .subspan(offset as u64, (pages * PAGE) as u64)
-                .map_err(|_| PacketError::Length)?;
+                .map_err(|_| PacketError::CommandSpace)?;
             let train = Train::stock(span, tiles.len(), gates, descriptor)?;
             (train, pages)
         };
