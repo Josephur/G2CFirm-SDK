@@ -223,8 +223,25 @@ its own. Split rows need 7.
 | N rows of K, `Gemm` and `Fp32Gemm` | M even through 2,048. K a multiple of 256 through 2,048. N a multiple of 512 through 4,096 | All N columns. Equal to the whole product only if each half of the rows of A is zero in the other half of K, which the plan cannot check |
 | K rows of N, `Fp32Gemm` | M even through 2,048. K 256 to 4,096. N 512 or 1,024 | Two blocks of N / 2 columns by M / 2 rows. The rest of C keeps its bytes |
 
-A graph treats the two blocks as separate writes. A reader must take one whole
-block. A graph can also read columns out of rows that it wrote densely before.
+A graph treats the two blocks as separate writes. A reader must take whole
+blocks. One launch can read the blocks of P products through one tensor, for
+example to add up the pages of a cache. With the outputs one after the other,
+J heads a product and R = M / J rows a head, its axes are:
+
+| Axis | Size | Stride in elements |
+| --- | --- | --- |
+| columns of half the heads | N / 2 | 1 |
+| rows of a head | R | N |
+| heads of a half | J / 2 | R · N |
+| halves | 2 | (M / 2) · N + N / 2 |
+| products | P | M · N |
+
+The tensor starts at C of the first product, and an axis of size 1 has stride 0.
+`Dag::with_tiled_reuse` and `Dag::with_data_dependencies` add the edges to all
+products. A view with a missing product, fewer rows or columns, or the
+unwritten blocks is refused.
+
+A graph can also read columns out of rows that it wrote densely before.
 
 For 8 heads of 128 columns and 32 rows of A a head, 4,096 positions took:
 

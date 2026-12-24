@@ -70,6 +70,23 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### One view of many value products
+
+Descriptors, command lists and image pins are unchanged, and every view that a
+graph accepted before is still accepted.
+
+One launch can read the stored blocks of many K×N products in diagonal halves
+through one tensor. Before, each block needed a tensor of its
+own. The view must consist of whole blocks, and all products must be
+ancestors. See
+[rows that hold several heads](crates/g2cf-exec/README.md#rows-that-hold-several-heads)
+for the axes. In the same way a view may now skip holes between dense writes.
+
+The check was tested offline, also against 20,000 random views. A launch with
+such a view has not run on a card yet.
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/75b9dea8451a6345ec325439430409e1c0853091)
+corresponds to upstream revision `4aa486c7`.
+
 ### BF16 weights in SRAM for long N×K products
 
 Descriptors of existing plans and image pins are unchanged.
@@ -816,6 +833,9 @@ FP8 exponent bias 3 in the row walks comes from upstream revision
 
 BF16 weights in SRAM for long N×K products come from upstream revision
 `4aa486c7f74a3e1916ee63db14d055d29401d9eb`.
+
+Views of many value products come from upstream revision
+`de940c0aa6ff41b41eef94ad94bb316b1d51603b`.
 
 ## License
 

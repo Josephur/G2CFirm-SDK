@@ -37,7 +37,7 @@ pub(super) struct ValidatedGraph {
     pub(super) stock_mme_wds: u32,
 }
 
-fn axes(dims: impl IntoIterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
+pub(super) fn axes(dims: impl IntoIterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
     let mut result: Vec<(u32, u32)> = Vec::new();
     for (size, stride) in dims {
         if size == 1 {
@@ -348,8 +348,12 @@ pub(super) fn retire(views: &[Access], previous: &mut Vec<(usize, Access)>) {
 // A read of bytes that this graph wrote. No operation stores an element of
 // its output twice, so `dense` on a writer means that it stores every byte
 // of its span. All elements of a view lie inside the span of the view.
-fn check_read(v: &Access, ancestors: &[bool], previous: &[(usize, Access)]) -> Result<()> {
-    let mut writers: Vec<(usize, &Access)> = previous
+pub(super) fn check_read(
+    v: &Access,
+    ancestors: &[bool],
+    previous: &[(usize, Access)],
+) -> Result<()> {
+    let writers: Vec<(usize, &Access)> = previous
         .iter()
         .filter(|(_, old)| old.write && v.span.overlaps(old.span))
         .map(|(id, old)| (*id, old))
@@ -357,6 +361,52 @@ fn check_read(v: &Access, ancestors: &[bool], previous: &[(usize, Access)]) -> R
     if writers.is_empty() {
         return Ok(());
     }
+    check_stored(v, ancestors, &writers)
+}
+
+// The views at each index of the outermost axis of `v`, `most` at most. The
+// parts must not overlap.
+fn outer_parts(v: &Access, most: usize) -> Result<Vec<Access>> {
+    let Some((&(count, step), inner)) = v.axes.split_last() else {
+        return Err(PacketError::Address);
+    };
+    if inner.is_empty() || count as usize > most {
+        return Err(PacketError::Address);
+    }
+    // One past the last element of a part, from its first.
+    let end = inner
+        .iter()
+        .map(|&(n, step)| u64::from(n - 1) * u64::from(step))
+        .sum::<u64>()
+        + 1;
+    if u64::from(step) < end {
+        return Err(PacketError::Address);
+    }
+    let elements = inner.iter().map(|a| u64::from(a.0)).product::<u64>();
+    (0..u64::from(count))
+        .map(|i| {
+            let first = i * u64::from(step) * v.kind.bytes();
+            Ok(Access {
+                span: v
+                    .span
+                    .subspan(first, end * v.kind.bytes())
+                    .map_err(|_| PacketError::Address)?,
+                dense: elements == end,
+                axes: inner.to_vec(),
+                ..*v
+            })
+        })
+        .collect()
+}
+
+// Whether ancestors among the operations of `all` stored every element of
+// `v` in its format. No writer at all is an error here.
+fn check_stored(v: &Access, ancestors: &[bool], all: &[(usize, &Access)]) -> Result<()> {
+    let mut writers: Vec<(usize, &Access)> = all
+        .iter()
+        .filter(|(_, old)| v.span.overlaps(old.span))
+        .copied()
+        .collect();
     if writers.len() == 1 && writers[0].1.span == v.span {
         let (id, old) = writers[0];
         if !ancestors[id] || old.kind != v.kind || (!old.dense && old.axes != v.axes) {
@@ -364,20 +414,15 @@ fn check_read(v: &Access, ancestors: &[bool], previous: &[(usize, Access)]) -> R
         }
         return Ok(());
     }
-    // Subviews (fan-out) and adjacent disjoint partitions (fan-in): every
-    // contributing writer must be dense, ordered before the reader, use the
-    // same element format on aligned boundaries, and leave no holes.
-    // Together they then store every byte from the first to the last of the
-    // view, so the view itself may skip elements anywhere in its span.
+    // Every contributing writer is ordered before the reader and uses the
+    // same element format on aligned boundaries.
     let elem = v.kind.bytes();
     let start = v.span.address();
-    let end = start + v.span.bytes();
     if !start.is_multiple_of(elem) || !v.span.bytes().is_multiple_of(elem) {
         return Err(PacketError::Address);
     }
     for &(id, old) in &writers {
         if !ancestors[id]
-            || !old.dense
             || old.kind != v.kind
             || !old.span.address().is_multiple_of(elem)
             || !old.span.bytes().is_multiple_of(elem)
@@ -385,20 +430,27 @@ fn check_read(v: &Access, ancestors: &[bool], previous: &[(usize, Access)]) -> R
             return Err(PacketError::Address);
         }
     }
+    // Subviews (fan-out) and adjacent disjoint partitions (fan-in): dense
+    // writers without holes store every byte from the first to the last of
+    // the view, so the view itself may skip elements anywhere in its span.
     writers.sort_unstable_by_key(|(_, old)| old.span.address());
     let mut covered = start;
-    for (_, old) in writers {
-        let o_start = old.span.address();
-        let o_end = o_start + old.span.bytes();
-        if o_start > covered {
-            return Err(PacketError::Address);
+    for (_, old) in writers.iter().filter(|(_, old)| old.dense) {
+        if old.span.address() <= covered {
+            covered = covered.max(old.span.address() + old.span.bytes());
         }
-        covered = covered.max(o_end);
     }
-    if covered < end {
-        return Err(PacketError::Address);
+    if covered >= start + v.span.bytes() && writers.iter().all(|(_, old)| old.dense) {
+        return Ok(());
     }
-    Ok(())
+    // A writer with gaps serves only a view of exactly its own elements. A
+    // view of several blocks, from one operation or from many, is checked
+    // at each index of its outermost axis. The parts are disjoint and so are
+    // live writers, so the pairs that still meet at a depth are at most the
+    // writers and the parts together.
+    outer_parts(v, writers.len())?
+        .iter()
+        .try_for_each(|part| check_stored(part, ancestors, &writers))
 }
 
 // Collect checked access footprints for opt-in flight admission. Keep all
@@ -1034,6 +1086,29 @@ mod tests {
             (0, write(0, 32)),
             (1, rows_access(32, [4, 2, 8], true, kind)),
         ]));
+    }
+
+    // Dense writers with holes between them serve a view whose parts avoid
+    // the holes. Parts that overlap would let the work grow with each axis.
+    #[test]
+    fn views_split_into_disjoint_parts_only() {
+        let kind = Element::Bf16;
+        let write = |at: u64| dense_access(at * 2, 8, true, kind);
+        // Elements 0 to 3 and 16 to 19.
+        let writers = [(0, write(0)), (1, write(16))];
+        let view = |dims: &[(u32, u32)]| Access {
+            axes: axes(dims.iter().copied()),
+            ..rows_access(0, [4, 2, 16], false, kind)
+        };
+        let accept = |v: &Access| check_read(v, &[true; 2], &writers).is_ok();
+        assert!(accept(&view(&[(4, 1), (2, 16)])));
+        assert!(!accept(&view(&[(2, 1), (2, 16), (2, 2)])));
+        // A third part would lie in the hole.
+        assert!(!accept(&view(&[(4, 1), (3, 8)])));
+        assert!(
+            check_read(&view(&[(4, 1), (2, 16)]), &[true, false], &writers).is_err(),
+            "one writer is no ancestor"
+        );
     }
 
     // Every small view against every pair of writers. A model marks each

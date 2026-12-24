@@ -3,6 +3,7 @@
 //! halves on the diagonal and who may read their output.
 use super::mixed_pipeline::check_registers;
 use super::*;
+use crate::tpc::{KernelSpec, Operand};
 use g2cf_mme_desc::{Fp8Matrix, Fp32Gemm};
 
 const A_AT: u64 = BASE + (64 << 20);
@@ -248,4 +249,303 @@ fn routed_trains_refuse_halves() {
         CompactTrain::from_fp32(g, routes(&g)).err(),
         Some(PacketError::Job)
     );
+}
+
+/// One launch that reads `src` as `axes` of FP32 elements.
+fn fold(auth: &Authenticated<'_>, src: Span, axes: [(u32, u32); 5], after: Vec<usize>) -> Node {
+    let [size, stride] = [axes.map(|a| a.0), axes.map(|a| a.1)];
+    let buffer = src;
+    let read = Tensor {
+        buffer,
+        size,
+        stride,
+    };
+    let answer = Tensor::dense(span(700 << 20, 1 << 20), &[64, 1]).unwrap();
+    let space = IndexSpace {
+        base: [0; 5],
+        grid: [1; 5],
+        box_size: [1; 5],
+        first_tpc: 0,
+    };
+    let [data, wide] = buffers();
+    let launch = auth.launch(
+        &[data, wide, code()],
+        code(),
+        &[read, answer],
+        &[],
+        space,
+        Cache::Prefetch,
+    );
+    Node {
+        op: Operation::Tpc(launch.unwrap()),
+        after,
+    }
+}
+
+const FOLD: KernelSpec<'static> = KernelSpec {
+    text_sha384: [0; 48],
+    operands: &[Operand::Input(Element::F32), Operand::Output(Element::F32)],
+    scalar_words: 0,
+    validate: |_, _, _| Ok(()),
+};
+
+fn value([m, n]: [u32; 2], at: u64) -> Operation {
+    let a = Bf16Matrix::new(A_AT, u64::from(m) * 4096 * 2, 4096);
+    let b = Bf16Matrix::new(B_AT, 4096 * u64::from(n) * 2, n);
+    let c = Fp32Matrix::new(at, u64::from(m) * u64::from(n) * 4, n);
+    Operation::Fp32(Fp32Gemm::new(m, 4096, n, BLayout::Kn, a, b, c).unwrap())
+}
+
+/// Value products of 4,096 keys whose outputs lie one after the other in C.
+fn stacked([m, n]: [u32; 2], count: u32) -> Vec<Node> {
+    (0..count)
+        .map(|i| {
+            let bytes = u64::from(m) * u64::from(n) * 4;
+            Node {
+                op: halves(value([m, n], C_AT + u64::from(i) * bytes)),
+                // A chain at a distance keeps the last wait short.
+                after: i.checked_sub(16).into_iter().map(|p| p as usize).collect(),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn one_view_reads_the_blocks_of_many_value_products() {
+    let text = [0; 32];
+    let spec = KernelSpec {
+        text_sha384: sha384(&text),
+        ..FOLD
+    };
+    let auth = spec.authenticate(Kernel::binary(&text).unwrap()).unwrap();
+    let [data, wide] = buffers();
+    let run = |nodes: Vec<Node>| Dag::with_tiled_reuse(nodes, &[data, wide], &[]);
+    // [rows of a head, heads of a product, columns of a product]
+    for [rows, heads, n] in [
+        [96, 2, 512],
+        [6, 4, 1024],
+        [48, 4, 1024],
+        [4, 8, 1024],
+        [64, 4, 512],
+    ] {
+        for count in [1, 2, 64, 128] {
+            let m = rows * heads;
+            let area = u64::from(count) * u64::from(m) * u64::from(n) * 4;
+            let src = span(C_AT - BASE, area);
+            let on = |size: u32, step: u32| (size, if size == 1 { 0 } else { step });
+            let half = heads / 2;
+            let view = [
+                (n / 2, 1),
+                on(rows, n),
+                on(half, rows * n),
+                (2, half * rows * n + n / 2),
+                on(count, m * n),
+            ];
+            let mut nodes = stacked([m, n], count);
+            let open: Vec<usize> = (count.saturating_sub(16)..count)
+                .map(|i| i as usize)
+                .collect();
+            nodes.push(fold(&auth, src, view, vec![]));
+            let got = run(nodes.clone()).unwrap();
+            assert_eq!(got.last().unwrap().after, open);
+            let kernels = [(code(), &auth)];
+            let whole =
+                Dag::new_tiled_mixed_pipeline(&got, &[data, wide], commands(), &kernels, &pool());
+            assert!(
+                whole.is_ok(),
+                "{rows} {heads} {n} {count}: {:?}",
+                whole.err()
+            );
+            // The edges must be there when the graph is built.
+            nodes.last_mut().unwrap().after = open[1..].to_vec();
+            let short =
+                Dag::new_tiled_mixed_pipeline(&nodes, &[data, wide], commands(), &kernels, &pool());
+            assert_eq!(short.err(), Some(PacketError::Address));
+
+            let refused = |src: Span, view: [(u32, u32); 5], skip: Option<usize>| {
+                let mut nodes = stacked([m, n], count);
+                if let Some(i) = skip {
+                    // The product goes somewhere else.
+                    nodes[i].op = halves(value([m, n], (600 << 20) + BASE));
+                }
+                nodes.push(fold(&auth, src, view, vec![]));
+                assert_eq!(run(nodes).err(), Some(PacketError::Address), "{view:?}");
+            };
+            // All of C, 64 columns of each block, one row less of each, both
+            // blocks at the other's columns, and a view with a product too few.
+            let dense = [(n, 1), (m, n), on(count, m * n), (1, 0), (1, 0)];
+            refused(src, dense, None);
+            refused(src, [(64, 1), view[1], view[2], view[3], view[4]], None);
+            refused(
+                src,
+                [view[0], on(rows - 1, n), view[2], view[3], view[4]],
+                None,
+            );
+            let other = src
+                .subspan(u64::from(n) * 2, area - u64::from(n) * 2)
+                .unwrap();
+            refused(
+                other,
+                [
+                    view[0],
+                    view[1],
+                    view[2],
+                    (2, half * rows * n - n / 2),
+                    view[4],
+                ],
+                None,
+            );
+            if count > 1 {
+                for i in [0, count as usize / 2, count as usize - 1] {
+                    refused(src, view, Some(i));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_view_of_blocks_waits_for_their_newest_writers_only() {
+    let text = [0; 32];
+    let spec = KernelSpec {
+        text_sha384: sha384(&text),
+        ..FOLD
+    };
+    let auth = spec.authenticate(Kernel::binary(&text).unwrap()).unwrap();
+    let [m, n] = [192, 512];
+    let bytes = u64::from(m) * u64::from(n) * 4;
+    let src = span(C_AT - BASE, 2 * bytes);
+    let view = [(256, 1), (96, 512), (1, 0), (2, 96 * 512 + 256), (2, m * n)];
+    let run = |again: Operation, after: Vec<usize>, reuse: &[Span]| {
+        let mut nodes = stacked([m, n], 2);
+        // The first block of the first product is read before its area is
+        // written again.
+        nodes.push(reader(0, [256, 96, 512], vec![]));
+        nodes.push(Node { op: again, after });
+        nodes.push(fold(&auth, src, view, vec![]));
+        Dag::with_tiled_reuse(nodes, &buffers(), reuse)
+    };
+    let product = halves(value([m, n], C_AT));
+    let copy = |kind| {
+        let from = span(600 << 20, bytes);
+        let to = src.subspan(0, bytes).unwrap();
+        Operation::Edma(EdmaTransfer::linear(from, to, bytes as u32, kind).unwrap())
+    };
+    for again in [product.clone(), copy(Element::F32)] {
+        let nodes = run(again, vec![2], &[src]).unwrap();
+        assert_eq!(nodes[2].after, [0]);
+        assert_eq!(nodes[4].after, [1, 3]);
+    }
+    for (again, after, reuse) in [
+        // The newest contents have another format.
+        (copy(Element::U32), vec![2], &[src][..]),
+        // Not declared, or beside the earlier reader.
+        (product.clone(), vec![2], &[]),
+        (product, vec![0], &[src]),
+    ] {
+        assert_eq!(run(again, after, reuse).err(), Some(PacketError::Address));
+    }
+}
+
+/// The rule against a map of who stored each element: a view that passes has
+/// only elements that ancestors stored in its format, and a view of whole
+/// blocks passes whenever that holds.
+#[test]
+fn views_of_blocks_match_a_map_of_the_stored_elements() {
+    use super::super::validate::{Access, axes, check_read};
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut roll = |n: u32| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) as u32 % n
+    };
+    let area = span(C_AT - BASE, 1 << 20);
+    let access = |first: u32, dims: &[(u32, u32)], write, kind: Element| {
+        let end: u32 = dims.iter().map(|a| (a.0 - 1) * a.1).sum::<u32>() + 1;
+        let count: u32 = dims.iter().map(|a| a.0).product();
+        let [at, bytes] = [first, end].map(|n| u64::from(n) * 4);
+        Access {
+            span: area.subspan(at, bytes).unwrap(),
+            write,
+            kind,
+            dense: count == end,
+            axes: axes(dims.iter().copied()),
+        }
+    };
+    let cells = |first: u32, dims: &[(u32, u32)]| {
+        dims.iter().fold(vec![first], |all, &(n, step)| {
+            all.iter()
+                .flat_map(|a| (0..n).map(move |i| a + i * step))
+                .collect()
+        })
+    };
+    let (mut passed, mut refused) = (0, 0);
+    for _ in 0..20_000 {
+        // Products of `m` rows by `n` columns, of which one can be missing,
+        // plain, no ancestor, or of another format.
+        let (half, n, count) = (1 + roll(3), 4 * (1 + roll(2)), 1 + roll(4));
+        let m = 2 * half;
+        let (mut stored, mut previous) = (vec![None; 512], vec![]);
+        let mut ancestors = vec![];
+        for p in 0..count {
+            let odd = roll(12);
+            ancestors.push(odd != 1);
+            if odd == 0 {
+                continue;
+            }
+            let kind = if odd == 2 { Element::U32 } else { Element::F32 };
+            let good = ![1, 2].contains(&odd);
+            let first = p * m * n;
+            let block = [(n / 2, 1), (half, n)];
+            let blocks = match odd {
+                3 => vec![(first, vec![(m * n, 1)])],
+                4 => vec![(first, block.to_vec())],
+                _ => vec![
+                    (first, block.to_vec()),
+                    (first + half * n + n / 2, block.to_vec()),
+                ],
+            };
+            for (first, dims) in blocks {
+                for c in cells(first, &dims) {
+                    assert!(stored[c as usize].replace(good).is_none());
+                }
+                previous.push((p as usize, access(first, &dims, true, kind)));
+            }
+        }
+        let exact = roll(3) > 0;
+        let (first, dims) = if exact {
+            (
+                0,
+                vec![(n / 2, 1), (half, n), (2, half * n + n / 2), (count, m * n)],
+            )
+        } else {
+            let wide = [n / 2, n, 1 + roll(n)][roll(3) as usize];
+            let rows = 1 + roll(m);
+            let step = [half * n + n / 2, m * n, half * n][roll(3) as usize];
+            let mut dims = vec![(wide, 1), (rows, n)];
+            if u64::from(step) > u64::from((rows - 1) * n + wide - 1) {
+                dims.push((1 + roll(3), step));
+            }
+            (roll(m * n), dims)
+        };
+        let read: Vec<_> = cells(first, &dims)
+            .into_iter()
+            .map(|c| stored[c as usize])
+            .collect();
+        let view = access(first, &dims, false, Element::F32);
+        let touched = previous.iter().any(|(_, old)| old.span.overlaps(view.span));
+        let all = read.iter().all(|c| *c == Some(true));
+        match check_read(&view, &ancestors, &previous) {
+            Ok(()) => {
+                assert!(all || !touched, "{dims:?} from {first}");
+                passed += 1;
+            }
+            Err(_) => {
+                assert!(!(exact && all), "{dims:?} from {first}");
+                refused += 1;
+            }
+        }
+    }
+    assert!(passed > 2_000 && refused > 2_000, "{passed} {refused}");
 }
