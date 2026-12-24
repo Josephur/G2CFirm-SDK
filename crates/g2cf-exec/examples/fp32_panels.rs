@@ -17,11 +17,18 @@ fn main() -> plans::Result<()> {
         [] | ["offline"] => plans::offline(),
         ["pilot", owner] => live::run(owner, |c| live::check(c, &plans::checked()[..2])),
         ["check", owner] => live::run(owner, |c| live::check(c, &plans::checked())),
+        ["biases", owner, a, b] => {
+            let bias = [a.parse()?, b.parse()?];
+            let mut cases = plans::checked();
+            cases.retain(|c| c.fp8);
+            cases.iter_mut().for_each(|c| c.bias = bias);
+            live::run(owner, |c| live::check(c, &cases))
+        }
         ["graph", owner] => live::run(owner, live::graph),
         ["lists", owner] => live::run(owner, live::lists),
         ["forward", owner] => live::run(owner, |c| live::timed(c, false)),
         ["reverse", owner] => live::run(owner, |c| live::timed(c, true)),
-        _ => Err("usage: fp32_panels [offline | {pilot | check | graph | lists | forward | reverse} {stock | compact}]".into()),
+        _ => Err("usage: fp32_panels [offline | {pilot | check | graph | lists | forward | reverse} {stock | compact} | biases {stock | compact} BIAS_A BIAS_B]".into()),
     }
 }
 

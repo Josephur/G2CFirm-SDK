@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use super::plans::{Arm, Case, PRODUCTS, Result, cases};
+use super::plans::{Arm, Case, PRODUCTS, Result};
 use g2cf_exec::{
     packets::dag::{Node, Operation},
     runtime::dag::{DagConfig, DagSession, PreparedDag, ResidentBuffer},
@@ -139,11 +139,11 @@ fn call(s: &mut DagSession, b: &Bound) -> Result<u128> {
     Ok(r.submit_to_drain.as_nanos())
 }
 
-fn sweep(s: &mut DagSession, rounds: usize, reverse: bool) -> Result<()> {
+fn sweep(s: &mut DagSession, cases: Vec<Case>, rounds: usize, reverse: bool) -> Result<()> {
     const POOLS: [u64; 2] = [192 << 20, 47 << 20];
     let pools = [s.alloc_hbm(POOLS[0])?, s.alloc_sram(POOLS[1])?];
     let pages = s.free_command_pages();
-    let mut all: Vec<_> = cases().into_iter().enumerate().collect();
+    let mut all: Vec<_> = cases.into_iter().enumerate().collect();
     if reverse {
         all.reverse();
     }
@@ -246,6 +246,8 @@ fn sweep(s: &mut DagSession, rounds: usize, reverse: bool) -> Result<()> {
         }
         let data = exact(&case, seed ^ 0x5555);
         upload(s, &data.inputs)?;
+        // The operands are encoded for bias 7. A lower bias makes them larger.
+        let scale = 2f32.powi(10 - i32::from(case.biases[0]) - i32::from(case.biases[1]));
         let images: Vec<_> = arms
             .iter()
             .map(|b| {
@@ -253,7 +255,7 @@ fn sweep(s: &mut DagSession, rounds: usize, reverse: bool) -> Result<()> {
                 let mut bytes = Vec::with_capacity(b.active);
                 for row in data.sums.chunks_exact(wide as usize) {
                     for &x in &row[..cols] {
-                        let x = x as f32 * 0.0625;
+                        let x = x as f32 * scale;
                         if case.fp32 {
                             bytes.extend(x.to_le_bytes());
                         } else {
@@ -360,6 +362,7 @@ fn lists(s: &mut DagSession, reverse: bool) -> Result<()> {
             layout: BLayout::Nk,
             fp8: false,
             fp32: false,
+            biases: [7; 2],
             sram: [false; 3],
             arms: &[],
         };
@@ -452,13 +455,13 @@ pub fn run_lists(reverse: bool) -> Result<()> {
     result
 }
 
-pub fn run(rounds: usize, reverse: bool) -> Result<()> {
+pub fn run(cases: Vec<Case>, rounds: usize, reverse: bool) -> Result<()> {
     super::plans::offline()?;
     let mut s = DagSession::open(DagConfig {
         hbm_bytes: 256 << 20,
         shared_bytes: 64 << 20,
     })?;
-    let result = sweep(&mut s, rounds, reverse);
+    let result = sweep(&mut s, cases, rounds, reverse);
     s.close()?;
     result
 }

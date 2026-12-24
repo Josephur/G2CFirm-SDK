@@ -345,10 +345,10 @@ fn bounds_and_refusals() {
         v = base;
         v[i].row_stride += 128;
         assert_eq!(run(v), Err(LayoutError::Stride));
-        // Other biases keep the plain and tall walks only.
+        // Every walk takes other biases.
         v = base;
         v[i].bias = 11;
-        assert!(run(v).unwrap().with_repeated_nk(2048).is_none());
+        check(run(v).unwrap().with_repeated_nk(2048).unwrap());
     }
     let mixed = Input::Fp8_143 {
         bias_a: 7,
@@ -356,6 +356,11 @@ fn bounds_and_refusals() {
     };
     let g = long(mixed, [128, 2560, 640]).unwrap();
     check(g.with_tall_nk().unwrap());
+    check(panel(mixed, [512, 2560, 3840]).unwrap());
+    let odd = Input::Fp8_143 {
+        bias_a: 7,
+        bias_b: 8,
+    };
     let error = Err(LayoutError::Matrix(Error::Bias));
-    assert_eq!(panel(mixed, [512, 2560, 3840]), error);
+    assert_eq!(panel(odd, [512, 2560, 3840]), error);
 }

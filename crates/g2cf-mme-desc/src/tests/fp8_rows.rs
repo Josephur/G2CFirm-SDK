@@ -177,9 +177,73 @@ pub(super) fn only_the_bias_differs(x: &[u32], y: &[u32], [a, b]: [u8; 2]) {
     }
 }
 
+/// `x` at `biases` against the same plan at biases of 7.
+pub(super) fn same_walk(x: &Gemm, seven: &Gemm, biases: [u8; 2]) {
+    assert_eq!(x.tile_count(), seven.tile_count());
+    for tile in 0..x.tile_count() {
+        for engine in 0..2 {
+            let [x, y] = [x, seven].map(|g| g.descriptor(tile, engine, 0).unwrap());
+            only_the_bias_differs(x.words(), y.words(), biases);
+        }
+    }
+}
+
 #[test]
-fn fp8_row_plans_take_each_bias_of_3_or_7() {
-    for biases in [[3, 3], [3, 7], [7, 3]] {
+fn long_and_split_walks_take_every_bias() {
+    let bytes = |rows: u32, width: u32| u64::from(rows * width);
+    let ab = |m: u32, k: u32, n: u32, ldb: u32, [x, y]: [u8; 2]| {
+        let a = Fp8Matrix::new(A, bytes(m, k), k, x);
+        (a, Fp8Matrix::new(B, bytes(n, k), ldb, y))
+    };
+    let narrow = |m, biases| {
+        let (a, b) = ab(m, 512, 256, 256, biases);
+        let c = Fp32Matrix::new(C, 4 * bytes(m, 256), 256);
+        Fp32Gemm::fp8_143(m, 512, 256, Kn, a, b, c).unwrap()
+    };
+    let panel = |wide, biases, hold| {
+        let (m, k, n) = (512, 1152, 2048);
+        let (a, b) = ab(m, k, n, k, biases);
+        if wide {
+            let c = Fp32Matrix::new(C, 4 * bytes(m, n), n);
+            let g = Fp32Gemm::fp8_143_panel_nk(m, k, n, a, b, c).unwrap();
+            g.with_panel_walk(256, 1536, hold).unwrap().0
+        } else {
+            let c = Bf16Matrix::new(C, 2 * bytes(m, n), n);
+            let g = Gemm::fp8_143_panel_nk(m, k, n, a, b, c).unwrap();
+            g.with_panel_walk(256, 1536, hold).unwrap()
+        }
+    };
+    let repeated = |biases| {
+        let (a, b) = ab(16, 2560, 4224, 2560, biases);
+        let c = Bf16Matrix::new(C, 2 * bytes(16, 4224), 4224);
+        let g = Gemm::fp8_143_long_nk(16, 2560, 4224, a, b, c).unwrap();
+        g.with_repeated_nk(2048).unwrap()
+    };
+    let all = [3, 7, 11, 15].map(|a| [3, 7, 11, 15].map(|b| [a, b]));
+    for biases in all.into_iter().flatten() {
+        for m in [272, 1024, 4096] {
+            let split = |biases| narrow(m, biases).with_split_rows().unwrap().0;
+            same_walk(&split(biases), &split([7; 2]), biases);
+            if m > 272 {
+                let looped = |biases| narrow(m, biases).with_split_loop(true).unwrap().0;
+                same_walk(&looped(biases), &looped([7; 2]), biases);
+            }
+        }
+        for (wide, hold) in [(false, false), (false, true), (true, false), (true, true)] {
+            same_walk(
+                &panel(wide, biases, hold),
+                &panel(wide, [7; 2], hold),
+                biases,
+            );
+        }
+        same_walk(&repeated(biases), &repeated([7; 2]), biases);
+    }
+}
+
+#[test]
+fn fp8_row_plans_take_every_bias() {
+    let all = [3, 7, 11, 15].map(|a| [3, 7, 11, 15].map(|b| [a, b]));
+    for biases in all.into_iter().flatten().filter(|&b| b != [7, 7]) {
         for [m, k, n] in [[96, 128, 128], [1024, 512, 4096], [4096, 1024, 512]] {
             for fp32 in [false, true] {
                 let low = fp8([m, k, n], fp32, biases, [0; 3], BASES).unwrap();
@@ -240,7 +304,7 @@ fn fp8_row_blocks_with_a_bf16_store_equal_the_panel_walk() {
 }
 
 #[test]
-fn fp8_row_plans_refuse_other_biases_shapes_and_views() {
+fn fp8_row_plans_refuse_other_shapes_and_views() {
     let rows = Err(LayoutError::Matrix(Error::Rows));
     let refused = |g: Plan| {
         let g = g.unwrap();
@@ -252,10 +316,9 @@ fn fp8_row_plans_refuse_other_biases_shapes_and_views() {
         assert!(g.with_row_loop().is_none());
     };
     for fp32 in [false, true] {
-        for biases in [[3, 11], [7, 11], [11, 7], [15, 15]] {
-            let at = |m| fp8([m, 256, 512], fp32, biases, [0; 3], BASES);
-            refused(at(1024));
-            assert_eq!(at(4096), rows);
+        for biases in [[3, 8], [0, 7], [16, 15]] {
+            let g = fp8([1024, 256, 512], fp32, biases, [0; 3], BASES);
+            assert_eq!(g, Err(Error::Bias.into()));
         }
         // K above 1024 and column counts that BF16 does not take either.
         for (k, n) in [

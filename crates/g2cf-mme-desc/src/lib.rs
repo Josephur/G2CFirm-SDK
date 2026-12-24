@@ -114,19 +114,6 @@ impl Input {
             && (is_valid_user_hbm_va(address) || (self == Self::Bf16 && sram.contains(&address)))
     }
 
-    // The FP8 biases that row blocks, row loops and diagonal halves have run
-    // with. The bias is one descriptor word and does not change the walk.
-    const fn biases_3_or_7(self) -> bool {
-        matches!(
-            self,
-            Self::Bf16
-                | Self::Fp8_143 {
-                    bias_a: 3 | 7,
-                    bias_b: 3 | 7
-                }
-        )
-    }
-
     fn bias(self) -> Result<u32, Error> {
         match self {
             Self::Bf16 => Ok(0),

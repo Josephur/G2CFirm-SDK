@@ -104,7 +104,7 @@ fn eighths(i: usize, salt: u32) -> i32 {
 /// Every |v| stays below 2^24, so FP32 holds each partial sum exactly.
 fn bf16(v: i32, shift: i32) -> u16 {
     assert!(v.unsigned_abs() < 1 << 24);
-    let bits = (v as f32 / (1 << shift) as f32).to_bits();
+    let bits = (v as f32 * 2f32.powi(-shift)).to_bits();
     let (q, rem) = (bits >> 16, bits & 0xffff);
     (q + u32::from(rem > 0x8000 || (rem == 0x8000 && q & 1 == 1))) as u16
 }
@@ -127,7 +127,10 @@ pub struct Data {
 
 impl Data {
     pub fn new(k: usize, n: usize, seed: u32) -> Self {
-        let a: Vec<_> = (0..ROWS * k).map(|i| eighths(i, seed)).collect();
+        Self::with_rows(ROWS, k, n, seed)
+    }
+    pub fn with_rows(rows: usize, k: usize, n: usize, seed: u32) -> Self {
+        let a: Vec<_> = (0..rows * k).map(|i| eighths(i, seed)).collect();
         let basis: Vec<_> = (0..BASIS * k)
             .map(|i| {
                 if (i / k).is_multiple_of(4) {
@@ -197,6 +200,10 @@ impl Data {
     }
     /// Exact C, rounded once, with `width >= N` columns. Padding is zero.
     pub fn c(&self, rows: usize, width: usize) -> Vec<u8> {
+        self.scaled_c(rows, width, 0)
+    }
+    /// The same times 2^`up`.
+    pub fn scaled_c(&self, rows: usize, width: usize, up: i32) -> Vec<u8> {
         let columns: Vec<_> = (0..self.n)
             .map(|j| {
                 let (base, items) = self.column(j);
@@ -221,7 +228,7 @@ impl Data {
                         let sums = &self.sums[i * BASIS..][..BASIS];
                         for ((base, items), dst) in columns.iter().zip(row.chunks_exact_mut(2)) {
                             let v = sums[*base] + items.iter().map(|&(p, d)| a[p] * d).sum::<i32>();
-                            dst.copy_from_slice(&bf16(v, 6).to_le_bytes());
+                            dst.copy_from_slice(&bf16(v, 6 - up).to_le_bytes());
                         }
                     }
                 });
@@ -245,30 +252,40 @@ pub enum Walk {
     /// A panel that keeps A in the scratch buffers. FP8-143 only.
     Held(u32, u32),
 }
+impl Walk {
+    /// Rows of one panel, or 0 for a walk without panels.
+    pub fn height(self) -> usize {
+        match self {
+            Walk::Panel(rows, _) | Walk::Held(rows, _) => rows as usize,
+            _ => 0,
+        }
+    }
+}
 
 impl Walk {
-    /// `bias` selects FP8-143 inputs.
+    /// `biases` of A and B select FP8-143 inputs.
     pub fn plan(
         self,
         [m, k, n]: [usize; 3],
         [a, b, c]: [u64; 3],
-        bias: Option<u8>,
+        biases: Option<[u8; 2]>,
     ) -> Result<Option<Gemm>> {
         let v = |at, r: usize, w: usize| Bf16Matrix::new(at, (2 * r * w) as u64, w as u32);
         let (va, vb, c) = (v(a, m, k), v(b, n, k), v(c, m, n));
         let q = |at, r: usize, bias| Fp8Matrix::new(at, (r * k) as u64, k as u32, bias);
-        let (qa, qb) = (|bias| q(a, m, bias), |bias| q(b, n, bias));
+        let (rows, columns) = (m, n);
+        let (qa, qb) = (|bias| q(a, rows, bias), |bias| q(b, columns, bias));
         let [m, k, n] = [m, k, n].map(|x| x as u32);
         if let Self::Panel(h, w) | Self::Held(h, w) = self {
-            let g = match bias {
+            let g = match biases {
                 None => Gemm::bf16_panel_nk(m, k, n, va, vb, c)?,
-                Some(x) => Gemm::fp8_143_panel_nk(m, k, n, qa(x), qb(x), c)?,
+                Some([x, y]) => Gemm::fp8_143_panel_nk(m, k, n, qa(x), qb(y), c)?,
             };
             return Ok(g.with_panel_walk(h, w, matches!(self, Self::Held(..))));
         }
-        let g = match bias {
+        let g = match biases {
             None => Gemm::bf16_long_nk(m, k, n, va, vb, c)?,
-            Some(x) => Gemm::fp8_143_long_nk(m, k, n, qa(x), qb(x), c)?,
+            Some([x, y]) => Gemm::fp8_143_long_nk(m, k, n, qa(x), qb(y), c)?,
         };
         Ok(match self {
             Self::Repeated(w) => g.with_repeated_nk(w),
@@ -333,10 +350,10 @@ pub fn offline() -> Result<()> {
     }
     let mut plans = 0;
     let at = [0, 8 << 30, 64 << 30].map(|x| 0x1001_6000_0000_0000 + x);
-    for bias in [None, Some(7)] {
+    for bias in [None, Some([7; 2]), Some([3, 15])] {
         let (listed, wide) = listed(bias.is_some());
         for &(k, n) in listed.iter().chain(wide) {
-            for m in (1..=16).chain([33, 100, 128, 200, 256, 512]) {
+            for m in (1..=16).chain([33, 100, 128, 200, 256, 512, 768, 1024]) {
                 for walk in walks(m, bias.is_some()) {
                     let (kk, nn) = padded(k, n);
                     // The control must itself fit the original widths.

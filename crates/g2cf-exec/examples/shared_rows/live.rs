@@ -284,9 +284,6 @@ pub fn check(card: &mut Card) -> Result<()> {
                 w.extend([128, 256, 512].map(Walk::Block));
                 w.extend((s.rows > 512).then_some(Walk::Loop));
                 w
-            } else if bias != [7; 2] {
-                // Split rows take biases of 7 only.
-                vec![Walk::Std]
             } else {
                 let mut w = vec![Walk::Std, Walk::Split];
                 w.extend((s.rows > 512).then_some(Walk::SplitLoop(false)));

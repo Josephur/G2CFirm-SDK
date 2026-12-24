@@ -5,8 +5,17 @@ use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp8Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Checked FP8 exponent biases of A and B. Split rows take only the first.
-pub const BIASES: [[u8; 2]; 4] = [[7, 7], [3, 3], [3, 7], [7, 3]];
+/// Checked FP8 exponent biases of A and B.
+pub const BIASES: [[u8; 2]; 8] = [
+    [7, 7],
+    [3, 3],
+    [3, 7],
+    [7, 3],
+    [11, 11],
+    [15, 15],
+    [3, 15],
+    [15, 7],
+];
 
 /// Rows of B in every product.
 pub const PAGE_ROWS: u32 = 4096;

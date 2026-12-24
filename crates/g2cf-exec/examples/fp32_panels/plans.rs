@@ -29,6 +29,8 @@ pub struct Case {
     pub fp8: bool,
     /// A in SRAM. B and C are always in HBM.
     pub sram: bool,
+    /// FP8 exponent biases of A and B.
+    pub bias: [u8; 2],
 }
 
 /// Bytes of a dense matrix with elements of the given size.
@@ -91,18 +93,19 @@ impl Case {
     pub fn product(&self, arm: Arm, [a, b, c]: [u64; 3]) -> Result<Operation> {
         let [m, k, n] = self.shape;
         let bf = |at, rows, columns| Bf16Matrix::new(at, size(2, rows, columns), columns);
-        let fp = |at, rows| Fp8Matrix::new(at, size(1, rows, k), k, 7);
+        let fa = Fp8Matrix::new(a, size(1, m, k), k, self.bias[0]);
+        let fb = Fp8Matrix::new(b, size(1, n, k), k, self.bias[1]);
         let wide = Fp32Matrix::new(c, size(4, m, n), n);
         let missing = || format!("{arm:?} refused for {self:?}");
         Ok(match arm {
             Arm::Tiles => Operation::Fp32(if self.fp8 {
-                Fp32Gemm::fp8_143(m, k, n, BLayout::Nk, fp(a, m), fp(b, n), wide)?
+                Fp32Gemm::fp8_143(m, k, n, BLayout::Nk, fa, fb, wide)?
             } else {
                 Fp32Gemm::new(m, k, n, BLayout::Nk, bf(a, m, k), bf(b, n, k), wide)?
             }),
             Arm::Fp32(w) => {
                 let g = if self.fp8 {
-                    Fp32Gemm::fp8_143_panel_nk(m, k, n, fp(a, m), fp(b, n), wide)?
+                    Fp32Gemm::fp8_143_panel_nk(m, k, n, fa, fb, wide)?
                 } else {
                     Fp32Gemm::bf16_panel_nk(m, k, n, bf(a, m, k), bf(b, n, k), wide)?
                 };
@@ -112,7 +115,7 @@ impl Case {
             Arm::Bf16(w) => {
                 let c = bf(c, m, n);
                 let g = if self.fp8 {
-                    Gemm::fp8_143_panel_nk(m, k, n, fp(a, m), fp(b, n), c)?
+                    Gemm::fp8_143_panel_nk(m, k, n, fa, fb, c)?
                 } else {
                     Gemm::bf16_panel_nk(m, k, n, bf(a, m, k), bf(b, n, k), c)?
                 };
@@ -156,7 +159,12 @@ pub fn tiles(op: &Operation) -> u32 {
 }
 
 const fn case(shape: [u32; 3], fp8: bool, sram: bool) -> Case {
-    Case { shape, fp8, sram }
+    Case {
+        shape,
+        fp8,
+        sram,
+        bias: [7; 2],
+    }
 }
 
 pub fn checked() -> Vec<Case> {
@@ -421,6 +429,8 @@ pub fn reference(case: &Case, [a, b]: &[Vec<u8>; 2]) -> Option<Vec<u8>> {
         v.into_iter().map(|v| 4.0 * v).collect()
     };
     let (a, b) = (quarters(a), quarters(b));
+    // The operands are encoded for bias 7. A lower bias makes them larger.
+    let scale = 2f32.powi(10 - i32::from(case.bias[0]) - i32::from(case.bias[1]));
     let mut out = vec![0; 4 * m * n];
     let threads = std::thread::available_parallelism().map_or(1, |v| v.get().min(16));
     let rows = m.div_ceil(threads);
@@ -437,7 +447,7 @@ pub fn reference(case: &Case, [a, b]: &[Vec<u8>; 2]) -> Option<Vec<u8>> {
                                 *s += a * b;
                             }
                         }
-                        let sum = lanes.iter().sum::<f32>() / 16.0;
+                        let sum = lanes.iter().sum::<f32>() * scale;
                         out[4 * j..4 * j + 4].copy_from_slice(&(sum + 0.0).to_le_bytes());
                     }
                 }

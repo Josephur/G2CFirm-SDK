@@ -18,16 +18,29 @@ fn main() -> cases::Result<()> {
         return cases::offline();
     }
     if ![
-        "pilot", "tails", "listed", "wide", "sram", "forward", "reverse",
+        "pilot",
+        "tails",
+        "listed",
+        "wide",
+        "sram",
+        "sram-a",
+        "heights",
+        "reductions",
+        "forward",
+        "reverse",
     ]
     .contains(&mode.as_str())
     {
         return Err(
-            "usage: nk_widths [fp8] [offline | pilot | tails | listed | wide | sram | forward | reverse]"
+            "usage: nk_widths [fp8] [offline | pilot | tails | listed | wide | sram | sram-a | heights | reductions | forward | reverse] [BIAS_A BIAS_B]"
                 .into(),
         );
     }
-    live::run(&mode, fp8)
+    let biases = match (args.next(), args.next()) {
+        (Some(a), Some(b)) if fp8 => [a.parse()?, b.parse()?],
+        _ => [7; 2],
+    };
+    live::run(&mode, fp8.then_some(biases))
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]

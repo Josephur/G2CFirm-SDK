@@ -28,6 +28,8 @@ pub struct Case {
     pub layout: BLayout,
     pub fp8: bool,
     pub fp32: bool,
+    /// FP8 exponent biases of A and B.
+    pub biases: [u8; 2],
     /// Place A, B and C in SRAM instead of HBM.
     pub sram: [bool; 3],
     pub arms: &'static [Arm],
@@ -71,8 +73,8 @@ impl Case {
             ops.push(if self.fp32 {
                 let c = Fp32Matrix::new(c, 4 * csz, n);
                 let g = if self.fp8 {
-                    let a = Fp8Matrix::new(a, asz, k, 7);
-                    let b = Fp8Matrix::new(b, bsz, ldb, 7);
+                    let a = Fp8Matrix::new(a, asz, k, self.biases[0]);
+                    let b = Fp8Matrix::new(b, bsz, ldb, self.biases[1]);
                     Fp32Gemm::fp8_143(rows, k, n, self.layout, a, b, c)?
                 } else {
                     Fp32Gemm::new(rows, k, n, self.layout, bf(a, asz, k), bf(b, bsz, ldb), c)?
@@ -113,6 +115,7 @@ pub fn cases() -> Vec<Case> {
             layout,
             fp8,
             fp32,
+            biases: [7; 2],
             sram,
             arms,
         })
@@ -194,15 +197,138 @@ pub fn cases() -> Vec<Case> {
     out
 }
 
+/// Every mix of HBM and SRAM for A, B and C, for each row mapping.
+pub fn placements() -> Vec<Case> {
+    let mut out = vec![];
+    for bits in 0..8 {
+        let sram = [0, 1, 2].map(|i| bits >> i & 1 == 1);
+        let mut add = |shape, layout, fp8, fp32, arms| {
+            out.push(Case {
+                shape,
+                layout,
+                fp8,
+                fp32,
+                biases: [7; 2],
+                sram,
+                arms,
+            })
+        };
+        const BLOCKS: &[Arm] = &[Std, Block(128), Block(256), Block(512)];
+        const LOOPS: &[Arm] = &[Std, Block(512), Loop];
+        const SPLIT: &[Arm] = &[Std, Split, SplitLoop(false), SplitLoop(true)];
+        for n in [128, 256, 512, 1536, 4096] {
+            // Eight outputs and both inputs have to fit in SRAM.
+            let m = if n == 4096 { 256 } else { 512 };
+            for (fp8, fp32) in [(false, false), (false, true), (true, true)] {
+                add([m, 1024, n], Nk, fp8, fp32, BLOCKS);
+                if n <= 512 {
+                    add([1024, 640, n], Nk, fp8, fp32, LOOPS);
+                }
+            }
+        }
+        for fp8 in [false, true] {
+            // The tall walk takes BF16 only.
+            let arms: &[_] = if fp8 {
+                &[Std, Split]
+            } else {
+                &[Std, Tall, Split]
+            };
+            for n in [128, 256] {
+                add([256, 2048, n], Kn, fp8, true, arms);
+            }
+            add([1024, 2048, 128], Kn, fp8, true, SPLIT);
+        }
+    }
+    out
+}
+
+/// Every K, with a different M each time.
+pub fn sizes() -> Vec<Case> {
+    let mut out = vec![];
+    let mut add = |shape, layout, fp8, fp32, arms| {
+        out.push(Case {
+            shape,
+            layout,
+            fp8,
+            fp32,
+            biases: [7; 2],
+            sram: HHH,
+            arms,
+        })
+    };
+    for i in 1..=8 {
+        for (j, n) in [128, 256, 1024, 2560].into_iter().enumerate() {
+            let m = 96 + 32 * ((7 * i + 13 * j as u32) % 58);
+            for (fp8, fp32) in [(false, false), (false, true), (true, true)] {
+                let arms = &[Std, Block(128), Block(256), Block(512)];
+                add([m, 128 * i, n], Nk, fp8, fp32, arms);
+            }
+        }
+    }
+    for i in 2..=32 {
+        let n = if i % 2 == 0 { 128 } else { 256 };
+        let m = 16 * (1 + 11 * i % 64);
+        for fp8 in [false, true] {
+            add([m, 128 * i, n], Kn, fp8, true, &[Std, Split]);
+        }
+        let m = [128, 256, 512, 544, 800][i as usize % 5];
+        add([m, 128 * i, 128], Kn, false, true, &[Std, Tall]);
+    }
+    out
+}
+
+/// Row blocks, split rows and both loops at every pair of FP8 biases.
+pub fn biases() -> Vec<Case> {
+    let mut out = vec![];
+    for a in [3, 7, 11, 15] {
+        for b in [3, 7, 11, 15] {
+            let mut add = |shape, layout, arms| {
+                out.push(Case {
+                    shape,
+                    layout,
+                    fp8: true,
+                    fp32: true,
+                    biases: [a, b],
+                    sram: HHH,
+                    arms,
+                })
+            };
+            let blocks = &[Std, Block(128), Block(256), Block(512)];
+            add([800, 384, 128], Nk, blocks);
+            add([512, 1024, 2560], Nk, blocks);
+            add([1024, 512, 1024], Nk, &[Std, Block(512), Loop]);
+            let split = &[Std, Split, SplitLoop(false), SplitLoop(true)];
+            add([272, 1152, 256], Kn, &[Std, Split]);
+            add([1024, 4096, 128], Kn, split);
+            // The constructor splits these rows by itself.
+            add([4096, 512, 128], Kn, split);
+        }
+    }
+    out
+}
+
 pub fn offline() -> Result<()> {
     // Same footprints as the live run. Plans above 2048 rows need HBM.
     let hbm = 0x1001_6000_1000_0000;
     let place = |sram, offset: u64| if sram { SRAM_BASE_ADDR } else { hbm } + offset;
     let mut plans = 0;
-    for case in cases() {
+    for case in [cases(), placements(), sizes(), biases()].concat() {
         for &arm in case.arms {
-            let [a, b, c] = case.sram;
-            let bases = [place(a, 0), place(b, 40 << 20), place(c, 44 << 20)];
+            // One after the other, as in the live pools.
+            let [m, k, _] = case.shape.map(u64::from);
+            let wide = u64::from(case.columns());
+            let input = u64::from(case.in_bytes());
+            let mut at = 0;
+            let mut next = |sram, bytes: u64| {
+                let base = place(sram, at);
+                at += bytes.next_multiple_of(4096);
+                base
+            };
+            let bases = [
+                next(case.sram[0], m * k * input),
+                next(case.sram[1], k * wide * input),
+                next(case.sram[2], m * wide * u64::from(case.out_bytes())),
+            ];
             for op in case.product(arm, bases)? {
                 let (tiles, g) = match &op {
                     Operation::Gemm(g) => (g.tile_count(), g.descriptor(0, 0, 0)?),

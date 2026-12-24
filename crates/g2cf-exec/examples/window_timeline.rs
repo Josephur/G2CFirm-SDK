@@ -10,11 +10,11 @@ mod demo {
     use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-    const ROWS: usize = 137;
+    const ROWS: usize = 2100;
     const K: usize = 128;
-    const N: usize = 8192;
-    // Each product exceeds one column tile and uses separate dispatches. That uses
-    // enough credits to exercise multiple windows on the tested machine.
+    const N: usize = 16384;
+    // One list holds up to 64 column tiles. All products together need more lists
+    // than one completion window holds on the tested machine.
     const PAD: usize = 128;
     const ROW: usize = 4 * N + PAD;
     const SIZES: [usize; 3] = [2 * K * ROWS, 2 * K * N, ROW * ROWS];
@@ -39,6 +39,10 @@ mod demo {
             .collect()
     }
 
+    fn factor(row: usize) -> f32 {
+        (row % 251 + 1) as f32
+    }
+
     // Every nonzero factor is exactly representable in BF16. A single
     // nonzero term makes the expected output independent of reduction order.
     fn fixture() -> [Vec<u8>; 3] {
@@ -46,13 +50,13 @@ mod demo {
         a[PAD..PAD + SIZES[0]].fill(0);
         b[PAD..PAD + SIZES[1]].fill(0);
         for i in 0..ROWS {
-            a[PAD + 2 * K * i..][..2].copy_from_slice(&((i + 1) as f32).to_le_bytes()[2..]);
+            a[PAD + 2 * K * i..][..2].copy_from_slice(&factor(i).to_le_bytes()[2..]);
         }
         for j in 0..N {
             let y = (j % 31) as f32 - 15.;
             b[PAD + 2 * j..][..2].copy_from_slice(&y.to_le_bytes()[2..]);
             for i in 0..ROWS {
-                let x = (i + 1) as f32;
+                let x = factor(i);
                 c[PAD + ROW * i + 4 * j..][..4].copy_from_slice(&(x * y).to_le_bytes());
             }
         }
@@ -70,7 +74,7 @@ mod demo {
             unreachable!()
         };
         if work.len() != ROWS
-            || g.tile_count() < 2
+            || ROWS * g.tile_count() as usize <= 64 * 127
             || c[PAD..]
                 .chunks_exact(ROW)
                 .any(|row| row[4 * N..] != [0x5c; PAD])
@@ -181,7 +185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [] => demo::offline(),
         [mode] if mode == "--live" => {
             let mut s = DagSession::open(DagConfig {
-                hbm_bytes: 128 << 20,
+                hbm_bytes: 256 << 20,
                 shared_bytes: 64 << 20,
             })?;
             let result = demo::run(&mut s);

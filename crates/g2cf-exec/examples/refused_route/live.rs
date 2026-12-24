@@ -7,7 +7,7 @@ use g2cf_exec::{
             DagBinder, DagConfig, DagSession, FlightBank, PreparedDag, ResidentBuffer, RouteFault,
             RouteRefusal, StagedKernel,
         },
-        dag_report_preflight,
+        dag_report_preflight, dag_sram_b_preflight,
     },
     tpc::{
         Authenticated, Cache, IndexSpace, Tensor,
@@ -116,8 +116,12 @@ pub fn offline() -> Result<()> {
 }
 
 /// Check the image and the SCAL override without opening the device.
-pub fn preflight() -> Result<()> {
-    dag_report_preflight()?;
+pub fn preflight(pitched: bool) -> Result<()> {
+    if pitched {
+        dag_sram_b_preflight()?;
+    } else {
+        dag_report_preflight()?;
+    }
     println!("PASS preflight");
     Ok(())
 }
@@ -135,6 +139,8 @@ enum Call {
     /// A program with several completion windows.
     Windows,
     Flight,
+    /// Two flights at once on one table, with outputs of their own.
+    Flights,
 }
 
 struct Case {
@@ -160,7 +166,7 @@ const fn case(name: &'static str, call: Call, at: (usize, usize), program: Optio
     }
 }
 
-const CASES: [Case; 13] = [
+const CASES: [Case; 14] = [
     case("matrix", Call::Run, (0, 20), Some(0)),
     Case {
         reports: false,
@@ -195,6 +201,7 @@ const CASES: [Case; 13] = [
     case("first window", Call::Windows, (2, 11), Some(0)),
     case("last window", Call::Windows, (TRAINS - 1, 62), Some(0)),
     case("flight", Call::Flight, (1, 30), None),
+    case("two flights", Call::Flights, (0, 7), None),
 ];
 
 struct Fixture<'a> {
@@ -235,6 +242,11 @@ impl<'a> Fixture<'a> {
 
     /// One dispatch per train, each after the one before.
     fn trains(&self, range: Range<usize>) -> Result<Vec<Node>> {
+        self.trains_to(range, 0)
+    }
+
+    /// Store the output `shift` trains behind the usual place.
+    fn trains_to(&self, range: Range<usize>, shift: usize) -> Result<Vec<Node>> {
         let first = range.start;
         range
             .map(|t| {
@@ -249,7 +261,7 @@ impl<'a> Fixture<'a> {
                         self.b.span(),
                         EXPERTS as u32,
                         MATRIX as u32,
-                        self.c.subspan((t * TRAIN) as u64, TRAIN as u64)?,
+                        self.c.subspan(((t + shift) * TRAIN) as u64, TRAIN as u64)?,
                         self.routes.subspan((t * LIST) as u64, LIST as u64)?,
                     )?),
                     after: (t - first).checked_sub(1).into_iter().collect(),
@@ -301,14 +313,15 @@ impl<'a> Fixture<'a> {
         Ok(nodes)
     }
 
-    /// Poison the outputs, make the call and return the trains it ran.
-    fn call(&self, s: &mut DagSession, call: Call) -> Result<Range<usize>> {
+    /// Poison the outputs, make the call and return the trains it ran, in
+    /// the order of their outputs.
+    fn call(&self, s: &mut DagSession, call: Call) -> Result<Vec<usize>> {
         s.upload(self.c, &vec![FILL; TRAINS * TRAIN])?;
         match call {
             Call::Run => {
                 let p = s.prepare(|_| self.trains(0..2))?;
                 s.run(&p)?;
-                Ok(0..2)
+                Ok(vec![0, 1])
             }
             Call::Sequence | Call::Profiled | Call::Streamed | Call::Profiles => {
                 let p = s.prepare(|_| self.trains(0..2))?;
@@ -324,19 +337,19 @@ impl<'a> Fixture<'a> {
                     }
                     _ => drop(s.run_sequence(&list)?),
                 }
-                Ok(0..4)
+                Ok((0..4).collect())
             }
             Call::Published => {
                 // The ordinary product takes the slots after both trains.
                 s.upload_range(self.routes, 2 * LIST as u64, &[0; LIST])?;
                 let p = s.prepare(|b| self.published(b))?;
                 s.run(&p)?;
-                Ok(0..2)
+                Ok(vec![0, 1])
             }
             Call::Windows => {
                 let p = s.prepare_windowed(|_| self.trains(0..TRAINS))?;
                 s.run(&p)?;
-                Ok(0..TRAINS)
+                Ok((0..TRAINS).collect())
             }
             Call::Flight => {
                 let p = s.prepare_flight(FlightBank::A, |_| self.trains(0..2))?;
@@ -344,7 +357,20 @@ impl<'a> Fixture<'a> {
                     let x = q.submit_inflight(&p)?;
                     q.wait_flight(x)
                 })?;
-                Ok(0..2)
+                Ok(vec![0, 1])
+            }
+            Call::Flights => {
+                let x = s.prepare_flight(FlightBank::A, |_| self.trains(0..2))?;
+                let y = s.prepare_flight(FlightBank::B, |_| self.trains_to(0..2, 2))?;
+                s.with_flights(|q| {
+                    let first = q.submit_inflight(&x)?;
+                    let second = q.submit_inflight(&y)?;
+                    // Its own counters are right even after a refused word.
+                    q.wait_flight(first)
+                        .map_err(|e| format!("first flight: {e}"))?;
+                    q.wait_flight(second)
+                })?;
+                Ok(vec![0, 1, 0, 1])
             }
         }
     }
@@ -354,10 +380,9 @@ impl<'a> Fixture<'a> {
         let ran = self.call(s, call)?;
         let got = s.download(self.c)?;
         for (t, got) in got.chunks_exact(TRAIN).enumerate() {
-            let ok = if ran.contains(&t) {
-                got == output(&self.input, t)
-            } else {
-                got.iter().all(|&b| b == FILL)
+            let ok = match ran.get(t) {
+                Some(&t) => got == output(&self.input, t),
+                None => got.iter().all(|&b| b == FILL),
             };
             need(ok, format!("{name}: wrong output of train {t}"))?;
         }
@@ -420,17 +445,22 @@ impl<'a> Fixture<'a> {
 
 /// Each case opens the card, runs the call with good words, then with one
 /// refused word, and closes. The next open must find both engines idle.
-pub fn check() -> Result<()> {
+pub fn check(pitched: bool) -> Result<()> {
     offline()?;
-    preflight()?;
+    preflight(pitched)?;
     let text = copy_plan().emit()?;
     let kernel = copy_plan().authenticate(Kernel::binary(&text)?)?;
     let start = Instant::now();
     let open = |name: &str, f: &dyn Fn(&mut DagSession, &Fixture<'_>) -> Result<()>| {
-        let mut s = DagSession::open_compact_mme_reports(DagConfig {
+        let config = DagConfig {
             hbm_bytes: 64 << 20,
             shared_bytes: 8 << 20,
-        })?;
+        };
+        let mut s = if pitched {
+            DagSession::open_compact_mme_sram_b(config)?
+        } else {
+            DagSession::open_compact_mme_reports(config)?
+        };
         let result = Fixture::new(&mut s, &kernel).and_then(|x| f(&mut s, &x));
         let closed = s.close();
         result?;

@@ -17,13 +17,16 @@ fn main() -> plans::Result<()> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match args[..] {
         [] | ["offline"] => plans::offline(),
-        ["check"] => live::run(0, false),
-        ["forward"] => live::run(40, false),
-        ["reverse"] => live::run(40, true),
+        ["check"] => live::run(plans::cases(), 0, false),
+        ["forward"] => live::run(plans::cases(), 40, false),
+        ["reverse"] => live::run(plans::cases(), 40, true),
+        ["placements"] => live::run(plans::placements(), 0, false),
+        ["biases"] => live::run(plans::biases(), 0, false),
+        ["sizes"] => live::run(plans::sizes(), 0, false),
         ["lists"] => live::run_lists(false),
         ["lists-reverse"] => live::run_lists(true),
         _ => Err(
-            "usage: narrow_rows [offline | check | forward | reverse | lists | lists-reverse]"
+            "usage: narrow_rows [offline | check | placements | sizes | biases | forward | reverse | lists | lists-reverse]"
                 .into(),
         ),
     }

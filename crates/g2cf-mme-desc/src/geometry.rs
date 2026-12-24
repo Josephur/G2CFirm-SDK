@@ -346,8 +346,7 @@ impl Gemm {
     /// 1–16 rows, dense 128-byte aligned views in [`BLayout::Nk`], N of
     /// at least 2048, and the K and N of [Self::bf16_long_nk] or
     /// [Self::fp8_143_long_nk]. A port can hold at most 2176 qualified lines
-    /// of A. FP8-143 has been qualified with both exponent biases set to 7.
-    /// A and C are in user HBM. BF16 B may be in device SRAM.
+    /// of A. FP8-143 takes any exponent biases. A and C are in user HBM. BF16 B may be in device SRAM.
     ///
     /// This changes descriptor, completion and route counts. Build the
     /// schedule from the returned [`Self::tile_count`]. Leave the original
@@ -362,14 +361,6 @@ impl Gemm {
             || packed_columns(k, n).is_err()
             || n < 2 * N
             || self.row_strides() != [k, k, n]
-            || !matches!(
-                self.input,
-                Input::Bf16
-                    | Input::Fp8_143 {
-                        bias_a: 7,
-                        bias_b: 7
-                    }
-            )
             || !packed_bases(self.input, self.matrix_spans().map(|(base, _)| base))
         {
             return None;

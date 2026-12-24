@@ -338,6 +338,7 @@ pub fn graph(card: &mut Card) -> Result<()> {
             shape: [256, k, 1024],
             fp8,
             sram: false,
+            bias: [7; 2],
         };
         let sizes = case.bytes();
         let mut layout = Layout(0);

@@ -100,8 +100,7 @@ impl Gemm {
     /// Plans taller than [MAX_M] keep 512-row blocks.
     ///
     /// Takes the geometry of [Self::bf16_nk] with BF16 inputs or with
-    /// FP8-143 inputs, each at exponent bias 3 or 7. Returns `None`
-    /// otherwise.
+    /// FP8-143 inputs at any exponent biases. Returns `None` otherwise.
     pub fn with_row_block(mut self, rows: u32) -> Option<Self> {
         let [m, k, n] = self.dimensions();
         if !matches!(rows, 128 | 256 | 512)
@@ -109,7 +108,6 @@ impl Gemm {
             || m < 96
             || !m.is_multiple_of(32)
             || self.b_layout() != BLayout::Nk
-            || !self.input().biases_3_or_7()
             || k > 1024
             || !k.is_multiple_of(128)
             || !block_columns(n)
@@ -128,7 +126,7 @@ impl Gemm {
     /// this is the whole product at half the work, and neither engine reads
     /// the other's half of the columns of B.
     ///
-    /// Takes BF16 inputs, or FP8-143 inputs each at exponent bias 3 or 7, over N×K
+    /// Takes BF16 inputs, or FP8-143 inputs at any exponent biases, over N×K
     /// storage with M even through [MAX_M], K a multiple of 256 through 2048,
     /// N a multiple of 512 through 4096, dense A and C and 128-byte aligned
     /// views in HBM or SRAM. The rows of B may lie further apart in whole
@@ -140,7 +138,6 @@ impl Gemm {
         if self.b_layout() != BLayout::Nk
             || !m.is_multiple_of(2)
             || m > MAX_M
-            || !self.input().biases_3_or_7()
             || !(256..=2048).contains(&k)
             || !k.is_multiple_of(256)
             || !(512..=4096).contains(&n)
@@ -217,14 +214,6 @@ impl Fp32Gemm {
             || k < 256
             || !k.is_multiple_of(128)
             || self.b_layout() != BLayout::Kn
-            || !matches!(
-                self.input(),
-                Input::Bf16
-                    | Input::Fp8_143 {
-                        bias_a: 7,
-                        bias_b: 7
-                    }
-            )
             || !self.0.strided_b(n)
             || !self.0.line_aligned()
         {
@@ -253,7 +242,7 @@ impl Fp32Gemm {
     /// once for every 128 of its rows. The other half of every row of C is
     /// not written and keeps its earlier bytes.
     ///
-    /// Takes BF16 inputs, or FP8-143 inputs each at exponent bias 3 or 7, over K×N
+    /// Takes BF16 inputs, or FP8-143 inputs at any exponent biases, over K×N
     /// storage with M even through [MAX_M], N = 512 or 1024, K in 256..=4096,
     /// dense A and C and 128-byte aligned views in HBM or SRAM. The rows of
     /// B may lie further apart in whole 128-byte lines. Returns `None`
@@ -266,7 +255,6 @@ impl Fp32Gemm {
         }
         if !m.is_multiple_of(2)
             || m > MAX_M
-            || !self.input().biases_3_or_7()
             || !matches!(n, 512 | 1024)
             || !(256..=4096).contains(&k)
             || !self.0.strided_b(n)
@@ -322,8 +310,8 @@ impl Gemm {
             ],
         )
     }
-    /// As [Self::bf16_panel_nk] with two FP8-143 inputs at exponent
-    /// bias 7 and the same limits on M, K and N.
+    /// As [Self::bf16_panel_nk] with two FP8-143 inputs at any exponent
+    /// biases and the same limits on M, K and N.
     /// The output remains BF16. For a sufficiently short K,
     /// [Self::with_panel_walk] can reuse A without allocating SRAM.
     pub fn fp8_143_panel_nk(
@@ -364,16 +352,6 @@ impl Gemm {
         }
         if views.map(|(_, _, s)| s) != [k, k, n] {
             return Err(LayoutError::Stride);
-        }
-        if !matches!(
-            input,
-            Input::Bf16
-                | Input::Fp8_143 {
-                    bias_a: 7,
-                    bias_b: 7
-                }
-        ) {
-            return Err(Error::Bias.into());
         }
         // Output and weight stay in HBM. Only a dense 256-, 512- or
         // 1024-row panel may read A from SRAM. checked() validates the
@@ -488,8 +466,8 @@ impl Fp32Gemm {
         .map(Self)
     }
 
-    /// As [Self::bf16_panel_nk] with two FP8-143 inputs at exponent
-    /// bias 7. Only these inputs allow `hold` in [Self::with_panel_walk].
+    /// As [Self::bf16_panel_nk] with two FP8-143 inputs at any exponent
+    /// biases. Only these inputs allow `hold` in [Self::with_panel_walk].
     pub fn fp8_143_panel_nk(
         m: u32,
         k: u32,

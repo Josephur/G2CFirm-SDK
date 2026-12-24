@@ -197,7 +197,6 @@ fn refuse_unsupported_layouts_and_short_views() {
     assert!(narrow(80, 4096, false, 7).with_row_block(256).is_none());
     assert!(narrow(81, 4096, false, 7).with_split_rows().is_none());
     assert!(narrow(80, 8192, true, 7).with_split_rows().is_none());
-    assert!(narrow(80, 4096, true, 3).with_split_rows().is_none());
 }
 
 fn panel(m: u32, k: u32, n: u32, fp: bool, a: u64) -> Result<Gemm, LayoutError> {
@@ -372,7 +371,7 @@ fn panel_rejects_unsafe_repeats_and_cross_aperture_views() {
             m,
             k,
             n,
-            Fp8Matrix::new(A, u64::from(m * k), k, 3),
+            Fp8Matrix::new(A, u64::from(m * k), k, 4),
             Fp8Matrix::new(B, u64::from(n * k), k, 7),
             bf(C, m, n)
         ),

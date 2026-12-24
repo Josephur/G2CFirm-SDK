@@ -248,17 +248,10 @@ fn halves_keep_the_qualified_formats_heights_and_stores() {
     for layout in [Kn, Nk] {
         let g = any(2048, 7, layout).unwrap();
         assert!(g.is_diagonal_halves() && g.0.is_diagonal_halves());
-        for bias in [11, 15] {
-            assert!(any(2048, bias, layout).is_none(), "another exponent bias");
-        }
         // Another bias of A changes one word of each descriptor.
-        let low = any(2048, 3, layout).unwrap();
-        assert_eq!(low.tile_count(), g.tile_count());
-        for tile in 0..g.tile_count() {
-            for engine in 0..2 {
-                let [x, y] = [low, g].map(|g| g.descriptor(tile, engine, 0).unwrap());
-                super::fp8_rows::only_the_bias_differs(x.words(), y.words(), [3, 7]);
-            }
+        for bias in [3, 11, 15] {
+            let other = any(2048, bias, layout).unwrap();
+            super::fp8_rows::same_walk(&other.0, &g.0, [bias, 7]);
         }
     }
     // Plans above 2048 rows exist, but not as halves.

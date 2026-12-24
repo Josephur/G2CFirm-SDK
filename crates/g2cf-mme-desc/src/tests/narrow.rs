@@ -286,7 +286,7 @@ fn refuse_other_narrow_widths_and_views() {
     let fp8 = bytes([128, 256, 128], [A, B, C], 7);
     assert!(fp8.with_tall_rows().is_none());
     let biased = bytes([128, 256, 128], [A, B, C], 3);
-    assert!(biased.with_split_rows().is_none());
+    assert!(biased.with_split_rows().is_some());
     assert!(
         direct([24, 256, 128], Kn, [A, B, C])
             .with_split_rows()

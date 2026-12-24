@@ -162,15 +162,6 @@ fn reject_unqualified_widths_and_rebinding() {
     for other in [
         dense(17, 4096, 2048, FP8),
         dense(8, 4096, 1536, FP8),
-        dense(
-            16,
-            4096,
-            2048,
-            Input::Fp8_143 {
-                bias_a: 7,
-                bias_b: 11,
-            },
-        ),
         plan(8, Input::Bf16),
     ] {
         assert!(other.with_repeated_nk(2048).is_none());

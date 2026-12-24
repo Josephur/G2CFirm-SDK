@@ -235,7 +235,7 @@ fn fp32_panels_check_the_extent_of_four_byte_elements() {
             assert_eq!(build(input, dims, views(input, dims, 4)), Err(error));
         }
     }
-    for biases in [(7, 11), (3, 7), (15, 15)] {
+    for biases in [(7, 8), (0, 7), (16, 15)] {
         let input = Input::Fp8_143 {
             bias_a: biases.0,
             bias_b: biases.1,

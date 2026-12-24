@@ -210,10 +210,10 @@ fn taller_and_looped_plans_reject_unqualified_inputs() {
         let ldb = if layout == Kn { 512 } else { 256 };
         let fp8 = |bias| Fp8Matrix::new(A, u64::from(m * 256), 256, bias);
         let b8 = Fp8Matrix::new(B, u64::from(b_rows * ldb), ldb, 7);
-        // FP8 row blocks take exponent biases of 3 and 7.
-        for bias in [3, 7, 11] {
+        // FP8 row blocks take every exponent bias.
+        for bias in [3, 7, 11, 15] {
             let g = Gemm::fp8_143(m, 256, 512, layout, fp8(bias), b8, bf(C, m, 512));
-            if layout == Nk && bias != 11 {
+            if layout == Nk {
                 assert_eq!(g.unwrap().tile_count(), m / 512);
             } else {
                 assert_eq!(g, rows);
@@ -256,8 +256,8 @@ fn taller_and_looped_plans_reject_unqualified_inputs() {
             Fp8Matrix::new(B, 256 * 256, 256, 7),
             f32m(C, m, 256)
         )
-        .err(),
-        Some(Error::Rows.into())
+        .map(|g| g.splits_rows()),
+        Ok(true)
     );
     assert_eq!(Gemm::new(m, Input::Bf16, A, B, C), Err(Error::Rows));
     assert_eq!(Gemm::contiguous(m, 512, 1024, FP8, A, B, C), rows);
@@ -451,7 +451,7 @@ fn taller_and_looped_plans_reject_unqualified_inputs() {
         Fp8Matrix::new(B, 256 * 256, 256, 7),
         f32m(C, 1024, 256),
     );
-    assert!(biased.unwrap().with_split_loop(false).is_none());
+    assert!(biased.unwrap().with_split_loop(false).is_some());
     let unaligned = Fp32Gemm::new(
         1024,
         256,

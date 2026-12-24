@@ -29,13 +29,23 @@ const SRAM_SHAPES: [(usize, usize); 17] = [
     (19968, 896),
     (32768, 512),
 ];
-const SRAM_B: u64 = 36 << 20;
+const SRAM_BYTES: u64 = 46 << 20;
+
+/// K and N for the heights that the other series leave out.
+const HEIGHT_SHAPES: [(usize, usize); 6] = [
+    (1152, 640),
+    (1536, 6144),
+    (2560, 2560),
+    (3840, 2048),
+    (4096, 3840),
+    (8192, 1536),
+];
 
 /// Buffers of the product under test and of its padded control.
 struct Side {
     k: usize,
     n: usize,
-    bias: Option<u8>,
+    biases: Option<[u8; 2]>,
     a: ResidentBuffer,
     b: ResidentBuffer,
     c: ResidentBuffer,
@@ -60,8 +70,9 @@ impl Side {
         v
     }
     fn inputs(&self, s: &mut DagSession, d: &Data, rows: usize, check: bool) -> Result<()> {
-        let pack = |v: Vec<u8>| self.bias.map_or(v.clone(), |bias| fp8(&v, bias));
-        let size = if self.bias.is_some() { 1 } else { 2 };
+        // Always the bytes of bias 7. Another bias scales the output.
+        let pack = |v: Vec<u8>| self.biases.map_or(v.clone(), |_| fp8(&v, 7));
+        let size = if self.biases.is_some() { 1 } else { 2 };
         let a = pack(d.a(rows, self.k));
         let step = CHUNK / (2 * self.k);
         for (buf, at, bytes) in
@@ -122,7 +133,8 @@ fn call(s: &mut DagSession, side: &Side, p: &PreparedDag, g: &Gemm, want: &[u8])
     Ok(r.submit_to_drain.as_nanos())
 }
 
-pub fn run(mode: &str, fp8: bool) -> Result<()> {
+pub fn run(mode: &str, biases: Option<[u8; 2]>) -> Result<()> {
+    let fp8 = biases.is_some();
     let timed = matches!(mode, "forward" | "reverse");
     let mut shapes: Vec<(usize, usize)> = match mode {
         "pilot" => vec![(1536, 256), (3840, 4096), (4096, 3840)],
@@ -138,6 +150,10 @@ pub fn run(mode: &str, fp8: bool) -> Result<()> {
         "listed" => listed(fp8).0.to_vec(),
         "wide" => listed(fp8).1.to_vec(),
         "sram" => SRAM_SHAPES.to_vec(),
+        "sram-a" => listed(fp8).0.to_vec(),
+        "heights" => HEIGHT_SHAPES.to_vec(),
+        // Every K above 4096, each with a different N.
+        "reductions" => (33..=256).map(|i| (128 * i, 128 * (1 + i % 7))).collect(),
         // Without padding there is nothing to compare.
         _ => [listed(fp8).0, listed(fp8).1]
             .concat()
@@ -150,6 +166,10 @@ pub fn run(mode: &str, fp8: bool) -> Result<()> {
     }
     let heights: Vec<usize> = match mode {
         "sram" => (1..=16).chain([33, 64, 100, 128, 200, 256]).collect(),
+        // Only panels of these heights read A from SRAM.
+        "sram-a" => vec![256, 512, 1024],
+        "heights" => (17..=127).chain([129, 255, 768, 1024]).collect(),
+        "reductions" => vec![1, 16, 100, 128, 256, 512],
         "tails" if fp8 => vec![1, 2, 7, 16, 33, 100, 128, 200, 256, 512],
         "tails" => vec![1, 2, 7, 16, 128, 256, 512],
         "forward" | "reverse" if fp8 => vec![1, 8, 16, 128, 256, 512],
@@ -160,7 +180,7 @@ pub fn run(mode: &str, fp8: bool) -> Result<()> {
         hbm_bytes: 6 << 30,
         shared_bytes: 64 << 20,
     })?;
-    let result = sweep(&mut s, mode, timed, fp8, &shapes, &heights);
+    let result = sweep(&mut s, mode, timed, biases, &shapes, &heights);
     s.close()?;
     result?;
     println!("PASS mode={mode}");
@@ -171,10 +191,13 @@ fn sweep(
     s: &mut DagSession,
     mode: &str,
     timed: bool,
-    fp8: bool,
+    biases: Option<[u8; 2]>,
     shapes: &[(usize, usize)],
     heights: &[usize],
 ) -> Result<()> {
+    let fp8 = biases.is_some();
+    // Rows of A and C in every buffer.
+    let rows = *heights.iter().max().unwrap().max(&ROWS);
     let largest = |f: &dyn Fn(usize, usize) -> usize| {
         let sizes = shapes.iter().map(|&(k, n)| {
             let (kk, nn) = padded(k, n);
@@ -183,9 +206,9 @@ fn sweep(
         (2 * sizes.max().unwrap() + 3 * PAD).next_multiple_of(PAD) as u64
     };
     let sizes = [
-        largest(&|k, _| ROWS * k),
+        largest(&|k, _| rows * k),
         largest(&|k, n| k * n),
-        largest(&|_, n| ROWS * n),
+        largest(&|_, n| rows * n),
     ];
     let mut buffers = vec![];
     for _ in 0..2 {
@@ -195,43 +218,44 @@ fn sweep(
     }
     let sram = match mode {
         "sram" if fp8 => return Err("FP8-143 B stays in HBM".into()),
-        "sram" => Some(s.alloc_sram_aligned(SRAM_B, PAD as u64)?),
+        "sram" | "sram-a" => Some(s.alloc_sram_aligned(SRAM_BYTES, PAD as u64)?),
         _ => None,
     };
     let (mut calls, mut values) = (0, 0);
     for (index, &(k, n)) in shapes.iter().enumerate() {
-        let d = Data::new(k, n, 0x9e37 + index as u32);
+        let d = Data::with_rows(rows, k, n, 0x9e37 + index as u32);
         let (kk, nn) = padded(k, n);
-        // The plain and tall walks take any bias. The others need 7.
-        let bias = fp8.then_some(if mode == "tails" && index % 8 == 7 {
-            11
-        } else {
-            7
+        let biases = biases.map(|b| match mode {
+            "tails" if index % 8 == 7 => [11; 2],
+            _ => b,
         });
+        let up = biases.map_or(0, |[a, b]| 14 - i32::from(a) - i32::from(b));
         let side = |k, n, b: &[ResidentBuffer]| Side {
             k,
             n,
-            bias,
+            biases,
             a: b[0],
             b: b[1],
             c: b[2],
         };
         let mut sides = vec![side(k, n, &buffers[..3]), side(kk, nn, &buffers[3..])];
-        let mut full = vec![d.c(ROWS, n), d.c(ROWS, nn)];
-        if let Some(b) = sram {
-            // The same product with B in SRAM. A and C are shared.
-            sides.push(side(k, n, &[buffers[0], b, buffers[2]]));
+        let mut full = vec![d.scaled_c(rows, n, up), d.scaled_c(rows, nn, up)];
+        if let Some(x) = sram {
+            // The same product with A or B in SRAM. The rest is shared.
+            sides.push(match mode {
+                "sram-a" => side(k, n, &[x, buffers[1], buffers[2]]),
+                _ => side(k, n, &[buffers[0], x, buffers[2]]),
+            });
             full.push(full[0].clone());
         }
         for x in &sides {
-            x.inputs(s, &d, ROWS, false)?;
+            x.inputs(s, &d, rows, false)?;
         }
         for &m in heights {
             // Three heights are enough for the slow calls with 262144 columns.
             if timed && fp8 && n == 262144 && matches!(m, 8 | 128 | 256) {
                 continue;
             }
-            let allowed = |w: &Walk| bias != Some(11) || matches!(w, Walk::Long | Walk::Tall);
             // (side, walk, mixed policy)
             let mut arms: Vec<(usize, Walk, bool)> = vec![];
             if timed {
@@ -256,8 +280,18 @@ fn sweep(
                     arms.push((0, Walk::Long, true));
                 }
                 if sram.is_some() {
-                    for w in [Walk::Long, Walk::Repeated(2048), Walk::Repeated(32768)] {
-                        arms.extend([(2, w, false), (2, w, true)]);
+                    let all = [Walk::Long, Walk::Repeated(2048), Walk::Repeated(32768)];
+                    for w in if mode == "sram" {
+                        all.to_vec()
+                    } else {
+                        let panels = walks(1024, fp8);
+                        panels.into_iter().filter(|w| w.height() <= m).collect()
+                    } {
+                        arms.push((2, w, false));
+                        // Taller products need the stock tiled windows.
+                        if m <= 256 {
+                            arms.push((2, w, true));
+                        }
                     }
                 }
             }
@@ -267,10 +301,9 @@ fn sweep(
                 .map(|(x, c)| x.guarded(&c[..2 * m * x.n]))
                 .collect();
             let mut programs = vec![];
-            arms.retain(|(_, w, _)| allowed(w));
             for (i, walk, mixed) in arms {
                 let x = &sides[i];
-                if let Some(g) = walk.plan([m, x.k, x.n], x.at(), bias)? {
+                if let Some(g) = walk.plan([m, x.k, x.n], x.at(), biases)? {
                     programs.push((i, walk, mixed, g, prepare(s, g, mixed)?));
                 }
             }
@@ -300,7 +333,7 @@ fn sweep(
             }
         }
         for x in &sides {
-            x.inputs(s, &d, ROWS, true)?;
+            x.inputs(s, &d, rows, true)?;
         }
     }
     println!("CHECKED mode={mode} calls={calls} values={values}");

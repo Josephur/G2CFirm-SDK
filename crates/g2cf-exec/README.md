@@ -214,9 +214,8 @@ in `Gemm::bf16_nk`, `with_row_block`, `with_row_loop`, `with_split_rows` and
 first half of the heads and the second with the second. It is a different
 result than the whole product, so it is opt-in.
 
-FP8-143 inputs of `with_row_block`, `with_row_loop` and
-`with_diagonal_halves` take an exponent bias of 3 or 7, for A and B each on
-its own. Split rows need 7.
+FP8-143 inputs take an exponent bias of 3, 7, 11 or 15, for A and B each on
+its own.
 
 | Storage of B | Shapes | Result |
 | --- | --- | --- |
@@ -261,7 +260,8 @@ as halves against 6.8 µs. The [example](examples/shared_rows.rs) checks the bit
 `Fp32Gemm::bf16_panel_nk` and `Fp32Gemm::fp8_143_panel_nk` take the shapes of
 the `Gemm` panels: M 256 to 1,024 by 256, K through 32,768 and N through
 262,144, both by 128. Widths above 8,192 need `prepare_tiled_windows`. B and C
-are in HBM. A may be in SRAM for 256, 512 or 1,024 rows. FP8 inputs need bias 7.
+are in HBM. A may be in SRAM for 256, 512 or 1,024 rows. FP8 inputs take any
+exponent bias.
 
 Choose the walk with `with_panel_walk(height, width, hold)`. The initial walk of
 256 by 512 can be slower than the 64-row tiles of `Fp32Gemm::new` at K = 128.

@@ -71,6 +71,42 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### All FP8-143 exponent biases on every matrix walk
+
+Signatures, image pins and the descriptors of plans accepted before are
+unchanged.
+
+FP8-143 inputs have an exponent bias of 3, 7, 11 or 15. Every walk now takes
+all four, for A and B each on its own.
+
+| Walk | Before | Now |
+| --- | --- | --- |
+| Split rows, split loops, panels, repeated walks | 7 | 3, 7, 11, 15 |
+| Row blocks, row loops, diagonal halves | 3, 7 | 3, 7, 11, 15 |
+
+Check this when you upgrade: at the added biases, options such as
+`with_split_rows()` and `with_row_block()` return a plan where they returned
+`None`, and its tile count differs. Compute completion and route budgets from
+`tile_count()` of the plan you use. The FP32 K×N constructors above 2,048 rows
+and the N×K constructors accept these biases too. The automatic 128-row tile
+is still selected at biases of 7 only.
+
+On one HL-225 all 28,932 calls matched the 64-row products, the exact integer
+reference, or both. Row blocks, split rows and both loops ran at all 16 pairs,
+the other walks at 6 to 9 pairs each. Speed was not measured and no complete
+model was run.
+
+The examples `nk_widths` and `narrow_rows` gained more heights, SRAM and
+placement cases. `refused_route` now also covers two flights at once and an
+operand in SRAM. The `window_timeline` example works again.
+
+```sh
+cargo run --locked --release -p g2cf-exec --example narrow_rows -- offline
+```
+
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/e680cea6f11f08942362c73eefb88e16c9fa1429)
+corresponds to upstream revision `f8f58069`.
+
 ### A refused route word has its own error
 
 Signatures, image pins, descriptors, command images and error texts are
@@ -522,8 +558,8 @@ in the MME scratch buffers while computing consecutive columns.
 It accepts column limits from 2,048 to 32,768 in steps of 1,024.
 N must be at least 2,048. The final N mod 1,024 columns, when present,
 use their own descriptor. Allow up to 2,176 lines of A per port, computed
-as `ceil(M / 2) * K * input_bytes / 128`. FP8-143 requires bias 7 on
-both inputs. This leaves the user SRAM allocation unchanged.
+as `ceil(M / 2) * K * input_bytes / 128`. FP8-143 takes any exponent
+bias on each input. This leaves the user SRAM allocation unchanged.
 
 Choose the geometry before computing the physical descriptor count
 with `g.tile_count()`. Rebuild completion and route budgets whenever
@@ -605,7 +641,7 @@ boundaries. Keep the original plan where a shorter list costs more.
 
 | Operation | Input views | Choice |
 | --- | --- | --- |
-| Wide columns, short K | Dense BF16 or FP8-143 (each bias 3 or 7) A and transposed B. K 128–1024 by 128, N 128, 256 or 512–4096 by 512 | `Gemm::bf16_nk` stores BF16. Use `Fp32Gemm::new` with `BLayout::Nk` for FP32 output, or the `fp8_143` constructors for FP8 inputs. All support `with_row_block(rows)` with 128, 256 or 512 rows for M = 96–2048 in steps of 32. M may also be a multiple of 512 through 8192 with 512-row blocks. |
+| Wide columns, short K | Dense BF16 or FP8-143 A and transposed B. K 128–1024 by 128, N 128, 256 or 512–4096 by 512 | `Gemm::bf16_nk` stores BF16. Use `Fp32Gemm::new` with `BLayout::Nk` for FP32 output, or the `fp8_143` constructors for FP8 inputs. All support `with_row_block(rows)` with 128, 256 or 512 rows for M = 96–2048 in steps of 32. M may also be a multiple of 512 through 8192 with 512-row blocks. |
 | Narrow columns | Dense BF16 or FP8-143 A and B, `BLayout::Kn`, K 256–4096 by 128, N = 128 or 256 | `Fp32Gemm::with_split_rows()` divides a block of up to 512 rows between both engines. Requires M divisible by 16. Both engines read B, which can cost more for small M. The FP32 constructors select this mapping for M above 2048, in multiples of 512 through 8192. |
 | Long K | Dense BF16 or FP8-143, B in HBM as N rows of K. M 256–1024 by 256. K 128–32768 and N 128–262144, both by 128 | `Gemm::bf16_panel_nk` and `Gemm::fp8_143_panel_nk` store BF16. `with_panel_walk(height, width, hold)` selects a height of 256 or 512 dividing M and a width of 512–32768 by 512. |
 
@@ -620,8 +656,8 @@ with `keep = true` when K × input bytes ≤ 4096. A shorter command
 list can save space without reducing elapsed time. Compare both
 versions on matching inputs before changing an existing schedule.
 
-Align all bases to 128 bytes and set both FP8-143 biases to 7. Row blocks,
-row loops and diagonal halves also take 3, for A and B each on its own. Use
+Align all bases to 128 bytes. FP8-143 inputs take an exponent bias of 3, 7,
+11 or 15, for A and B each on its own. Use
 `hold = true` only for FP8-143 panels with K ≤ 5120. This reuses A in
 the matrix engines' own scratch buffers. With `false`, each column
 iteration reads A again. A panel keeps B and C in HBM.
@@ -953,6 +989,9 @@ The faster graph checks come from upstream revision
 
 The error for a refused route word comes from upstream revision
 `f8f58069154fb8b35eb0ecc2e7b3000af2db163c`.
+
+All FP8 exponent biases on every walk come from upstream revision
+`9dcad446dbbc0905f79c0701e015fdce84d1b393`.
 
 ## License
 
