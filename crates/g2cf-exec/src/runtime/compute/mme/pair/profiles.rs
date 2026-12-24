@@ -200,6 +200,7 @@ impl Pair {
         next: ProfileTable,
         allow_fast: bool,
     ) -> Result<Cores> {
+        self.check_owed()?;
         if !self.profiles.admitted
             || cur[0].wd_seq != cur[1].wd_seq
             || cfg.cfg_seq != self.config.cfg_seq

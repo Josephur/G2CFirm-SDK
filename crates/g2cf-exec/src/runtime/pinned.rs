@@ -235,14 +235,24 @@ fn plan(count: usize, bytes: u64, free: u64, total: u64) -> Result<u64> {
 }
 
 impl Device {
-    pub(super) fn close(&mut self) -> Result<()> {
-        let closing = Closing {
+    fn take_down(&mut self) -> Closing {
+        Closing {
             api: self.api.clone(),
             scal: std::mem::replace(&mut self.scal, ptr::null_mut()),
             fd: std::mem::replace(&mut self.fd, -1),
             buffers: std::mem::take(&mut self.buffers),
             _firmware: std::mem::take(&mut self.firmware),
-        };
+        }
+    }
+
+    /// Never close. The card can still write to memory of this device, so
+    /// SCAL, the descriptor and all buffers stay until the process ends.
+    pub(super) fn hold(&mut self) {
+        std::mem::forget(self.take_down());
+    }
+
+    pub(super) fn close(&mut self) -> Result<()> {
+        let closing = self.take_down();
         if closing.scal.is_null() && closing.fd < 0 {
             return Ok(());
         }

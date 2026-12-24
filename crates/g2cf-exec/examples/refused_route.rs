@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Refuse one route word on purpose and go on with a new session.
+//! Refuse one route word on purpose and go on with a new session. `late`
+//! gives up on a completion report before it arrives and does the same.
 //! Offline by default. The live check requires an exclusive lease, the
 //! default Reports MME image and its SCAL override. With `sram-b` as the
 //! first argument it uses the image with pitched Compact views instead.
@@ -18,8 +19,9 @@ fn main() -> live::Result<()> {
     match *rest {
         [] | ["offline"] => live::offline(),
         ["preflight"] => live::preflight(pitched),
-        ["check"] => live::check(pitched),
-        _ => Err("usage: refused_route [sram-b] [offline | preflight | check]".into()),
+        ["check"] => live::check(pitched, false),
+        ["late"] => live::check(pitched, true),
+        _ => Err("usage: refused_route [sram-b] [offline | preflight | check | late]".into()),
     }
 }
 

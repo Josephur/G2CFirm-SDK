@@ -944,6 +944,33 @@ fn upload_buffers_are_zeroed_reclaimed_and_outlive_the_device() {
     assert_eq!(trace.iter().filter(|e| *e == "scal:dtor").count(), 1);
 }
 
+/// An engine can still write its report: nothing is freed, closed or unloaded,
+/// also not by the last upload buffer.
+#[test]
+fn a_held_device_is_never_taken_down() {
+    if !is_child() {
+        let fixture = FixtureDir::build("held_device", FixtureKind::Full);
+        run_isolated_child("a_held_device_is_never_taken_down", &fixture, &[]);
+        return;
+    }
+    let mut dev = Device::initialize(simulated_api(), Images::Stock).unwrap();
+    let mut buffers = dev.upload_buffers(2, 4096).unwrap();
+    drop(buffers.pop());
+    let ended = |e: &String| {
+        ["scal:free", "scal:destroy", "thunk:close", "scal:dtor"].contains(&e.as_str())
+    };
+    dev.hold();
+    dev.close().unwrap();
+    drop(dev);
+    for mut buffer in buffers {
+        buffer.fill(1);
+        assert!(buffer.iter().all(|&b| b == 1));
+    }
+    let trace = read_trace();
+    assert!(trace.iter().any(|e| e == "scal:init"), "{trace:?}");
+    assert!(!trace.iter().any(ended), "{trace:?}");
+}
+
 // Each child waits out the shipped pauses, so run them side by side.
 #[test]
 fn enomem_open_is_retried() {

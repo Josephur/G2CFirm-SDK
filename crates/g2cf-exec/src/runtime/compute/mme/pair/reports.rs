@@ -3,14 +3,91 @@
 //! the private guarded range until both writes and the RX have drained.
 use super::*;
 use g2cf_proto::mme_indirect::report::{self, PAIR_BYTES};
+use std::fmt;
 
 pub(in crate::runtime) const GUARD: usize = report::ALIGN as usize;
 pub(in crate::runtime) const GUARDED: usize = PAIR_BYTES + 2 * GUARD;
 const POISON: u8 = 0x9b;
 
+/// Wait for a report this long unless the caller sets another limit.
+pub const MME_REPORT_LIMIT: Duration = Duration::from_secs(2);
+
+/// An MME engine did not acknowledge a completion report within the limit of
+/// [`DagSession::set_mme_report_limit`].
+///
+/// The engine can still write the report into the memory of the session, so
+/// the session sends nothing more to the card. It refuses all further work.
+/// Ask [`DagSession::pending_mme_report`] whether the report arrived later. If
+/// it did, close the session as usual. The results of the program that was
+/// running are not verified.
+///
+/// If the report is still missing when the session is closed or dropped, the
+/// session is not taken down: the card stays open, and the mappings and all
+/// memory of the session stay in place until the process ends. The SDK does
+/// not reset the card.
+///
+/// Find it with `error.downcast_ref::<MmeReportPending>()`.
+///
+/// [`DagSession::set_mme_report_limit`]: crate::runtime::dag::DagSession::set_mme_report_limit
+/// [`DagSession::pending_mme_report`]: crate::runtime::dag::DagSession::pending_mme_report
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MmeReportPending {
+    request: u32,
+    engines: [bool; 2],
+    waited: Duration,
+    also: Option<String>,
+}
+
+impl MmeReportPending {
+    /// Number of the request.
+    pub fn request(&self) -> u32 {
+        self.request
+    }
+
+    /// Which engines have not answered, ARC 31 first. At least one is `true`.
+    pub fn engines(&self) -> [bool; 2] {
+        self.engines
+    }
+
+    /// Time since the request.
+    pub fn waited(&self) -> Duration {
+        self.waited
+    }
+}
+
+impl fmt::Display for MmeReportPending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let arcs = match self.engines {
+            [true, false] => "ARC 31",
+            [false, true] => "ARC 32",
+            _ => "ARC 31 and ARC 32",
+        };
+        write!(
+            f,
+            "MME report {} is still missing from {arcs} after {:?}. Do not use the card again before it arrives",
+            self.request, self.waited
+        )?;
+        match &self.also {
+            Some(e) => write!(f, ". Before that: {e}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for MmeReportPending {}
+
+/// A request that at least one engine has not acknowledged.
+struct Owed {
+    seq: u32,
+    since: Instant,
+    also: Option<String>,
+}
+
 pub(super) struct Reporter {
     area: Span,
     last: u32,
+    limit: Duration,
+    owed: Option<Owed>,
     enabled: bool,
     // Qualification only. Compare every record against a second acquisition.
     audit: bool,
@@ -51,6 +128,32 @@ fn end_sequence(last: u32, counts: impl IntoIterator<Item = usize>) -> Result<u3
         seq.checked_add(count)
             .filter(|&end| end < report::ERROR)
             .ok_or_else(|| "MME report sequence exhausted".into())
+    })
+}
+
+fn answered(ack: u32, seq: u32) -> bool {
+    ack == seq || ack == (seq | report::ERROR)
+}
+
+/// Poll one engine after the other. `None` marks a missing answer at `limit`.
+fn wait_acks(arcs: &[MutexGuard<'_, Mme>; 2], seq: u32, limit: Duration) -> [Option<u32>; 2] {
+    let start = Instant::now();
+    [0, 1].map(|i| {
+        loop {
+            let ack = arcs[i].report_ack();
+            if answered(ack, seq) {
+                return Some(ack);
+            }
+            let waited = start.elapsed();
+            if waited >= limit {
+                return None;
+            }
+            // An answer usually takes microseconds. Leave the CPU to others
+            // when it does not.
+            if waited >= Duration::from_millis(10) {
+                std::thread::sleep(Duration::from_micros(100).min(limit - waited));
+            }
+        }
     })
 }
 
@@ -95,6 +198,8 @@ impl Pair {
         let reporter = Reporter {
             area,
             last: 0,
+            limit: MME_REPORT_LIMIT,
+            owed: None,
             enabled: false,
             audit: false,
         };
@@ -174,6 +279,106 @@ impl Pair {
         Ok(())
     }
 
+    /// Longest wait for both engines.
+    pub(in crate::runtime) fn set_report_limit(&mut self, limit: Duration) -> Result<()> {
+        self.reporter
+            .as_mut()
+            .ok_or("open the session with the G2R1 image to request MME reports")?
+            .limit = limit;
+        Ok(())
+    }
+
+    /// Requests left before the numbers of this session run out.
+    pub(in crate::runtime) fn reports_left(&self) -> Option<u32> {
+        self.reporter.as_ref().map(|r| report::ERROR - 1 - r.last)
+    }
+
+    /// The missing report, unless both engines have answered by now. Until
+    /// then nothing else may be sent to the engines.
+    pub(in crate::runtime) fn poll_owed(&mut self) -> Option<MmeReportPending> {
+        let owed = self.reporter.as_ref()?.owed.as_ref()?;
+        let engines = [0, 1].map(|i| {
+            !self
+                .arc(i)
+                .is_ok_and(|arc| answered(arc.report_ack(), owed.seq))
+        });
+        if engines != [false; 2] {
+            return Some(MmeReportPending {
+                request: owed.seq,
+                engines,
+                waited: owed.since.elapsed(),
+                also: owed.also.clone(),
+            });
+        }
+        let seq = owed.seq;
+        let r = self.reporter.as_mut()?;
+        r.last = seq;
+        r.owed = None;
+        None
+    }
+
+    /// Refuse every host write to the engines while they owe a report.
+    pub(super) fn check_owed(&mut self) -> Result<()> {
+        self.poll_owed().map_or(Ok(()), |e| Err(e.into()))
+    }
+
+    /// Request both records and wait until neither engine can write any more.
+    /// `check` runs meanwhile. Return the request and the time of `check`.
+    fn request_records(
+        &mut self,
+        check: impl FnOnce() -> Result<Duration>,
+    ) -> Result<(u32, Duration)> {
+        self.check_owed()?;
+        let r = self.reporter.as_ref().ok_or("missing MME report owner")?;
+        let seq = end_sequence(r.last, [1])?;
+        let limit = r.limit;
+        // Acquire both before publishing either request. An error on one
+        // engine must never cause the other mapping to be released early.
+        let arcs = [self.arc(0)?, self.arc(1)?];
+        for arc in &arcs {
+            arc.request_report(seq);
+        }
+        let since = Instant::now();
+        // Defer even a failed SOB check until both writers drain.
+        // No subsequent transfer is submitted after a failed check.
+        let checked = check();
+        let acks = wait_acks(&arcs, seq, limit);
+        let [Some(a), Some(b)] = acks else {
+            drop(arcs);
+            let error = MmeReportPending {
+                request: seq,
+                engines: acks.map(|a| a.is_none()),
+                waited: since.elapsed(),
+                also: checked.err().map(|e| e.to_string()),
+            };
+            self.reporter
+                .as_mut()
+                .ok_or("missing MME report owner")?
+                .owed = Some(Owed {
+                seq,
+                since,
+                also: error.also.clone(),
+            });
+            return Err(error.into());
+        };
+        for (arc, ack) in arcs.iter().zip([a, b]) {
+            if ack != seq || arc.report_status() != 0 {
+                return Err(format!(
+                    "refused MME report {seq}: {:#x?} {:#x?}",
+                    arc.report_port(),
+                    arc.snapshot()?
+                )
+                .into());
+            }
+        }
+        drop(arcs);
+        self.reporter
+            .as_mut()
+            .ok_or("missing MME report owner")?
+            .last = seq;
+        Ok((seq, checked?))
+    }
+
     fn fetch_reports(
         &mut self,
         s: &mut Session,
@@ -181,58 +386,12 @@ impl Pair {
         elapsed: &mut Duration,
         check_sobs: impl FnOnce(&Session) -> Result<Duration>,
     ) -> Result<Records> {
-        let r = self.reporter.as_ref().ok_or("missing MME report owner")?;
-        let seq = end_sequence(r.last, [1])?;
-        let area = r.area;
-        let checked;
-        // Acquire both before publishing either request. An error on one
-        // engine must never cause the other mapping to be released early.
-        {
-            let arcs = [self.arc(0)?, self.arc(1)?];
-            for arc in &arcs {
-                arc.request_report(seq);
-            }
-            let start = Instant::now();
-            // Defer even a failed SOB check until both writers drain.
-            // No subsequent transfer is submitted after a failed check.
-            checked = check_sobs(s);
-            let mut late = false;
-            let mut acks = [0; 2];
-            for (i, arc) in arcs.iter().enumerate() {
-                loop {
-                    let ack = arc.report_ack();
-                    if ack == seq || ack == (seq | report::ERROR) {
-                        acks[i] = ack;
-                        break;
-                    }
-                    if start.elapsed() >= Duration::from_secs(2) {
-                        if !late {
-                            eprintln!(
-                                "ARC {} report {seq} pending, ack={ack:#x}. Retaining mappings and lease.",
-                                31 + i
-                            );
-                            late = true;
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                }
-            }
-            for (arc, ack) in arcs.iter().zip(acks) {
-                if late || ack != seq || arc.report_status() != 0 {
-                    return Err(format!(
-                        "late or refused MME report {seq}: {:#x?} {:#x?}",
-                        arc.report_port(),
-                        arc.snapshot()?
-                    )
-                    .into());
-                }
-            }
-        }
-        self.reporter
-            .as_mut()
+        let area = self
+            .reporter
+            .as_ref()
             .ok_or("missing MME report owner")?
-            .last = seq;
-        let spent = checked?;
+            .area;
+        let (seq, spent) = self.request_records(|| check_sobs(s))?;
         s.consume_download(area, |bytes| {
             if let Some(start) = start {
                 *elapsed += start.elapsed() - spent;
@@ -268,6 +427,8 @@ impl Pair {
         self.reporter = Some(Reporter {
             area,
             last: 0,
+            limit: MME_REPORT_LIMIT,
+            owed: None,
             enabled: false,
             audit: false,
         });
@@ -299,6 +460,128 @@ mod tests {
         for last in [report::ERROR - 1, report::ERROR, u32::MAX] {
             assert!(end_sequence(last, [1]).is_err());
         }
+    }
+
+    /// Two engines backed by a file. `answer` plays the firmware of one.
+    struct Engines(std::fs::File);
+
+    impl Engines {
+        fn open() -> (Self, Pair) {
+            let (file, mut pair) = super::super::tests::memfd_pair(CAP_ALL | report::CAP_REPORTS);
+            let area = crate::arena::Arena::hbm(0x1001_6000_5000_1780, GUARDED as u64)
+                .unwrap()
+                .backing();
+            pair.install_test_reporter(area);
+            (Self(file), pair)
+        }
+
+        fn at(engine: u64, word: u64) -> u64 {
+            let stride = u64::from(g2cf_proto::arc_engine::ENGINE_ARC_DCCM_SIZE);
+            4096 + engine * stride + u64::from(report::DCCM_OFF) + word
+        }
+
+        fn requested(&self, engine: u64) -> u32 {
+            use std::os::unix::fs::FileExt;
+            let mut word = [0; 4];
+            self.0
+                .read_exact_at(&mut word, Self::at(engine, 8))
+                .unwrap();
+            u32::from_le_bytes(word)
+        }
+
+        fn answer(&self, engine: u64, ack: u32) {
+            use std::os::unix::fs::FileExt;
+            self.0
+                .write_all_at(&ack.to_le_bytes(), Self::at(engine, 12))
+                .unwrap();
+        }
+    }
+
+    fn pending(error: Box<dyn std::error::Error>) -> MmeReportPending {
+        error.downcast_ref::<MmeReportPending>().unwrap().clone()
+    }
+
+    #[test]
+    fn a_missing_answer_ends_at_the_limit_and_blocks_the_engines() {
+        let none = || Ok(Duration::ZERO);
+        for silent in [[true, false], [false, true], [true, true]] {
+            let (fw, mut pair) = Engines::open();
+            let limit = Duration::from_millis(30);
+            pair.set_report_limit(limit).unwrap();
+            for (i, s) in silent.into_iter().enumerate() {
+                if !s {
+                    fw.answer(i as u64, 1);
+                }
+            }
+            let start = Instant::now();
+            let e = pending(pair.request_records(none).unwrap_err());
+            assert!(start.elapsed() >= limit && e.waited() >= limit);
+            assert_eq!((e.request(), e.engines()), (1, silent));
+            // The number of the open request stays used, and no other host
+            // write reaches the engines.
+            assert!(pending(pair.request_records(none).unwrap_err()).waited() >= e.waited());
+            pending(pair.restore_passthrough().unwrap_err());
+            assert_eq!([0, 1].map(|i| fw.requested(i)), [1; 2]);
+            assert_eq!(pair.active_config().cfg_seq, 0);
+            assert_eq!(pair.poll_owed().unwrap().engines(), silent);
+            // One engine answers later, then the other. Both are needed.
+            for (i, s) in silent.into_iter().enumerate() {
+                if s {
+                    assert!(pair.poll_owed().is_some());
+                    fw.answer(i as u64, 1);
+                }
+            }
+            assert_eq!(pair.poll_owed(), None);
+            pair.check_owed().unwrap();
+            // The next request has the next number.
+            fw.answer(0, 2);
+            fw.answer(1, 2);
+            assert_eq!(pair.request_records(none).unwrap(), (2, Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn an_answer_within_the_limit_is_accepted_and_a_late_refusal_ends_the_wait() {
+        let (fw, mut pair) = Engines::open();
+        assert_eq!(pair.reports_left(), Some(report::ERROR - 1));
+        let spent = Duration::from_micros(7);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while fw.requested(1) != 1 {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                fw.answer(1, 1);
+                fw.answer(0, 1);
+            });
+            assert_eq!(pair.request_records(|| Ok(spent)).unwrap(), (1, spent));
+        });
+        assert_eq!(pair.reports_left(), Some(report::ERROR - 2));
+        // A limit of zero still reads both answers once.
+        pair.set_report_limit(Duration::ZERO).unwrap();
+        let e = pending(pair.request_records(|| Err("counter".into())).unwrap_err());
+        assert_eq!(e.engines(), [true; 2]);
+        assert!(e.to_string().ends_with("Before that: counter"), "{e}");
+        assert!(pair.poll_owed().unwrap().to_string().contains("counter"));
+        // A refusal is an answer too: the engine has stopped writing.
+        fw.answer(0, 2);
+        fw.answer(1, 2 | report::ERROR);
+        assert_eq!(pair.poll_owed(), None);
+        // A refusal in time is an ordinary error, not a missing answer.
+        fw.answer(0, 3 | report::ERROR);
+        fw.answer(1, 3);
+        let e = pair.request_records(|| Ok(spent)).unwrap_err();
+        assert!(e.to_string().starts_with("refused MME report 3"));
+        assert!(!e.is::<MmeReportPending>());
+        assert_eq!(pair.poll_owed(), None);
+    }
+
+    #[test]
+    fn reports_need_their_image() {
+        let (_file, mut pair) = super::super::tests::memfd_pair(CAP_ALL);
+        assert!(pair.set_report_limit(Duration::MAX).is_err());
+        assert_eq!(pair.reports_left(), None);
+        assert_eq!(pair.poll_owed(), None);
     }
 
     #[test]

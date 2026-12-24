@@ -24,7 +24,9 @@ mod slices;
 mod sram_placement;
 mod tpc_trains;
 pub use crate::packets::dag::MmeContextDmaStats;
-pub use crate::runtime::compute::mme::pair::{RouteFault, RouteRefusal};
+pub use crate::runtime::compute::mme::pair::{
+    MME_REPORT_LIMIT, MmeReportPending, RouteFault, RouteRefusal,
+};
 pub use crate::runtime::pinned::UploadBuffer;
 pub use crate::runtime::submit::{MAX_COMPLETION_SPIN, StreamStats, UploadError};
 pub use compact::{

@@ -21,7 +21,7 @@ use crate::{
         h6::{READBACK_BYTES, VerifiedH6},
     },
     runtime::{
-        compute::mme::pair::{self, Pair, RouteRefusal, check_activation},
+        compute::mme::pair::{self, MmeReportPending, Pair, RouteRefusal, check_activation},
         sync::ALL_SOBS,
     },
     tpc::{Authenticated, Cache, Coefficients, H6_BYTES, IndexSpace, KERNEL_BYTES, Launch, Tensor},
@@ -2235,6 +2235,9 @@ impl Drop for DagSession {
         if let Err(e) = self.end_uploads() {
             eprintln!("Upload drain on DagSession drop failed: {e}");
         }
+        if let Some(e) = self.hold_for_report() {
+            eprintln!("DagSession dropped, but the card and its memory stay in use: {e}");
+        }
         if self.mme.as_ref().is_some_and(Pair::has_profiles) && self.state.check_healthy().is_ok() {
             if let Err(e) = self.evict_compact_profiles() {
                 eprintln!("MME profile eviction on DagSession drop failed: {e}");
@@ -2391,6 +2394,41 @@ impl DagSession {
     /// Disabling preserves the generation and returns to serial MMIO.
     pub fn set_mme_completion_reports(&mut self, enabled: bool) -> Result<()> {
         self.configure_reports(enabled, false)
+    }
+
+    /// Longest wait for a completion report, [MME_REPORT_LIMIT](super::MME_REPORT_LIMIT) at first.
+    /// It also covers the probe of the first
+    /// [Self::set_mme_completion_reports]. After it the call returns
+    /// [MmeReportPending]. Requires [Self::open_compact_mme_reports].
+    ///
+    /// An answer normally takes microseconds. A limit that the engines can
+    /// miss in normal operation ends the session for nothing.
+    pub fn set_mme_report_limit(&mut self, limit: Duration) -> Result<()> {
+        self.state.check_healthy()?;
+        self.mme
+            .as_mut()
+            .ok_or("MME reports require a Compact MME session")?
+            .set_report_limit(limit)
+    }
+
+    /// Ask the engines whether a report that missed its limit is still
+    /// missing. This only reads. `None` means that nothing is missing, so
+    /// [Self::close] takes the session down as usual. The session stays
+    /// closed for work either way.
+    pub fn pending_mme_report(&mut self) -> Option<MmeReportPending> {
+        self.mme.as_mut()?.poll_owed()
+    }
+
+    /// Completion reports that this session can still request, `None` without
+    /// an image for them. Each drained window takes one, a streamed program
+    /// one in all, and the first enable one. A call that needs more is
+    /// refused before anything is submitted.
+    ///
+    /// The firmware accepts only the next number, so a session cannot start
+    /// again. Before they run out, open a new session between two requests, or
+    /// turn the reports off, which goes on with serial readback.
+    pub fn mme_reports_left(&self) -> Option<u32> {
+        self.mme.as_ref()?.reports_left()
     }
 
     pub(super) fn configure_reports(&mut self, enabled: bool, audit: bool) -> Result<()> {
@@ -3969,6 +4007,7 @@ impl DagSession {
         if let Some(pair) = &mut self.mme {
             pair.disable_parallel();
             pair.set_fast_profile_select(false);
+            // Refused while an engine owes a report. See hold_for_report.
             let _ = pair.restore_passthrough();
         }
     }
@@ -4431,8 +4470,15 @@ impl DagSession {
     /// ends anyway, but the card stays open until the last one is dropped.
     /// Uploads that are still running end first. If the last one ended late or
     /// unexpectedly, the session closes completely and this returns the error.
+    ///
+    /// If an engine still owes a completion report, the card and all memory
+    /// stay in use and this returns [MmeReportPending]. Ask
+    /// [Self::pending_mme_report] first to keep the choice.
     pub fn close(mut self) -> Result<()> {
         let mut result = self.end_uploads();
+        if let Some(e) = self.hold_for_report() {
+            return after_unload(self, Err(e.into()));
+        }
         if self.mme.as_ref().is_some_and(Pair::has_profiles) && self.state.check_healthy().is_ok() {
             result = Device::combine(result, self.evict_compact_profiles());
         }
@@ -4442,6 +4488,15 @@ impl DagSession {
         }
         let result = Device::combine(result, self.session.dev.close());
         after_unload(self, result)
+    }
+
+    /// Leave the mappings, SCAL and all memory in place if an engine can
+    /// still write its report. Uploads must have ended.
+    fn hold_for_report(&mut self) -> Option<MmeReportPending> {
+        let pending = self.mme.as_mut()?.poll_owed()?;
+        std::mem::forget(self.mme.take());
+        self.session.dev.hold();
+        Some(pending)
     }
 
     /// Let all uploads end before a close. A failure taints the session, as in

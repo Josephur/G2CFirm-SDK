@@ -71,6 +71,61 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### The wait for an MME completion report ends at a limit
+
+Descriptors, command images, image pins and existing signatures are unchanged.
+`MmeReportPending`, `MME_REPORT_LIMIT` and the methods below are new.
+
+This matters if you use `set_mme_completion_reports(true)`. The host waited
+without end for an engine that never answered, also during the probe of the
+first enable. The wait now ends after 2 s with an error of its own:
+
+```rust
+if let Some(late) = error.downcast_ref::<MmeReportPending>() {
+    log(late.request(), late.engines(), late.waited());
+    while session.pending_mme_report().is_some() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+session.close()?;
+```
+
+| Method | Use |
+| --- | --- |
+| `set_mme_report_limit(limit)` | Change the 2 s, also before the first enable |
+| `pending_mme_report()` | Ask whether a report is still missing. It only reads |
+| `mme_reports_left()` | Requests left before the numbers of the session run out |
+
+After the error the session refuses all work and sends nothing more to the
+card, because the engine can still write. The results of the running program
+are not verified. Once both engines have answered, `close` works as usual. If
+a report is still missing at `close` or at the drop, the card stays open and
+SCAL, the mappings and all memory of the session stay in place until the
+process ends. The SDK never resets the card.
+
+The numbers cannot start again within a session, because the firmware accepts
+only the next one. Before they run out, open a new session between two
+requests, or turn the reports off and go on with serial readback.
+
+On one HL-225, seven late cases returned the error, received the report
+afterwards and closed cleanly, and each following session gave exact results.
+They used a limit of zero. An engine that never answers was tested offline
+only, and so was a session that keeps its memory. Speed was not measured
+again.
+
+```sh
+cargo run --locked --release -p g2cf-exec --example refused_route -- late
+```
+
+This check needs a card, the default Reports image and its SCAL override.
+
+The timing modes of the `fp8_rows` example now take the exponent biases. On
+one HL-225 the 112 timed plans were as fast at 3/11 and 15/15 as at 7/7, within
+the variation between two processes.
+
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/0b105dee8012585a5a5ae0af9f902ac65c3b375d)
+corresponds to upstream revision `9dcad446`.
+
 ### All FP8-143 exponent biases on every matrix walk
 
 Signatures, image pins and the descriptors of plans accepted before are
@@ -992,6 +1047,9 @@ The error for a refused route word comes from upstream revision
 
 All FP8 exponent biases on every walk come from upstream revision
 `9dcad446dbbc0905f79c0701e015fdce84d1b393`.
+
+The limit for completion reports comes from upstream revision
+`05046df0d7991dfc7795be3974b9e7264b874924`.
 
 ## License
 

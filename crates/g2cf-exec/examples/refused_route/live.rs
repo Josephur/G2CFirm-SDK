@@ -4,8 +4,8 @@ use g2cf_exec::{
     packets::dag::{CompactTrain, Node, Operation},
     runtime::{
         dag::{
-            DagBinder, DagConfig, DagSession, FlightBank, PreparedDag, ResidentBuffer, RouteFault,
-            RouteRefusal, StagedKernel,
+            DagBinder, DagConfig, DagSession, FlightBank, MmeReportPending, PreparedDag,
+            ResidentBuffer, RouteFault, RouteRefusal, StagedKernel,
         },
         dag_report_preflight, dag_sram_b_preflight,
     },
@@ -15,7 +15,10 @@ use g2cf_exec::{
     },
 };
 use g2cf_mme_desc::{Gemm, Input};
-use std::{ops::Range, time::Instant};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -443,9 +446,80 @@ impl<'a> Fixture<'a> {
     }
 }
 
+/// Calls whose reports are awaited with a limit of zero. `None` is the probe
+/// of the first enable.
+const LATE: [(&str, Option<Call>); 7] = [
+    ("probe", None),
+    ("run", Some(Call::Run)),
+    ("sequence", Some(Call::Sequence)),
+    ("profiled sequence", Some(Call::Profiled)),
+    ("streamed sequence", Some(Call::Streamed)),
+    ("retained tables", Some(Call::Profiles)),
+    ("flight", Some(Call::Flight)),
+];
+
+/// Give up on a report that is still on its way. The engines answer shortly
+/// afterwards, so the session then closes and the next one opens.
+fn late_report(s: &mut DagSession, f: &Fixture<'_>, name: &str, call: Option<Call>) -> Result<()> {
+    if let Some(call) = call {
+        s.set_mme_completion_reports(true)?;
+        f.works(s, call, name)?;
+    }
+    let left = s.mme_reports_left().ok_or("no reports")?;
+    s.set_mme_report_limit(Duration::ZERO)?;
+    // An engine can answer while the host still reads the counters.
+    let mut tries = 0;
+    let error = loop {
+        tries += 1;
+        let result = match call {
+            Some(call) => f.works(s, call, name),
+            None => s.set_mme_completion_reports(true),
+        };
+        match result {
+            Err(e) => break e,
+            Ok(()) if call.is_some() && tries < 16 => {}
+            Ok(()) => {
+                println!("NOT LATE {name}: every report came in time in {tries} calls");
+                return Ok(());
+            }
+        }
+    };
+    let Some(pending) = error.downcast_ref::<MmeReportPending>() else {
+        return Err(format!("{name}: another error: {error}").into());
+    };
+    need(pending.engines() != [false; 2], format!("{name}: {error}"))?;
+    let Err(refused) = s.download(f.stock) else {
+        return Err(format!("{name}: the session went on").into());
+    };
+    need(
+        !refused.is::<MmeReportPending>(),
+        format!("{name}: {refused}"),
+    )?;
+    let start = Instant::now();
+    let mut polls = 0;
+    while let Some(e) = s.pending_mme_report() {
+        need(
+            e.request() == pending.request(),
+            format!("{name}: other request"),
+        )?;
+        need(start.elapsed() < Duration::from_secs(2), e.to_string())?;
+        polls += 1;
+    }
+    let used = left - s.mme_reports_left().ok_or("no reports")?;
+    need(used >= 1, format!("{name}: no request was counted"))?;
+    println!(
+        "LATE {name}: call {tries}, request {} missing from {:?} after {:?}, there after {polls} polls in {:?}",
+        pending.request(),
+        pending.engines(),
+        pending.waited(),
+        start.elapsed()
+    );
+    Ok(())
+}
+
 /// Each case opens the card, runs the call with good words, then with one
 /// refused word, and closes. The next open must find both engines idle.
-pub fn check(pitched: bool) -> Result<()> {
+pub fn check(pitched: bool, late: bool) -> Result<()> {
     offline()?;
     preflight(pitched)?;
     let text = copy_plan().emit()?;
@@ -468,6 +542,17 @@ pub fn check(pitched: bool) -> Result<()> {
         println!("OPENED {name} at {:.1} s", start.elapsed().as_secs_f64());
         Result::Ok(())
     };
+    if late {
+        for (name, call) in LATE {
+            open(name, &|s, f| late_report(s, f, name, call))?;
+            open("the next session", &|s, f| {
+                s.set_mme_completion_reports(true)?;
+                f.works(s, Call::Run, "the next session")
+            })?;
+        }
+        println!("PASS {} late reports", LATE.len());
+        return Ok(());
+    }
     for case in &CASES {
         open(case.name, &|s, f| {
             s.set_mme_completion_reports(case.reports)?;

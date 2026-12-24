@@ -11,6 +11,7 @@ pub(in crate::runtime) mod reports;
 use reader::Reader;
 pub(in crate::runtime) use refusal::Passed;
 pub use refusal::{RouteFault, RouteRefusal};
+pub use reports::{MME_REPORT_LIMIT, MmeReportPending};
 
 type Cores = [G2cfMmeCtrlV1; 2];
 
@@ -350,6 +351,7 @@ impl Pair {
     // Called only on a drained stream. Restoration must still publish after
     // a refusal or a partial acknowledgement, even with a latched fault.
     fn apply_inner(&mut self, mut cfg: G2cfMmeCtrlV1, parallel_readback: bool) -> Result<Cores> {
+        self.check_owed()?;
         cfg.cfg_seq = self
             .config
             .cfg_seq
@@ -438,7 +440,7 @@ impl Pair {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn cores(caps: u32) -> Cores {
