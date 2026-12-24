@@ -89,7 +89,7 @@ uses the following SHA-256 digests.
 | `eng_g2cf_tpc.bin` | `ab4938bff1d93c2d864c06bdac0d1f61f60385ab872a1e068bf506c2b94dadb6` |
 | `eng_g2cf_edma.bin` | `baca538208fbd58b563652deb181caec3a73a8667ed7dc0d7a58bf2547ba442a` |
 | `eng_g2cf_mme.bin` for Compact | `f84ceac2e650360ee2fbf0182e28094df96d77142d39ab4eec4113089f76bcff` |
-| `eng_g2cf_mme.bin` for SRAM B | `bbd277507535dece55d1e35405271544efadf85b8a5c35acad4599891294a713` |
+| `eng_g2cf_mme.bin` for SRAM B | `26d0a54ac45332447ad3ac15ba38553566539019c040168747dc87fdc6147993` |
 
 Set `V5_COMPACT` and `V5_SRAM_B` to the two absolute directories. Each
 contains one of the MME alternatives. The following checks load libraries
@@ -593,6 +593,50 @@ the stock list when most tiles have work. All 60 output comparisons matched
 on every byte. A or C in SRAM and routes written by a TPC are untested. The
 `compact_tiles` example checks the plans offline.
 
+### Slots of up to 128 rows
+
+`CompactTrain::new` takes slots of up to `MAX_COMPACT_ROWS`, 128, rows. A
+route word stays `rows << 16 | matrix`, or 0 for an empty slot. Slots above
+64 rows read B once for all their rows and keep its storage order and every
+pitch. Lists of up to 64 rows keep their encoding.
+
+| Question | Answer |
+|---|---|
+| Shapes above 64 rows | N up to 1,024 at any K a train accepts, and N up to 4,096 with K up to 1,024 and no gaps in A. BF16 with K×N weights, FP8-143 with K×N or N×K. Other shapes return `PacketError::Job`. |
+| Firmware | Dense K×N trains run on every accepted Compact image. Pitched and N×K trains above 64 rows need `CAP_COMPACT_ROWS_128`, which the current SRAM B image reports. |
+| Still at most 64 rows | `CompactTrain::from_fp32`, and pitched and N×K trains in V5 programs. |
+
+Choose the height from the live rows, since a slot has a fixed cost and
+reads all of B. Median times on one HL-225 in microseconds:
+
+| Product per slot | Live rows | 64 slots of 64 rows | 32 slots of 128 rows |
+|---|---|---:|---:|
+| BF16 2,048 × 1,024 | 32 × 128 | 158.0 | 101.7 |
+| BF16 1,024 × 512 | 32 × 128 | 61.4 | 45.1 |
+| FP8-143 2,048 × 1,024 | 32 × 128 | 92.2 | 63.8 |
+| FP8-143 4,096 × 1,024 | 32 × 128 | 156.5 | 100.5 |
+| BF16 2,048 × 1,024 | 32 × 64 | 92.0 | 92.0 |
+
+`Gemm::with_short_rows()` offers the same mapping to other planners. The
+`compact_rows` example checks the plans offline.
+
+### Empty slots at the end of a list
+
+The current Reports and SRAM B images complete a run of empty slots at the
+end of a routed list with one packet per engine. A 64-slot list without live
+slots took 27.0 µs instead of 37.8 µs in BF16. Full lists were no slower.
+Outputs, completion objects and counters stay the same.
+
+`CompactSetupPolicy::end_trains_early` controls it and is on by default. Set
+it to `false` before you prepare a program to opt out. It has no effect on
+images without `CAP_COMPACT_EARLY_END`, in pipelined lists with DMA between
+the slots, in V5 programs, or when fewer than four empty slots follow.
+
+A host that writes control blocks itself sets
+`CTRL_FLAG_COMPACT_EARLY_END` together with `CTRL_FLAG_COMPACT_BUCKETS`. It
+then promises that all route words of a list are final before the first empty
+slot is read.
+
 ## Compact completion reports
 
 Select the session opener explicitly. All images use the
@@ -603,9 +647,12 @@ to the process. A failed live check terminates the run.
 |:--|:--|:--|
 | Original Compact | `ea2502fe92eb28deb6eb275d5452bf463209eed1b05de97644c40f94a73a2269` | `0x1ff` |
 | Compact, GCC 16.2 | `f84ceac2e650360ee2fbf0182e28094df96d77142d39ab4eec4113089f76bcff` | `0x1ff` |
-| Compact with SRAM B | `bbd277507535dece55d1e35405271544efadf85b8a5c35acad4599891294a713` | `0x1fff` |
-| G2R1 unified default (ARCv2 ASM + retained profiles) | `abcfd127b63ac2b985c24cb216f023143fa94d4f27f7c113450822e39751ba05` | `0x7ff` |
-| G2R1 ARCv2 ASM without profiles (opt-out) | `fdb30fb85985d78f8e42a6d8ee955c420d2b8a70a92256c6c5c5d4b9d8fa3797` | `0x3ff` |
+| Compact with SRAM B | `26d0a54ac45332447ad3ac15ba38553566539019c040168747dc87fdc6147993` | `0x7fff` |
+| Compact with SRAM B, prior build | `bbd277507535dece55d1e35405271544efadf85b8a5c35acad4599891294a713` | `0x1fff` |
+| G2R1 unified default (ARCv2 ASM + retained profiles + early list end) | `dca3b85620811966ad48de8a38e012b0b15af9c268b9440633087f37a33fda00` | `0x27ff` |
+| G2R1 ARCv2 ASM without profiles (opt-out) | `41871b32a9e25e3dc91cbabb142bc327bf2eabbcb027b2291a9e026e52917e78` | `0x23ff` |
+| G2R1 prior default without the early list end | `abcfd127b63ac2b985c24cb216f023143fa94d4f27f7c113450822e39751ba05` | `0x7ff` |
+| G2R1 prior opt-out without the early list end | `fdb30fb85985d78f8e42a6d8ee955c420d2b8a70a92256c6c5c5d4b9d8fa3797` | `0x3ff` |
 | G2R1 prior GCC 13.1 `-O2` with retained profiles | `94fb77845f2e5a23443d950b8314be0df42c25642f3727c142c85ce34973e506` | `0x7ff` |
 | G2R1 prior GCC 13.1 `-O2` without profiles | `ff0373702979000347be001e8e23f8721648cb4aeb4d15c769dac179d762419c` | `0x3ff` |
 | G2R1 sequential reads | `645661f15496ea5d652f0845f41354b6336c33255eb4c684fb3a76c38275585c` | `0x3ff` |
@@ -615,11 +662,11 @@ to the process. A failed live check terminates the run.
 | G2R1 deferred waits and profiles | `a4b305f4ca1ef57a73af2c7d13889b5bb3c4496629334d494ff2a6bf68c95d0e` | `0x7ff` |
 
 `DagSession::open_compact_mme` accepts both `0x1ff` builds.
-`DagSession::open_compact_mme_sram_b` requires the `0x1fff` image.
+`DagSession::open_compact_mme_sram_b` accepts both SRAM B images.
 `DagSession::open_compact_mme_reports` accepts the listed G2R1 images. Use
-the unified default build (`abcfd127…`), which includes the retained
-profile selector with no measured drain overhead; the no-profiles ARCv2
-assembly build (`fdb30fb8…`) and the seven older G2R1 images remain
+the unified default build (`dca3b856…`), which includes the retained
+profile selector and the early list end. The no-profiles build
+(`41871b32…`), the prior builds and the seven older G2R1 images remain
 accepted. The image controls initial command
 fetch order. Sessions start with serial MMIO. For parallel MMIO,
 call `set_parallel_mme_readback(true)` on an idle owner with two CPUs.
@@ -627,7 +674,8 @@ call `set_parallel_mme_readback(true)` on an idle owner with two CPUs.
 A Compact session starts with `CompactSetupPolicy::default()`. It
 selects retained profiles with the fast handshake where the image
 offers them, shares one table between programs whose Compact records
-are identical, and carries verified idle state between programs. Call
+are identical, carries verified idle state between programs and ends lists
+early where the image can. Call
 `set_compact_setup_policy(CompactSetupPolicy::NONE)` on an idle session
 to turn all of this off. `PreparedDag::shares_compact_table` reports
 whether two prepared programs use the same table.

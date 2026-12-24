@@ -13,20 +13,26 @@ use g2cf_mme_desc::{
 };
 use g2cf_proto::mem_map::SRAM_SIZE;
 use g2cf_proto::mme_indirect::{
-    CAP_ALL, CAP_COMPACT_PITCHES, CAP_COMPACT_SRAM_B, COMPACT_FP8, COMPACT_MAX_RUNS,
-    COMPACT_PITCHED, COMPACT_RUN_BYTES, COMPACT_SLOT_BYTES, COMPACT_TRANS_B, G2CF_HBM_WINDOW_MASK,
-    G2CF_HBM_WINDOW_SIZE, G2CF_MME_MAX_DIM_V2, G2CF_MME_TABLE_MAX_ENTRIES, G2cfMmeCompactRun,
-    G2cfMmeCtrlV1, fp8_143_bias, is_valid_user_hbm_va, validate_compact_runs_with_caps,
+    CAP_ALL, CAP_COMPACT_PITCHES, CAP_COMPACT_ROWS_128, CAP_COMPACT_SRAM_B, COMPACT_FP8,
+    COMPACT_MAX_RUNS, COMPACT_PITCHED, COMPACT_RUN_BYTES, COMPACT_SLOT_BYTES, COMPACT_TRANS_B,
+    G2CF_HBM_WINDOW_MASK, G2CF_HBM_WINDOW_SIZE, G2CF_MME_MAX_DIM_V2, G2CF_MME_TABLE_MAX_ENTRIES,
+    G2cfMmeCompactRun, G2cfMmeCtrlV1, fp8_143_bias, is_valid_user_hbm_va,
+    validate_compact_runs_with_caps,
 };
 
 // Offline construction can encode every supported wire layout. Preparation
 // validates the sealed bytes against the actual pair before any DMA.
-pub(super) const KNOWN_CAPS: u32 = CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES;
+pub(super) const KNOWN_CAPS: u32 =
+    CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES | CAP_COMPACT_ROWS_128;
 
-/// Maximum single-tile template height admitted for Compact MME trains inside a
-/// DAG (`Gemm::contiguous` keeps `tile_count() == 1` for `M <= 64` on both
-/// `2048×1024` and `512×2048`).
-pub const MAX_COMPACT_ROWS: u32 = 64;
+/// Tallest slot of a Compact MME train. Slots above 64 rows use the wide
+/// 128-row walk of [`Gemm::with_short_rows`], which keeps the storage order
+/// of B and every pitch. Two engines hold no more than 128 rows by 1024
+/// columns in their accumulators, so taller slots would need a second walk.
+pub const MAX_COMPACT_ROWS: u32 = 128;
+
+/// Tallest tile of a [`CompactTrain::from_fp32`] product.
+const MAX_FP32_TILE_ROWS: u32 = 64;
 
 /// Check whether `[addr, addr + bytes)` lies entirely in user HBM within a
 /// single 256 MiB `ARC_REGION6_HBM2` window.
@@ -133,9 +139,9 @@ impl Activation for Template {
 }
 
 /// A checked, homogeneous routed Compact MME Mode 3 train (`1..=64` slots,
-/// `1..=65,536` strided weight matrices in `B`, `1..=64` template rows,
+/// `1..=65,536` strided weight matrices in `B`, `1..=128` template rows,
 /// single-tile full-K geometry such as `2048×1024` or `512×2048` in BF16 or
-/// FP8-143).
+/// FP8-143). Slots of 65 to 128 rows read B once for all their rows.
 ///
 /// Static descriptors bind `A` and `C` (in HBM or SRAM) with neutral `FP8_BIAS`
 /// (`0x77` for FP8-143, `0` for BF16). On each work descriptor, the pinned
@@ -344,6 +350,11 @@ impl CompactTrain {
                     )
                 }
                 .map_err(|_| PacketError::Job)?;
+                let gemm = if rows > 64 {
+                    gemm.with_short_rows().ok_or(PacketError::Job)?
+                } else {
+                    gemm
+                };
                 if gemm.tile_count() != 1 {
                     return Err(PacketError::Job);
                 }
@@ -403,7 +414,7 @@ impl CompactTrain {
             || product.b_layout() != BLayout::Nk
             || product.is_diagonal_halves()
             || ldb != k
-            || rows > MAX_COMPACT_ROWS
+            || rows > MAX_FP32_TILE_ROWS
             || !m.is_multiple_of(rows)
             || !n.is_multiple_of(width)
             || slots > MAX_WDS as u32

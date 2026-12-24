@@ -260,3 +260,175 @@ fn other_products_keep_the_ordinary_tiles() {
         assert!(g.with_tall_rows().is_none() && g.with_split_rows().is_none());
     }
 }
+
+/// Slot plans with a BF16 store, as routed trains use them.
+fn slot([m, k, n]: [u32; 3], layout: BLayout, fp8: bool, pad: [u32; 3]) -> Gemm {
+    let (b_rows, width) = if layout == BLayout::Nk {
+        (n, k)
+    } else {
+        (k, n)
+    };
+    let [lda, ldb, ldc] = [k + pad[0], width + pad[1], n + pad[2]];
+    let size = |rows: u32, step: u32| u64::from(rows) * u64::from(step);
+    let c = Bf16Matrix::new(C, size(m, ldc) * 2, ldc);
+    if fp8 {
+        Gemm::fp8_143(
+            m,
+            k,
+            n,
+            layout,
+            Fp8Matrix::new(A, size(m, lda), lda, 7),
+            Fp8Matrix::new(B, size(b_rows, ldb), ldb, 7),
+            c,
+        )
+    } else {
+        assert_eq!(layout, BLayout::Kn);
+        Gemm::bf16(
+            m,
+            k,
+            n,
+            Bf16Matrix::new(A, size(m, lda) * 2, lda),
+            Bf16Matrix::new(B, size(b_rows, ldb) * 2, ldb),
+            c,
+        )
+    }
+    .unwrap()
+}
+
+/// Replay both engines with the row count a matrix engine ARC writes into
+/// `validElements[1]` of A and C. Every live output line has one writer.
+/// That engine reads each live A row, and the B lines of its columns.
+fn replay_slot(g: &Gemm, live: u32) {
+    extern crate std;
+    use super::replay::{a_reads, b_reads, c_writes, check_fields};
+    use std::vec;
+
+    let [m, k, n] = g.dimensions();
+    let [lda, ldb, ldc] = g.row_strides();
+    let nk = g.b_layout() == BLayout::Nk;
+    let line = 128 / g.input().bytes();
+    let lines = n.div_ceil(128) as usize;
+    let mut stored = vec![0u8; m as usize * lines];
+    assert_eq!(g.tile_count(), 1);
+    for engine in 0..2 {
+        let desc = g.descriptor(0, engine, 0).unwrap();
+        let mut d = *desc.words();
+        assert_eq!((address(&d, 2), address(&d, 4), address(&d, 6)), (C, A, B));
+        assert_eq!((d[15], d[59]), (m * lda, m * ldc));
+        (d[15], d[59]) = (live * lda, live * ldc);
+        check_fields(&d);
+
+        // Columns this engine stores. One port access covers 128 of them.
+        let mut columns = vec![0u32; lines];
+        c_writes(&d, |w| {
+            assert!(w.flat.is_multiple_of(u64::from(ldc)) && w.column.is_multiple_of(128));
+            let row = (w.flat / u64::from(ldc)) as usize;
+            assert!(row < live as usize);
+            stored[row * lines + w.column as usize / 128] += 1;
+            columns[w.column as usize / 128] += 1;
+        });
+        assert!(columns.iter().all(|&c| c == 0 || c == live));
+
+        let mut rows = vec![0u32; m as usize];
+        a_reads(&d, |r| {
+            assert!(r.column == 0 && r.flat.is_multiple_of(u64::from(lda)));
+            rows[(r.flat / u64::from(lda)) as usize] += 1;
+        });
+        // A is read once, or again in each column step without the hold.
+        let steps = rows[0];
+        assert!(rows[..live as usize].iter().all(|&r| r == steps));
+        assert!(rows[live as usize..].iter().all(|&r| r == 0));
+        let held = k * g.input().bytes() <= 4096;
+        if columns.iter().all(|&c| c == 0) {
+            // Up to 256 columns, engine 1 only signals completion.
+            assert!(engine == 1 && n <= 256 && steps == 0);
+        } else {
+            assert!(steps == 1 || (steps > 1 && !held), "K={k} N={n} {steps}");
+        }
+
+        // The reads of B do not depend on the row count.
+        if live != m {
+            continue;
+        }
+        let (outer, inner) = if nk { (n, 1) } else { (k, n.div_ceil(line)) };
+        let mut reads = vec![0u32; (outer * inner) as usize];
+        b_reads(&d, |r| {
+            assert!(r.flat.is_multiple_of(u64::from(ldb)));
+            let row = (r.flat / u64::from(ldb)) as u32;
+            assert!(row < outer && r.column < if nk { k } else { n });
+            reads[(row * inner + r.column / line) as usize] += 1;
+        });
+        for row in 0..outer {
+            for at in 0..inner {
+                let got = reads[(row * inner + at) as usize];
+                let column = if nk { row } else { at * line };
+                let used = columns[column as usize / 128] != 0;
+                // B is never read twice, whatever the number of rows.
+                assert!(got <= 1 && (!used || got == 1), "B {row},{at}: {got}");
+            }
+        }
+    }
+    for (i, &count) in stored.iter().enumerate() {
+        let want = u8::from(i / lines < live as usize);
+        assert_eq!(count, want, "row {} line {}", i / lines, i % lines);
+    }
+}
+
+#[test]
+fn tall_slots_read_b_once_and_clip_every_row_count() {
+    use BLayout::{Kn, Nk};
+    for (dims, layout, fp8, pad) in [
+        ([128, 256, 256], Kn, false, [0; 3]),
+        ([128, 320, 700], Kn, false, [0; 3]),
+        ([128, 1024, 512], Kn, false, [0, 128, 64]),
+        ([128, 2048, 1024], Kn, false, [0; 3]),
+        ([128, 4096, 1024], Kn, false, [64; 3]),
+        ([128, 8192, 1024], Kn, false, [0; 3]),
+        ([128, 1024, 4096], Kn, false, [0; 3]),
+        ([128, 384, 704], Kn, true, [0; 3]),
+        ([128, 4096, 1024], Kn, true, [0; 3]),
+        ([128, 8192, 1024], Kn, true, [128; 3]),
+        ([128, 1024, 4096], Kn, true, [0; 3]),
+        ([128, 4096, 512], Nk, true, [0; 3]),
+        ([128, 2048, 700], Nk, true, [128, 256, 4]),
+        ([128, 4096, 1024], Nk, true, [128, 0, 128]),
+        ([65, 2048, 1024], Kn, false, [0; 3]),
+        ([100, 1024, 1024], Nk, true, [0; 3]),
+    ] {
+        let tiles = slot(dims, layout, fp8, pad);
+        let g = tiles.with_short_rows().unwrap();
+        assert_eq!(g.matrix_spans(), tiles.matrix_spans());
+        assert_eq!(g.row_strides(), tiles.row_strides());
+        for live in [1, 31, 63, 64, 65, 127, 128] {
+            replay_slot(&g, live.min(dims[0]));
+        }
+        // Completion and types are those of the 64-row tiles.
+        for engine in 0..2 {
+            let [new, old] = [g, tiles].map(|g| *g.descriptor(0, engine, 0).unwrap().words());
+            assert_eq!(new[80..85], old[80..85]);
+            assert_eq!(new[164], old[164]);
+        }
+    }
+}
+
+#[test]
+fn short_slots_keep_their_walk_and_unsupported_shapes_are_refused() {
+    use BLayout::{Kn, Nk};
+    for (dims, layout, fp8, pad) in [
+        ([1, 1024, 1024], Kn, false, [0; 3]),
+        ([64, 1024, 1024], Kn, false, [0; 3]),
+        ([129, 1024, 1024], Kn, false, [0; 3]),
+        ([256, 1024, 1024], Kn, true, [0; 3]),
+        // More than one spatial walk of the accumulators per slot.
+        ([128, 2048, 1025], Kn, false, [0; 3]),
+        ([128, 1024, 2048], Kn, false, [64, 0, 0]),
+        ([128, 2048, 2048], Nk, true, [0; 3]),
+    ] {
+        let g = slot(dims, layout, fp8, pad);
+        assert!(g.with_short_rows().is_none(), "{dims:?} {pad:?}");
+    }
+    // The mapping replaces no other one, and is not applied twice.
+    let g = slot([128, 1024, 1024], Kn, false, [0; 3]);
+    let tall = g.with_short_rows().unwrap();
+    assert!(tall.with_short_rows().is_none());
+}

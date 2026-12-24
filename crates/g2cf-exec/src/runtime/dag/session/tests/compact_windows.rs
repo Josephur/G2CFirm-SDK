@@ -98,7 +98,7 @@ fn prepare(g: &mut Graphs, nodes: &[Node], reuse: &[Span], s: Signaling) -> Resu
     let input = GraphNodes::plain(nodes).reusing(reuse);
     let (first, pages, graph, shared) =
         g.state
-            .plan_dag_with_sharing(&input, &sync_pool(), s, true)?;
+            .plan_dag_with_sharing(&input, &sync_pool(), s, true, false)?;
     g.state
         .commit_prepared_with_table(first, pages, graph, shared)
 }

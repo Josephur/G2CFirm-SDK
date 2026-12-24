@@ -28,8 +28,9 @@ use crate::{
 };
 use g2cf_mme_desc::Input;
 use g2cf_proto::mme_indirect::{
-    COMPACT_MAX_RUNS, COMPACT_RUN_BYTES, CTRL_FLAG_RESET_ON_DISPATCH_ECB, G2CF_HBM_WINDOW_MASK,
-    G2CF_HBM_WINDOW_SIZE, G2CF_MME_CTRL_SIZE, G2cfMmeCtrlV1, MODE_PASSTHROUGH,
+    CAP_COMPACT_EARLY_END, COMPACT_MAX_RUNS, COMPACT_RUN_BYTES, CTRL_FLAG_RESET_ON_DISPATCH_ECB,
+    G2CF_HBM_WINDOW_MASK, G2CF_HBM_WINDOW_SIZE, G2CF_MME_CTRL_SIZE, G2cfMmeCtrlV1,
+    MODE_PASSTHROUGH,
 };
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -74,12 +75,13 @@ const RESET_ECB_OFFSET: usize = 2304;
 ///
 /// [`CompactSetupPolicy::default`] is the recommended policy and is what a
 /// Compact session starts with: `share_identical_tables`,
-/// `carry_verified_idle_state` and `fast_profile_select` are on. Each won
-/// every measured pair on HL-225 and every drained window still verifies
-/// both complete MME ARC records and all private SOBs. The two remaining
-/// fields stay off because they have a cost: `allow_nonzero_initial_cursor`
-/// was slower on an unchanged table on one image, and
-/// `parallel_setup_readback` needs a second host CPU for its helper thread.
+/// `carry_verified_idle_state`, `fast_profile_select` and `end_trains_early`
+/// are on. Each was faster in its measurements on HL-225 and every drained
+/// window still verifies both complete MME ARC records and all private SOBs.
+/// The two remaining fields stay off because they have a cost:
+/// `allow_nonzero_initial_cursor` was slower on an unchanged table on one
+/// image, and `parallel_setup_readback` needs a second host CPU for its
+/// helper thread.
 ///
 /// [`CompactSetupPolicy::NONE`] turns every option off: entry cursor reset,
 /// serial setup MMIO readback, full post-select readback, one table per
@@ -174,6 +176,14 @@ pub struct CompactSetupPolicy {
     /// eight private SOBs and any active 128-byte MME ARC records against
     /// the carried baseline and taints the session on any mismatch.
     pub carry_verified_idle_state: bool,
+    /// Complete the empty slots at the end of a routed train with a single
+    /// packet per engine in programs prepared from now on. Needs an MME image
+    /// that reports `CAP_COMPACT_EARLY_END` and has no effect on others.
+    ///
+    /// Results, completion objects and all counters stay the same. It applies
+    /// to trains whose work descriptors share one context, which excludes the
+    /// interleaved slots of a pipelined list.
+    pub end_trains_early: bool,
 }
 
 impl CompactSetupPolicy {
@@ -185,6 +195,7 @@ impl CompactSetupPolicy {
         fast_profile_select: false,
         share_identical_tables: false,
         carry_verified_idle_state: false,
+        end_trains_early: false,
     };
 }
 
@@ -196,6 +207,7 @@ impl Default for CompactSetupPolicy {
             fast_profile_select: true,
             share_identical_tables: true,
             carry_verified_idle_state: true,
+            end_trains_early: true,
             ..Self::NONE
         }
     }
@@ -1657,7 +1669,7 @@ impl ResidentState {
         signaling: Signaling,
     ) -> Result<(usize, usize, Dag)> {
         let (first, pages, graph, shared) =
-            self.plan_dag_with_sharing(&GraphNodes::plain(nodes), pool, signaling, false)?;
+            self.plan_dag_with_sharing(&GraphNodes::plain(nodes), pool, signaling, false, false)?;
         if shared.is_some() {
             return Err("unexpected shared Compact MME table".into());
         }
@@ -1670,6 +1682,7 @@ impl ResidentState {
         pool: &SyncPool,
         signaling: Signaling,
         share_identical_tables: bool,
+        end_trains_early: bool,
     ) -> Result<(usize, usize, Dag, Option<u64>)> {
         self.check_healthy()?;
         let nodes = input.nodes;
@@ -1761,6 +1774,9 @@ impl ResidentState {
                 graph = owner.compile(span)?;
                 (first_page, slot_span) = (first, span);
             }
+        }
+        if end_trains_early {
+            graph.end_trains_early();
         }
         let mut shared_table_id = None;
         if let Some(c) = compact {
@@ -2574,17 +2590,15 @@ impl DagSession {
             if matches!(images, Images::CustomDag(_)) {
                 let expected = match images.dag_mme() {
                     Some(MmeImage::Compact) => g2cf_proto::mme_indirect::CAP_ALL,
-                    Some(MmeImage::Reports) => pair::PROFILE_CAPS,
-                    Some(MmeImage::SramB) => pair::SRAM_B_CAPS,
+                    Some(MmeImage::Reports) => pair::PROFILE_CAPS | CAP_COMPACT_EARLY_END,
+                    Some(MmeImage::SramB) => pair::SRAM_B_CAPS | pair::LATER_CAPS,
                     None => return Err("missing MME image for custom Compact DAG".into()),
                 };
                 if pair.capabilities() != expected {
                     return Err("active MME capabilities disagree with the deployment".into());
                 }
             }
-            if (images.dag_mme() == Some(MmeImage::SramB))
-                != (pair.capabilities() == pair::SRAM_B_CAPS)
-            {
+            if (images.dag_mme() == Some(MmeImage::SramB)) != (pair.kind() == pair::SRAM_B_CAPS) {
                 return Err("Compact MME image and SRAM capabilities disagree".into());
             }
             if matches!(images.dag_mme(), Some(MmeImage::Reports | MmeImage::SramB)) {
@@ -3671,11 +3685,17 @@ impl DagSession {
         let second = flight == Some(FlightBank::B);
         let alternate = second.then(|| self.sync.second_pool()).transpose()?;
         let pool = alternate.as_ref().unwrap_or(&self.sync.pool);
+        let end_trains_early = self.compact_setup.end_trains_early
+            && self
+                .mme
+                .as_ref()
+                .is_some_and(|p| p.capabilities() & CAP_COMPACT_EARLY_END != 0);
         let (first_page, pages, graph, shared_table_id) = self.state.plan_dag_with_sharing(
             input,
             pool,
             signaling,
             self.compact_setup.share_identical_tables,
+            end_trains_early,
         )?;
         // Sealed Compact run tables may require SRAM B or pitched clips.
         // Reject unsupported bindings before the first table or page upload.
@@ -4562,6 +4582,7 @@ pub(super) mod tests {
                     policy: Fusion::MixedPipeline,
                 },
                 share_identical_tables,
+                false,
             )?;
             self.0
                 .commit_prepared_with_table(first, pages, graph, shared)
@@ -5941,6 +5962,7 @@ pub(super) mod tests {
         assert!(!default.fast_profile_select);
         assert!(!default.share_identical_tables);
         assert!(!default.carry_verified_idle_state);
+        assert!(!default.end_trains_early);
         // The recommended policy turns on the options with no recorded cost
         // and leaves the two with a trade-off off.
         assert_eq!(
@@ -5949,6 +5971,7 @@ pub(super) mod tests {
                 fast_profile_select: true,
                 share_identical_tables: true,
                 carry_verified_idle_state: true,
+                end_trains_early: true,
                 ..CompactSetupPolicy::NONE
             }
         );

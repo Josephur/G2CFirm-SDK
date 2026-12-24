@@ -130,6 +130,11 @@ pub const CAP_COMPACT_BUCKETS: u32 = 1 << 8;
 pub const CAP_COMPACT_SRAM_B: u32 = 1 << 11;
 /// Optional physical row pitches and FP8 transposed B for Compact Mode 3.
 pub const CAP_COMPACT_PITCHES: u32 = 1 << 12;
+/// One completion for the empty slots at the end of a Compact list. Requires
+/// [`CTRL_FLAG_COMPACT_EARLY_END`].
+pub const CAP_COMPACT_EARLY_END: u32 = 1 << 13;
+/// Pitched Compact runs accept up to 128 rows instead of 64.
+pub const CAP_COMPACT_ROWS_128: u32 = 1 << 14;
 /// Required by the original V2 layout, including images without compact runs.
 pub const CAP_V2: u32 = CAP_PASSTHROUGH
     | CAP_INDIRECT_V1
@@ -171,6 +176,12 @@ pub const CTRL_FLAG_ROUTER_SYNC_SOB: u32 = 1 << 3;
 pub const CTRL_FLAG_WAIT_VIRT_TPC_SOB: u32 = 1 << 4;
 /// Select compact run and slot layouts after checking [`validate_compact_pair`].
 pub const CTRL_FLAG_COMPACT_BUCKETS: u32 = 1 << 8;
+/// Complete the remaining work descriptors of a Compact list with one packet
+/// once every later route word is zero. The host promises that all words of a
+/// list are final before its first empty slot is read. Requires
+/// [`CTRL_FLAG_COMPACT_BUCKETS`] and [`CAP_COMPACT_EARLY_END`] on both ARCs.
+/// Counters and completion objects end as they do without the flag.
+pub const CTRL_FLAG_COMPACT_EARLY_END: u32 = 1 << 9;
 
 /// Mask of all defined [`G2cfMmeCtrlV1::flags`] bits.
 pub const CTRL_FLAGS_KNOWN_MASK: u32 = CTRL_FLAG_RESET_ON_ALLOC_BARRIER
@@ -178,7 +189,8 @@ pub const CTRL_FLAGS_KNOWN_MASK: u32 = CTRL_FLAG_RESET_ON_ALLOC_BARRIER
     | CTRL_FLAG_INV_DCACHE_PER_ENTRY
     | CTRL_FLAG_ROUTER_SYNC_SOB
     | CTRL_FLAG_WAIT_VIRT_TPC_SOB
-    | CTRL_FLAG_COMPACT_BUCKETS;
+    | CTRL_FLAG_COMPACT_BUCKETS
+    | CTRL_FLAG_COMPACT_EARLY_END;
 
 // ---------------------------------------------------------------------------
 // Firmware State & Fault Codes
@@ -823,6 +835,8 @@ pub const fn validate_entry(entry: &G2cfMmeEntryV1) -> Result<(), u32> {
 pub const fn validate_ctrl_config(ctrl: &G2cfMmeCtrlV1) -> Result<Option<HbmWindowConfig>, u32> {
     if (ctrl.flags & !CTRL_FLAGS_KNOWN_MASK) != 0
         || (ctrl.flags & CTRL_FLAG_COMPACT_BUCKETS != 0 && ctrl.mode != MODE_BUCKET_V2)
+        || (ctrl.flags & CTRL_FLAG_COMPACT_EARLY_END != 0
+            && ctrl.flags & CTRL_FLAG_COMPACT_BUCKETS == 0)
         || (ctrl.flags & CTRL_FLAG_WAIT_VIRT_TPC_SOB != 0
             && !matches!(ctrl.mode, MODE_ROUTED | MODE_BUCKET_V2))
     {

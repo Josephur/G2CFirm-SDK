@@ -113,7 +113,8 @@ impl Gemm {
         // On transposed B a diagonal half is a product of its own, all of
         // whose columns belong to one engine.
         let whole = diagonal && trans_b;
-        let short = self.layout.rows == super::rows::Rows::Short
+        // Up to 512 columns, two ports per core keep both engines busy instead.
+        let short = (self.layout.rows == super::rows::Rows::Short && cols > N / 2)
             || (diagonal && rows > 64 && (whole || cols > 512));
         let (capacity, split) = match rows {
             _ if short => (128, 1),
@@ -152,11 +153,11 @@ impl Gemm {
         let both = 0xc0;
         // A full reduction need not fit the scratch buffer when each
         // iteration fetches A again. Its column step is zero either way.
-        // Each port of a short row block holds 2048 lines of FP8 A, within
-        // the qualified repeat footprint. The 4096 lines of BF16 A are not.
+        // Each port of a short row block holds 64 rows. The qualified repeat
+        // footprint covers 2048 lines, FP8 at K = 4096 or BF16 at K = 2048.
         let reload = match self.layout.rows {
             super::rows::Rows::Panel { hold, .. } => !hold,
-            super::rows::Rows::Short => self.input == Input::Bf16,
+            super::rows::Rows::Short => k * bytes > 4096,
             _ => false,
         };
         let reuse = if loops == 1 || reload {

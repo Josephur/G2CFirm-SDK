@@ -154,7 +154,7 @@ impl Pair {
             return Ok(());
         }
         profile::validate_profile_pair(&self.boot).map_err(fault)?;
-        if !matches!(self.capabilities(), PROFILE_CAPS | SRAM_B_CAPS) {
+        if !matches!(self.kind(), PROFILE_CAPS | SRAM_B_CAPS) {
             return Err("unsupported G2P1 capability mask".into());
         }
         for i in 0..2 {

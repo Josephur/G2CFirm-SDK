@@ -42,6 +42,7 @@ cargo run --locked --offline -p g2cf-exec --example fp32_panels -- offline
 cargo run --locked --offline -p g2cf-exec --example stale_scalar -- offline
 cargo run --locked --offline -p g2cf-exec --example window_timeline
 cargo run --locked --offline -p g2cf-exec --example compact_tiles -- offline
+cargo run --locked --offline -p g2cf-exec --example compact_rows -- offline
 cargo run --locked --offline -p g2cf-exec --example compact_windows -- offline
 cargo run --locked --offline -p g2cf-exec --example fp32_tiles -- offline
 cargo run --locked --offline -p g2cf-exec --example host_compile -- offline
@@ -68,6 +69,37 @@ use a C11 compiler (`cc` or `CC`) to build temporary test libraries.
 They need no vendor installation or hardware.
 
 ## Snapshots
+
+### Compact slots of up to 128 rows and early list ends
+
+The current Reports and SRAM B images of the matrix engine are new. Resident
+sessions still accept the previous ones.
+
+* A `CompactTrain` slot holds up to 128 rows. On one HL-225, 4,096 live rows
+  of a BF16 2,048 × 1,024 product took 101.7 µs in 32 slots instead of
+  158.0 µs in 64. FP8-143 took 63.8 µs instead of 92.2 µs. See
+  [tall slots](crates/g2cf-exec/README.md#slots-of-up-to-128-rows).
+* The new images complete the empty slots at the end of a list together. A
+  64-slot list with no live slot took 27.0 µs instead of 37.8 µs. See
+  [empty slots](crates/g2cf-exec/README.md#empty-slots-at-the-end-of-a-list).
+
+When upgrading:
+
+* `MmeImage::Reports` and `MmeImage::SramB` in a firmware plan now select the
+  new files, `dca3b856…` and `26d0a54a…`. A plan that finds the old file fails
+  its digest check. Supply the new file, or keep the old one as an external
+  image. `DagSession` openers take either.
+* `CompactSetupPolicy` has a new field, `end_trains_early`. Add it to struct
+  literals or end them with `..CompactSetupPolicy::default()`.
+* `MAX_COMPACT_ROWS` is 128 instead of 64. Check code that sizes its slots
+  from it.
+* The capability word of the new images includes bits 13 and 14. Test single
+  capability bits instead of comparing the whole mask.
+
+Outputs matched 64-row slots bit for bit for every row count from 1 to 128 on
+one HL-225. No complete model was run.
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/76e69cd12dfa7163cbe8454700179a3fa79a39b2)
+corresponds to upstream revision `e54552fc`.
 
 ### Uploads from worker threads, shared K/V rows, FP32 panels and a kernel check
 
@@ -741,6 +773,9 @@ reads in pieces come from upstream revision `cf5d911c0aec643f9de45503fe0686d098e
 
 Upload buffers, shared K/V rows, FP32 panels and the stale address check come
 from upstream revision `e54552fcc717e3a9170f61eeea05ffa20a07b5f3`.
+
+Taller Compact slots and early list ends come from upstream revision
+`1d91e0a863c363ee22a23ae81452e5ea6d6fcb84`.
 
 ## License
 

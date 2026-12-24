@@ -162,7 +162,7 @@ fn count_follows_declared_reuse_and_dependency_chains() {
     let signaling = Signaling::tiled_windows(STOCK_DEPTH);
     let (_, pages, ..) = g
         .state
-        .plan_dag_with_sharing(&input, &sync_pool(), signaling, false)
+        .plan_dag_with_sharing(&input, &sync_pool(), signaling, false, false)
         .unwrap();
     assert_eq!(
         Dag::tiled_window_pages(&nodes, &reuse, STOCK_DEPTH),

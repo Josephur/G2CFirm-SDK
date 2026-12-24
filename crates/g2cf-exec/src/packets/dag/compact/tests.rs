@@ -477,3 +477,185 @@ fn fp32_tile_trains_plan_beside_stock_work_with_typed_edges() {
         assert!(compile(&graph, &owned, Some(table)).is_err());
     }
 }
+
+/// A dense or pitched train over its own spans, with two FP8 runs.
+fn train(
+    [rows, slots]: [u32; 2],
+    [k, n]: [u32; 2],
+    input: Input,
+    layout: BLayout,
+    pad: [u32; 3],
+) -> Result<CompactTrain> {
+    const COUNT: u32 = 5;
+    let width = input.bytes();
+    let (b_rows, b_width) = if layout == BLayout::Nk {
+        (n, k)
+    } else {
+        (k, n)
+    };
+    let pitches = [k + pad[0], b_width + pad[1], n + pad[2]];
+    let bytes = |rows: u32, pitch: u32, columns: u32, element: u32| {
+        (u64::from(rows - 1) * u64::from(pitch) + u64::from(columns)) * u64::from(element)
+    };
+    let stride = b_rows * pitches[1] * width;
+    let bank = u64::from(COUNT - 1) * u64::from(stride);
+    let runs = match input {
+        Input::Bf16 => vec![(slots, input)],
+        Input::Fp8_143 { .. } => vec![
+            (slots / 2, input),
+            (
+                slots,
+                Input::Fp8_143 {
+                    bias_a: 7,
+                    bias_b: 7,
+                },
+            ),
+        ],
+    };
+    CompactTrain::with_layout(
+        k,
+        n,
+        rows,
+        slots,
+        &runs,
+        hbm(256 << 20, bytes(rows * slots, pitches[0], k, width)),
+        hbm(1 << 30, bank + bytes(b_rows, pitches[1], b_width, width)),
+        COUNT,
+        stride,
+        hbm(512 << 20, bytes(rows * slots, pitches[2], n, 2)),
+        hbm(2 << 20, 4 * u64::from(slots)),
+        layout,
+        pitches,
+    )
+}
+
+#[test]
+fn trains_up_to_64_rows_keep_their_bytes() {
+    // FNV-1a over run tables and both engines' descriptors, taken from the
+    // revision before slots above 64 rows.
+    let hash = |train: &CompactTrain| {
+        let mut bytes = Vec::new();
+        for run in train.runs() {
+            bytes.extend(run.to_le_bytes());
+        }
+        for plan in train.plans() {
+            for engine in 0..2 {
+                bytes.extend(plan.descriptor(0, engine, 0).unwrap().to_le_bytes());
+            }
+        }
+        bytes.into_iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        })
+    };
+    let mut got = Vec::new();
+    for (input, layout, pad) in [
+        (Input::Bf16, BLayout::Kn, [0; 3]),
+        (Input::Bf16, BLayout::Kn, [64, 128, 192]),
+        (INPUT, BLayout::Kn, [0; 3]),
+        (INPUT, BLayout::Nk, [128, 256, 64]),
+    ] {
+        let mut all = 0u64;
+        for rows in [1, 2, 16, 33, 63, 64] {
+            for size in [
+                [256, 256],
+                [512, 2048],
+                [2048, 1024],
+                [4096, 512],
+                [8192, 700],
+            ] {
+                // Gaps in A leave one column tile up to N = 1024.
+                if pad[0] == 0 || size[1] <= 1024 {
+                    let train = train([rows, 8], size, input, layout, pad).unwrap();
+                    all = all.rotate_left(5) ^ hash(&train);
+                }
+            }
+        }
+        got.push(all);
+    }
+    let want = [
+        0xbe25_c977_81a6_317c,
+        0x53d4_45fc_794b_b3e5,
+        0x204c_fbba_811e_f758,
+        0x8553_15f5_cb98_d6fe,
+    ];
+    assert_eq!(got, want, "{got:#x?}");
+}
+
+#[test]
+fn tall_slots_cover_the_buffers_of_two_short_slots() {
+    use BLayout::{Kn, Nk};
+    for (size, input, layout, pad) in [
+        ([256, 256], Input::Bf16, Kn, [0; 3]),
+        ([2048, 1024], Input::Bf16, Kn, [0; 3]),
+        ([8192, 1024], Input::Bf16, Kn, [64, 128, 192]),
+        ([1024, 4096], Input::Bf16, Kn, [0; 3]),
+        ([4096, 1024], INPUT, Kn, [0; 3]),
+        ([1024, 4096], INPUT, Nk, [0; 3]),
+        ([2048, 700], INPUT, Nk, [128, 256, 64]),
+    ] {
+        let tall = train([128, 32], size, input, layout, pad).unwrap();
+        let short = train([64, 64], size, input, layout, pad).unwrap();
+        assert_eq!((tall.rows(), tall.slots()), (128, 32));
+        assert_eq!([tall.a(), tall.c()], [short.a(), short.c()]);
+        assert_eq!(tall.b_accessed(), short.b_accessed());
+        for (a, b) in tall.runs().iter().zip(short.runs()) {
+            let want = G2cfMmeCompactRun {
+                end: b.end / 2,
+                max_rows: 128,
+                ..*b
+            };
+            assert_eq!(*a, want);
+        }
+        for (slot, plan) in tall.plans().iter().enumerate() {
+            assert_eq!(plan.tile_count(), 1);
+            let [first, second] = [0, 1].map(|i| short.plans()[2 * slot + i].matrix_spans());
+            let [a, b, c] = plan.matrix_spans();
+            assert_eq!(b, first[1]);
+            for (span, i) in [(a, 0), (c, 2)] {
+                assert_eq!(span.0, first[i].0);
+                assert_eq!(span.0 + span.1, second[i].0 + second[i].1);
+            }
+        }
+        // Only pitched runs need the extended row limit of the firmware.
+        let old = KNOWN_CAPS & !CAP_COMPACT_ROWS_128;
+        let pitched = pad != [0; 3] || layout == Nk;
+        assert_eq!(
+            validate_compact_runs_with_caps(tall.runs(), 32, old).is_err(),
+            pitched
+        );
+        assert_eq!(
+            validate_compact_runs_with_caps(short.runs(), 64, old),
+            Ok(())
+        );
+        // Any height up to the limit works, and none above it.
+        for rows in [65, 100, 127] {
+            assert!(train([rows, 4], size, input, layout, pad).is_ok());
+        }
+        assert!(train([MAX_COMPACT_ROWS + 1, 4], size, input, layout, pad).is_err());
+    }
+    // Two engines hold 128 rows by 1024 columns in one walk. A K up to 1024
+    // without gaps walks wider products in the same activation.
+    assert!(train([128, 4], [2048, 1536], Input::Bf16, Kn, [0; 3]).is_err());
+    assert!(train([128, 4], [1024, 2048], Input::Bf16, Kn, [64, 0, 0]).is_err());
+}
+
+#[test]
+fn early_end_only_changes_the_published_flags() {
+    use g2cf_proto::mme_indirect::CTRL_FLAG_COMPACT_EARLY_END;
+    let train = train([64, 8], [2048, 1024], Input::Bf16, BLayout::Kn, [0; 3]).unwrap();
+    let owned = [train.a(), train.b(), train.c(), train.routes()];
+    let nodes = [Node {
+        op: Operation::CompactMme(train),
+        after: vec![],
+    }];
+    let base = compile(&nodes, &owned, Some(hbm(6 << 20, 4096))).unwrap();
+    let mut early = compile(&nodes, &owned, Some(hbm(6 << 20, 4096))).unwrap();
+    early.end_trains_early();
+    let [old, new] = [&base, &early].map(|d| d.compact_plan().unwrap());
+    assert_eq!(old.cfg.flags & CTRL_FLAG_COMPACT_EARLY_END, 0);
+    assert_eq!(new.cfg.flags, old.cfg.flags | CTRL_FLAG_COMPACT_EARLY_END);
+    let mut cfg = new.cfg;
+    cfg.flags = old.cfg.flags;
+    assert_eq!(cfg, old.cfg);
+    assert!(g2cf_proto::mme_indirect::validate_ctrl_config(&new.cfg).is_ok());
+}

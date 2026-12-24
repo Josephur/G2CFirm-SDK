@@ -22,6 +22,7 @@ const ARMS: [(&str, CompactSetupPolicy); 4] = [
             fast_profile_select: false,
             share_identical_tables: false,
             carry_verified_idle_state: false,
+            end_trains_early: false,
         },
     ),
     (
@@ -32,6 +33,7 @@ const ARMS: [(&str, CompactSetupPolicy); 4] = [
             fast_profile_select: false,
             share_identical_tables: false,
             carry_verified_idle_state: false,
+            end_trains_early: false,
         },
     ),
     (
@@ -42,6 +44,7 @@ const ARMS: [(&str, CompactSetupPolicy); 4] = [
             fast_profile_select: false,
             share_identical_tables: false,
             carry_verified_idle_state: false,
+            end_trains_early: false,
         },
     ),
     (
@@ -52,6 +55,7 @@ const ARMS: [(&str, CompactSetupPolicy); 4] = [
             fast_profile_select: false,
             share_identical_tables: false,
             carry_verified_idle_state: false,
+            end_trains_early: false,
         },
     ),
 ];

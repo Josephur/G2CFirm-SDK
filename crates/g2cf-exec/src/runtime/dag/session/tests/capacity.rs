@@ -50,7 +50,13 @@ fn independent_compact_flight_never_splits_to_escape_cg_depth() {
     let nodes = table_nodes(&mut state, 256);
     let plan = |signaling| {
         let (_, _, graph, _) = state
-            .plan_dag_with_sharing(&GraphNodes::plain(&nodes), &sync_pool(), signaling, false)
+            .plan_dag_with_sharing(
+                &GraphNodes::plain(&nodes),
+                &sync_pool(),
+                signaling,
+                false,
+                false,
+            )
             .unwrap();
         graph
     };
@@ -260,6 +266,7 @@ pub(super) fn prepare_offline_with_sharing(
         &sync_pool(),
         Signaling::PerNode,
         share,
+        false,
     )?;
     let prog = state.commit_prepared_with_table(first, pages, graph, shared)?;
     Ok((prog, shared.is_some()))

@@ -26,6 +26,9 @@ pub(super) enum Rows {
 // Longest split reduction for every input format, height and memory.
 const SPLIT_K: u32 = 4096;
 
+// Rows one spatial walk of the wide routing covers in both A ports.
+const SHORT_ROWS: u32 = 128;
+
 // Output widths of the dense short-K N×K walks.
 const fn block_columns(n: u32) -> bool {
     matches!(n, 128 | 256) || (n <= 4096 && n.is_multiple_of(512))
@@ -169,6 +172,33 @@ impl Gemm {
     /// True for the two products of [Self::with_diagonal_halves].
     pub const fn is_diagonal_halves(&self) -> bool {
         matches!(self.layout.rows, Rows::Diagonal)
+    }
+
+    /// Cover M in 65..=128 with one walk of 1024 columns per engine instead
+    /// of tiles of 64 rows or narrower column walks. Both cores of an engine
+    /// exchange 64 rows of A, so the columns, the storage order of B and all
+    /// pitches stay as they are and B is read once. Up to 512 columns use two
+    /// A ports per core instead.
+    ///
+    /// The product must need a single column tile in its 64-row tiling: N
+    /// at most 1024, or at most 4096 with K at most 1024 and dense A.
+    /// Returns `None` otherwise. [Self::tile_count] is then one.
+    ///
+    /// A matrix engine ARC can clip the rows of this activation exactly as
+    /// for a 64-row tile, through `validElements[1]` of A and C.
+    pub fn with_short_rows(mut self) -> Option<Self> {
+        let [m, k, n] = self.dimensions();
+        let wide = k <= 1024 && self.row_strides()[0] == k;
+        if self.layout.rows != Rows::Standard
+            || self.layout.fp32
+            || self.layout.repeat_n != 0
+            || !(65..=SHORT_ROWS).contains(&m)
+            || n > if wide { 4 * super::N } else { super::N }
+        {
+            return None;
+        }
+        self.layout.rows = Rows::Short;
+        Some(self)
     }
 }
 

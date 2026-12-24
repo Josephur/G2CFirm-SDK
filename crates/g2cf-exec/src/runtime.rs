@@ -65,7 +65,9 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CCB: u64 = 64 << 10;
 const STAGING: u64 = 8 << 20;
 const COMPUTE_INDEX: u32 = 1;
-const MME_SRAM_B: &str = "bbd277507535dece55d1e35405271544efadf85b8a5c35acad4599891294a713";
+const MME_SRAM_B: &str = "26d0a54ac45332447ad3ac15ba38553566539019c040168747dc87fdc6147993";
+// Without G2CF_MME_EARLY_END and with 64 pitched rows.
+const MME_SRAM_B_64: &str = "bbd277507535dece55d1e35405271544efadf85b8a5c35acad4599891294a713";
 const CONFIG: &[u8] = include_bytes!("../full-sram.json");
 const STOCK_SRAM_CONFIG: &[u8] = include_bytes!("../stock-sram.json");
 // The same patches with `hbm_shared` raised from 128 to 224 MiB.
@@ -324,17 +326,22 @@ fn validate_environment(images: Images) -> Result<()> {
         Images::DagCompactSramB => Some((
             include_bytes!("../mme-sram.json"),
             "eng_g2cf_mme.bin",
-            &[MME_SRAM_B],
+            &[MME_SRAM_B, MME_SRAM_B_64],
         )),
         Images::DagCompactReports => Some((
             include_bytes!("../mme-sram.json"),
             "eng_g2cf_mme.bin",
             &[
                 // Unified default (arc-2026.09 GCC 16.2 -O2, 128-byte table lines,
-                // G2CF_MME_ASM_ECB=1, G2CF_MME_PROFILES=1): G2R1 + paired ECB +
-                // direct-offset + deferred passthrough waits + G2P1 retained profiles.
+                // G2CF_MME_ASM_ECB=1, G2CF_MME_PROFILES=1, G2CF_MME_EARLY_END=1):
+                // G2R1 + paired ECB + direct-offset + deferred passthrough waits +
+                // G2P1 retained profiles + early end of Compact lists.
+                "dca3b85620811966ad48de8a38e012b0b15af9c268b9440633087f37a33fda00",
+                // The same without profiles (G2CF_MME_PROFILES=0).
+                "41871b32a9e25e3dc91cbabb142bc327bf2eabbcb027b2291a9e026e52917e78",
+                // The default without the early end (G2CF_MME_EARLY_END=0).
                 "abcfd127b63ac2b985c24cb216f023143fa94d4f27f7c113450822e39751ba05",
-                // Opt-out no-profiles ARCv2 ASM build (G2CF_MME_PROFILES=0, GCC 16.2 -O2).
+                // Neither profiles nor the early end.
                 "fdb30fb85985d78f8e42a6d8ee955c420d2b8a70a92256c6c5c5d4b9d8fa3797",
                 // Prior GCC 13.1 -O2 / 128-byte C builds (G2CF_MME_ASM_ECB=0):
                 // with profiles (94fb7784) and without profiles (ff037370).

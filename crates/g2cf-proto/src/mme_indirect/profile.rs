@@ -555,7 +555,8 @@ impl ProfileTable {
             return Err(FAULT_BAD_MODE);
         }
         if (desc.flags & CTRL_FLAG_COMPACT_BUCKETS) == 0
-            || (desc.flags & !(0x1F | CTRL_FLAG_COMPACT_BUCKETS)) != 0
+            || (desc.flags & !(0x1F | CTRL_FLAG_COMPACT_BUCKETS | CTRL_FLAG_COMPACT_EARLY_END)) != 0
+            || (desc.flags & CTRL_FLAG_COMPACT_EARLY_END != 0 && caps & CAP_COMPACT_EARLY_END == 0)
         {
             return Err(FAULT_BAD_MODE);
         }
@@ -797,6 +798,25 @@ mod tests {
             assert_eq!(validate_profile_pair(&pair), Err(FAULT_BAD_MODE));
             assert!(prepare(caps & !bit).is_err());
         }
+        // A profile keeps the early end only on an image that offers it.
+        let early = ProfileSlot {
+            flags: slot.flags | CTRL_FLAG_COMPACT_EARLY_END,
+            ..slot
+        };
+        let prepare = |mask| table.prepare_install_with_caps(0, &early, &[run], mask);
+        assert_eq!(prepare(caps), Err(FAULT_BAD_MODE));
+        assert_eq!(
+            prepare(caps | CAP_COMPACT_EARLY_END),
+            encode_cmd(OP_INSTALL, 0, 1)
+        );
+        let undefined = ProfileSlot {
+            flags: slot.flags | CTRL_FLAG_COMPACT_EARLY_END << 1,
+            ..slot
+        };
+        assert_eq!(
+            table.prepare_install_with_caps(0, &undefined, &[run], caps | CAP_COMPACT_EARLY_END),
+            Err(FAULT_BAD_MODE)
+        );
     }
 
     #[test]

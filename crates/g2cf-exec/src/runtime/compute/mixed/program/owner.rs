@@ -147,7 +147,7 @@ impl<'a> ProgramOwner<'a> {
             || workers.len() != 5
             || engines.len() != 24
             || pair.read()?.iter().any(|c| {
-                c.caps != expected_caps
+                c.caps & !mme::pair::LATER_CAPS != expected_caps
                     || c.cfg_seq
                         | c.mode
                         | c.wd_seq

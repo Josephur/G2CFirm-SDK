@@ -77,10 +77,12 @@ impl Pair {
     pub(in crate::runtime) fn probe_reports(&mut self, area: Span) -> Result<()> {
         if self.reporter.is_some()
             || self.layout != MmeLayout::Compact
-            || self
-                .boot
-                .iter()
-                .any(|c| !matches!(c.caps, REPORT_CAPS | PROFILE_CAPS | SRAM_B_CAPS))
+            || self.boot.iter().any(|c| {
+                !matches!(
+                    c.caps & !LATER_CAPS,
+                    REPORT_CAPS | PROFILE_CAPS | SRAM_B_CAPS
+                )
+            })
             || area.bytes() != GUARDED as u64
         {
             return Err("MME reports require fresh G2R1 ports on both Compact ARCs".into());

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Keep the older V3/V4 sets reproducible without silently admitting a
 //! cross-product of untested worker, MME and scheduler generations.
-use super::{ImagePin, Images, MME_SRAM_B, MmeLayout, Result, check_images};
+use super::{ImagePin, Images, MME_SRAM_B, MME_SRAM_B_64, MmeLayout, Result, check_images};
 
 pub(super) const COMPACT: &str = "f84ceac2e650360ee2fbf0182e28094df96d77142d39ab4eec4113089f76bcff";
-const PROFILES: &str = "abcfd127b63ac2b985c24cb216f023143fa94d4f27f7c113450822e39751ba05";
+const PROFILES: &str = "dca3b85620811966ad48de8a38e012b0b15af9c268b9440633087f37a33fda00";
+// The same build without the early end of Compact lists.
+const PROFILES_FULL: &str = "abcfd127b63ac2b985c24cb216f023143fa94d4f27f7c113450822e39751ba05";
 const EDMA: &str = "003cf10e39f00f316c429bcf34d5e23a0feb0027bc5bcdcdd633afdfc61a1947";
 const TPC: &str = "4c0d2fc017effaaf056709b03d3ddf148fded95b947ba4a37ddd5215cb299f54";
 const TYPED: &str = "056ec28ebf9d116677ef77d722cf9ee6344f7c078bb37d07503221c271d1087e";
@@ -58,7 +60,7 @@ fn sets(images: Images) -> Vec<Set> {
     );
     match images {
         Images::SchedulerProgramSram => vec![workers(
-            &[MME_SRAM_B],
+            &[MME_SRAM_B, MME_SRAM_B_64],
             &[STREAM],
             &[MODE5],
             &[V5_PREFIX, V5],
@@ -70,7 +72,12 @@ fn sets(images: Images) -> Vec<Set> {
             &[V5_PREFIX, V5, V5_STAGE_C, V5_PAGE256],
         )],
         Images::SchedulerGraph => vec![
-            workers(&[PROFILES, COMPACT], &[EDMA], &[TYPED], &[BURST]),
+            workers(
+                &[PROFILES, PROFILES_FULL, COMPACT],
+                &[EDMA],
+                &[TYPED],
+                &[BURST],
+            ),
             workers(&[COMPACT], &[EDMA], &[TYPED], &[V4]),
             legacy,
         ],
@@ -110,6 +117,7 @@ mod tests {
         let v5 = Images::SchedulerProgram;
         let sram = Images::SchedulerProgramSram;
         assert!(accepts(sram, [MME_SRAM_B, STREAM, MODE5, V5]));
+        assert!(accepts(sram, [MME_SRAM_B_64, STREAM, MODE5, V5]));
         assert!(accepts(sram, [MME_SRAM_B, STREAM, MODE5, V5_PREFIX]));
         assert!(!accepts(sram, [COMPACT, STREAM, MODE5, V5]));
         assert!(!accepts(sram, [MME_SRAM_B, STREAM, MODE5, V5_STAGE_C]));
@@ -123,6 +131,7 @@ mod tests {
         assert!(!accepts(v5, [COMPACT, EDMA, TYPED, V5]));
         assert!(!accepts(v5, [COMPACT, EDMA, MODE5, BURST]));
         assert!(accepts(graph, [PROFILES, EDMA, TYPED, BURST]));
+        assert!(accepts(graph, [PROFILES_FULL, EDMA, TYPED, BURST]));
         assert!(accepts(graph, [COMPACT, EDMA, TYPED, BURST]));
         for kind in [graph, Images::Mixed, Images::MixedTyped] {
             let legacy = sets(kind).pop().unwrap();

@@ -206,7 +206,12 @@ impl G2cfMmeCompactRun {
                 || self.k > 8192
                 || !self.k.is_multiple_of(if fp8 { 128 } else { 64 })
                 || self.n > 4096
-                || self.max_rows > 64
+                || self.max_rows
+                    > if caps & CAP_COMPACT_ROWS_128 != 0 {
+                        128
+                    } else {
+                        64
+                    }
                 || lda < self.k
                 || ldb < columns
                 || ldc < self.n
@@ -276,7 +281,8 @@ impl G2cfMmeCompactSlot {
 /// Require both ARCs to support compact routing in addition to the V2 checks.
 pub fn validate_compact_pair(cores: &[G2cfMmeCtrlV1; 2]) -> Result<(), u32> {
     validate_v2_pair(cores)?;
-    let extensions = CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES;
+    let extensions =
+        CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES | CAP_COMPACT_EARLY_END | CAP_COMPACT_ROWS_128;
     if cores.iter().any(|c| c.caps & CAP_COMPACT_BUCKETS == 0)
         || (cores[0].caps ^ cores[1].caps) & extensions != 0
     {
@@ -392,7 +398,12 @@ mod tests {
             core.caps |= CAP_COMPACT_BUCKETS;
         }
         assert_eq!(validate_compact_pair(&cores), Ok(()));
-        for flag in [CAP_COMPACT_SRAM_B, CAP_COMPACT_PITCHES] {
+        for flag in [
+            CAP_COMPACT_SRAM_B,
+            CAP_COMPACT_PITCHES,
+            CAP_COMPACT_EARLY_END,
+            CAP_COMPACT_ROWS_128,
+        ] {
             cores[0].caps |= flag;
             assert_eq!(validate_compact_pair(&cores), Err(FAULT_BAD_MODE));
             cores[1].caps |= flag;
@@ -403,6 +414,72 @@ mod tests {
         cores[0].ack_seq = 2;
         cores[1].fault_code = FAULT_BAD_BIAS;
         assert_eq!(validate_compact_pair(&cores), Err(FAULT_BAD_BIAS));
+    }
+
+    #[test]
+    fn pitched_runs_above_64_rows_need_their_capability() {
+        let base = CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES;
+        let run = |max_rows| G2cfMmeCompactRun {
+            k: 1024,
+            n: 1024,
+            count: 1,
+            stride_bytes: 2 << 20,
+            max_rows,
+            flags: COMPACT_PITCHED,
+            fp8_bias: 0,
+            reserved: [1088, 1024, 1024, 0],
+            ..bank()
+        };
+        let check = |rows, caps| validate_compact_runs_with_caps(&[run(rows)], 4, caps);
+        for rows in [1, 63, 64] {
+            assert_eq!(check(rows, base), Ok(()));
+            assert_eq!(check(rows, base | CAP_COMPACT_ROWS_128), Ok(()));
+        }
+        for rows in [65, 127, 128] {
+            assert!(check(rows, base).is_err());
+            assert_eq!(check(rows, base | CAP_COMPACT_ROWS_128), Ok(()));
+        }
+        assert!(check(129, base | CAP_COMPACT_ROWS_128).is_err());
+        // The capability does not replace the pitch capability.
+        assert!(check(128, CAP_ALL | CAP_COMPACT_ROWS_128).is_err());
+        // A route word stays within the height of its run.
+        let word = |m_rows| G2cfMmeCompactSlot {
+            expert_id: 0,
+            m_rows,
+        };
+        assert_eq!(word(128).validate(&run(128)), Ok(()));
+        assert!(word(129).validate(&run(128)).is_err());
+        assert!(word(65).validate(&run(64)).is_err());
+        // Dense runs carry no limit of their own.
+        let dense = G2cfMmeCompactRun {
+            max_rows: 128,
+            ..bank()
+        };
+        assert_eq!(validate_compact_runs(&[dense], 4), Ok(()));
+    }
+
+    #[test]
+    fn early_end_extends_compact_lists_only() {
+        let cfg = |mode, flags| G2cfMmeCtrlV1 {
+            mode,
+            flags,
+            ..Default::default()
+        };
+        let refused = |mode, flags| validate_ctrl_config(&cfg(mode, flags)).is_err();
+        assert!(refused(MODE_PASSTHROUGH, CTRL_FLAG_COMPACT_EARLY_END));
+        assert!(refused(MODE_ROUTED, CTRL_FLAG_COMPACT_EARLY_END));
+        assert!(refused(MODE_BUCKET_V2, CTRL_FLAG_COMPACT_EARLY_END));
+        assert_eq!(
+            validate_ctrl_config(&cfg(
+                MODE_BUCKET_V2,
+                CTRL_FLAG_COMPACT_BUCKETS | CTRL_FLAG_COMPACT_EARLY_END
+            )),
+            validate_ctrl_config(&cfg(MODE_BUCKET_V2, CTRL_FLAG_COMPACT_BUCKETS))
+        );
+        assert_eq!(
+            CTRL_FLAG_COMPACT_EARLY_END & (CTRL_FLAG_COMPACT_BUCKETS | 0x1f),
+            0
+        );
     }
 
     #[test]

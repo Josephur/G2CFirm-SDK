@@ -15,6 +15,8 @@ const REPORT_CAPS: u32 = CAP_ALL | report::CAP_REPORTS;
 pub(in crate::runtime) const PROFILE_CAPS: u32 = REPORT_CAPS | profile::CAP_PROFILES;
 pub(in crate::runtime) const SRAM_B_CAPS: u32 =
     PROFILE_CAPS | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES;
+/// Additions that older images of the same kind do not report.
+pub(in crate::runtime) const LATER_CAPS: u32 = CAP_COMPACT_EARLY_END | CAP_COMPACT_ROWS_128;
 
 fn window(c: &G2cfMmeCtrlV1) -> [u32; 3] {
     [c.win_msb, c.win_lsb, c.win_ofs]
@@ -321,6 +323,11 @@ impl Pair {
 
     pub(in crate::runtime) fn capabilities(&self) -> u32 {
         self.boot[0].caps
+    }
+
+    /// Capabilities of the image kind, the same on every accepted build.
+    pub(in crate::runtime) fn kind(&self) -> u32 {
+        self.boot[0].caps & !LATER_CAPS
     }
 
     pub fn active_config(&self) -> G2cfMmeCtrlV1 {

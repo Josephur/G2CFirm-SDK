@@ -1382,6 +1382,16 @@ impl Dag {
         self.compact.as_ref()
     }
 
+    /// Let the firmware complete the empty slots at the end of a train with
+    /// one packet. All route words are final once the first slot of a train
+    /// passes its wait: validate::order accepts no writer beside or after it.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn end_trains_early(&mut self) {
+        if let Some(plan) = &mut self.compact {
+            plan.cfg.flags |= g2cf_proto::mme_indirect::CTRL_FLAG_COMPACT_EARLY_END;
+        }
+    }
+
     // Only the control block names the table. After coalescing stock intervals,
     // place its exact bytes inside the same validated, disjoint HBM2 pool.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

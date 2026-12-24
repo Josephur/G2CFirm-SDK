@@ -279,10 +279,10 @@ impl Role {
                 let pin = match mme {
                     MmeImage::Compact => compact,
                     MmeImage::Reports => {
-                        "abcfd127b63ac2b985c24cb216f023143fa94d4f27f7c113450822e39751ba05"
+                        "dca3b85620811966ad48de8a38e012b0b15af9c268b9440633087f37a33fda00"
                     }
                     MmeImage::SramB => {
-                        "bbd277507535dece55d1e35405271544efadf85b8a5c35acad4599891294a713"
+                        "26d0a54ac45332447ad3ac15ba38553566539019c040168747dc87fdc6147993"
                     }
                 };
                 (Source::G2cf, (file, pin))
