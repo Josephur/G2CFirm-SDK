@@ -135,26 +135,32 @@ fn answered(ack: u32, seq: u32) -> bool {
     ack == seq || ack == (seq | report::ERROR)
 }
 
-/// Poll one engine after the other. `None` marks a missing answer at `limit`.
-fn wait_acks(arcs: &[MutexGuard<'_, Mme>; 2], seq: u32, limit: Duration) -> [Option<u32>; 2] {
-    let start = Instant::now();
-    [0, 1].map(|i| {
-        loop {
-            let ack = arcs[i].report_ack();
-            if answered(ack, seq) {
-                return Some(ack);
-            }
-            let waited = start.elapsed();
-            if waited >= limit {
-                return None;
-            }
-            // An answer usually takes microseconds. Leave the CPU to others
-            // when it does not.
-            if waited >= Duration::from_millis(10) {
-                std::thread::sleep(Duration::from_micros(100).min(limit - waited));
-            }
+/// Poll one engine. `None` means that a read after the limit found no answer.
+/// The host can stop for any time between a read and the clock, so an earlier
+/// read proves nothing.
+fn wait_ack(
+    start: Instant,
+    limit: Duration,
+    seq: u32,
+    mut read: impl FnMut() -> u32,
+) -> Option<u32> {
+    let mut last = false;
+    loop {
+        let ack = read();
+        if answered(ack, seq) {
+            return Some(ack);
         }
-    })
+        if last {
+            return None;
+        }
+        let waited = start.elapsed();
+        last = waited >= limit;
+        // An answer usually takes microseconds. Leave the CPU to others
+        // when it does not.
+        if !last && waited >= Duration::from_millis(10) {
+            std::thread::sleep(Duration::from_micros(100).min(limit - waited));
+        }
+    }
 }
 
 impl Reporter {
@@ -342,7 +348,8 @@ impl Pair {
         // Defer even a failed SOB check until both writers drain.
         // No subsequent transfer is submitted after a failed check.
         let checked = check();
-        let acks = wait_acks(&arcs, seq, limit);
+        let start = Instant::now();
+        let acks = [0, 1].map(|i| wait_ack(start, limit, seq, || arcs[i].report_ack()));
         let [Some(a), Some(b)] = acks else {
             drop(arcs);
             let error = MmeReportPending {
@@ -557,7 +564,7 @@ mod tests {
             assert_eq!(pair.request_records(|| Ok(spent)).unwrap(), (1, spent));
         });
         assert_eq!(pair.reports_left(), Some(report::ERROR - 2));
-        // A limit of zero still reads both answers once.
+        // A limit of zero still reads both answers.
         pair.set_report_limit(Duration::ZERO).unwrap();
         let e = pending(pair.request_records(|| Err("counter".into())).unwrap_err());
         assert_eq!(e.engines(), [true; 2]);
@@ -574,6 +581,30 @@ mod tests {
         assert!(e.to_string().starts_with("refused MME report 3"));
         assert!(!e.is::<MmeReportPending>());
         assert_eq!(pair.poll_owed(), None);
+    }
+
+    #[test]
+    fn a_pause_of_the_host_does_not_lose_an_answer() {
+        // The answer comes after read `after`. The host stops for `pause`
+        // between that read and the clock.
+        let wait = |limit, after, pause| {
+            let mut reads = 0;
+            let ack = wait_ack(Instant::now(), limit, 7, || {
+                reads += 1;
+                if reads == after {
+                    std::thread::sleep(pause);
+                }
+                if reads > after { 7 } else { 6 }
+            });
+            (ack, reads)
+        };
+        let ms = Duration::from_millis;
+        // The second engine starts after the first has used up the limit.
+        assert_eq!(wait(Duration::ZERO, 1, Duration::ZERO), (Some(7), 2));
+        assert_eq!(wait(ms(5), 1, ms(20)), (Some(7), 2));
+        // Exactly one read follows the limit.
+        assert_eq!(wait(Duration::ZERO, 2, Duration::ZERO), (None, 2));
+        assert_eq!(wait(ms(5), 1, Duration::ZERO), (Some(7), 2));
     }
 
     #[test]

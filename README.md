@@ -71,6 +71,22 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### A pause of the host no longer loses an MME answer
+
+Signatures, descriptors, command images and image pins are unchanged.
+
+The host read the answer of an engine, then the clock. If the process was
+paused between the two for longer than the limit, an answer that had arrived
+in the meantime counted as missing, and the session ended. A wait now gives up
+only after a read that follows the limit. This covers completion reports, mode
+changes and retained profiles.
+
+Take this snapshot if you use completion reports on a busy host. A limit of
+zero now looks twice. The change was tested offline only.
+
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/5cf27d4c70df9f17b6f9ac22def0856e0408b461)
+corresponds to upstream revision `05046df0`.
+
 ### The wait for an MME completion report ends at a limit
 
 Descriptors, command images, image pins and existing signatures are unchanged.
@@ -1050,6 +1066,9 @@ All FP8 exponent biases on every walk come from upstream revision
 
 The limit for completion reports comes from upstream revision
 `05046df0d7991dfc7795be3974b9e7264b874924`.
+
+The second look after the limit comes from upstream revision
+`c8d33b22fa45ffddd5bff4987190ae6abe221bea`.
 
 ## License
 

@@ -368,10 +368,13 @@ impl Pair {
         let start = Instant::now();
         for i in 0..2 {
             let arc = self.arc(i)?;
+            // Read once more after the limit, as the host may have paused.
+            let mut last = false;
             while arc.ack_seq() != cfg.cfg_seq {
-                if start.elapsed() > Duration::from_secs(2) {
+                if last {
                     return Err(format!("MME acknowledgement timeout {:?}", arc.snapshot()?).into());
                 }
+                last = start.elapsed() > Duration::from_secs(2);
             }
         }
         if cfg.mode == MODE_PASSTHROUGH {

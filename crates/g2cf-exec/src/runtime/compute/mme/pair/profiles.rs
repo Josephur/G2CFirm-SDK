@@ -232,17 +232,20 @@ impl Pair {
             }
             let start = Instant::now();
             let mut ack = [self.profiles.last_cmd; 2];
+            // Read once more after the limit, as the host may have paused.
+            let mut last = false;
             while ack.contains(&self.profiles.last_cmd) {
-                for (a, arc) in ack.iter_mut().zip(&arcs) {
-                    if *a == self.profiles.last_cmd {
-                        *a = arc.profile_ack();
-                    }
-                }
-                if start.elapsed() > Duration::from_secs(2) {
+                if last {
                     return Err(format!(
                         "MME profile acknowledgement timeout cmd={cmd:#x} ack={ack:x?}"
                     )
                     .into());
+                }
+                last = start.elapsed() > Duration::from_secs(2);
+                for (a, arc) in ack.iter_mut().zip(&arcs) {
+                    if *a == self.profiles.last_cmd {
+                        *a = arc.profile_ack();
+                    }
                 }
             }
             fence(Ordering::SeqCst);

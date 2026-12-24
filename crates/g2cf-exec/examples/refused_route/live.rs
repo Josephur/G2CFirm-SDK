@@ -16,6 +16,7 @@ use g2cf_exec::{
 };
 use g2cf_mme_desc::{Gemm, Input};
 use std::{
+    cell::Cell,
     ops::Range,
     time::{Duration, Instant},
 };
@@ -460,7 +461,12 @@ const LATE: [(&str, Option<Call>); 7] = [
 
 /// Give up on a report that is still on its way. The engines answer shortly
 /// afterwards, so the session then closes and the next one opens.
-fn late_report(s: &mut DagSession, f: &Fixture<'_>, name: &str, call: Option<Call>) -> Result<()> {
+fn late_report(
+    s: &mut DagSession,
+    f: &Fixture<'_>,
+    name: &str,
+    call: Option<Call>,
+) -> Result<bool> {
     if let Some(call) = call {
         s.set_mme_completion_reports(true)?;
         f.works(s, call, name)?;
@@ -480,7 +486,7 @@ fn late_report(s: &mut DagSession, f: &Fixture<'_>, name: &str, call: Option<Cal
             Ok(()) if call.is_some() && tries < 16 => {}
             Ok(()) => {
                 println!("NOT LATE {name}: every report came in time in {tries} calls");
-                return Ok(());
+                return Ok(false);
             }
         }
     };
@@ -514,7 +520,7 @@ fn late_report(s: &mut DagSession, f: &Fixture<'_>, name: &str, call: Option<Cal
         pending.waited(),
         start.elapsed()
     );
-    Ok(())
+    Ok(true)
 }
 
 /// Each case opens the card, runs the call with good words, then with one
@@ -543,14 +549,23 @@ pub fn check(pitched: bool, late: bool) -> Result<()> {
         Result::Ok(())
     };
     if late {
+        let seen = Cell::new(0);
         for (name, call) in LATE {
-            open(name, &|s, f| late_report(s, f, name, call))?;
+            open(name, &|s, f| {
+                seen.set(seen.get() + usize::from(late_report(s, f, name, call)?));
+                Ok(())
+            })?;
             open("the next session", &|s, f| {
                 s.set_mme_completion_reports(true)?;
                 f.works(s, Call::Run, "the next session")
             })?;
         }
-        println!("PASS {} late reports", LATE.len());
+        need(seen.get() > 0, "every report came in time")?;
+        println!(
+            "PASS {} of {} calls saw a late report",
+            seen.get(),
+            LATE.len()
+        );
         return Ok(());
     }
     for case in &CASES {
