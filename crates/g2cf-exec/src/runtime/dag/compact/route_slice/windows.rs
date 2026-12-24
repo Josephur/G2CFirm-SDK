@@ -10,7 +10,7 @@ mod profiles;
 mod replay;
 mod setup;
 pub use alternating::{AlternatingConfig, compact_alternating_sweep};
-pub use arena::ArenaImage;
+pub use arena::{ArenaImage, compact_arena_edge_check};
 pub use profiles::compact_profiles_sweep;
 mod snapshots;
 pub use mixed::compact_mixed_links_sweep;

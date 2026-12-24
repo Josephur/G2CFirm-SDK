@@ -88,6 +88,7 @@ impl DagSession {
         &mut self,
         program: &PreparedDag,
         prior: Option<[G2cfMmeCtrlV1; 2]>,
+        keep: bool,
         profile: &mut RunProfile,
     ) -> Result<[G2cfMmeCtrlV1; 2]> {
         let pair = self.mme.as_mut().ok_or("missing MME profile owner")?;
@@ -97,13 +98,9 @@ impl DagSession {
         }
         let Some(plan) = program.graph.compact_plan() else {
             self.active_compact_table = None;
-            let active = pair.active_config();
-            if active.mode == MODE_PASSTHROUGH && active.flags == 0 {
-                return Ok(cur);
-            }
             let start = PROFILE.then(Instant::now);
-            let snapshot = pair.deselect_profile(cur)?;
-            if let Some(t) = start {
+            let (snapshot, applied) = pair.enter_uncompacted(Some(cur), keep)?;
+            if let Some(t) = start.filter(|_| applied) {
                 profile.mme_apply = t.elapsed();
             }
             return Ok(snapshot);

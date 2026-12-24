@@ -1036,7 +1036,12 @@ fn compact_long_runs_preserve_cursor_lead_reservation_routed_sync_and_windows() 
     // Depth 2 cannot fit any 2-credit group (fails closed cleanly).
     assert!(matches!(
         prepare_compact(&tight, Some(arena), Fusion::LongRuns, 2),
-        Err(PacketError::Completion)
+        Err(PacketError::Tiles {
+            node: 0,
+            tiles: 64,
+            limit: 1,
+            ..
+        })
     ));
 }
 

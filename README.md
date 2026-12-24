@@ -35,6 +35,11 @@ cargo run --locked --offline -p g2cf-exec --example fp8_pipeline
 cargo run --locked --offline -p g2cf-exec --example dense_f32 -- offline
 cargo run --locked --offline -p g2cf-exec --example window_timeline
 cargo run --locked --offline -p g2cf-exec --example compact_tiles -- offline
+cargo run --locked --offline -p g2cf-exec --example compact_windows -- offline
+cargo run --locked --offline -p g2cf-exec --example fp32_tiles -- offline
+cargo run --locked --offline -p g2cf-exec --example host_compile -- offline
+cargo run --locked --offline -p g2cf-exec --example idle_table -- offline
+cargo run --locked --offline -p g2cf-exec --example table_pool -- offline
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- audit
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- image-sweep
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- axes-audit
@@ -56,6 +61,41 @@ use a C11 compiler (`cc` or `CC`) to build temporary test libraries.
 They need no vendor installation or hardware.
 
 ## Snapshots
+
+### Shared FP32 lists, mixed Compact owners and host compilation
+
+Image pins are unchanged. One default changes the encoded plan, with exact
+outputs. `prepare_tiled_mixed_pipeline` and the tiled window builders now
+group eligible tiles of products with FP32 output, as they do for BF16. On
+one HL-225 such drains took 1.6–5.1 times less time. Isolated slow calls
+were more frequent, 25 against 10 of 1,280, with an unknown cause.
+Recompute completion credits and command pages.
+`prepare_mixed_pipeline` keeps one dispatch per tile.
+
+* `prepare_tiled_windows` and `prepare_tiled_windows_reusing` work on
+  Compact owners, for programs without routed products. The cost depends on
+  the MME image. See
+  [stock matrix walks](crates/g2cf-exec/README.md#stock-matrix-walks).
+* `Dag::new_tiled_mixed_routed` compiles routed programs without a device
+  and reports their completions, command pages and table records. See
+  [host compilation](crates/g2cf-exec/README.md#compiling-routed-programs-on-the-host).
+* Run tables of Compact programs share pages, so the private pool is no
+  longer limited to 128 tables. New calls count its free records. See
+  [space for run tables](crates/g2cf-exec/README.md#space-for-run-tables).
+* A TPC-only program leaves the active run table installed. The next run of
+  the same Compact program skips the installation. Flights do not.
+* Compact, Reports and SRAM B sessions reach
+  `MAX_COMPACT_WIDE_SHARED_BYTES`, 224 MiB with setup, with the optional
+  `mme-sram-wide.json`. Every session then has 96 MiB less `global_hbm`.
+  See [shared memory sizing](crates/g2cf-exec/README.md#shared-memory-sizing).
+
+When upgrading, add `PacketError::RouteBase`, `PacketError::Tiles` and
+`PacketError::CompactTableSpace` to exhaustive matches. A wrong route base
+was `PacketError::Address` before.
+
+Outputs were checked on one HL-225 with fixtures. No complete model was run.
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/e2cf892131bede4c16d9346600a82eed51b43989)
+corresponds to upstream revision `63cbdb25`.
 
 ### Exact page counts, skipped tiles and device open retries
 
@@ -604,6 +644,10 @@ revision `45f3774b00071ed354c74da230fe92c3cfbb729c`.
 
 The tiled window page count, FP32 tile trains and device open retries come
 from upstream revision `63cbdb259532ef9ef48b75f0b990ad05c915e7ec`.
+
+Shared FP32 tile lists, windows on Compact owners, host compilation, shared
+run-table pages, table retention and the 224 MiB Compact arena come from
+upstream revision `1d45aa8542700a9393653b40234720e5c9af3551`.
 
 ## License
 

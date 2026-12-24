@@ -576,6 +576,13 @@ impl CompactTrain {
         self.input_width
     }
 
+    /// Records of this train in the run table of its program, 64 bytes each.
+    /// The table also has one record for each stretch of stock MME products
+    /// before, between or after the trains.
+    pub fn run_records(&self) -> usize {
+        self.runs.len()
+    }
+
     pub(crate) fn runs(&self) -> &[G2cfMmeCompactRun] {
         &self.runs
     }

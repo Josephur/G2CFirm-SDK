@@ -153,6 +153,31 @@ K × N storage or `BLayout::Nk` for N × K storage. Outputs must be disjoint fro
 all other bindings. Members execute in order and both engines drain before
 the command page is reused.
 
+## Space for run tables
+
+Compact programs keep their run tables in one private pool, where small
+tables share pages. `DagSession::free_compact_table_runs` counts its free
+records and `CompactTrain::run_records` those of a train. `prepare` returns
+`PacketError::CompactTableSpace` when no free piece holds the table, before
+it uploads or reserves anything. The pool holds 8,192 records. A table takes
+its record count rounded up to an even number. Use
+`largest_compact_table_runs` for the longest table that still fits and
+`PreparedDag::compact_records` for the whole table of a program. The
+[example](examples/table_pool.rs) runs offline by default.
+
+## Compiling routed programs on the host
+
+`Dag::new_tiled_mixed_routed` compiles a graph with `Operation::CompactMme`
+nodes without a device, with the code that
+`DagSession::prepare_tiled_mixed_pipeline` uses. Describe the owner with a
+`CompactOwner`, or read it from an open session with `compact_owner()`.
+The result reports `window_increments()`, `command_pages()` and
+`compact_records()`. The page count is exact for final addresses and an
+estimate for placeholders. A misplaced train returns `PacketError::RouteBase`.
+A product of several tiles that exceeds the completion depth returns
+`PacketError::Tiles`, which names the product and the counts. The
+[example](examples/host_compile.rs) runs offline by default.
+
 ## Stock matrix walks
 
 Use `prepare_tiled_windows` for hardware row loops, products above
@@ -162,6 +187,16 @@ Use `prepare_tiled_windows` for hardware row loops, products above
 policies reject these plans before emitting commands. A loop counts
 as one tile even when it covers several row blocks. Recompute the
 schedule from `tile_count()` after selecting the mapping.
+
+The policy works on stock and Compact owners. On a Compact owner, prepare
+routed products as separate programs: a graph for tiled windows cannot
+contain `Operation::CompactMme`. On one HL-225 all outputs matched separate
+owners. A switch between a routed and a windowed program cost 94–99 µs of
+host time, or about 10 µs with retained profiles. Windowed programs drained
+2–4% slower than on a stock owner with the Reports image, 6–7% slower with
+SRAM B and about 27% slower with the plain Compact image. Prefer the
+Reports image with completion reports and profiles for mixed work. The
+[example](examples/compact_windows.rs) runs offline by default.
 
 For `Gemm::bf16_nk`, `with_row_block`, `with_row_loop`, `with_split_rows` and
 `with_split_loop`, each of A, B and C can be in HBM or SRAM, starting on
@@ -194,8 +229,8 @@ from both inputs, including across batch members.
 | B, N × K | `BLayout::Nk` | K |
 | C, M × N | Output view | N |
 
-With an open stock `DagSession` named `s` and three such views, the
-complete batch is one node.
+With an open `DagSession` named `s`, stock or Compact, and three such
+views, the complete batch is one node.
 
 ```rust
 use g2cf_exec::packets::dag::{Node, Operation};
@@ -209,8 +244,9 @@ let report = s.run(&program)?;
 s.release(program)?;
 ```
 
-Use stock tiled windows only. They exclude Compact MME, parallel GEMMs
-and compute eDMA. Handle the new `Operation::DenseF32` variant in any
+Use stock tiled windows only. A graph for them excludes Compact MME nodes,
+parallel GEMMs and compute eDMA.
+Handle the new `Operation::DenseF32` variant in any
 exhaustive matches. For a residual, append an FP32 TPC add before
 inferring dependencies. The product is stored first. Accumulation order
 and rounding can differ from a scalar CPU loop or a fused state update.
@@ -306,6 +342,7 @@ need to keep resident. The runtime reserves the entire request on open.
 | Stock | `validate()` | `MAX_STOCK_SHARED_BYTES` (128 MiB minus 8 KiB) | 8 KiB |
 | Stock with a wide SCAL override | `validate_wide()` | `MAX_STOCK_WIDE_SHARED_BYTES` (224 MiB minus 8 KiB) | 8 KiB |
 | Compact, Reports or SRAM B | `validate_compact()` | `MAX_COMPACT_SHARED_BYTES` (128 MiB minus 12 KiB) | 12 KiB |
+| Compact, Reports or SRAM B with a wide SCAL override | `validate_compact_wide()` | `MAX_COMPACT_WIDE_SHARED_BYTES` (224 MiB minus 12 KiB) | 12 KiB |
 
 The MME selection determines the limit, including when a caller supplies
 an external NIC image. SCAL must provide one contiguous `hbm_shared`
@@ -344,6 +381,10 @@ prepared programs and try again.
 For a stock arena above 128 MiB, point `SCAL_CFG_OVERRIDE_PATH` at
 [`full-sram-wide.json`](full-sram-wide.json), or at
 [`stock-sram-wide.json`](stock-sram-wide.json) for the stock SRAM openers.
+For Compact, Reports or SRAM B, use
+[`mme-sram-wide.json`](mme-sram-wide.json) in place of `mme-sram.json`.
+A custom deployment selects the same pool with
+`Overrides::set_wide_shared(true)`.
 The file must match exactly. These are optional because every session then
 has 96 MiB less `global_hbm`. A fixed request above 128 MiB without the
 file fails before the device opens. Build larger plans with

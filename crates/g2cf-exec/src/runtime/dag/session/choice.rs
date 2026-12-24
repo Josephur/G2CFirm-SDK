@@ -187,7 +187,9 @@ impl DagSession {
     }
 
     /// Like [Self::open_choosing] for the image and limits of
-    /// [Self::open_compact_mme_reports] and its segmented form.
+    /// [Self::open_compact_mme_reports] and its segmented form. Capacities up
+    /// to [MAX_COMPACT_WIDE_SHARED_BYTES] may be offered under either Compact
+    /// override. On the default pool a smaller candidate is chosen.
     pub fn open_compact_mme_reports_choosing(
         candidates: &[DagCandidate],
     ) -> Result<(Self, usize, PoolFree)> {
@@ -301,6 +303,25 @@ mod tests {
     }
 
     #[test]
+    fn wide_compact_candidates_fall_back_on_the_default_pool() {
+        let sizes = [MAX_COMPACT_WIDE_SHARED_BYTES, MAX_COMPACT_SHARED_BYTES];
+        let offers = sizes.map(|shared| offer(8 << 20, shared));
+        for images in [
+            Images::DagCompactMme,
+            Images::DagCompactReports,
+            Images::DagCompactSramB,
+        ] {
+            let r = requests(&offers, images).unwrap();
+            for (pool, chosen) in [(256, 0), (224, 0), (223, 1), (128, 1)] {
+                assert_eq!(first_fit(&r, free(u64::MAX, pool << 20)).unwrap(), chosen);
+            }
+            assert!(first_fit(&r, free(u64::MAX, (128 << 20) - PAGE)).is_err());
+            let past = offer(8 << 20, MAX_COMPACT_WIDE_SHARED_BYTES + PAGE);
+            assert!(requests(&[past], images).is_err());
+        }
+    }
+
+    #[test]
     fn segment_caps_belong_to_their_candidate() {
         let capped = DagCandidate {
             max_segment_bytes: Some(4 << 20),
@@ -386,7 +407,7 @@ mod tests {
         // The Compact reserve and third setup page apply only to Compact images.
         for only_stock in [
             offer(MAX_HBM_BYTES, 1 << 20),
-            offer(8 << 20, MAX_STOCK_SHARED_BYTES),
+            offer(8 << 20, MAX_STOCK_WIDE_SHARED_BYTES),
         ] {
             assert!(requests(&[only_stock], Images::Stock).is_ok());
             assert!(requests(&[only_stock], Images::DagCompactReports).is_err());

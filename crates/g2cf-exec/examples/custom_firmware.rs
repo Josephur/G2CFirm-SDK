@@ -16,7 +16,7 @@ use std::{
 };
 
 const USAGE: &str = "usage: custom_firmware STOCK_DIRECTORY [--compute|--local|--stock-nic|--mme-compact|--mme-reports|--mme-sram-b G2CF_DIRECTORY] \
-    [--override ROLE FILE SHA256 MAGIC ABI CAPS CONTROL [--guarded-tag OFFSET MARKER] [--nic-discovery WORDS HEARTBEAT_WORD [--zero-nic-kind ARC_WORD]]]... [--patch]";
+    [--override ROLE FILE SHA256 MAGIC ABI CAPS CONTROL [--guarded-tag OFFSET MARKER] [--nic-discovery WORDS HEARTBEAT_WORD [--zero-nic-kind ARC_WORD]]]... [--wide-shared] [--patch]";
 
 fn word(s: &str) -> Result<u32, Box<dyn Error>> {
     let (digits, radix) = s.strip_prefix("0x").map_or((s, 10), |hex| (hex, 16));
@@ -88,6 +88,10 @@ fn run(args: &[String]) -> Result<String, Box<dyn Error>> {
         args = match args {
             [option, rest @ ..] if option == "--patch" && !patch => {
                 patch = true;
+                rest
+            }
+            [option, rest @ ..] if option == "--wide-shared" && !effective.wide_shared() => {
+                effective.set_wide_shared(true);
                 rest
             }
             [

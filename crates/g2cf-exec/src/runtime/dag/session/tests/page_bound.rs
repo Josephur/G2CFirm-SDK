@@ -79,7 +79,7 @@ pub(super) struct Graphs {
     pub(super) weights: ResidentBuffer,
     // Trains in one graph need consecutive route words.
     routes: ResidentBuffer,
-    routed: u64,
+    pub(super) routed: u64,
     ordered: bool,
     /// Draws unused space ahead of each buffer, to vary addresses alone.
     pub(super) gaps: Option<Rng>,
@@ -396,8 +396,20 @@ fn one_constant_covers_a_kernel_that_needs_h6() {
 #[test]
 fn compact_arena_reaches_every_page_up_to_the_pool_limit() {
     let limit = MAX_COMPACT_SHARED_BYTES;
+    let wide = MAX_COMPACT_WIDE_SHARED_BYTES;
     assert_eq!(limit + COMPACT_SETUP_PAGES * PAGE, 128 << 20);
-    for bytes in [64 << 20, (64 << 20) + PAGE, 80 << 20, 96 << 20, limit] {
+    assert_eq!(wide + COMPACT_SETUP_PAGES * PAGE, 224 << 20);
+    let sizes = [
+        64 << 20,
+        (64 << 20) + PAGE,
+        80 << 20,
+        96 << 20,
+        limit,
+        limit + PAGE,
+        160 << 20,
+        wide,
+    ];
+    for bytes in sizes {
         let mut state = make_compact_state(HBM_BASE, 16 << 20, bytes);
         let k = table_free_kernel();
         let window = stage_offline(&mut state, &k).span;
@@ -408,9 +420,10 @@ fn compact_arena_reaches_every_page_up_to_the_pool_limit() {
         let free = state.shared.free_command_pages();
         assert_eq!(free, total);
         let bound = Dag::command_pages_upper_bound(&nodes).unwrap();
-        // First page, across the old limit when it is inside, and the top.
+        // First page, across both old limits when they are inside, and the top.
         let old = ((64_u64 << 20) / PAGE) as usize - 2;
-        for start in [0, old, total - bound] {
+        let default_pool = (limit / PAGE) as usize - 2;
+        for start in [0, old, default_pool, total - bound] {
             if start + bound > total {
                 continue;
             }

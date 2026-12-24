@@ -392,6 +392,22 @@ impl Pair {
         self.apply_setup(G2cfMmeCtrlV1::default())
     }
 
+    /// Verified idle snapshot for a program without a Compact plan. Leaves
+    /// passthrough active unless `keep` retains the current table, which is
+    /// only correct for a program without MME descriptors. The returned flag
+    /// tells whether this took a handshake.
+    pub fn enter_uncompacted(&mut self, prior: Option<Cores>, keep: bool) -> Result<(Cores, bool)> {
+        let stock = self.config.mode == MODE_PASSTHROUGH && self.config.flags == 0;
+        if !keep && !stock && !self.has_profiles() {
+            return Ok((self.restore_passthrough_setup()?, true));
+        }
+        let cur = prior.map_or_else(|| self.read_setup(), Ok)?;
+        if keep || stock {
+            return Ok((cur, false));
+        }
+        Ok((self.deselect_profile(cur)?, true))
+    }
+
     pub fn configured<T>(
         &mut self,
         cfg: G2cfMmeCtrlV1,
@@ -555,6 +571,17 @@ mod tests {
             c
         });
         assert!(check(before, wrapped).is_err());
+        // A stock window has no routed cursor to keep, so it may wrap. Both
+        // cores must still have passed exactly its descriptors.
+        let mut stock = before.map(|mut c| {
+            c.wd_seq = 0;
+            c.passthrough_count = 34;
+            c
+        });
+        assert!(check_progress(before, stock, Some((false, 0, 34)), 34).is_err());
+        assert_eq!(check_progress(before, stock, None, 34).unwrap(), (0, 0, 34));
+        stock[1].passthrough_count -= 1;
+        assert!(check_progress(before, stock, None, 34).is_err());
     }
 
     #[test]
@@ -808,5 +835,121 @@ mod tests {
         assert!(!pair.same_active_config(diff_other));
 
         pair.disable_parallel();
+    }
+
+    #[test]
+    fn uncompacted_entry_keeps_the_table_or_restores_passthrough() {
+        use g2cf_proto::{arc_engine::ENGINE_ARC_DCCM_SIZE, mme_indirect::G2CF_MME_CTRL_DCCM_OFF};
+        use std::os::unix::fs::FileExt;
+        let at = |i: usize| {
+            4096 + i as u64 * u64::from(ENGINE_ARC_DCCM_SIZE) + u64::from(G2CF_MME_CTRL_DCCM_OFF)
+        };
+        let (file, mut pair) = memfd_pair(CAP_ALL);
+        let write = |c: Cores| {
+            for (i, c) in c.iter().enumerate() {
+                file.write_all_at(&c.to_le_bytes(), at(i)).unwrap();
+            }
+        };
+        // An active Compact table as both cores report it after some work.
+        let table = 0x0100_0000;
+        pair.config = G2cfMmeCtrlV1 {
+            cfg_seq: 1,
+            mode: MODE_BUCKET_V2,
+            flags: CTRL_FLAG_COMPACT_BUCKETS,
+            table_entries: 1,
+            table_hbm_addr_lo: table,
+            table_hbm_addr_hi: G2CF_HBM_VA_PREFIX_VAL,
+            router_hbm_off: 0x0300_0000,
+            router_entries: 4,
+            ..Default::default()
+        };
+        let cfg = pair.config;
+        let live = pair.boot.map(|c| G2cfMmeCtrlV1 {
+            magic: c.magic,
+            abi_version: c.abi_version,
+            caps: c.caps,
+            state: c.state,
+            arc_num: c.arc_num,
+            engine_index: c.engine_index,
+            ack_seq: 1,
+            win_msb: G2CF_HBM_VA_PREFIX_VAL,
+            win_lsb: table >> 28,
+            wd_seq: 8,
+            patched_count: 5,
+            skipped_count: 3,
+            ..cfg
+        });
+        write(live);
+
+        // Keeping never writes a request. A fresh read verifies both cores.
+        assert_eq!(pair.enter_uncompacted(None, true).unwrap(), (live, false));
+        for i in 0..2 {
+            let mut bad = live;
+            bad[i].fault_code = 1;
+            write(bad);
+            assert!(pair.enter_uncompacted(None, true).is_err());
+            // A carried snapshot was verified at the previous drain.
+            let kept = pair.enter_uncompacted(Some(live), true).unwrap();
+            assert_eq!(kept, (live, false));
+        }
+        write(live);
+        assert_eq!(pair.config.to_le_bytes(), cfg.to_le_bytes());
+        assert_eq!(pair.read().unwrap(), live);
+
+        // A descriptor that reached either core moves at least one counter,
+        // also when the table resets the cursor at every dispatch.
+        assert_eq!(check_dag_counters(live, live, None, 0).unwrap(), (0, 0, 0));
+        for cores in [&[0][..], &[1], &[0, 1]] {
+            for stray in [
+                |c: &mut G2cfMmeCtrlV1| c.patched_count += 1,
+                |c: &mut G2cfMmeCtrlV1| c.skipped_count += 1,
+                |c: &mut G2cfMmeCtrlV1| c.passthrough_count += 1,
+                |c: &mut G2cfMmeCtrlV1| c.wd_seq += 1,
+                |c: &mut G2cfMmeCtrlV1| c.wd_seq = 0,
+            ] {
+                let mut after = live;
+                cores.iter().for_each(|&i| stray(&mut after[i]));
+                assert!(check_dag_counters(live, after, None, 0).is_err());
+            }
+        }
+
+        // Stock descriptors need passthrough, whatever snapshot is carried.
+        let boot = pair.boot;
+        let stock = |seq| {
+            boot.map(|mut c| {
+                (c.cfg_seq, c.ack_seq) = (seq, seq);
+                (c.wd_seq, c.patched_count, c.skipped_count) = (8, 5, 3);
+                c
+            })
+        };
+        for (seq, prior) in [(2, Some(live)), (3, None)] {
+            let want = stock(seq);
+            pair.config = G2cfMmeCtrlV1 {
+                cfg_seq: seq - 1,
+                ..cfg
+            };
+            write(live);
+            let got = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let start = Instant::now();
+                    for (i, c) in want.iter().enumerate() {
+                        let mut word = [0; 4];
+                        while u32::from_le_bytes(word) != seq {
+                            assert!(start.elapsed() < Duration::from_secs(3));
+                            file.read_exact_at(&mut word, at(i) + 0x20).unwrap();
+                        }
+                        file.write_all_at(&c.to_le_bytes(), at(i)).unwrap();
+                    }
+                });
+                pair.enter_uncompacted(prior, false)
+            });
+            assert_eq!(got.unwrap(), (want, true));
+        }
+        // Passthrough is already active: no request either way.
+        for keep in [false, true] {
+            let got = pair.enter_uncompacted(None, keep).unwrap();
+            assert_eq!(got, (stock(3), false));
+        }
+        assert_eq!(pair.config.cfg_seq, 3);
     }
 }

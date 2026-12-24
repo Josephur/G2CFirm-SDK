@@ -12,6 +12,7 @@ use crate::tpc::{Element, KernelSpec, Operand, U32Slice};
 pub use grouped::grouped_sweep;
 pub use windows::{
     AlternatingConfig, ArenaImage, capacity_sweep, compact_alternating_sweep, compact_arena_check,
+    compact_arena_edge_check,
     compact_mixed_links_sweep, compact_mixed_pipeline_sweep, compact_pipeline_sweep,
     compact_profiles_sweep, compact_reused_contexts_sweep, compact_routed_pipeline_sweep,
     compact_setup_sweep, compact_short_sweep, compact_sync_sweep, compact_wide_sweep,

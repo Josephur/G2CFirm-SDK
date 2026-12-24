@@ -417,9 +417,11 @@ impl<'p> FlightQueue<'_, 'p> {
 
     fn begin(&mut self, p: &PreparedDag) -> Result<()> {
         check_sobs(self.owner.sync.all_counters(), [0; 2])?;
-        let before = self
-            .owner
-            .prepare_mme::<false>(p, None, false, &mut RunProfile::default())?;
+        // The other flight may hold stock descriptors, so restore passthrough
+        // even for a first flight without any.
+        let before =
+            self.owner
+                .prepare_mme::<false>(p, None, false, false, &mut RunProfile::default())?;
         self.progress = Progress {
             before,
             ..Default::default()
@@ -690,10 +692,20 @@ mod tests {
         let b = Arena::sram(crate::arena::SRAM_BYTES).unwrap().backing();
         let outer = b.subspan(0, 256).unwrap();
         let inner = b.subspan(64, 64).unwrap();
-        assert!(ordered_route_writes(vec![inner, outer]).is_err());
-        assert!(ordered_route_writes(vec![outer, outer]).is_err());
+        // Rewritten scratch and output updates count their bytes once.
+        for repeated in [vec![inner, outer], vec![outer, outer], vec![outer, inner]] {
+            let once = disjoint_route_writes(repeated).unwrap();
+            assert_eq!(once.iter().map(|s| s.bytes()).sum::<u64>(), 256);
+            assert!(Span::disjoint(&once) && once.iter().all(|s| outer.contains(*s)));
+        }
+        let (left, right) = (b.subspan(0, 96).unwrap(), b.subspan(64, 192).unwrap());
+        assert_eq!(
+            *disjoint_route_writes(vec![right, left]).unwrap(),
+            [left, b.subspan(96, 160).unwrap()]
+        );
         let following = b.subspan(256, 16).unwrap();
-        let ordered = ordered_route_writes(vec![following, outer]).unwrap();
+        let ordered = disjoint_route_writes(vec![following, outer]).unwrap();
+        assert_eq!(*ordered, [outer, following]);
         assert!(overlaps_reserved(&ordered, &[b.subspan(192, 4).unwrap()]));
         let writes = [b.subspan(0, 128).unwrap(), b.subspan(256, 128).unwrap()];
         for first in 0..512u64 {

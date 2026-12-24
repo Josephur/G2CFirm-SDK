@@ -113,9 +113,11 @@ fn layered_overrides_are_independent_and_reversible() {
     );
     request.set(Role::EdmaNicSm, Choice::Inherit).unwrap();
     request.set_layout(Layout::PrivateSync);
+    request.set_wide_shared(true);
     site.set(Role::EdmaNicSm, Choice::G2cf).unwrap();
     assert_eq!(request.resolve().unwrap(), before);
     assert_eq!(site.layout(), Layout::FullSram);
+    assert!(!site.wide_shared() && request.layer().wide_shared());
 }
 
 #[test]
@@ -419,6 +421,58 @@ fn plan_requires_every_file_and_binds_manifest_to_guarded_patch() {
             r.key()
         )));
         assert!(manifest.contains(&format!("my_{}.bin", r.key())));
+    }
+}
+
+#[test]
+fn a_wide_pool_is_opt_in_and_changes_only_its_guarded_size() {
+    let payloads = [wrapper(true), wrapper(false)];
+    let pins = payloads.each_ref().map(|b| sha256(b));
+    for layout in [Layout::Stock, Layout::PrivateSync, Layout::FullSram] {
+        let mut o = Overrides::default();
+        for r in Role::ALL {
+            let pin = pins[usize::from(r as u8 >= 6)];
+            o.set(r, choice(&format!("my_{}.bin", r.key()), pin))
+                .unwrap();
+        }
+        o.set_layout(layout);
+        let verify = |o: &Overrides| {
+            o.verify(|r, _| Ok(payloads[usize::from(r as u8 >= 6)].clone()))
+                .unwrap()
+        };
+        let plain = verify(&o);
+        assert!(!plain.wide_shared());
+        o.set_wide_shared(true);
+        let wide = verify(&o);
+        assert!(wide.wide_shared());
+        let ops = |p: &Plan| -> Vec<String> {
+            p.patch_json()
+                .lines()
+                .map(|l| l.trim().trim_end_matches(',').to_owned())
+                .collect()
+        };
+        let (before, after) = (ops(&plain), ops(&wide));
+        let added: Vec<_> = after.iter().filter(|op| !before.contains(op)).collect();
+        assert_eq!(after.len(), before.len() + 2);
+        let [guard, size] = added[..] else {
+            panic!("{added:?}")
+        };
+        // The same two operations as in the fixed DAG overrides.
+        for file in [
+            include_str!("../../full-sram-wide.json"),
+            include_str!("../../stock-sram-wide.json"),
+            include_str!("../../mme-sram-wide.json"),
+        ] {
+            assert!(file.contains(guard.as_str()) && file.contains(size.as_str()));
+        }
+        // Every guard still precedes the first edit.
+        let first_edit = after
+            .iter()
+            .position(|l| l.contains(r#""op":"add""#) || l.contains(r#""op":"replace""#));
+        let last_test = after.iter().rposition(|l| l.contains(r#""op":"test""#));
+        assert!(last_test < first_edit);
+        assert!(!plain.manifest_json().contains("hbm_shared_mib"));
+        assert!(wide.manifest_json().contains(r#""hbm_shared_mib":224"#));
     }
 }
 

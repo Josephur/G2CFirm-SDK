@@ -10,7 +10,9 @@ pub enum DispatchInfo {
     /// The work group index and first zero-based tile. For planned graphs the
     /// index also points into [ScheduleReport::groups].
     /// An ordinary product may span several dispatches. A train, pair
-    /// or fused group always has a single entry with `tile == 0`.
+    /// or fused group always has a single entry with `tile == 0`. The last
+    /// list of an FP32 product above 64 tiles can also hold later nodes.
+    /// It starts at a nonzero tile of the first node in the group.
     Work { group: usize, tile: u32 },
     /// Static completion notification from the specified producer group.
     Signal(Group),
@@ -31,6 +33,7 @@ impl Dag {
 
     /// Original node indices in a work dispatch. Static lists and indices
     /// outside this graph have no nodes. Multiple tiles share the same slice.
+    /// Nodes behind the last tiles of a wide product appear only there.
     pub fn dispatch_nodes(&self, dispatch: usize) -> Option<&[usize]> {
         let DispatchInfo::Work { group, .. } = *self.dispatch_map.get(dispatch)? else {
             return None;
@@ -38,7 +41,16 @@ impl Dag {
         if let Some(report) = &self.report {
             Some(&report.groups.get(group)?.nodes)
         } else {
-            self.linear.group(group)
+            let ids = self.linear.group(group)?;
+            let last = || {
+                let mut later = self.dispatch_map[dispatch + 1..].iter();
+                !later.any(|e| matches!(e, DispatchInfo::Work { group: g, .. } if *g == group))
+            };
+            Some(if ids.len() == 1 || last() {
+                ids
+            } else {
+                &ids[..1]
+            })
         }
     }
 
@@ -47,25 +59,61 @@ impl Dag {
             return Err(PacketError::Job);
         }
         let work = (0..self.linear.ends.len()).map(|index| {
-            let kind = self
-                .linear
-                .packed_products
-                .binary_search(&index)
-                .is_ok()
-                .then_some(WorkKind::MatrixRun);
-            let step = if kind.is_some() {
-                pipeline::LONG_LIMIT
-            } else {
-                1
-            };
-            (
-                self.linear.group(index).expect("recorded group"),
-                kind,
-                step,
-            )
+            let packed = self.linear.packed_products.binary_search(&index).is_ok();
+            let ids = self.linear.group(index).expect("recorded group");
+            let kind = (packed && ids.len() == 1).then_some(WorkKind::MatrixRun);
+            (ids, kind, if packed { pipeline::LONG_LIMIT } else { 1 })
         });
         self.dispatch_map = index(nodes, &self.dispatches, work)?;
+        self.widest = self.widest_product(nodes);
         Ok(())
+    }
+
+    // The product with the most work dispatches, if it takes several.
+    pub(super) fn widest_product(&self, nodes: &[Node]) -> Option<WideProduct> {
+        let mut widest: Option<WideProduct> = None;
+        let mut current = (usize::MAX, 0);
+        for (i, entry) in self.dispatch_map.iter().enumerate() {
+            let DispatchInfo::Work { group, .. } = *entry else {
+                continue;
+            };
+            current = if current.0 == group {
+                (group, current.1 + 1)
+            } else {
+                (group, 1)
+            };
+            if current.1 > widest.map_or(1, |w| w.completions) {
+                let [node, ..] = *self.dispatch_nodes(i)? else {
+                    continue;
+                };
+                widest = Some(WideProduct {
+                    node,
+                    tiles: validate::stock_counts(&nodes[node].op).1,
+                    completions: current.1,
+                });
+            }
+        }
+        widest
+    }
+}
+
+/// A product whose tiles take more than one work dispatch.
+#[derive(Clone, Copy)]
+pub(super) struct WideProduct {
+    pub(super) node: usize,
+    pub(super) tiles: u32,
+    pub(super) completions: u32,
+}
+
+impl WideProduct {
+    pub(super) fn exceeds(self, total: u32, depth: u32) -> PacketError {
+        PacketError::Tiles {
+            node: self.node,
+            tiles: self.tiles,
+            completions: self.completions,
+            total,
+            limit: depth.saturating_sub(1),
+        }
     }
 }
 
@@ -126,15 +174,17 @@ fn index<'a>(
     let mut work = groups.enumerate().flat_map(|(index, (ids, kind, step))| {
         // A packed product records the first physical tile in each list.
         let count = match (ids, kind) {
-            ([id], _) if step > 1 => validate::stock_counts(&nodes[*id].op).1,
+            ([id, ..], _) if step > 1 => validate::stock_counts(&nodes[*id].op).1,
             ([id], None | Some(WorkKind::Matrix)) => {
                 validate::stock_counts(&nodes[*id].op).1.max(1)
             }
             _ => 1,
         };
-        (0..count)
-            .step_by(step)
-            .map(move |tile| (index, tile, ids, kind))
+        (0..count).step_by(step).map(move |tile| {
+            // Later nodes join only the last list of a wide product.
+            let last = tile as usize + step >= count as usize;
+            (index, tile, if last { ids } else { &ids[..1] }, kind)
+        })
     });
     let mut map = Vec::with_capacity(dispatches.len());
     for dispatch in dispatches {

@@ -203,6 +203,7 @@ impl Dag {
             linear: Default::default(),
             tpc_train_lengths: self.tpc_train_lengths.clone(),
             updates_outputs: self.updates_outputs,
+            widest: self.widest,
         })
     }
 }

@@ -93,7 +93,8 @@ pub(super) fn check_registers(d: &Dag, nodes: &[Node], pairs: &[ParallelGemm]) {
         if tile == 0 {
             seen.extend_from_slice(ids);
         } else {
-            assert_eq!(ids, [*seen.last().unwrap()]);
+            assert_eq!(ids[0], *seen.last().unwrap());
+            seen.extend_from_slice(&ids[1..]);
         }
         let triple = match *dispatch {
             Dispatch::Pipeline([m, _]) => m,
@@ -127,7 +128,8 @@ fn check_job(
         let mut regs = [0xfeed_cafe; 182];
         let mut reload = true;
         let mut i = 1;
-        for &id in ids {
+        for (at, &id) in ids.iter().enumerate() {
+            let first_tile = if at == 0 { first_tile } else { 0 };
             let node = &nodes[id];
             let expected = match &node.op {
                 Operation::Gemm(g) => {

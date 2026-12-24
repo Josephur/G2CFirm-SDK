@@ -179,7 +179,7 @@ fn stock_tiled_windows_resume_packing_after_a_pitched_full_precision_output() {
                 })
                 .collect();
             assert_eq!(firsts, [0, 64, 128, 192]);
-            assert_eq!(d.increments(), head_tiles + 4);
+            assert_eq!(d.increments(), 1 + 4);
             assert_eq!(d.windows.is_empty(), depth > d.increments());
         }
     }
@@ -280,23 +280,12 @@ fn tiled_mixed_preserves_unqualified_product_layouts() {
         )
         .unwrap()
     };
-    let fp32 = Fp32Gemm::new(
-        m,
-        k,
-        n,
-        BLayout::Kn,
-        a16,
-        Bf16Matrix::new(b, 4 << 20, n),
-        Fp32Matrix::new(c, 1 << 20, n),
-    )
-    .unwrap();
     for op in [
         Operation::Gemm(pitched),
         Operation::Gemm(fp8(m, BLayout::Kn, [k, n, n])),
         Operation::Gemm(fp8(m, BLayout::Nk, [k + 128, k, n])),
         Operation::Gemm(fp8(m, BLayout::Nk, [k, k + 128, n])),
         Operation::Gemm(fp8(m, BLayout::Nk, [k, k, n + 64])),
-        Operation::Fp32(fp32),
         Operation::Gemm(wide(65, 64, n, 0)),
     ] {
         let nodes = [Node { op, after: vec![] }];
@@ -434,5 +423,6 @@ fn tiled_mixed_multi_list_nk_preserves_compact_slots_and_window_budget() {
     }
 }
 
+mod fp32_tiles;
 mod fp8_rows;
 mod rows;

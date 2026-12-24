@@ -6,11 +6,14 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use g2cf_exec::{
         firmware::{Base, Layout, MmeImage, Overrides, Source},
-        runtime::{custom, dag::DagConfig},
+        runtime::{
+            custom,
+            dag::{DagConfig, MAX_COMPACT_WIDE_SHARED_BYTES, MAX_STOCK_WIDE_SHARED_BYTES},
+        },
     };
     use std::{env, fs::File, io::Read, path::Path, process::Command};
 
-    const USAGE: &str = "usage: custom_dag {--stage|--preflight|--round-trip} {stock|compact|reports|sram-b} STOCK_DIR MME_DIR DESTINATION [--segmented] [--h6 TABLE]";
+    const USAGE: &str = "usage: custom_dag {--stage|--preflight|--round-trip} {stock|compact|reports|sram-b} STOCK_DIR MME_DIR DESTINATION [--wide] [--segmented] [--h6 TABLE]";
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [mode, variant, stock, mme, destination, extra @ ..] = args.as_slice() else {
         return Err(USAGE.into());
@@ -29,6 +32,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_deref()
         .map(|bytes| g2cf_exec::tpc::Coefficients::verify(g2cf_exec::tpc::H6_VERSION, bytes))
         .transpose()?;
+    // Run from the part of a 224 MiB pool that the default pool lacks.
+    let (wide, extra) = match extra {
+        [flag, rest @ ..] if flag == "--wide" => (true, rest),
+        _ => (false, extra),
+    };
     let limit = match extra {
         [] => None,
         [flag] if flag == "--segmented" => Some(8 << 20),
@@ -50,6 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut policy = Overrides::new(variant.map_or(Base::Stock, Base::G2cfDag));
     policy.set_layout(Layout::FullSram);
+    policy.set_wide_shared(wide);
     let (stock, mme, root) = (Path::new(stock), Path::new(mme), Path::new(destination));
     let plan = policy.verify(|role, name| {
         let image = policy.image(role).map_err(std::io::Error::other)?;
@@ -77,8 +86,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // SAFETY: this example pins every role to either the installed
             // stock image or one qualified release MME. The operator must
             // protect the deployment and loader and hold an exclusive lease.
+            let mut config = DagConfig::default();
+            if wide {
+                config.shared_bytes = match variant {
+                    Some(_) => MAX_COMPACT_WIDE_SHARED_BYTES,
+                    None => MAX_STOCK_WIDE_SHARED_BYTES,
+                };
+            }
             let mut session = unsafe {
-                custom::open_dag(&deployment, DagConfig::default(), limit, |_| {
+                custom::open_dag(&deployment, config, limit, |_| {
                     Err("unexpected external NIC in release profile".into())
                 })?
             };
@@ -94,7 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("H6 install was not retained".into());
                 }
             }
-            product(&mut session, variant.is_some())?;
+            product(&mut session, variant.is_some(), wide)?;
             let segments = session.hbm_segments().len();
             session.close()?;
             println!(
@@ -123,6 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn product(
     session: &mut g2cf_exec::runtime::dag::DagSession,
     compact: bool,
+    wide: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use g2cf_exec::packets::dag::{CompactTrain, Node, Operation};
     use g2cf_mme_desc::{BLayout, Gemm, Input};
@@ -165,6 +182,34 @@ fn product(
         None
     };
     let free = session.free_command_pages();
+    // Never run. They only move the checked program above the first 128 MiB.
+    let mut below = Vec::new();
+    if wide {
+        const COUNT: usize = 60;
+        let spare = session.alloc_hbm((COUNT * DATA) as u64)?;
+        while session.total_command_pages() - session.free_command_pages() < (128 << 20) / 4096 {
+            below.push(session.prepare(|_| {
+                (0..COUNT)
+                    .map(|i| {
+                        let out = spare.subspan((i * DATA) as u64, DATA as u64)?;
+                        let op = Gemm::contiguous(
+                            M,
+                            D,
+                            D,
+                            Input::Bf16,
+                            a.address(),
+                            b.address(),
+                            out.address(),
+                        )?;
+                        Ok(Node {
+                            op: Operation::Gemm(op),
+                            after: vec![],
+                        })
+                    })
+                    .collect()
+            })?);
+        }
+    }
     let plan = session.prepare(|_| {
         let op = if let Some(r) = route {
             Operation::CompactMme(CompactTrain::with_layout(
@@ -216,7 +261,16 @@ fn product(
             }
         }
     }
+    // SCAL places the default pool at 0x5200_0000..0x5a00_0000 of the ARCs.
+    let start = plan.command_span().address() as u32;
+    println!("checked program at ARC address {start:#x}");
+    if wide && start < 0x5a00_0000 {
+        return Err("checked program is still in the default pool".into());
+    }
     session.release(plan)?;
+    for p in below {
+        session.release(p)?;
+    }
     if session.free_command_pages() != free {
         return Err("DAG command page leak".into());
     }

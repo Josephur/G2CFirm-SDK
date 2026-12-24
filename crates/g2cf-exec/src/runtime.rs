@@ -69,6 +69,7 @@ const STOCK_SRAM_CONFIG: &[u8] = include_bytes!("../stock-sram.json");
 // The same patches with `hbm_shared` raised from 128 to 224 MiB.
 const WIDE_CONFIG: &[u8] = include_bytes!("../full-sram-wide.json");
 const STOCK_SRAM_WIDE_CONFIG: &[u8] = include_bytes!("../stock-sram-wide.json");
+const MME_SRAM_WIDE_CONFIG: &[u8] = include_bytes!("../mme-sram-wide.json");
 
 fn check(action: &str, status: i32) -> Result<()> {
     if status == scal::SCAL_SUCCESS {
@@ -224,11 +225,14 @@ fn check_stock_override(
     Ok(())
 }
 
-/// The variant of a stock override with the larger `hbm_shared` pool.
+/// The variant of a DAG override with the larger `hbm_shared` pool.
 fn wide_override(images: Images) -> Option<&'static [u8]> {
     match images {
         Images::Stock => Some(WIDE_CONFIG),
         Images::StockSram => Some(STOCK_SRAM_WIDE_CONFIG),
+        Images::DagCompactMme | Images::DagCompactReports | Images::DagCompactSramB => {
+            Some(MME_SRAM_WIDE_CONFIG)
+        }
         _ => None,
     }
 }
@@ -240,19 +244,42 @@ fn read_override() -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Either the wide variant, if exactly that one is selected, or `expected`.
+fn select_override<'a>(images: Images, cfg: Option<&[u8]>, expected: &'a [u8]) -> &'a [u8] {
+    wide_override(images)
+        .filter(|&wide| cfg == Some(wide))
+        .unwrap_or(expected)
+}
+
+/// Largest arena in the `hbm_shared` pool of the default configuration.
+fn default_shared_limit(images: Images) -> u64 {
+    if images.dag_mme().is_some() {
+        dag::MAX_COMPACT_SHARED_BYTES
+    } else {
+        dag::MAX_STOCK_SHARED_BYTES
+    }
+}
+
 /// Refuse a fixed arena that the selected override can never supply, before
 /// any device open. The live pool is still checked at allocation.
-fn check_stock_arena(images: Images, shared_bytes: u64, cfg: Option<&[u8]>) -> Result<()> {
-    if shared_bytes <= dag::MAX_STOCK_SHARED_BYTES
-        || wide_override(images).is_some_and(|wide| cfg == Some(wide))
-    {
+fn check_fixed_arena(images: Images, shared_bytes: u64, cfg: Option<&[u8]>) -> Result<()> {
+    let limit = default_shared_limit(images);
+    let (wide, needs) = match images {
+        // Device::open compares the active override with this plan.
+        Images::CustomDag(policy) => (policy.wide_shared(), "a deployment with set_wide_shared"),
+        _ => (
+            wide_override(images).is_some_and(|wide| cfg == Some(wide)),
+            if images.dag_mme().is_some() {
+                "the mme-sram-wide.json SCAL override"
+            } else {
+                "the full-sram-wide.json or stock-sram-wide.json SCAL override"
+            },
+        ),
+    };
+    if shared_bytes <= limit || wide {
         return Ok(());
     }
-    Err(format!(
-        "shared HBM capacity {shared_bytes} exceeds {} and needs the full-sram-wide.json or stock-sram-wide.json SCAL override",
-        dag::MAX_STOCK_SHARED_BYTES
-    )
-    .into())
+    Err(format!("shared HBM capacity {shared_bytes} exceeds {limit} and needs {needs}").into())
 }
 
 fn validate_environment(images: Images) -> Result<()> {
@@ -347,7 +374,9 @@ fn validate_environment(images: Images) -> Result<()> {
             ],
         )),
     };
+    let cfg = read_override()?;
     if let Some((expected, name, digest)) = image {
+        let expected = select_override(images, cfg.as_deref(), expected);
         return check_images(expected, &[(name, digest)]);
     }
     let (expected, name) = match images {
@@ -356,10 +385,7 @@ fn validate_environment(images: Images) -> Result<()> {
     };
     let bin_set = env::var_os("HABANA_SCAL_BIN_PATH").is_some();
     let debug_set = env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some();
-    let cfg = read_override()?;
-    let expected = wide_override(images)
-        .filter(|&wide| cfg.as_deref() == Some(wide))
-        .unwrap_or(expected);
+    let expected = select_override(images, cfg.as_deref(), expected);
     check_stock_override(bin_set, debug_set, cfg.as_deref(), expected, name)
 }
 
@@ -444,7 +470,7 @@ pub fn dag_report_preflight() -> Result<()> {
 }
 
 /// Check the combined full-SRAM + pinned Compact MME (`caps 0x1ff`) override
-/// (`mme-sram.json`) and libraries without opening a card.
+/// (`mme-sram.json` or `mme-sram-wide.json`) and libraries without opening a card.
 pub fn dag_compact_preflight() -> Result<()> {
     validate_environment(Images::DagCompactMme)?;
     check_libraries()
@@ -1509,6 +1535,7 @@ mod tests {
         for (base, wide) in [
             (CONFIG, WIDE_CONFIG),
             (STOCK_SRAM_CONFIG, STOCK_SRAM_WIDE_CONFIG),
+            (include_bytes!("../mme-sram.json"), MME_SRAM_WIDE_CONFIG),
         ] {
             let base = std::str::from_utf8(base).unwrap().trim_end();
             let wide = std::str::from_utf8(wide).unwrap();
@@ -1531,27 +1558,68 @@ mod tests {
 
     #[test]
     fn large_arenas_need_the_matching_wide_override() {
-        let limit = dag::MAX_STOCK_SHARED_BYTES;
-        for (images, base, wide, other) in [
-            (Images::Stock, CONFIG, WIDE_CONFIG, STOCK_SRAM_WIDE_CONFIG),
+        const MME_SRAM: &[u8] = include_bytes!("../mme-sram.json");
+        let stock = (
+            dag::MAX_STOCK_SHARED_BYTES,
+            dag::MAX_STOCK_WIDE_SHARED_BYTES,
+        );
+        let compact = (
+            dag::MAX_COMPACT_SHARED_BYTES,
+            dag::MAX_COMPACT_WIDE_SHARED_BYTES,
+        );
+        let configs = [
+            CONFIG,
+            WIDE_CONFIG,
+            STOCK_SRAM_CONFIG,
+            STOCK_SRAM_WIDE_CONFIG,
+            MME_SRAM,
+            MME_SRAM_WIDE_CONFIG,
+        ];
+        for (images, (limit, most), base, wide) in [
+            (Images::Stock, stock, CONFIG, WIDE_CONFIG),
             (
                 Images::StockSram,
+                stock,
                 STOCK_SRAM_CONFIG,
                 STOCK_SRAM_WIDE_CONFIG,
-                WIDE_CONFIG,
+            ),
+            (Images::DagCompactMme, compact, MME_SRAM, MME_SRAM_WIDE_CONFIG),
+            (
+                Images::DagCompactReports,
+                compact,
+                MME_SRAM,
+                MME_SRAM_WIDE_CONFIG,
+            ),
+            (
+                Images::DagCompactSramB,
+                compact,
+                MME_SRAM,
+                MME_SRAM_WIDE_CONFIG,
             ),
         ] {
-            for cfg in [None, Some(base), Some(wide), Some(other)] {
-                check_stock_arena(images, limit, cfg).unwrap();
-                for bytes in [limit + 4096, dag::MAX_STOCK_WIDE_SHARED_BYTES] {
-                    let allowed = check_stock_arena(images, bytes, cfg).is_ok();
-                    assert_eq!(allowed, cfg == Some(wide));
+            assert_eq!(default_shared_limit(images), limit);
+            for cfg in std::iter::once(None).chain(configs.map(Some)) {
+                let selected = cfg == Some(wide);
+                assert_eq!(
+                    select_override(images, cfg, base),
+                    if selected { wide } else { base }
+                );
+                check_fixed_arena(images, limit, cfg).unwrap();
+                for bytes in [limit + 4096, most] {
+                    let allowed = check_fixed_arena(images, bytes, cfg).is_ok();
+                    assert_eq!(allowed, selected);
                 }
             }
         }
-        for images in [Images::DagCompactMme, Images::Rot, Images::Scheduler] {
+        for images in [
+            Images::Mme(MmeLayout::Compact),
+            Images::Rot,
+            Images::Scheduler,
+        ] {
             assert!(wide_override(images).is_none());
-            assert!(check_stock_arena(images, limit + 4096, Some(WIDE_CONFIG)).is_err());
+            for cfg in configs {
+                assert!(check_fixed_arena(images, stock.0 + 4096, Some(cfg)).is_err());
+            }
         }
     }
 

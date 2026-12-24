@@ -31,6 +31,7 @@ impl<'a> Layout<'a> {
                     Operation::Gemm(g) if g.tile_count() == 1 => 1,
                     Operation::Gemm(g) if tiled => mixed_tiles(g)?,
                     Operation::Fp32(g) if g.tile_count() == 1 => 1,
+                    Operation::Fp32(g) if tiled => fp32_tiles(g)?,
                     Operation::Reduction(_) => 2,
                     Operation::CompactMme(c) => c.slots() as usize,
                     Operation::Tpc(t) => {

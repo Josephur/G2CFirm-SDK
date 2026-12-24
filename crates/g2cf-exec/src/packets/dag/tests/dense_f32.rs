@@ -41,7 +41,7 @@ fn stock(nodes: &[Node], buffers: &[Span], kernels: &[KernelBinding]) -> Result<
 }
 
 // An offline argument contract only. Both tensors have the same physical shape.
-fn copy_kernel() -> Authenticated<'static> {
+pub(super) fn copy_kernel() -> Authenticated<'static> {
     const TEXT: &[u8] = &[0; 32];
     KernelSpec {
         text_sha384: sha384(TEXT),
@@ -53,7 +53,7 @@ fn copy_kernel() -> Authenticated<'static> {
     .unwrap()
 }
 
-fn copy(auth: &Authenticated<'_>, src: Span, dst: Span, dims: [u32; 3]) -> Node {
+pub(super) fn copy(auth: &Authenticated<'_>, src: Span, dst: Span, dims: [u32; 3]) -> Node {
     let launch = auth
         .launch(
             &[src, dst, code()],

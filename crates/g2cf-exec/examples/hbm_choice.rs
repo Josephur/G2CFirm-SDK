@@ -3,11 +3,14 @@
 //! Each run opens the device exactly once.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use g2cf_exec::runtime::dag::{DagCandidate, DagConfig, DagSession, HBM_APERTURE_BYTES};
+    use g2cf_exec::runtime::dag::{
+        DagCandidate, DagConfig, DagSession, HBM_APERTURE_BYTES, MAX_COMPACT_SHARED_BYTES,
+        MAX_COMPACT_WIDE_SHARED_BYTES, MAX_STOCK_SHARED_BYTES, MAX_STOCK_WIDE_SHARED_BYTES,
+    };
     use std::time::Instant;
 
     const USAGE: &str =
-        "usage: hbm_choice {stock|reports} {--fallback|--none|--boundary FREE_BYTES} [--segmented]";
+        "usage: hbm_choice {stock|reports} {--fallback|--none|--shared|--boundary FREE_BYTES} [--segmented]";
     const PAGE: u64 = 4096;
     const BLOCK: u64 = 1 << 20;
     // Valid offline, but larger than the memory of any HL-225.
@@ -23,6 +26,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (image, sizes): (_, Vec<u64>) = match args {
         [image, "--fallback"] => (*image, vec![TOO_LARGE, TOO_LARGE / 2, 32 << 30, 16 << 30]),
         [image, "--none"] => (*image, vec![TOO_LARGE, TOO_LARGE / 2]),
+        // The largest arena of the wide SCAL override, then of the default one.
+        [image, "--shared"] => (*image, vec![16 << 30; 2]),
         // One page apart, leaving from nothing to 8 MiB for private storage.
         [image, "--boundary", free] => {
             let free: u64 = free.parse()?;
@@ -31,12 +36,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => return Err(USAGE.into()),
     };
+    let shared = match (args[1], image) {
+        ("--shared", "stock") => [MAX_STOCK_WIDE_SHARED_BYTES, MAX_STOCK_SHARED_BYTES],
+        ("--shared", _) => [MAX_COMPACT_WIDE_SHARED_BYTES, MAX_COMPACT_SHARED_BYTES],
+        _ => [DagConfig::default().shared_bytes; 2],
+    };
     let offers: Vec<_> = sizes
         .iter()
-        .map(|&hbm_bytes| DagCandidate {
+        .enumerate()
+        .map(|(i, &hbm_bytes)| DagCandidate {
             config: DagConfig {
                 hbm_bytes,
-                ..DagConfig::default()
+                shared_bytes: shared[i.min(1)],
             },
             max_segment_bytes: cap,
         })
@@ -62,6 +73,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hbm_bytes = sizes[index];
     if session.hbm_capacity() != hbm_bytes || session.hbm_remaining() != hbm_bytes {
         return Err("session capacity differs from the chosen candidate".into());
+    }
+    let wide = free.hbm_shared >= 224 << 20;
+    if session.shared_bytes() != shared[index.min(1)]
+        || (args[1] == "--shared" && index != usize::from(!wide))
+    {
+        return Err(format!("unexpected arena of candidate {index}").into());
     }
     if args[1] == "--fallback" && index != 2 {
         return Err(format!("expected candidate 2, got {index}").into());
@@ -93,11 +110,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(format!("HBM block {i} differs").into());
         }
     }
+    let session_shared = session.shared_bytes();
     session.close()?;
     println!(
-        "PASS {image} {} candidate={index}/{} hbm={hbm_bytes} segments={segments} blocks={} free_global_hbm={} free_hbm_shared={} unused={} open={open:?}",
+        "PASS {image} {} candidate={index}/{} hbm={hbm_bytes} shared={} segments={segments} blocks={} free_global_hbm={} free_hbm_shared={} unused={} open={open:?}",
         args[1],
         sizes.len(),
+        session_shared,
         ends.len(),
         free.global_hbm,
         free.hbm_shared,

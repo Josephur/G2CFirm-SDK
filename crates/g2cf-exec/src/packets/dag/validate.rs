@@ -740,11 +740,11 @@ pub(super) fn order(
                         .routes()
                         .address()
                         .checked_sub(u64::from(start) * COMPACT_SLOT_BYTES as u64)
-                        .ok_or(PacketError::Address)?;
+                        .ok_or(PacketError::RouteBase)?;
                     match route_base {
                         None => route_base = Some(expected_base),
                         Some(prev) if prev == expected_base => {}
-                        Some(_) => return Err(PacketError::Address),
+                        Some(_) => return Err(PacketError::RouteBase),
                     }
                     for &run in t.runs() {
                         let shifted_end = start.checked_add(run.end).ok_or(PacketError::Length)?;
@@ -780,7 +780,7 @@ pub(super) fn order(
                 let off = route_base.checked_sub(b.address())?;
                 b.subspan(off, total_route_bytes).ok()
             })
-            .ok_or(PacketError::Address)?;
+            .ok_or(PacketError::RouteBase)?;
         if !compact::share_hbm2_window(table_span, route_span) {
             return Err(PacketError::Address);
         }

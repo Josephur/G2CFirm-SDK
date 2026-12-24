@@ -174,6 +174,10 @@ impl TrustedDag<'_> {
         self.mme
     }
 
+    pub(in crate::runtime) fn wide_shared(&self) -> bool {
+        self.deployment.plan().wide_shared()
+    }
+
     pub(in crate::runtime) fn check(&self) -> Result<()> {
         let p = self.deployment.plan();
         if profile(p.layout(), p.files())? != self.mme {
@@ -217,7 +221,8 @@ pub fn dag_preflight(deployment: &Deployment<'_>) -> Result<Option<MmeImage>> {
 
 /// Acquire an ordinary stock-scheduler DAG with a verified full-SRAM plan.
 /// The MME may be stock, Compact, Reports or SRAM B. Only the two NIC slots
-/// may be external. `None` for `max_segment_bytes` uses normal allocation
+/// may be external. An arena above 128 MiB needs a plan from
+/// [Overrides::set_wide_shared]. `None` for `max_segment_bytes` uses normal allocation
 /// with automatic fallback. `Some` uses the checked segmented allocator.
 ///
 /// All SCAL bindings and heartbeat progress are checked after boot. Before

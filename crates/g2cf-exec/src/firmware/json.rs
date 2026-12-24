@@ -5,6 +5,15 @@ use super::{Image, Layout, Plan, Role, Source};
 use g2cf_proto::crypto::sha256;
 use std::fmt::Write;
 
+// The complete default list. A different pool layout refuses the patch.
+const POOLS: &str = "memory/control_cores_memory_pools";
+const DEFAULT_POOLS: &str = concat!(
+    r#"[{"name":"global_hbm","region_base":0,"size":0,"type":"HBM"},"#,
+    r#"{"fill_region":true,"name":"host_shared","region_base":9,"size":128,"type":"HOST"},"#,
+    r#"{"name":"hbm_shared","region_base":5,"size":128,"type":"HBM"},"#,
+    r#"{"name":"hbm_binary","region_base":0,"size":32,"type":"HBM"}]"#,
+);
+
 fn operation(op: &str, path: &str, value: &str) -> String {
     format!(r#"{{"op":"{op}","path":"/gaudi2/{path}","value":{value}}}"#)
 }
@@ -241,7 +250,13 @@ impl Plan {
             ));
         }
         clusters(&mut ops);
+        if self.wide_shared {
+            ops.push(test(POOLS, DEFAULT_POOLS));
+        }
         resources(&mut ops, self.layout);
+        if self.wide_shared {
+            ops.push(operation("replace", &format!("{POOLS}/2/size"), "224"));
+        }
         for image in &self.files {
             if image.source != Source::Stock {
                 let ptr = image.role.pointer();
@@ -261,6 +276,12 @@ impl Plan {
             Layout::PrivateSync => "private-sync",
             Layout::FullSram => "full-sram",
         };
+        // Absent by default, so existing manifests keep their bytes.
+        let pool = if self.wide_shared {
+            r#""hbm_shared_mib":224,"#
+        } else {
+            ""
+        };
         let files = self
             .files
             .iter()
@@ -268,7 +289,7 @@ impl Plan {
             .collect::<Vec<_>>()
             .join(",\n    ");
         format!(
-            "{{\n  \"schema\":1,\"target\":\"gaudi2\",\"scal\":\"1.24.2\",\"layout\":\"{layout}\",\n  \"patch_sha256\":\"{patch_hash}\",\n  \"files\":[\n    {files}\n  ]\n}}\n"
+            "{{\n  \"schema\":1,\"target\":\"gaudi2\",\"scal\":\"1.24.2\",\"layout\":\"{layout}\",{pool}\n  \"patch_sha256\":\"{patch_hash}\",\n  \"files\":[\n    {files}\n  ]\n}}\n"
         )
     }
 }

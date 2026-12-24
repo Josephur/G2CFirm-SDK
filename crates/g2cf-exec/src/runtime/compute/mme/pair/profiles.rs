@@ -599,6 +599,40 @@ mod tests {
     }
 
     #[test]
+    fn uncompacted_entry_keeps_or_deselects_the_active_profile() {
+        for fast in [false, true] {
+            let (file, mut p) = fresh_pair();
+            p.set_fast_profile_select(fast);
+            let (key, a) = ((3, 7), plan(1, 0x0100_0000));
+            let install = p.plan_profiles(&[(key, &a)]).unwrap();
+            let boot = p.boot;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    respond(&file, boot, 0x30000001, 0x00200001, None, 0);
+                    respond(&file, boot, 0x10000002, 0x00300001, Some(&a), 0);
+                    respond(&file, boot, 0x20000003, 0x00200001, None, 0);
+                });
+                p.install_profiles(install).unwrap();
+                let cur = p.select_profile(key, boot).unwrap();
+                for prior in [Some(cur), None] {
+                    let kept = p.enter_uncompacted(prior, true).unwrap();
+                    assert_eq!(kept, (cur, false));
+                    assert!(p.profile_active(key));
+                }
+                assert_eq!(p.profiles.table.last_seq(), 2);
+                let (stock, applied) = p.enter_uncompacted(Some(cur), false).unwrap();
+                assert!(applied && !p.profile_active(key));
+                assert_eq!(stock, boot);
+            });
+            for keep in [false, true] {
+                let got = p.enter_uncompacted(None, keep).unwrap();
+                assert_eq!(got, (boot, false));
+            }
+            assert_eq!(p.profiles.table.last_seq(), 3);
+        }
+    }
+
+    #[test]
     fn bad_second_profile_ack_state_or_mirror_never_advances_shadow() {
         for bad in 1..=5 {
             let (file, mut p) = fresh_pair();

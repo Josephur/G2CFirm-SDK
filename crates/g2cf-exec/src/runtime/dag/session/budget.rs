@@ -16,8 +16,9 @@ pub struct CommandFootprint {
 impl CommandFootprint {
     /// Smallest legal [DagConfig::shared_bytes] that holds this footprint at
     /// any page-aligned pool base, for a stock or a Compact MME session.
-    /// Check the config with [DagConfig::validate], [DagConfig::validate_wide]
-    /// or [DagConfig::validate_compact], which apply the limit of each kind.
+    /// Check the config with [DagConfig::validate], [DagConfig::validate_wide],
+    /// [DagConfig::validate_compact] or [DagConfig::validate_compact_wide],
+    /// which apply the limit of each kind.
     ///
     /// ```
     /// use g2cf_exec::runtime::dag::{CommandFootprint, DagConfig};
@@ -265,6 +266,11 @@ mod tests {
         assert!(config(limit + 1).validate_compact().is_err());
         config(limit + 1).validate().unwrap();
         assert!(config(limit + 2).validate().is_err());
+        config(limit + 1).validate_compact_wide().unwrap();
+        let wide = (MAX_COMPACT_WIDE_SHARED_BYTES / PAGE) as usize;
+        config(wide).validate_compact_wide().unwrap();
+        assert!(config(wide + 1).validate_compact_wide().is_err());
+        config(wide + 1).validate_wide().unwrap();
         for bad in [counts(usize::MAX, 0), counts(0, usize::MAX)] {
             assert!(bad.shared_bytes().is_err());
         }

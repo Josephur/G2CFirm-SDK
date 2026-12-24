@@ -41,13 +41,51 @@ pub enum PacketError {
     /// The program itself may be valid. Offer a larger run, or release
     /// prepared programs and try again.
     CommandSpace,
+    /// No free piece of the Compact run-table pool holds the program's table.
+    /// The program itself may be valid. Release programs that hold tables, or
+    /// use fewer runs, and try again. Nothing was prepared or changed.
+    CompactTableSpace,
     /// A row pitch exceeds the 65,536 elements the MME firmware accepts.
     Pitch,
+    /// The route words of a Compact train are not where the firmware reads
+    /// them. All trains of a program index one array: a train that runs
+    /// after `n` MME work descriptors needs its words at
+    /// `route_base + 4 * n`, with room for one word per descriptor of the
+    /// program inside one buffer. Ordinary products count as well.
+    RouteBase,
+    /// The program needs more completions than one publication or window
+    /// holds, and a product of several tiles takes more than one of them.
+    /// Names the product with the most. [Self::Completion] is the same
+    /// limit without such a product.
+    Tiles {
+        /// Index of the product in the caller's node list.
+        node: usize,
+        tiles: u32,
+        /// Completions of the work lists that hold these tiles.
+        completions: u32,
+        /// All completions that would have to share the publication.
+        total: u32,
+        /// The most that one publication or window can hold.
+        limit: u32,
+    },
 }
 
 impl fmt::Display for PacketError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+        f.write_str(match *self {
+            Self::Tiles {
+                node,
+                tiles,
+                completions,
+                total,
+                limit,
+            } => {
+                return write!(
+                    f,
+                    "{total} completions exceed the limit of {limit}, and the {tiles} tiles \
+                     of the product at node {node} take {completions} of them"
+                );
+            }
             Self::Alignment => "invalid CCB alignment or byte PI",
             Self::Address => "invalid, unaligned or wrapping device address",
             Self::Length => "invalid packet length or count",
@@ -56,7 +94,12 @@ impl fmt::Display for PacketError {
             Self::Sync => "invalid Sync Manager resource or threshold",
             Self::Empty => "empty command buffer",
             Self::CommandSpace => "insufficient free shared HBM command pages",
+            // Unchanged text, for callers that matched on it.
+            Self::CompactTableSpace => "insufficient contiguous Compact MME table pages",
             Self::Pitch => "row pitch exceeds the 65,536 element limit of Compact MME runs",
+            Self::RouteBase => {
+                "Compact route words not at route_base + 4 * preceding MME work descriptors in one buffer"
+            }
         })
     }
 }

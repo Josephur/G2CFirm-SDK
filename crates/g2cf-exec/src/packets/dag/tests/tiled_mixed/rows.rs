@@ -219,7 +219,7 @@ fn stock_fp32_rows_replay_each_descriptor_and_wait_through_last_tile() {
                 assert_eq!(d.increments(), 1);
                 assert_eq!(d.dispatch_nodes(0), Some([0].as_slice()));
                 check_registers(&d, &one, &[]);
-                let legacy = Dag::new_tiled_mixed_pipeline(
+                let mixed = Dag::new_tiled_mixed_pipeline(
                     &one,
                     &buffers(),
                     commands(),
@@ -227,10 +227,7 @@ fn stock_fp32_rows_replay_each_descriptor_and_wait_through_last_tile() {
                     &pool(),
                 )
                 .unwrap();
-                assert_eq!(legacy.increments(), count);
-                if count == 1 {
-                    assert_eq!(d.image(), legacy.image());
-                }
+                assert_eq!(d.image(), mixed.image());
                 let nodes = [
                     Node {
                         op: add_from(&auth, 1, 0, Cache::Prefetch),
@@ -297,7 +294,7 @@ fn stock_fp32_rows_cross_lists_only_between_complete_results() {
 }
 
 #[test]
-fn stock_fp32_rows_decline_other_formats_and_column_cuts() {
+fn stock_fp32_lists_take_other_formats_and_column_cuts() {
     let auth = kernel(&[0; 32]);
     let quant = Fp32Gemm::fp8_143(
         128,
@@ -321,8 +318,9 @@ fn stock_fp32_rows_decline_other_formats_and_column_cuts() {
         }];
         let d = stock_rows(&nodes, &auth, 128);
         assert!(g.tile_count() > 1);
-        assert_eq!(d.increments(), g.tile_count());
-        let old = Dag::new_tiled_mixed_pipeline(
+        assert_eq!((d.increments(), d.issued_mme_wds), (1, g.tile_count()));
+        check_registers(&d, &nodes, &[]);
+        let mixed = Dag::new_tiled_mixed_pipeline(
             &nodes,
             &buffers(),
             commands(),
@@ -330,8 +328,8 @@ fn stock_fp32_rows_decline_other_formats_and_column_cuts() {
             &pool(),
         )
         .unwrap();
-        assert_eq!(d.image(), old.image());
-        assert_eq!(d.dispatch_map(), old.dispatch_map());
+        assert_eq!(d.image(), mixed.image());
+        assert_eq!(d.dispatch_map(), mixed.dispatch_map());
     }
 }
 
@@ -374,12 +372,8 @@ fn short_fp32_rows_join_one_list_in_both_formats() {
                 ];
                 let d = stock_rows(&nodes, &auth, 128);
                 assert_eq!(d.issued_mme_wds, wds);
-                // FP8 tiles and column cuts still need separate dispatches.
-                let packed = wds == 1 || (!fp8 && n == 1024);
-                assert_eq!(d.increments() == 1, packed);
-                if packed {
-                    check_registers(&d, &nodes, &[]);
-                }
+                assert_eq!(d.increments(), 1);
+                check_registers(&d, &nodes, &[]);
             }
         }
     }

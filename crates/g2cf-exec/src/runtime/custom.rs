@@ -66,6 +66,9 @@ fn profile(plan: &Plan) -> Result<u32> {
             return Err("image or discovery tag is incompatible with the V5 adapter".into());
         }
     }
+    if plan.wide_shared() {
+        return Err("custom V5 requires the default shared pool".into());
+    }
     validate(plan.layout(), |role| plan.image(role).source())
 }
 

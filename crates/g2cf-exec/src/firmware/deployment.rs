@@ -273,6 +273,7 @@ mod tests {
             files,
             replacements,
             layout: super::super::Layout::Stock,
+            wide_shared: false,
         }
     }
 

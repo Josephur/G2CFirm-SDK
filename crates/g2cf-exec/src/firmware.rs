@@ -349,6 +349,7 @@ pub struct Overrides {
     baseline: [Choice; COUNT],
     choices: [Choice; COUNT],
     layout: Layout,
+    wide_shared: bool,
 }
 
 impl Default for Overrides {
@@ -387,6 +388,7 @@ impl Overrides {
             baseline,
             choices: std::array::from_fn(|_| Choice::Inherit),
             layout,
+            wide_shared: false,
         }
     }
 
@@ -397,6 +399,7 @@ impl Overrides {
             baseline: Role::ALL.map(|r| self.effective(r).clone()),
             choices: std::array::from_fn(|_| Choice::Inherit),
             layout: self.layout,
+            wide_shared: self.wide_shared,
         }
     }
 
@@ -405,6 +408,19 @@ impl Overrides {
     }
     pub fn set_layout(&mut self, layout: Layout) {
         self.layout = layout;
+    }
+
+    /// Whether the patch raises the SCAL `hbm_shared` pool to 224 MiB.
+    pub fn wide_shared(&self) -> bool {
+        self.wide_shared
+    }
+    /// Raise the `hbm_shared` pool from 128 to 224 MiB, all that fits in its
+    /// ARC window. Off by default because every session under the deployment
+    /// then has 96 MiB less `global_hbm`. The patch first compares the whole
+    /// list of memory pools. A DAG session can then use an arena of up to
+    /// 224 MiB. The V5 adapter does not accept such a plan.
+    pub fn set_wide_shared(&mut self, wide: bool) {
+        self.wide_shared = wide;
     }
 
     fn effective(&self, role: Role) -> &Choice {
@@ -471,6 +487,7 @@ impl Overrides {
             files,
             replacements,
             layout: self.layout,
+            wide_shared: self.wide_shared,
         })
     }
 }
@@ -482,11 +499,17 @@ pub struct Plan {
     files: Vec<Image>,
     replacements: Vec<Option<Box<[u8]>>>,
     layout: Layout,
+    wide_shared: bool,
 }
 
 impl Plan {
     pub fn layout(&self) -> Layout {
         self.layout
+    }
+
+    /// See [Overrides::set_wide_shared].
+    pub fn wide_shared(&self) -> bool {
+        self.wide_shared
     }
 
     pub fn image(&self, role: Role) -> &Image {

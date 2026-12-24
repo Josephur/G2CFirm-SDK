@@ -65,6 +65,10 @@ impl Partition {
         }
     }
 
+    pub(super) fn depth(&self) -> u32 {
+        self.depth
+    }
+
     pub(super) fn fits_group(&self, credits: u32) -> bool {
         self.depth == 0 || credits < self.depth
     }
@@ -85,6 +89,27 @@ impl Partition {
                 .and_then(|used| used.checked_add(work))
                 .and_then(|used| used.checked_add(u32::from(signal)))
                 .is_some_and(|total| self.fits_group(total))
+    }
+
+    // Each tile takes one dispatch here. Name a product that can never fit
+    // instead of failing at its boundary.
+    pub(super) fn check_product(
+        &self,
+        dag: &Dag,
+        node: usize,
+        op: &Operation,
+        signal: bool,
+    ) -> Result<()> {
+        let tiles = validate::stock_counts(op).1;
+        if tiles < 2 || self.fits_work(dag, op, false, signal) {
+            return Ok(());
+        }
+        let product = dispatch_map::WideProduct {
+            node,
+            tiles,
+            completions: tiles,
+        };
+        Err(product.exceeds(tiles + u32::from(signal), self.depth))
     }
 
     pub(super) fn stock(&mut self, op: &Operation) {
@@ -241,7 +266,6 @@ impl Dag {
 
     /// Pre-encode all windows at the exact fetch offsets they will use.
     /// A fresh builder is required after every synchronous drain.
-    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     pub(crate) fn window_ccbs(
         &self,
         first: Ccb,

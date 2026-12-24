@@ -25,6 +25,10 @@ mod fast_sync;
 mod independent;
 mod mme_replay;
 mod mme_run;
+mod owner;
+pub use owner::CompactOwner;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use owner::{OwnerPlan, needs_table};
 mod parallel;
 pub(crate) use parallel::GraphNodes;
 pub use parallel::ParallelGemm;
@@ -182,10 +186,6 @@ pub(crate) enum Signaling {
     },
     Chains,
     Compact(Span),
-    #[cfg_attr(
-        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
-        expect(dead_code)
-    )]
     CompactGrouped(Span),
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     Windowed(WindowPolicy),
@@ -240,6 +240,7 @@ pub struct Dag {
     report: Option<Box<ScheduleReport>>,
     dispatch_map: Box<[DispatchInfo]>,
     linear: dispatch_map::LinearGroups,
+    widest: Option<dispatch_map::WideProduct>,
     updates_outputs: bool,
 }
 
@@ -250,6 +251,7 @@ impl Dag {
     /// Table-free, stock-MME offline constructor: rejects any H6-requiring TPC
     /// kernel and any Compact MME train. Mixed H6 and Compact MME DAGs must be
     /// prepared through an owning live runtime session with verified capabilities.
+    /// [Self::new_tiled_mixed_routed] compiles Compact trains offline.
     pub fn new(
         nodes: &[Node],
         buffers: &[Span],
@@ -1011,6 +1013,7 @@ impl Dag {
         if let Some(report) = &dag.report {
             report.verify(&validated.schedule, nodes)?;
             dag.dispatch_map = report.index_dispatches(nodes, &dag.dispatches)?;
+            dag.widest = dag.widest_product(nodes);
         } else {
             dag.index_linear(nodes)?;
         }
@@ -1274,6 +1277,7 @@ impl Dag {
                 self.flush_group(pool, next, &mut pending, signals)?;
                 partition.boundary(self, 0)?;
             }
+            partition.check_product(self, id, &node.op, publish)?;
             if next == Group::Tpc {
                 partition.before_tpc(self, &node.after, &signals.targets);
             }
@@ -1350,6 +1354,7 @@ impl Dag {
             report: None,
             dispatch_map: Box::default(),
             linear: Default::default(),
+            widest: None,
             tpc_train_lengths: vec![],
             updates_outputs: false,
         }
@@ -1467,7 +1472,14 @@ impl Dag {
         counts: [u32; 2],
         depth: u32,
     ) -> Result<Ccb> {
-        Self::encode(&self.dispatches, ccb, stream, cg, counts, depth)
+        Self::encode(&self.dispatches, ccb, stream, cg, counts, depth).map_err(|e| {
+            match self.widest {
+                Some(product) if e == PacketError::Completion && self.increments() >= depth => {
+                    product.exceeds(self.increments(), depth)
+                }
+                _ => e,
+            }
+        })
     }
 
     fn encode(
