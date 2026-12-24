@@ -2889,7 +2889,8 @@ impl DagSession {
     }
 
     /// Selectively download a checked subrange of an owned resident data
-    /// buffer after drain.
+    /// buffer after drain. Most of a large read goes into the pages of the
+    /// new vector. Use [Self::consume_range] to avoid it.
     pub fn download_range(
         &mut self,
         src: ResidentBuffer,
@@ -2897,12 +2898,56 @@ impl DagSession {
         bytes: u64,
     ) -> Result<Vec<u8>> {
         let target = self.state.check_data_transfer(src, offset, bytes)?;
-        let result = self.session.download(target);
-        if result.is_err() {
-            self.state.taint();
-        }
-        result
+        self.session
+            .read_vec(target)
+            .map_err(|stop| stop.settle(|| self.state.taint()))
     }
+
+    /// Read a checked subrange of an owned resident data buffer after drain
+    /// and lend it to `consume` in place, without a vector.
+    ///
+    /// The pieces arrive in ascending order without gaps. Each has
+    /// [Self::READ_PIECE_BYTES] bytes, except a shorter last one. The next
+    /// piece can already be on its way while `consume` works, so a slice is
+    /// valid only during its call. Copy what you need to keep. Slices start
+    /// at a 4 KiB boundary in host memory for any `offset`.
+    ///
+    /// An error from `consume` ends the read and is returned unchanged. A
+    /// panic ends it and continues. In both cases the transfer in flight
+    /// completes first and the session stays usable. A failed transfer
+    /// taints the session, as with [Self::download_range]. An empty,
+    /// foreign or out-of-bounds range is refused before the first call.
+    ///
+    /// ```no_run
+    /// # fn save(
+    /// #     session: &mut g2cf_exec::runtime::dag::DagSession,
+    /// #     buffer: g2cf_exec::runtime::dag::ResidentBuffer,
+    /// #     saved: &mut [u8],
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut at = 0;
+    /// session.consume_range(buffer, 0, saved.len() as u64, |piece| {
+    ///     saved[at..at + piece.len()].copy_from_slice(piece);
+    ///     at += piece.len();
+    ///     Ok(())
+    /// })
+    /// # }
+    /// ```
+    pub fn consume_range(
+        &mut self,
+        src: ResidentBuffer,
+        offset: u64,
+        bytes: u64,
+        consume: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let target = self.state.check_data_transfer(src, offset, bytes)?;
+        self.session
+            .read_pieces(target, consume)
+            .map_err(|stop| stop.settle(|| self.state.taint()))
+    }
+
+    /// Bytes in each piece of [Self::consume_range], except a shorter last
+    /// one. Reads count one RX completion per piece.
+    pub const READ_PIECE_BYTES: u64 = crate::runtime::submit::READ_PIECE;
 
     /// Validate, compile, upload, and readback-verify a DAG into a fresh
     /// non-overlapping command-page slot in shared HBM.
@@ -4946,6 +4991,22 @@ pub(super) mod tests {
         assert!(!state.has_h6());
         assert!(state.validate_prepared(&prog_mixed).is_err());
         assert!(state.validate_prepared(&prog_tf).is_err());
+    }
+
+    #[test]
+    fn refused_reads_leave_the_session_usable() {
+        let mut state = make_state(4 << 20, 1 << 20);
+        let a = state.alloc_data(Memory::Hbm, 8192, CACHE_LINE).unwrap();
+        let other = make_state(4 << 20, 1 << 20);
+        for (offset, bytes) in [(0, 0), (8192, 0), (8192, 1), (8191, 2), (u64::MAX, 2)] {
+            assert!(state.check_data_transfer(a, offset, bytes).is_err());
+        }
+        assert!(other.check_data_transfer(a, 0, 1).is_err());
+        let whole = state.check_data_transfer(a, 0, 8192).unwrap();
+        let odd = state.check_data_transfer(a, 8191, 1).unwrap();
+        assert!(whole.contains(odd));
+        state.taint();
+        assert!(state.check_data_transfer(a, 0, 1).is_err());
     }
 
     #[test]

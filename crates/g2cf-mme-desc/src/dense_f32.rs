@@ -84,6 +84,7 @@ pub enum DenseF32Selection {
 
 /// A stack of independent full-K products in the Gaudi 2 ordinary FP32 mode
 /// (input and output type 0x0a). Accumulation order is device-specific.
+/// [DenseF32Batch::strict] selects a fused chain in K order instead.
 /// One work descriptor per engine covers the entire stack, including the
 /// final group when it has fewer members than active matrix lanes.
 ///
@@ -111,6 +112,7 @@ pub struct DenseF32Batch {
     transposed_a: bool,
     bases: [u64; 3],
     selection: Option<DenseF32Selection>,
+    strict: bool,
 }
 
 impl DenseF32Batch {
@@ -170,6 +172,7 @@ impl DenseF32Batch {
             transposed_a,
             bases: views.map(|v| v.address),
             selection: None,
+            strict: false,
         };
         if views.map(|v| v.row_stride) != plan.row_strides() {
             return Err(DenseF32Error::Stride);
@@ -192,6 +195,45 @@ impl DenseF32Batch {
             return Err(DenseF32Error::Overlap);
         }
         Ok(plan)
+    }
+
+    /// Compute every element as one chain of fused multiply-adds in
+    /// ascending K order, with input and output type 0x0e
+    /// (`e_mme_dt_fp32ieee`) instead of 0x0a.
+    ///
+    /// Callers may rely on this definition to repeat a product elsewhere
+    /// bit for bit. It does not depend on the layouts, the count or the
+    /// place of a member.
+    ///
+    /// ```text
+    /// c = +0
+    /// for k in 0..K { c = flush(fma(A[i,k], B[k,j], c)) }
+    /// ```
+    ///
+    /// - `fma` rounds once, to nearest even.
+    /// - `flush` runs after **every** step. A result below the normal range
+    ///   becomes +0. The range check follows rounding to 24 bits with an
+    ///   unlimited exponent, so 2^-126 × (1 - 2^-24) flushes although an
+    ///   IEEE 754 `fma` returns 2^-126. A result is never -0.
+    /// - A subnormal input counts as zero, also against an infinity.
+    /// - Infinities follow IEEE 754. Every NaN result is `0x7fffffff`.
+    ///
+    /// All of this was measured on Gaudi 2 for every shape and layout.
+    /// The ordinary type is faster.
+    ///
+    /// Combines with every plan and, in either order, with
+    /// [Self::k_half], which chains over its half only, and with
+    /// [Self::add_to_output]. The add in memory is a separate rounding
+    /// after the chain. Both descriptor methods encode the option.
+    #[must_use]
+    pub const fn strict(mut self) -> Self {
+        self.strict = true;
+        self
+    }
+
+    /// True after [Self::strict].
+    pub const fn is_strict(&self) -> bool {
+        self.strict
     }
 
     /// Add each product to an initialized output.

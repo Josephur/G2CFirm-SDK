@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Optional row mappings for dense full-K products.
 use super::geometry::{MAX_BLOCKED_M, packed_columns};
-use super::{BLayout, Bf16Matrix, Error, Fp8Matrix, Fp32Gemm, Gemm, Input, LayoutError, MAX_M};
+use super::{
+    BLayout, Bf16Matrix, Error, Fp8Matrix, Fp32Gemm, Gemm, Input, LayoutError, MAX_DENSE_KN_K,
+    MAX_M,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rows {
@@ -13,6 +16,9 @@ pub(super) enum Rows {
     Loop(bool),
     Panel { height: u16, width: u16, hold: bool },
 }
+
+// Longest split reduction for every input format, height and memory.
+const SPLIT_K: u32 = 4096;
 
 // Output widths of the dense short-K N×K walks.
 const fn block_columns(n: u32) -> bool {
@@ -69,12 +75,15 @@ impl Gemm {
         Ok(g)
     }
 
-    /// Reuse each dense BF16 A block across all N columns on transposed
+    /// Reuse each dense A block across all N columns on transposed
     /// B. Each descriptor covers up to 128, 256 or 512 rows. Larger
     /// blocks can trade A reuse against output or B traffic. At N = 128
     /// or 256 only blocks above 256 rows use both engines. Recompute
     /// descriptor counts before budgeting lists. No extra stores.
     /// Plans taller than [MAX_M] keep 512-row blocks.
+    ///
+    /// Takes the geometry of [Self::bf16_nk] with BF16 inputs or with
+    /// FP8-143 inputs at exponent bias 7. Returns `None` otherwise.
     pub fn with_row_block(mut self, rows: u32) -> Option<Self> {
         let [m, k, n] = self.dimensions();
         if !matches!(rows, 128 | 256 | 512)
@@ -82,7 +91,14 @@ impl Gemm {
             || m < 96
             || !m.is_multiple_of(32)
             || self.b_layout() != BLayout::Nk
-            || self.input() != Input::Bf16
+            || !matches!(
+                self.input(),
+                Input::Bf16
+                    | Input::Fp8_143 {
+                        bias_a: 7,
+                        bias_b: 7
+                    }
+            )
             || k > 1024
             || !k.is_multiple_of(128)
             || !block_columns(n)
@@ -107,11 +123,17 @@ impl Fp32Gemm {
     /// Requires dense aligned HBM or SRAM, N=128 or 256, K=256..=4096 in steps of 128
     /// and M a multiple of 16. This changes the tile count and B traffic.
     /// The FP32 constructors select this mapping for M above 2048.
+    ///
+    /// BF16 products also take K above 4096, in steps of 128 through
+    /// [MAX_DENSE_KN_K], with M at most 2048 and all operands in user HBM.
+    /// Each tile still covers up to 512 rows. Device runs used K = 4224,
+    /// 8192 and the lengths listed at [Self::new].
     pub fn with_split_rows(mut self) -> Option<Self> {
         let [m, k, n] = self.dimensions();
         if !m.is_multiple_of(16)
             || !matches!(n, 128 | 256)
-            || !(256..=4096).contains(&k)
+            || (k > SPLIT_K && !self.long_split())
+            || k < 256
             || !k.is_multiple_of(128)
             || self.b_layout() != BLayout::Kn
             || !matches!(
@@ -129,6 +151,19 @@ impl Fp32Gemm {
         }
         self.0.layout.rows = Rows::Split;
         Some(self)
+    }
+
+    // Longer split reductions have run only on BF16 operands in HBM, below
+    // the heights that need stock windows.
+    fn long_split(&self) -> bool {
+        let [m, k, _] = self.dimensions();
+        k <= MAX_DENSE_KN_K
+            && m <= MAX_M
+            && self.input() == Input::Bf16
+            && self
+                .matrix_spans()
+                .iter()
+                .all(|&(at, _)| super::is_valid_user_hbm_va(at))
     }
 
     /// True for the two disjoint, simultaneously active row planes.
@@ -346,15 +381,15 @@ impl Fp32Gemm {
     /// and engine 1 the second half, 256 rows per loop step. Each engine
     /// signals once after its last step.
     ///
-    /// Requires the [Self::with_split_rows] geometry with M a multiple of
-    /// 512 from 1024 through 8192. Set `keep` to hold B in the matrix
-    /// engine's input scratch buffers across the row loop. That requires
-    /// K × (input bytes) ≤ 4096, for example K ≤ 2048 for BF16. Returns
-    /// `None` otherwise. [Self::tile_count] becomes one.
+    /// Requires the [Self::with_split_rows] geometry with K at most 4096
+    /// and M a multiple of 512 from 1024 through 8192. Set `keep` to hold
+    /// B in the matrix engine's input scratch buffers across the row loop.
+    /// That requires K × (input bytes) ≤ 4096, for example K ≤ 2048 for
+    /// BF16. Returns `None` otherwise. [Self::tile_count] becomes one.
     pub fn with_split_loop(mut self, keep: bool) -> Option<Self> {
         let [m, k, _] = self.dimensions();
         self = self.with_split_rows()?;
-        if !loop_rows(m) || (keep && k * self.input().bytes() > 4096) {
+        if !loop_rows(m) || k > SPLIT_K || (keep && k * self.input().bytes() > 4096) {
             return None;
         }
         self.0.layout.rows = Rows::Loop(keep);

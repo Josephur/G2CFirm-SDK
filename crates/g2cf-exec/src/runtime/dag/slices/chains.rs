@@ -327,7 +327,8 @@ pub fn chain_sweep(path: &Path, reverse: bool) -> Result<()> {
             s.release(batch)?;
             let counts = delta(s.completions(), before);
             let advance = s.compute_pi().wrapping_sub(pi);
-            let bank_copies = first_bytes.div_ceil(STAGING) + last.bytes().div_ceil(STAGING);
+            let count = |bytes| first_bytes.div_ceil(bytes) + last.bytes().div_ceil(bytes);
+            let (bank_copies, bank_reads) = (count(STAGING), count(DagSession::READ_PIECE_BYTES));
             let executions = 2 * (WARM + TIMED + 1) as u64;
             // Four rows per trial, one program, two trace images (read back
             // before and after), four bank checks and two final image checks.
@@ -336,7 +337,7 @@ pub fn chain_sweep(path: &Path, reverse: bool) -> Result<()> {
             let expected = [
                 ROWS as u64 * executions + Dag::MAX_CHAINS as u64,
                 4 * executions + bank_copies + 3 + 9,
-                4 * executions + 4 * bank_copies + 7 + 10,
+                4 * executions + 4 * bank_reads + 7 + 10,
             ];
             if counts != expected || u64::from(advance) <= CCB {
                 return Err(format!(

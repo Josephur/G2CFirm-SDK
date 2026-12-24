@@ -5,8 +5,11 @@
 use super::{BLayout, Error, Gemm, Input, K, MAX_M, N, TILE_ROWS, matrix_end};
 use core::fmt;
 
-/// Maximum K of the general, strided BF16 planner.
+/// Maximum K of the general, strided BF16 planner. Dense K×N products
+/// with a direct FP32 store reach [MAX_DENSE_KN_K].
 pub const MAX_BF16_K: u32 = 8192;
+/// Maximum K of the dense BF16 K×N products in [super::Fp32Gemm::new].
+pub const MAX_DENSE_KN_K: u32 = 32768;
 /// Maximum FP8 reduction encoded by the opt-in strided planner.
 pub const MAX_FP8_K: u32 = 8192;
 /// Tallest row-blocked plan. Heights above [MAX_M] are multiples of
@@ -227,6 +230,10 @@ impl Gemm {
     /// end in a partial line or require multiple tiles. B has K rows of N
     /// elements for [`BLayout::Kn`] and N rows of K for [`BLayout::Nk`].
     /// Supply the remaining byte capacity of each view at the given address.
+    ///
+    /// M may also be a multiple of 512 from 2560 through 8192 when the
+    /// views are in user HBM and the product fits [Self::with_row_block].
+    /// The returned plan already uses 512-row blocks.
     pub fn fp8_143(
         m: u32,
         k: u32,

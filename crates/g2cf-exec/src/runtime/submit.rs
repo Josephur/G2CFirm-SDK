@@ -2,8 +2,10 @@
 //! A port has a single producer. Ordinary submissions drain exactly once.
 //! The opt-in compute queue retains byte and completion credits until observed.
 mod credits;
+mod reads;
 pub(super) use credits::Credits;
 pub use credits::StreamStats;
+pub(super) use reads::PIECE as READ_PIECE;
 
 use super::*;
 use crate::packets::{Ccb, Completion, Direction, Job, Transfer};
@@ -334,7 +336,8 @@ impl Session {
 
     // Let a synchronous consumer inspect a single transfer in place. The
     // borrow ends before another DMA can use staging. Larger images retain
-    // the normal chunked download and a contiguous CPU copy.
+    // the normal chunked download and a contiguous CPU copy. Callers that
+    // accept pieces use read_pieces instead.
     pub(super) fn consume_download<T>(
         &mut self,
         src: Span,

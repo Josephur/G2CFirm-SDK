@@ -74,6 +74,14 @@ fn wide_tiles(op: &Operation) -> Option<usize> {
     (count > LONG_LIMIT).then_some(count)
 }
 
+// Whether a row block was selected on this plan. Selecting the same
+// height again returns an equal plan, and no other height does.
+fn row_blocked(g: &g2cf_mme_desc::Gemm) -> bool {
+    [128, 256, 512]
+        .into_iter()
+        .any(|rows| g.with_row_block(rows) == Some(*g))
+}
+
 // Eligibility is identical for both cutting passes. A wider transposed
 // product is an indivisible sequence of complete lists, handled separately.
 // Both formats encode one descriptor per column tile, and each descriptor
@@ -378,11 +386,13 @@ impl Dag {
                         Operation::Fp32(g) if tiled => fp32_tiles(g),
                         // A short dense transposed BF16 product fits
                         // one complete N walk per row tile on this path.
+                        // So does an FP8 product cut into row blocks. Its
+                        // 64-row tiles keep their earlier lists.
                         Operation::Gemm(g)
                             if tiled
                                 && partition.is_stock_only()
                                 && g.b_layout() == g2cf_mme_desc::BLayout::Nk
-                                && g.input() == g2cf_mme_desc::Input::Bf16
+                                && (g.input() == g2cf_mme_desc::Input::Bf16 || row_blocked(g))
                                 && g.dimensions()[1] <= 1024
                                 && (2..=LONG_LIMIT).contains(&(g.tile_count() as usize)) =>
                         {

@@ -424,3 +424,58 @@ fn updated_programs_refuse_marker_worker_and_split_trace_images() {
         assert_eq!(d.split_worker_markers(storage).err(), job);
     }
 }
+
+// Neighbours in one list are encoded as register deltas. Each strict
+// product must select its type, and each ordinary one must restore it.
+#[test]
+fn strict_and_ordinary_neighbours_each_load_their_own_type() {
+    let buffers = [0, 1, 2, 3, 4, 5, 6, 7].map(slot);
+    let [a, w, c, u, x, y, z, last] = buffers;
+    let build = |strict: bool| {
+        let nodes = vec![
+            kn(96, [a, w, c]),
+            kn(96, [a, w, u]),
+            kn(96, [a, w, x]),
+            update(kn(96, [a, w, c])),
+            update(kn(96, [a, w, u])),
+            half(96, [a, w, y], Some(KHalf::Upper)),
+            kn(96, [a, w, z]),
+            kn(96, [c, u, last]),
+        ];
+        let mut nodes = infer(nodes, &buffers).unwrap();
+        for id in [1, 3, 5, 6] {
+            let Operation::DenseF32(g) = &mut nodes[id].op else {
+                unreachable!()
+            };
+            if strict {
+                *g = g.strict();
+            }
+        }
+        nodes
+    };
+    let [plain, mixed] = [false, true].map(build);
+    let graphs = [&plain, &mixed].map(|nodes| {
+        let d = stock(nodes, &buffers, &[]).unwrap();
+        check_registers(&d, nodes, &[]);
+        d
+    });
+    // Only the static programs grow. Work and completions are the same.
+    assert_eq!(
+        graphs
+            .each_ref()
+            .map(|d| (d.issued_mme_wds, d.increments())),
+        [(8, 1); 2]
+    );
+    assert_ne!(graphs[0].image, graphs[1].image);
+    for (l, r) in plain.iter().zip(&mixed) {
+        assert_eq!(l.after, r.after);
+        let [l, r] = [l, r].map(|n| accesses(&n.op, &buffers).unwrap());
+        assert_eq!(l.len(), r.len());
+        for (l, r) in l.iter().zip(&r) {
+            assert_eq!(
+                (l.span, l.write, l.kind, l.dense, &l.axes),
+                (r.span, r.write, r.kind, r.dense, &r.axes)
+            );
+        }
+    }
+}

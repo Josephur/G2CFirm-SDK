@@ -4,7 +4,8 @@
 //! Gaudi 2 HL-225 two-engine GEMM, with no allocation or runtime dependencies.
 //!
 //! [DenseF32Batch] uses native FP32 operands and a hardware batch loop.
-//! [Fp32Gemm] supports either B layout and a direct FP32 store.
+//! [Fp32Gemm] supports either B layout and a direct FP32 store. Dense BF16
+//! K×N products of 128 or 256 columns reduce up to K=32768 in one store.
 //! [Gemm::fp8_143] and [Fp32Gemm::fp8_143] accept strided FP8-143
 //! matrices, including transposed B and independent hardware biases.
 //! [Gemm::bf16_long_nk] and [Gemm::fp8_143_long_nk] use packed N×K
@@ -59,7 +60,7 @@ pub use dense_f32::{
 pub use encode::PairedReduction;
 pub use fp32::{BLayout, BatchError, Fp32Batch, Fp32Gemm, Fp32Matrix};
 use geometry::Layout;
-pub use geometry::{Bf16Matrix, Fp8Matrix, LayoutError, MAX_BF16_K, MAX_FP8_K};
+pub use geometry::{Bf16Matrix, Fp8Matrix, LayoutError, MAX_BF16_K, MAX_DENSE_KN_K, MAX_FP8_K};
 
 #[cfg(test)]
 mod tests;
@@ -68,7 +69,7 @@ mod tests;
 pub const K: u32 = 2048;
 /// Output width of [`Gemm::new`], in elements.
 pub const N: u32 = 1024;
-/// Largest height of an ordinary GEMM plan, in rows. Row-blocked BF16
+/// Largest height of an ordinary GEMM plan, in rows. Row-blocked
 /// N×K and split FP32 K×N plans also accept multiples of 512 through 8192.
 pub const MAX_M: u32 = G2CF_MME_MAX_ROWS_V2;
 /// Maximum rows in one activation per engine.

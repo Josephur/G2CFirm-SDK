@@ -3,7 +3,7 @@
 //! Every MME command is replayed against its descriptor on both engines.
 use super::mixed_pipeline::check_registers;
 use super::*;
-use g2cf_mme_desc::{BLayout, Fp8Matrix, Fp32Gemm};
+use g2cf_mme_desc::{BLayout, DenseF32Batch, Fp8Matrix, Fp32Gemm};
 
 const A_AT: u64 = BASE + (64 << 20);
 const B_AT: u64 = BASE + (128 << 20);
@@ -149,6 +149,187 @@ fn taller_blocks_and_row_loops_replay_one_descriptor_per_activation() {
         assert_eq!(d.increments(), 1);
         check_registers(&d, &nodes, &[]);
     }
+}
+
+/// FP8-143 N×K products with a BF16 or FP32 store.
+fn byte([m, k, n]: [u32; 3], fp32: bool, c: u64) -> Operation {
+    let (a, b) = (fp8(A_AT, m, k), fp8(B_AT, n, k));
+    if fp32 {
+        Operation::Fp32(Fp32Gemm::fp8_143(m, k, n, BLayout::Nk, a, b, f32m(c, m, n)).unwrap())
+    } else {
+        Operation::Gemm(Gemm::fp8_143(m, k, n, BLayout::Nk, a, b, bf(c, m, n)).unwrap())
+    }
+}
+
+fn blocks(op: Operation, rows: u32) -> Operation {
+    match op {
+        Operation::Gemm(g) => Operation::Gemm(g.with_row_block(rows).unwrap()),
+        Operation::Fp32(g) => Operation::Fp32(g.with_row_block(rows).unwrap()),
+        _ => unreachable!(),
+    }
+}
+
+fn looped(op: Operation) -> Operation {
+    match op {
+        Operation::Gemm(g) => Operation::Gemm(g.with_row_loop().unwrap()),
+        Operation::Fp32(g) => Operation::Fp32(g.with_row_loop().unwrap()),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn fp8_row_blocks_and_loops_take_one_list_in_stock_windows() {
+    let auth = kernel(&[0; 32]);
+    for fp32 in [false, true] {
+        let mut ops = vec![];
+        for (m, k) in [
+            (512, 256),
+            (800, 128),
+            (2048, 512),
+            (4096, 512),
+            (8192, 256),
+        ] {
+            let op = byte([m, k, 4096], fp32, C_AT);
+            if m <= 2048 {
+                ops.push((blocks(op.clone(), 128), m.div_ceil(128)));
+            }
+            ops.push((blocks(op.clone(), 512), m.div_ceil(512)));
+            if m >= 1024 {
+                ops.push((looped(op), 1));
+            }
+        }
+        for (op, count) in ops {
+            assert_eq!(tiles(&op), count);
+            let nodes = chain(&auth, op);
+            let d = stock(&nodes, &buffers(), &auth).unwrap();
+            assert_eq!((d.issued_mme_wds, d.stock_mme_wds), (count, count));
+            assert_eq!(d.increments(), 1);
+            check_registers(&d, &nodes, &[]);
+        }
+        // Loops and products above 2048 rows need the stock windows.
+        for op in [
+            looped(byte([1024, 256, 4096], fp32, C_AT)),
+            byte([2560, 256, 4096], fp32, C_AT),
+        ] {
+            let nodes = [Node { op, after: vec![] }];
+            let policy = Signaling::Fused {
+                table: None,
+                depth: 8,
+                policy: Fusion::TiledMixed,
+            };
+            let d = Dag::new_with_capabilities(
+                &nodes,
+                &buffers(),
+                commands(),
+                &[KernelBinding::from_authenticated(code(), &auth)],
+                &pool(),
+                None,
+                policy,
+            );
+            assert_eq!(d.err(), Some(PacketError::Sync));
+        }
+    }
+    // Ordinary tiled lists take FP32 blocks of any height and, as with
+    // the other packed products, BF16 stores of up to 256 rows.
+    for (m, fp32, completions) in [
+        (256, false, 1),
+        (512, false, 4),
+        (256, true, 1),
+        (512, true, 1),
+    ] {
+        let nodes = [Node {
+            op: blocks(byte([m, 256, 4096], fp32, C_AT), 128),
+            after: vec![],
+        }];
+        let d = Dag::new_with_capabilities(
+            &nodes,
+            &buffers(),
+            commands(),
+            &[KernelBinding::from_authenticated(code(), &auth)],
+            &pool(),
+            None,
+            Signaling::Fused {
+                table: None,
+                depth: 8,
+                policy: Fusion::TiledMixed,
+            },
+        )
+        .unwrap();
+        assert_eq!((d.issued_mme_wds, d.increments()), (m / 128, completions));
+        if completions == 1 {
+            check_registers(&d, &nodes, &[]);
+        }
+    }
+    // The 64-row tiles of a BF16 store keep one completion each.
+    let plain = [Node {
+        op: byte([2048, 256, 4096], false, C_AT),
+        after: vec![],
+    }];
+    assert!(matches!(
+        stock(&plain, &buffers(), &auth),
+        Err(PacketError::Tiles {
+            tiles: 32,
+            completions: 32,
+            ..
+        })
+    ));
+}
+
+// Two products of the full height take turns in one score buffer. In parts
+// of 2048 rows the first part would rewrite bytes that a reader of the
+// whole buffer has seen, which the reuse check refuses.
+#[test]
+fn a_reused_score_buffer_is_rewritten_by_one_tall_fp8_product() {
+    let shape = [4096, 512, 4096];
+    let slot = span(256 << 20, 64 << 20);
+    // Any later reader of the whole buffer.
+    let reader = |c| {
+        let view = |at| Fp32Matrix::new(at, 64 << 20, 128);
+        let g = DenseF32Batch::new(
+            1024,
+            [128; 3],
+            BLayout::Kn,
+            view(C_AT),
+            view(C_AT + (64 << 20)),
+            view(c),
+        );
+        Operation::DenseF32(g.unwrap())
+    };
+    let free = |op| Node { op, after: vec![] };
+    let score = || looped(byte(shape, true, C_AT));
+    let mut nodes = vec![
+        free(score()),
+        free(reader(C_AT + (128 << 20))),
+        free(score()),
+        free(reader(C_AT + (192 << 20))),
+    ];
+    let all = buffers();
+    assert_eq!(
+        Dag::with_tiled_reuse(nodes.clone(), &all, &[slot]).err(),
+        Some(PacketError::Address)
+    );
+    nodes[2].after = vec![1];
+    let nodes = Dag::with_tiled_reuse(nodes, &all, &[slot]).unwrap();
+    let after: Vec<_> = nodes.iter().map(|n| n.after.as_slice()).collect();
+    assert_eq!(after, [&[][..], &[0], &[1], &[2]]);
+    let half = |first: u64| {
+        let (a, b) = (fp8(A_AT + first * 512, 2048, 512), fp8(B_AT, 4096, 512));
+        let c = f32m(C_AT + first * 4096 * 4, 2048, 4096);
+        Operation::Fp32(Fp32Gemm::fp8_143(2048, 512, 4096, BLayout::Nk, a, b, c).unwrap())
+    };
+    let mut parts = nodes[..2].to_vec();
+    parts.push(Node {
+        op: half(0),
+        after: vec![1],
+    });
+    parts.push(Node {
+        op: half(2048),
+        after: vec![1],
+    });
+    assert_eq!(
+        Dag::with_tiled_reuse(parts, &all, &[slot]).err(),
+        Some(PacketError::Address)
+    );
 }
 
 #[test]

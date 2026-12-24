@@ -33,6 +33,9 @@ cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo doc --workspace --no-deps --locked --offline
 cargo run --locked --offline -p g2cf-exec --example fp8_pipeline
 cargo run --locked --offline -p g2cf-exec --example dense_f32 -- offline
+cargo run --locked --offline -p g2cf-exec --example long_kn -- offline
+cargo run --locked --offline -p g2cf-exec --example fp8_rows -- offline
+cargo run --locked --offline -p g2cf-exec --example host_reads -- offline
 cargo run --locked --offline -p g2cf-exec --example window_timeline
 cargo run --locked --offline -p g2cf-exec --example compact_tiles -- offline
 cargo run --locked --offline -p g2cf-exec --example compact_windows -- offline
@@ -61,6 +64,46 @@ use a C11 compiler (`cc` or `CC`) to build temporary test libraries.
 They need no vendor installation or hardware.
 
 ## Snapshots
+
+### Longer reductions, strict FP32, FP8 row loops and faster host reads
+
+Descriptors of existing plans and image pins are unchanged.
+
+* `Fp32Gemm::new` takes dense BF16 K×N products with K through
+  `MAX_DENSE_KN_K`, 32,768, in steps of 128. Each output is one sum with one
+  store. N is 128 or 256, M at most 2,048, and all operands are in user HBM.
+  Call `with_split_rows` for one tile per 512 rows. On one HL-225 that took
+  47.8 µs instead of 178.3 µs at K = 32,768. `MAX_BF16_K` stays 8,192 for
+  other products.
+* `DenseF32Batch::strict` computes each output as a chain of fused
+  multiply-adds in ascending K order, which vector or host code can repeat
+  bit for bit. It is slower than the default type. See
+  [strict accumulation](crates/g2cf-exec/README.md#strict-accumulation).
+* `with_row_block` and `with_row_loop` take FP8-143 N×K products with both
+  exponent biases at 7, for BF16 and FP32 stores. Every output had the same
+  bits as with 64-row tiles. On one HL-225 no tested shape was slower, and
+  4,096 × 512 × 4,096 with an FP32 store took 64.9 µs instead of 111.1 µs.
+* `DagSession::consume_range`, also on flights and prefetch sessions, lends a
+  resident range to the host in pieces without a vector. With one copy,
+  1 GiB took 179 ms instead of 974 ms on a busy server. `download_range`
+  keeps its signature and took 371 ms instead of 849 ms. See
+  [reading results](crates/g2cf-exec/README.md#reading-results-on-the-host).
+
+When upgrading:
+
+* `completions()` counts one RX completion per
+  `DagSession::READ_PIECE_BYTES` (1 MiB) of a read instead of one per 8 MiB.
+* `Gemm::fp8_143` and `Fp32Gemm::fp8_143` return a plan for N×K products of
+  2,560 to 8,192 rows that fit `with_row_block`. They returned `Error::Rows`
+  before. These plans and all row loops need `prepare_tiled_windows`.
+* FP8 row blocks with a BF16 store share one list there. Recompute credits
+  after you select a row mapping.
+
+Outputs matched host models on one HL-225. The long products ran with operand
+magnitudes from 2^-5 to 2^4. Compare bits on your own data if it is outside
+that range. No complete model was run.
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/300fe29841a00e07ddfbfd70b36e4903e2cc6a0a)
+corresponds to upstream revision `1d45aa85`.
 
 ### Shared FP32 lists, mixed Compact owners and host compilation
 
@@ -331,7 +374,7 @@ boundaries. Keep the original plan where a shorter list costs more.
 
 | Operation | Input views | Choice |
 | --- | --- | --- |
-| Wide columns, short K | Dense BF16 A and transposed B. K 128–1024 by 128, N 128, 256 or 512–4096 by 512 | `Gemm::bf16_nk` stores BF16. Use `Fp32Gemm::new` with `BLayout::Nk` for FP32 output. Both support `with_row_block(rows)` with 128, 256 or 512 rows for M = 96–2048 in steps of 32. M may also be a multiple of 512 through 8192 with 512-row blocks. |
+| Wide columns, short K | Dense BF16 or FP8-143 (both biases 7) A and transposed B. K 128–1024 by 128, N 128, 256 or 512–4096 by 512 | `Gemm::bf16_nk` stores BF16. Use `Fp32Gemm::new` with `BLayout::Nk` for FP32 output, or the `fp8_143` constructors for FP8 inputs. All support `with_row_block(rows)` with 128, 256 or 512 rows for M = 96–2048 in steps of 32. M may also be a multiple of 512 through 8192 with 512-row blocks. |
 | Narrow columns | Dense BF16 or FP8-143 A and B, `BLayout::Kn`, K 256–4096 by 128, N = 128 or 256 | `Fp32Gemm::with_split_rows()` divides a block of up to 512 rows between both engines. Requires M divisible by 16. Both engines read B, which can cost more for small M. The FP32 constructors select this mapping for M above 2048, in multiples of 512 through 8192. |
 | Long K | Dense BF16 or FP8-143, B in HBM as N rows of K. M 256–1024 by 256. K 128–32768 and N 128–262144, both by 128 | `Gemm::bf16_panel_nk` and `Gemm::fp8_143_panel_nk` store BF16. `with_panel_walk(height, width, hold)` selects a height of 256 or 512 dividing M and a width of 512–32768 by 512. |
 
@@ -648,6 +691,9 @@ from upstream revision `63cbdb259532ef9ef48b75f0b990ad05c915e7ec`.
 Shared FP32 tile lists, windows on Compact owners, host compilation, shared
 run-table pages, table retention and the 224 MiB Compact arena come from
 upstream revision `1d45aa8542700a9393653b40234720e5c9af3551`.
+
+Longer BF16 reductions, strict FP32 accumulation, FP8 row loops and host
+reads in pieces come from upstream revision `cf5d911c0aec643f9de45503fe0686d098e4f1bb`.
 
 ## License
 

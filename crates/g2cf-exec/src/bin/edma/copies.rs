@@ -313,7 +313,8 @@ pub(super) fn flights(selective: bool) -> Result<()> {
             }
             Ok(())
         })?;
-        if s.completions() != [before[0] + 4, before[1] + 6, before[2] + 6] {
+        let reads = 6 * (LEN as u64).div_ceil(DagSession::READ_PIECE_BYTES);
+        if s.completions() != [before[0] + 4, before[1] + 6, before[2] + reads] {
             return Err("flight CG mismatch".into());
         }
     }

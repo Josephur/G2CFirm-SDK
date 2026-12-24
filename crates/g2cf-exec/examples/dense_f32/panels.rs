@@ -64,7 +64,7 @@ pub fn cases(pilot: bool) -> Vec<Case> {
     out
 }
 
-fn mix(mut v: u32) -> u32 {
+pub(super) fn mix(mut v: u32) -> u32 {
     v ^= v >> 16;
     v = v.wrapping_mul(0x7feb_352d);
     v ^= v >> 15;
@@ -80,7 +80,7 @@ fn integer(i: usize, first: bool, salt: u32) -> i32 {
     if v & 0x2000 == 0 { mag } else { -mag }
 }
 
-fn guard(stack: &[f32], count: usize, seed: u32) -> Vec<u8> {
+pub(super) fn guard(stack: &[f32], count: usize, seed: u32) -> Vec<u8> {
     let plane = stack.len() / count;
     let tail = (8 - count % 8) % 8 * plane * 4;
     let mut data = vec![0; PAD * 2 + stack.len() * 4 + tail];

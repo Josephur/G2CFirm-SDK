@@ -363,3 +363,54 @@ fn selections_change_only_their_descriptor_fields() {
         (0, 64)
     );
 }
+
+// The strict type changes the two FP32 type fields and nothing else, for
+// every storage order, at counts on both sides of 256 and with either
+// selection. Copies and rebuilt selections keep it.
+#[test]
+fn strict_type_survives_every_path_and_changes_only_the_type_fields() {
+    let types = |g: &DenseF32Batch, cp: u32| {
+        let sob = 0xfc10_0000 + cp * 0x40_0000;
+        let mut words = *g.selected_descriptor(0, cp, sob).unwrap().words();
+        let types = words[10] >> 24;
+        words[10] &= 0x00ff_ffff;
+        (types, words)
+    };
+    for shape in (0..8).map(|bits| core::array::from_fn(|i| 64 << ((bits >> i) & 1))) {
+        for (at, layout) in [(false, Kn), (false, Nk), (true, Kn), (true, Nk)] {
+            for count in [1, 5, 8, 48, 192, 255, 256, 264, 384, 1024] {
+                let plain = bind(count, shape, layout, at);
+                let strict = plain.strict();
+                assert!(!plain.is_strict() && strict.is_strict());
+                assert_ne!(plain, strict);
+                assert_eq!(strict.strict(), strict);
+                assert_eq!(strict.selection(), None);
+                assert_eq!(strict.matrix_spans(), plain.matrix_spans());
+                for cp in 0..2 {
+                    assert_eq!(
+                        strict.descriptor(0, cp, 0),
+                        strict.selected_descriptor(0, cp, 0)
+                    );
+                }
+                let select: [fn(DenseF32Batch) -> _; 4] = [
+                    Ok,
+                    DenseF32Batch::add_to_output,
+                    |g| g.k_half(KHalf::Lower),
+                    |g| g.k_half(KHalf::Upper),
+                ];
+                for f in select {
+                    // Same envelope and errors, in either order of the calls.
+                    assert_eq!(f(strict), f(plain).map(DenseF32Batch::strict));
+                    let (Ok(x), Ok(y)) = (f(plain), f(strict)) else {
+                        continue;
+                    };
+                    assert_eq!((x.selection(), x.is_strict()), (y.selection(), false));
+                    for cp in 0..2 {
+                        let (ordinary, words) = types(&x, cp);
+                        assert_eq!((ordinary, types(&y, cp)), (0xaa, (0xee, words)));
+                    }
+                }
+            }
+        }
+    }
+}

@@ -210,10 +210,15 @@ fn taller_and_looped_plans_reject_unqualified_inputs() {
         let ldb = if layout == Kn { 512 } else { 256 };
         let fp8 = |bias| Fp8Matrix::new(A, u64::from(m * 256), 256, bias);
         let b8 = Fp8Matrix::new(B, u64::from(b_rows * ldb), ldb, 7);
-        assert_eq!(
-            Gemm::fp8_143(m, 256, 512, layout, fp8(7), b8, bf(C, m, 512)),
-            rows
-        );
+        // FP8 row blocks need both exponent biases at 7.
+        for bias in [3, 7] {
+            let g = Gemm::fp8_143(m, 256, 512, layout, fp8(bias), b8, bf(C, m, 512));
+            if layout == Nk && bias == 7 {
+                assert_eq!(g.unwrap().tile_count(), m / 512);
+            } else {
+                assert_eq!(g, rows);
+            }
+        }
     }
     assert_eq!(
         Fp32Gemm::new(
@@ -366,7 +371,7 @@ fn taller_and_looped_plans_reject_unqualified_inputs() {
         bf(C, 1024, 512),
     )
     .unwrap();
-    assert!(fp8_nk.with_row_loop().is_none());
+    assert_eq!(fp8_nk.with_row_loop().map(|g| g.tile_count()), Some(1));
 
     // Split loops need the split geometry, whole 512-row steps and a
     // B footprint of at most 4096 bytes per row to hold B.

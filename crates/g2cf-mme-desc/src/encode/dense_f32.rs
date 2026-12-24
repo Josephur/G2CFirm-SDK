@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Gaudi 2 Mme::Desc, ordinary FP32, one full reduction per matrix.
+//! Gaudi 2 Mme::Desc, native FP32, one full reduction per matrix.
 //! Each core runs one matrix or two 64×64 outputs. The third loop
 //! advances the entire group, with a single completion at the end.
 
@@ -70,7 +70,8 @@ impl DenseF32Batch {
         // Eight-way mode uses half accumulators. Roll once more after
         // an odd number of groups to return to a whole accumulator.
         let roll = u32::from(dual && groups % 2 == 1);
-        let fp32 = 10;
+        // e_mme_dt_fp32ieee or e_mme_dt_fp32, `specs/gaudi2/mme.h` (Tier B).
+        let fp32 = if self.is_strict() { 0x0e } else { 0x0a };
         d[HEADER] = u32::from(trans_a)
             | (u32::from(trans_b) << 1)
             | (roll << 8)

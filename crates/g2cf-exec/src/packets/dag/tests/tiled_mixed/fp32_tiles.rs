@@ -192,7 +192,7 @@ fn pages(d: &Dag) -> usize {
     d.image().1.len() / PAGE
 }
 
-const CUTS: [Shape; 12] = {
+const CUTS: [Shape; 14] = {
     use BLayout::{Kn, Nk};
     [
         shape([2048, 512, 4096], Nk, Cut::Block(512)),
@@ -200,6 +200,9 @@ const CUTS: [Shape; 12] = {
         shape([480, 128, 256], Nk, Cut::Block(128)),
         shape([2048, 4096, 256], Kn, Cut::Split),
         shape([1040, 256, 128], Kn, Cut::Split),
+        // Dense BF16 only.
+        shape([1024, 32768, 256], Kn, Cut::Split),
+        shape([100, 16384, 128], Kn, Cut::Plain),
         shape([1536, 4096, 512], Kn, Cut::Tall),
         shape([640, 256, 128], Nk, Cut::Tall),
         // Column tiles, including partial last rows and columns.
@@ -216,12 +219,14 @@ fn cuts() -> impl Iterator<Item = Shape> {
         let fp8 = Shape { fp8: true, ..s };
         let gap = Shape { gap: 64, ..s };
         let both = Shape { gap: 64, ..fp8 };
+        let long = s.dims[1] > 8192;
+        let plain = s.cut == Cut::Plain && !long;
         let whole_lines = s.dims[1].is_multiple_of(128);
         [
             Some(s),
-            (s.cut == Cut::Split || (s.cut == Cut::Plain && whole_lines)).then_some(fp8),
-            (s.cut == Cut::Plain).then_some(gap),
-            (s.cut == Cut::Plain && whole_lines).then_some(both),
+            ((s.cut == Cut::Split && !long) || (plain && whole_lines)).then_some(fp8),
+            plain.then_some(gap),
+            (plain && whole_lines).then_some(both),
         ]
         .into_iter()
         .flatten()

@@ -564,6 +564,18 @@ impl PrefetchSession<'_> {
         self.owner.download_range(src, offset, bytes)
     }
 
+    /// Read a drained result subrange in place. Reads keep residency, as
+    /// with [Self::download_range]. See [DagSession::consume_range].
+    pub fn consume_range(
+        &mut self,
+        src: ResidentBuffer,
+        offset: u64,
+        bytes: u64,
+        consume: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.owner.consume_range(src, offset, bytes, consume)
+    }
+
     /// Cumulative compute, TX and RX progress.
     pub fn completions(&self) -> [u64; 3] {
         self.owner.completions()

@@ -7,7 +7,12 @@ use g2cf_exec::{
 };
 use g2cf_mme_desc::DenseF32Batch;
 
-fn verify(s: &mut DagSession, buf: ResidentBuffer, expected: &[u8], label: &str) -> Result<()> {
+pub(super) fn verify(
+    s: &mut DagSession,
+    buf: ResidentBuffer,
+    expected: &[u8],
+    label: &str,
+) -> Result<()> {
     let got = s.download_range(buf, 0, expected.len() as u64)?;
     if got != expected {
         let bad = got

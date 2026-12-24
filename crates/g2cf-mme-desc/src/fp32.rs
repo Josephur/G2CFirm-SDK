@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Independent BF16 or FP8-143 products with a direct FP32 COut0 store.
 
-use super::{Bf16Matrix, Descriptor, Error, Fp8Matrix, Gemm, Input, LayoutError};
+use super::{
+    Bf16Matrix, Descriptor, Error, Fp8Matrix, Gemm, Input, LayoutError, MAX_BF16_K, MAX_DENSE_KN_K,
+    MAX_M, is_valid_user_hbm_va,
+};
 
 /// Physical row-major storage of the right operand. Logical B is always K × N.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +52,26 @@ impl Fp32Gemm {
     /// Dense Kn products of 128 × 4096 by 1024 or 2048 use one 128-row
     /// activation. See [Self::is_short_rows] for the conditions and
     /// [Self::without_short_rows] for the earlier 64-row tiles.
+    ///
+    /// # K above 8192
+    ///
+    /// Accepted for [BLayout::Kn] only, with K a multiple of 128 through
+    /// [MAX_DENSE_KN_K], N = 128 or 256, M in 1..=2048, dense strides
+    /// `[K, N, N]` and all three views 128-byte aligned in user HBM. The
+    /// plan has tiles of 64 rows. Use [Self::with_split_rows] for one tile
+    /// per 512 rows when M is a multiple of 16.
+    ///
+    /// Each output is one sum with one store. The engine adds eight
+    /// products a step in ascending K and rounds to FP32 once a step. An
+    /// aligned group of eight positions with zero weights in A leaves the
+    /// sum unchanged when B is finite there.
+    ///
+    /// Device runs covered K = 8320, 12288, 16384, 24704, 32640 and 32768
+    /// at both widths, with M = 1, 8, 64, 100 and 512 here and M = 16, 512,
+    /// 528 and 1024 as split rows. M = 2048 ran as split rows at K = 32768
+    /// and N = 256. The other accepted shapes are checked offline. Other
+    /// layouts, strides, widths, heights and SRAM operands have not run at
+    /// these lengths and return an error.
     pub fn new(
         m: u32,
         k: u32,
@@ -58,6 +81,9 @@ impl Fp32Gemm {
         b: Bf16Matrix,
         c: Fp32Matrix,
     ) -> Result<Self, LayoutError> {
+        if k > MAX_BF16_K {
+            return Self::long_kn([m, k, n], layout, a, b, c);
+        }
         Gemm::checked_bf16(
             [m, k, n],
             a,
@@ -69,10 +95,45 @@ impl Fp32Gemm {
         .map(|g| Self(g).or_short_rows())
     }
 
+    // Reductions past the general limit, restricted to the measured views.
+    fn long_kn(
+        [m, k, n]: [u32; 3],
+        layout: BLayout,
+        a: Bf16Matrix,
+        b: Bf16Matrix,
+        c: Fp32Matrix,
+    ) -> Result<Self, LayoutError> {
+        if layout != BLayout::Kn || k > MAX_DENSE_KN_K || !k.is_multiple_of(128) {
+            return Err(LayoutError::Reduction);
+        }
+        if !(1..=MAX_M).contains(&m) {
+            return Err(Error::Rows.into());
+        }
+        if !matches!(n, 128 | 256) {
+            return Err(LayoutError::Columns);
+        }
+        let views = [
+            (a.address, a.bytes, a.row_stride),
+            (b.address, b.bytes, b.row_stride),
+            (c.address, c.bytes, c.row_stride),
+        ];
+        if views.map(|(_, _, stride)| stride) != [k, n, n] {
+            return Err(LayoutError::Stride);
+        }
+        if views
+            .iter()
+            .any(|&(at, _, _)| !at.is_multiple_of(128) || !is_valid_user_hbm_va(at))
+        {
+            return Err(Error::Address.into());
+        }
+        Gemm::checked([m, k, n], Input::Bf16, layout, true, views, MAX_DENSE_KN_K).map(Self)
+    }
+
     /// Full-K FP8-143 product with a direct FP32 store. The geometry,
     /// storage order and bias restrictions of [`Gemm::fp8_143`] apply.
-    /// Kn products that fit [Self::with_split_rows] may also use M a
-    /// multiple of 512 from 2560 through 8192, as in [Self::new]. The
+    /// Products that fit [Self::with_row_block] (Nk) or
+    /// [Self::with_split_rows] (Kn) may also use M a multiple of 512
+    /// from 2560 through 8192, as in [Self::new]. The
     /// 128-row activation described there also applies.
     pub fn fp8_143(
         m: u32,

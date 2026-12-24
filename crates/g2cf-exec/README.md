@@ -249,7 +249,27 @@ parallel GEMMs and compute eDMA.
 Handle the new `Operation::DenseF32` variant in any
 exhaustive matches. For a residual, append an FP32 TPC add before
 inferring dependencies. The product is stored first. Accumulation order
-and rounding can differ from a scalar CPU loop or a fused state update.
+and rounding can differ from a scalar CPU loop or a fused state update,
+unless the batch is strict.
+
+### Strict accumulation
+
+`batch.strict()` selects FP32 type 0x0e instead of 0x0a. Every output is then
+a plain chain of fused multiply-adds in ascending K order from +0. A result
+below the normal range becomes +0 after each step. Vector code or a host loop
+that follows the same rules gives the same bits.
+
+```rust
+let batch = DenseF32Batch::new(count, [m, k, n], BLayout::Kn, a, b, c)?.strict();
+```
+
+It works with every shape, count, storage order and selection. The default
+stays 0x0a, which is faster and accumulates in a device-specific order. On
+one HL-225, 128 products of 128 × 128 × 128 took 32.3 µs instead of 24.6 µs.
+See `DenseF32Batch::strict` for the rules for subnormals, NaN and infinities.
+An ordinary `fma` followed by a flush differs from them in one case: an
+exact result of 2^-126 × (1 − 2^-24) becomes zero. The `step` function of
+the [example](examples/dense_f32/strict.rs) handles it.
 
 ### Output updates and K halves
 
@@ -303,10 +323,12 @@ target/release/examples/dense_f32 check-add target/fp32-add.bin
 
 All other modes require the stock preflight, an exclusive device lease
 and a separate process per run. Use `pilot` before `full` for products,
+`strict-pilot` before `strict` for the strict type,
 then `chain-pilot target/fp32-add.bin` before `chain target/fp32-add.bin`
 for alternating TPC and MME operations. The paired comparisons use
 `forward` and `reverse` for products, or `add-forward` and `add-reverse`
-with the add text path for a dependent residual.
+with the add text path for a dependent residual. `strict-forward` and
+`strict-reverse` compare the two FP32 types.
 `pages target/fp32-add.bin` compares offline page counts with the pages a
 session keeps and places programs in a fragmented command arena.
 `check-add` prints the same counts without a device.
@@ -320,6 +342,18 @@ predecessors. Dense, aligned subviews may cover adjacent producer slices
 of the same element type. The graph rejects gaps and conflicting writes.
 Keep the session and resources alive until every submission has drained.
 Use selective download for readback.
+
+### Reading results on the host
+
+`download_range` returns a new vector. For large or repeated reads, use
+`consume_range(buffer, offset, bytes, |piece| ...)`. It lends the bytes in
+ascending pieces of `DagSession::READ_PIECE_BYTES`, with a shorter last one.
+Copy what you need during the call: the next piece may already be on its
+way. An error or panic from the closure ends the read after the transfer in
+flight completes, and the session stays usable. A panic inside
+`with_flights` with an outstanding ticket still taints it. A failed transfer
+always taints the session. The [example](examples/host_reads.rs) runs
+offline by default.
 
 The runtime checks free capacity in the SCAL pool before reserving
 HBM. It can fall back to multiple segments on fragmentation. For

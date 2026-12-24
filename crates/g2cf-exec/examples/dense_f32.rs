@@ -16,12 +16,15 @@ mod pages;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[path = "dense_f32/panels.rs"]
 mod panels;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[path = "dense_f32/strict.rs"]
+mod strict;
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 fn main() -> panels::Result<()> {
     use g2cf_exec::runtime::dag::{DagConfig, DagSession};
     use std::io::Read;
-    const USAGE: &str = "usage: dense_f32 [offline | pilot | full | forward | reverse | {check-add | chain-pilot | chain | add-forward | add-reverse | pages} add.bin | arena add.bin MIB [--stock-sram] [--no-kernel | --planned | --choosing]]";
+    const USAGE: &str = "usage: dense_f32 [offline | pilot | full | forward | reverse | strict | strict-pilot | strict-forward | strict-reverse | {check-add | chain-pilot | chain | add-forward | add-reverse | pages} add.bin | arena add.bin MIB [--stock-sram] [--no-kernel | --planned | --choosing]]";
     let args: Vec<_> = std::env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("offline");
     if mode == "arena" {
@@ -32,6 +35,7 @@ fn main() -> panels::Result<()> {
         ("offline", 0 | 1) => {
             panels::offline()?;
             arena::offline()?;
+            strict::offline()?;
             return chain::offline();
         }
         ("check-add" | "chain-pilot" | "chain" | "add-forward" | "add-reverse" | "pages", 2) => {
@@ -48,6 +52,9 @@ fn main() -> panels::Result<()> {
                 _ => {}
             }
             Some(auth)
+        }
+        ("strict" | "strict-pilot" | "strict-forward" | "strict-reverse", 1) => {
+            return strict::main(mode);
         }
         ("pilot" | "full" | "forward" | "reverse", 1) => None,
         _ => return Err(USAGE.into()),

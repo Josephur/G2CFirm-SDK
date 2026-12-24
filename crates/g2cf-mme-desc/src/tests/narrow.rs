@@ -40,7 +40,7 @@ fn bytes([m, k, n]: [u32; 3], [a, b, c]: [u64; 3], bias: u8) -> Fp32Gemm {
 /// Replay all tiles. Every output line has one writer. An engine that
 /// writes also reads the matching A rows and the B columns it stores, once
 /// per row step unless B is held. Returns the rows written by each engine.
-fn replay_plan(g: &Gemm) -> [Vec<u32>; 2] {
+pub(super) fn replay_plan(g: &Gemm) -> [Vec<u32>; 2] {
     let [m, k, n] = g.dimensions();
     let [lda, ldb, ldc] = g.row_strides();
     let [(a, _), (b, _), (c, _)] = g.matrix_spans();

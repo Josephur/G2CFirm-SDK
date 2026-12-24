@@ -625,8 +625,27 @@ impl<'p> FlightQueue<'_, 'p> {
         let span = self.transfer(buf, offset, bytes, false)?;
         self.owner
             .session
-            .download(span)
-            .inspect_err(|_| self.abort())
+            .read_vec(span)
+            .map_err(|stop| stop.settle(|| self.abort()))
+    }
+
+    /// Like [DagSession::consume_range] for a subrange with no outstanding
+    /// device writes. Compute continues while `consume` runs. Its error
+    /// leaves the queue and all tickets usable. Its panic unwinds through
+    /// [DagSession::with_flights], which drains and taints the session if a
+    /// ticket is outstanding, as for any other panic there.
+    pub fn consume_range(
+        &mut self,
+        buf: ResidentBuffer,
+        offset: u64,
+        bytes: u64,
+        consume: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let span = self.transfer(buf, offset, bytes, false)?;
+        self.owner
+            .session
+            .read_pieces(span, consume)
+            .map_err(|stop| stop.settle(|| self.abort()))
     }
 }
 
