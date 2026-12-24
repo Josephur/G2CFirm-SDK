@@ -15,7 +15,7 @@ use g2cf_exec::{
         native::{Plan, Pointwise},
     },
 };
-use g2cf_mme_desc::{BLayout, Input};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Gemm, Input};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -24,6 +24,8 @@ pub enum Mode<'a> {
     Rows,
     Tails,
     Time(&'a str, bool),
+    /// Lists between other work, as in the step of a model.
+    Steps(&'a str, bool),
 }
 
 const PAD: usize = 4096;
@@ -337,7 +339,7 @@ impl<'a> Fixture<'a> {
             } else {
                 None
             },
-            routes: s.alloc_compact_routes(2 * WORDS as u64)?,
+            routes: s.alloc_compact_routes((2 * WORDS).max(4 * LAYERS * LAYER_WORDS) as u64)?,
         })
     }
 
@@ -541,6 +543,8 @@ fn check_tails(s: &mut DagSession, f: &Fixture<'_>) -> Result<()> {
     for early in [false, true] {
         s.set_compact_setup_policy(CompactSetupPolicy {
             end_trains_early: early,
+            // Also in programs where the default policy leaves it out.
+            end_fused_trains_early: early,
             ..policy
         })?;
         for name in GRAPHS {
@@ -819,6 +823,217 @@ fn timing(
     Ok(())
 }
 
+/// Layers of one program in [`Mode::Steps`].
+const LAYERS: usize = 4;
+/// Routed lists of a layer, and tiles of its stock product.
+const LISTS: usize = 6;
+const STOCK_TILES: usize = 32;
+const LAYER_WORDS: usize = LISTS * LIST + STOCK_TILES;
+/// Rows of a slot there.
+const STEP_ROWS: usize = 8;
+const STEP_ROUNDS: usize = 60;
+
+/// Work around the routed lists of a program. A layer has six routed lists: three side by
+/// side and three that follow them, each with its own copy of the route words.
+#[derive(Clone, Copy, PartialEq)]
+enum Beside {
+    /// Host route words and nothing but routed lists.
+    Nothing,
+    /// A TPC program writes the route words of each layer first.
+    Producer,
+    /// A TPC copy of its own for each list, right in front of it.
+    Copies,
+    /// Like `Producer`, with a stock product and a TPC copy before the lists and beside them.
+    Work,
+}
+
+fn layers(b: &DagBinder<'_>, f: &Fixture<'_>, input: Input, beside: Beside) -> Result<Vec<Node>> {
+    let one = |v: usize| v as u32;
+    // Copy lists of route words. All of them are equal in `next`.
+    let copy = |dst: Span, lists: usize| -> Result<Operation> {
+        let src = f.next.subspan(0, 4 * (LIST * lists) as u64)?;
+        let space = IndexSpace {
+            base: [0; 5],
+            grid: [1, one(lists), 1, 1, 1],
+            box_size: [1; 5],
+            first_tpc: 0,
+        };
+        let dims = [one(LIST), one(lists)];
+        let tensors = [Tensor::dense(src, &dims)?, Tensor::dense(dst, &dims)?];
+        let launch = b.tpc_launch(f.code, f.kernel, &tensors, &[0, 0], space, Cache::Prefetch)?;
+        Ok(Operation::Tpc(launch))
+    };
+    let mut nodes: Vec<Node> = vec![];
+    let mut done: Vec<usize> = vec![];
+    // Work descriptors so far. The words of a list are at its own position.
+    let mut position = 0;
+    for layer in 0..LAYERS {
+        let mut before = done.clone();
+        if beside == Beside::Work {
+            // A stock product and a small copy.
+            let at = |v: ResidentBuffer, i: usize| v.span().address() + (i << 20) as u64;
+            let g = Gemm::bf16(
+                64 * one(STOCK_TILES),
+                256,
+                1024,
+                Bf16Matrix::new(at(f.a, 0), 64 * STOCK_TILES as u64 * 512, 256),
+                Bf16Matrix::new(at(f.b, 0), 256 * 2048, 1024),
+                Bf16Matrix::new(at(f.c[1], 4 * layer), 64 * STOCK_TILES as u64 * 2048, 1024),
+            )?;
+            if g.tile_count() as usize != STOCK_TILES {
+                return Err(format!("{} stock tiles", g.tile_count()).into());
+            }
+            position += STOCK_TILES;
+            nodes.push(Node {
+                op: Operation::Gemm(g),
+                after: before,
+            });
+            before = vec![nodes.len() - 1];
+        }
+        let words = |i: usize, lists: usize| {
+            let at = 4 * (position + i * LIST) as u64;
+            f.routes.subspan(at, 4 * (LIST * lists) as u64)
+        };
+        if matches!(beside, Beside::Producer | Beside::Work) {
+            nodes.push(Node {
+                op: copy(words(0, LISTS)?, LISTS)?,
+                after: before,
+            });
+            before = vec![nodes.len() - 1];
+        }
+        if beside == Beside::Work {
+            let dst = f.c[1].subspan((16 << 20) + 4096 * layer as u64, 256)?;
+            nodes.push(Node {
+                op: copy(dst, 1)?,
+                after: before.clone(),
+            });
+        }
+        let mut trains = vec![];
+        for i in 0..LISTS {
+            let shape = dense(if i < LISTS / 2 { 2304 } else { 1152 }, 768, input);
+            let mut after = if i < LISTS / 2 {
+                before.clone()
+            } else {
+                trains[..LISTS / 2].to_vec()
+            };
+            if beside == Beside::Copies {
+                nodes.push(Node {
+                    op: copy(words(i, 1)?, 1)?,
+                    after: before.clone(),
+                });
+                after.push(nodes.len() - 1);
+            }
+            let [a_bytes, c_bytes] = shape.rows_bytes(STEP_ROWS * LIST);
+            let at = (LISTS * layer + i) as u64 * c_bytes as u64;
+            let train = CompactTrain::with_layout(
+                one(shape.k),
+                one(shape.n),
+                one(STEP_ROWS),
+                one(LIST),
+                &[(one(LIST), input)],
+                f.a.subspan(PAD as u64, a_bytes as u64)?,
+                f.b.subspan(0, (EXPERTS * shape.matrix_bytes()) as u64)?,
+                one(EXPERTS),
+                one(shape.matrix_bytes()),
+                f.c[0].subspan(at, c_bytes as u64)?,
+                words(i, 1)?,
+                shape.layout,
+                shape.pitches().map(one),
+            )?;
+            nodes.push(Node {
+                op: Operation::CompactMme(train),
+                after,
+            });
+            trains.push(nodes.len() - 1);
+        }
+        done = trains[LISTS / 2..].to_vec();
+        position += LISTS * LIST;
+    }
+    Ok(nodes)
+}
+
+/// Name of an arm, `end_trains_early` and `end_fused_trains_early`.
+const STEP_ARMS: [(&str, bool, bool); 3] = [
+    ("every-slot", false, false),
+    ("early-end", true, true),
+    ("default", true, false),
+];
+
+/// Whole programs of [`layers`] with every slot completed, with the early
+/// end, and as the default policy chooses, for lists whose live slots stand
+/// first.
+fn steps(s: &mut DagSession, f: &Fixture<'_>, label: &str, reverse: bool) -> Result<()> {
+    let order = if reverse { "reverse" } else { "forward" };
+    let policy = CompactSetupPolicy::default();
+    for (name, input) in [("fp8", FP8), ("bf16", BF16)] {
+        f.load(s, dense(2304, 768, input), STEP_ROWS * LIST)?;
+        for (kind, beside) in [
+            ("lists", Beside::Nothing),
+            ("producer", Beside::Producer),
+            ("work", Beside::Work),
+            ("copies", Beside::Copies),
+        ] {
+            let mut programs = vec![];
+            for (_, early, fused) in STEP_ARMS {
+                s.set_compact_setup_policy(CompactSetupPolicy {
+                    end_trains_early: early,
+                    end_fused_trains_early: fused,
+                    ..policy
+                })?;
+                programs.push(s.prepare_tiled_mixed_pipeline(|b| layers(b, f, input, beside))?);
+            }
+            s.set_compact_setup_policy(policy)?;
+            for live in [64, 60, 56, 48, 40, 32, 16, 4, 0] {
+                let list: Vec<_> = (0..LIST)
+                    .map(|i| {
+                        let rows = 1 + mix(i as u32) as usize % 2;
+                        (if i < live { rows } else { 0 }, i % EXPERTS)
+                    })
+                    .collect();
+                s.upload_range(f.next, 0, &words(&list).repeat(LISTS))?;
+                if beside == Beside::Nothing {
+                    s.upload_range(f.routes, 0, &words(&list).repeat(LISTS * LAYERS))?;
+                }
+                let mut want: Option<Vec<u8>> = None;
+                for round in 0..WARMUPS + STEP_ROUNDS {
+                    for pos in 0..STEP_ARMS.len() {
+                        let turn = (round + pos) % STEP_ARMS.len();
+                        let arm = if reverse {
+                            STEP_ARMS.len() - 1 - turn
+                        } else {
+                            turn
+                        };
+                        s.run(&programs[arm])?;
+                        let r = s.run(&programs[arm])?;
+                        let slots = [live, LIST - live].map(|v| (LISTS * LAYERS * v) as u32);
+                        if [r.mme_patched, r.mme_skipped] != slots {
+                            return Err(format!("{name} {kind} {live}: {r:?}").into());
+                        }
+                        if round >= WARMUPS {
+                            println!(
+                                "ROW {label},{order},step-{name}-{kind}-live{live},{},{},{pos},{}",
+                                STEP_ARMS[arm].0,
+                                round - WARMUPS,
+                                r.submit_to_drain.as_nanos()
+                            );
+                        } else if round < 2 {
+                            let got = s.download_range(f.c[0], 0, 20 << 20)?;
+                            match &want {
+                                None => want = Some(got),
+                                Some(want) => same(&got, want, &format!("{name} {kind} {live}"))?,
+                            }
+                        }
+                    }
+                }
+            }
+            for p in programs {
+                s.release(p)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn run(pitches: bool, mode: Mode<'_>) -> Result<()> {
     offline()?;
     preflight(pitches)?;
@@ -841,6 +1056,10 @@ pub fn run(pitches: bool, mode: Mode<'_>) -> Result<()> {
         }
         Mode::Tails => check_tails(&mut s, &f),
         Mode::Time(label, reverse) => timing(&mut s, &f, label, reverse, pitches),
+        Mode::Steps(label, reverse) => {
+            s.set_mme_completion_reports(true)?;
+            steps(&mut s, &f, label, reverse)
+        }
     });
     s.close()?;
     result?;

@@ -59,10 +59,10 @@ mod windows;
 use fast_sync::Signals;
 use windows::{Partition, Window};
 
-pub(crate) use compact::DagCompactPlan;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use compact::share_hbm2_window;
 pub use compact::{CompactTrain, MAX_COMPACT_ROWS};
+pub(crate) use compact::{DagCompactPlan, EarlyEnd};
 
 const PAGE: usize = 4096;
 const CONTEXT: usize = 3072;
@@ -1386,8 +1386,12 @@ impl Dag {
     /// one packet. All route words are final once the first slot of a train
     /// passes its wait: validate::order accepts no writer beside or after it.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) fn end_trains_early(&mut self) {
+    pub(crate) fn end_trains_early(&mut self, when: compact::EarlyEnd) {
+        use compact::EarlyEnd::{Always, WhereFaster};
         if let Some(plan) = &mut self.compact {
+            if when != Always && (when != WhereFaster || !plan.early_end_pays()) {
+                return;
+            }
             plan.cfg.flags |= g2cf_proto::mme_indirect::CTRL_FLAG_COMPACT_EARLY_END;
         }
     }

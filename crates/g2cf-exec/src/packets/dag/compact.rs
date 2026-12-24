@@ -625,9 +625,31 @@ pub(crate) struct DagCompactPlan {
     pub(crate) passthrough_wds: u32,
     pub(crate) resets_wd_seq: bool,
     pub(crate) passthrough_zero_spans: Vec<Span>,
+    /// Routed trains, and how many of them are fused with a TPC program that
+    /// publishes route words.
+    pub(crate) trains: u32,
+    pub(crate) fused_trains: u32,
+}
+
+/// When programs of a session complete the empty slots at the end of a
+/// routed train together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EarlyEnd {
+    Never,
+    /// Not in programs where it has measured slower.
+    WhereFaster,
+    Always,
 }
 
 impl DagCompactPlan {
+    /// Whether an early end of trains was no slower in any measurement of
+    /// this mix. It saves time after a train without a TPC program of its
+    /// own and costs time after a fused one. The highest share of fused
+    /// trains that was measured faster is one in six.
+    pub(crate) fn early_end_pays(&self) -> bool {
+        6 * u64::from(self.fused_trains) <= u64::from(self.trains)
+    }
+
     pub(crate) fn router_hbm_off(route_base: u64) -> u32 {
         route_base as u32 & G2CF_HBM_WINDOW_MASK
     }

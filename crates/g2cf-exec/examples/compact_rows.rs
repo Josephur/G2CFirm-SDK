@@ -22,7 +22,9 @@ fn main() -> live::Result<()> {
         ["tails"] => live::run(pitched, live::Mode::Tails),
         ["forward", label] => live::run(pitched, live::Mode::Time(label, false)),
         ["reverse", label] => live::run(pitched, live::Mode::Time(label, true)),
-        _ => Err("usage: compact_rows [sram-b] [offline | preflight | rows | tails | forward LABEL | reverse LABEL]".into()),
+        ["steps", label] => live::run(pitched, live::Mode::Steps(label, false)),
+        ["steps-reverse", label] => live::run(pitched, live::Mode::Steps(label, true)),
+        _ => Err("usage: compact_rows [sram-b] [offline | preflight | rows | tails | forward LABEL | reverse LABEL | steps LABEL | steps-reverse LABEL]".into()),
     }
 }
 

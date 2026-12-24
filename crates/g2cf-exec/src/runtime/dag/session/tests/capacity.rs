@@ -55,7 +55,7 @@ fn independent_compact_flight_never_splits_to_escape_cg_depth() {
                 &sync_pool(),
                 signaling,
                 false,
-                false,
+                EarlyEnd::Never,
             )
             .unwrap();
         graph
@@ -266,7 +266,7 @@ pub(super) fn prepare_offline_with_sharing(
         &sync_pool(),
         Signaling::PerNode,
         share,
-        false,
+        EarlyEnd::Never,
     )?;
     let prog = state.commit_prepared_with_table(first, pages, graph, shared)?;
     Ok((prog, shared.is_some()))

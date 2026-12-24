@@ -289,3 +289,58 @@ fn cursor_proof_rejects_changed_route_bytes_records_and_flags() {
         assert!(verify_train(&altered, train, 7, true).is_err(), "byte {i}");
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn early_end_stays_out_of_programs_with_a_publisher_for_most_trains() {
+    use compact::EarlyEnd;
+    use g2cf_proto::mme_indirect::CTRL_FLAG_COMPACT_EARLY_END;
+    // Eight-slot trains behind each other, `own` of them with a publisher of
+    // their own. The first publisher writes the words of all the others.
+    let graph = |trains: usize, own: usize| {
+        let mut nodes = vec![];
+        let shared = trains - own.saturating_sub(1);
+        for i in 0..trains {
+            let last = nodes.len().checked_sub(1);
+            let mut after: Vec<usize> = last.into_iter().collect();
+            if own > 0 && (i == 0 || i >= shared) {
+                let words = if i == 0 { 8 * shared as u32 } else { 8 };
+                nodes.push(route_writer(words, 8 * i as u64, after));
+                after = vec![nodes.len() - 1];
+            } else if own > 0 && i > 1 {
+                after.push(0);
+            }
+            nodes.push(compact_train(8, 8 * i as u64, 10 + i, after));
+        }
+        nodes
+    };
+    for (trains, own, faster) in [
+        (1, 0, true),
+        (6, 0, true),
+        (6, 1, true),
+        (5, 1, false),
+        (6, 2, false),
+        (6, 6, false),
+        (1, 1, false),
+    ] {
+        let nodes = graph(trains, own);
+        for (when, set) in [
+            (EarlyEnd::Never, false),
+            (EarlyEnd::WhereFaster, faster),
+            (EarlyEnd::Always, true),
+        ] {
+            let mut d = prepare_compact(&nodes, None, Fusion::MixedPipeline, 128).unwrap();
+            let plan = d.compact_plan().unwrap();
+            let counts = [plan.trains, plan.fused_trains].map(|n| n as usize);
+            assert_eq!(counts, [trains, own]);
+            let flags = plan.cfg.flags;
+            d.end_trains_early(when);
+            let want = if set { CTRL_FLAG_COMPACT_EARLY_END } else { 0 };
+            assert_eq!(
+                d.compact_plan().unwrap().cfg.flags,
+                flags | want,
+                "{trains} {own} {when:?}"
+            );
+        }
+    }
+}

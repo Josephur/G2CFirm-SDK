@@ -36,6 +36,7 @@ const OPT_IN_POLICY: CompactSetupPolicy = CompactSetupPolicy {
     share_identical_tables: false,
     carry_verified_idle_state: false,
     end_trains_early: false,
+    end_fused_trains_early: false,
 };
 
 // ---------------------------------------------------------------------------
@@ -307,6 +308,7 @@ const ARMS: [(&str, Arm, CompactSetupPolicy); 3] = [
             share_identical_tables: false,
             carry_verified_idle_state: false,
             end_trains_early: false,
+            end_fused_trains_early: false,
         },
     ),
     ("policy", Arm::PolicyNoProfiles, OPT_IN_POLICY),

@@ -653,6 +653,19 @@ it to `false` before you prepare a program to opt out. It has no effect on
 images without `CAP_COMPACT_EARLY_END`, in pipelined lists with DMA between
 the slots, in V5 programs, or when fewer than four empty slots follow.
 
+A list loses time when a TPC program of its own publishes its route words.
+Programs of four layers with six 64-slot lists each, change per list:
+
+| Route words from | 48 live slots | 32 | 16 | 0 |
+| --- | ---: | ---: | ---: | ---: |
+| the host, FP8-143 | −0.5 µs | −3.0 µs | −7.2 µs | −11.4 µs |
+| one TPC program a layer, FP8-143 | −0.5 µs | −2.3 µs | −5.1 µs | −8.3 µs |
+| one TPC program a list, FP8-143 | +1.1 µs | +4.1 µs | +6.1 µs | +7.8 µs |
+| one TPC program a list, BF16 | 0.0 µs | +1.7 µs | +3.7 µs | +7.8 µs |
+
+So the default leaves out programs in which more than one list in six has such
+a program. `end_fused_trains_early` adds them. Measure before you turn it on.
+
 A host that writes control blocks itself sets
 `CTRL_FLAG_COMPACT_EARLY_END` together with `CTRL_FLAG_COMPACT_BUCKETS`. It
 then promises that all route words of a list are final before the first empty

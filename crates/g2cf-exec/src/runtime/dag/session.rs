@@ -14,9 +14,9 @@ use crate::{
     packets::{
         self, Group, SyncPool,
         dag::{
-            CompactOwner, CompactTrain, Dag, DagCompactPlan, DispatchInfo, Fusion, GraphNodes,
-            KernelBinding, MmeContextDmaStats, Node, Operation, OwnerPlan, ParallelGemm,
-            ScheduleReport, Signaling, WindowPolicy, needs_table,
+            CompactOwner, CompactTrain, Dag, DagCompactPlan, DispatchInfo, EarlyEnd, Fusion,
+            GraphNodes, KernelBinding, MmeContextDmaStats, Node, Operation, OwnerPlan,
+            ParallelGemm, ScheduleReport, Signaling, WindowPolicy, needs_table,
         },
         h6::{READBACK_BYTES, VerifiedH6},
     },
@@ -40,8 +40,8 @@ use std::time::{Duration, Instant};
 mod budget;
 pub use budget::{CommandFootprint, StockCommandPlan};
 mod choice;
-pub(in crate::runtime) use choice::{Request, first_fit};
 pub use choice::{DagCandidate, PoolFree};
+pub(in crate::runtime) use choice::{Request, first_fit};
 mod flights;
 pub use flights::{Flight, FlightBank, FlightProfile, FlightQueue, FlightReport, PreparedFlight};
 mod prefetch;
@@ -51,9 +51,9 @@ pub use prefetch::{
 };
 mod sequence;
 pub use sequence::{
-    CoreSightRun, DeviceMarkers, PreparedQueueTrace, PreparedSplitQueueTrace, ProfiledRun, QueueCapture,
-    QueueProfile, SequenceProfile, SplitQueueCapture, SplitQueueProfile, SplitWorkerInterval,
-    WindowTimeline, WindowTiming, WorkerInterval,
+    CoreSightRun, DeviceMarkers, PreparedQueueTrace, PreparedSplitQueueTrace, ProfiledRun,
+    QueueCapture, QueueProfile, SequenceProfile, SplitQueueCapture, SplitQueueProfile,
+    SplitWorkerInterval, WindowTimeline, WindowTiming, WorkerInterval,
 };
 
 const PAGE: u64 = 4096;
@@ -78,10 +78,10 @@ const RESET_ECB_OFFSET: usize = 2304;
 /// `carry_verified_idle_state`, `fast_profile_select` and `end_trains_early`
 /// are on. Each was faster in its measurements on HL-225 and every drained
 /// window still verifies both complete MME ARC records and all private SOBs.
-/// The two remaining fields stay off because they have a cost:
+/// The three remaining fields stay off because they have a cost:
 /// `allow_nonzero_initial_cursor` was slower on an unchanged table on one
-/// image, and `parallel_setup_readback` needs a second host CPU for its
-/// helper thread.
+/// image, `parallel_setup_readback` needs a second host CPU for its helper
+/// thread, and `end_fused_trains_early` was slower.
 ///
 /// [`CompactSetupPolicy::NONE`] turns every option off: entry cursor reset,
 /// serial setup MMIO readback, full post-select readback, one table per
@@ -183,10 +183,27 @@ pub struct CompactSetupPolicy {
     /// Results, completion objects and all counters stay the same. It applies
     /// to trains whose work descriptors share one context, which excludes the
     /// interleaved slots of a pipelined list.
+    ///
+    /// Programs in which more than one routed train in six has a TPC program
+    /// of its own that publishes its route words keep a packet per slot. The
+    /// early end was slower there. See [`Self::end_fused_trains_early`].
     pub end_trains_early: bool,
+    /// Extend [`Self::end_trains_early`] to every program, whatever its share
+    /// of trains with a publishing TPC program of their own. Such a train
+    /// took up to 8 µs longer on HL-225, so measure before turning this on.
+    /// No effect without `end_trains_early`.
+    pub end_fused_trains_early: bool,
 }
 
 impl CompactSetupPolicy {
+    fn early_end(self) -> EarlyEnd {
+        match (self.end_trains_early, self.end_fused_trains_early) {
+            (false, _) => EarlyEnd::Never,
+            (true, false) => EarlyEnd::WhereFaster,
+            (true, true) => EarlyEnd::Always,
+        }
+    }
+
     /// Every option off. Use it to opt out of the defaults or as the
     /// baseline arm of a measurement.
     pub const NONE: Self = Self {
@@ -196,6 +213,7 @@ impl CompactSetupPolicy {
         share_identical_tables: false,
         carry_verified_idle_state: false,
         end_trains_early: false,
+        end_fused_trains_early: false,
     };
 }
 
@@ -1668,8 +1686,13 @@ impl ResidentState {
         pool: &SyncPool,
         signaling: Signaling,
     ) -> Result<(usize, usize, Dag)> {
-        let (first, pages, graph, shared) =
-            self.plan_dag_with_sharing(&GraphNodes::plain(nodes), pool, signaling, false, false)?;
+        let (first, pages, graph, shared) = self.plan_dag_with_sharing(
+            &GraphNodes::plain(nodes),
+            pool,
+            signaling,
+            false,
+            EarlyEnd::Never,
+        )?;
         if shared.is_some() {
             return Err("unexpected shared Compact MME table".into());
         }
@@ -1682,7 +1705,7 @@ impl ResidentState {
         pool: &SyncPool,
         signaling: Signaling,
         share_identical_tables: bool,
-        end_trains_early: bool,
+        early_end: EarlyEnd,
     ) -> Result<(usize, usize, Dag, Option<u64>)> {
         self.check_healthy()?;
         let nodes = input.nodes;
@@ -1775,9 +1798,7 @@ impl ResidentState {
                 (first_page, slot_span) = (first, span);
             }
         }
-        if end_trains_early {
-            graph.end_trains_early();
-        }
+        graph.end_trains_early(early_end);
         let mut shared_table_id = None;
         if let Some(c) = compact {
             let plan = graph.compact_plan().ok_or("missing Compact MME plan")?;
@@ -3685,17 +3706,21 @@ impl DagSession {
         let second = flight == Some(FlightBank::B);
         let alternate = second.then(|| self.sync.second_pool()).transpose()?;
         let pool = alternate.as_ref().unwrap_or(&self.sync.pool);
-        let end_trains_early = self.compact_setup.end_trains_early
-            && self
-                .mme
-                .as_ref()
-                .is_some_and(|p| p.capabilities() & CAP_COMPACT_EARLY_END != 0);
+        let early_end = if self
+            .mme
+            .as_ref()
+            .is_some_and(|p| p.capabilities() & CAP_COMPACT_EARLY_END != 0)
+        {
+            self.compact_setup.early_end()
+        } else {
+            EarlyEnd::Never
+        };
         let (first_page, pages, graph, shared_table_id) = self.state.plan_dag_with_sharing(
             input,
             pool,
             signaling,
             self.compact_setup.share_identical_tables,
-            end_trains_early,
+            early_end,
         )?;
         // Sealed Compact run tables may require SRAM B or pitched clips.
         // Reject unsupported bindings before the first table or page upload.
@@ -4582,7 +4607,7 @@ pub(super) mod tests {
                     policy: Fusion::MixedPipeline,
                 },
                 share_identical_tables,
-                false,
+                EarlyEnd::Never,
             )?;
             self.0
                 .commit_prepared_with_table(first, pages, graph, shared)
@@ -5963,8 +5988,13 @@ pub(super) mod tests {
         assert!(!default.share_identical_tables);
         assert!(!default.carry_verified_idle_state);
         assert!(!default.end_trains_early);
+        assert_eq!(default.early_end(), EarlyEnd::Never);
+        assert_eq!(
+            CompactSetupPolicy::default().early_end(),
+            EarlyEnd::WhereFaster
+        );
         // The recommended policy turns on the options with no recorded cost
-        // and leaves the two with a trade-off off.
+        // and leaves the three with a trade-off off.
         assert_eq!(
             CompactSetupPolicy::default(),
             CompactSetupPolicy {

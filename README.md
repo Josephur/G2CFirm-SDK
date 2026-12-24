@@ -70,6 +70,27 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Early list ends only where they are faster
+
+Image pins and descriptors are unchanged. A Compact program leaves out the
+early end of its lists when more than one routed list in six has a TPC program
+of its own that publishes its route words. The early end was up to 7.8 µs a
+list slower there. Other programs keep it, with up to 11.4 µs a list less. See
+[empty slots](crates/g2cf-exec/README.md#empty-slots-at-the-end-of-a-list).
+
+When upgrading:
+
+* `CompactSetupPolicy` has a new field, `end_fused_trains_early`, which is off
+  by default. Add it to struct literals or end them with
+  `..CompactSetupPolicy::default()`.
+* If you set `end_trains_early` to `false` only because it was slower, you can
+  go back to the default.
+
+This was measured on one HL-225 with programs of four layers. No complete
+model was run.
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/5e3b63f527343fd08b460ee521c61c8bb7b93f27)
+corresponds to upstream revision `de940c0a`.
+
 ### One view of many value products
 
 Descriptors, command lists and image pins are unchanged, and every view that a
@@ -836,6 +857,9 @@ BF16 weights in SRAM for long N×K products come from upstream revision
 
 Views of many value products come from upstream revision
 `de940c0aa6ff41b41eef94ad94bb316b1d51603b`.
+
+The choice of programs with early list ends comes from upstream revision
+`135a0fe457879af85c76c761bf70fe0a7b686df6`.
 
 ## License
 

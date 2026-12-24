@@ -650,7 +650,12 @@ fn early_end_only_changes_the_published_flags() {
     }];
     let base = compile(&nodes, &owned, Some(hbm(6 << 20, 4096))).unwrap();
     let mut early = compile(&nodes, &owned, Some(hbm(6 << 20, 4096))).unwrap();
-    early.end_trains_early();
+    early.end_trains_early(EarlyEnd::Never);
+    assert_eq!(
+        early.compact_plan().unwrap().cfg,
+        base.compact_plan().unwrap().cfg
+    );
+    early.end_trains_early(EarlyEnd::WhereFaster);
     let [old, new] = [&base, &early].map(|d| d.compact_plan().unwrap());
     assert_eq!(old.cfg.flags & CTRL_FLAG_COMPACT_EARLY_END, 0);
     assert_eq!(new.cfg.flags, old.cfg.flags | CTRL_FLAG_COMPACT_EARLY_END);

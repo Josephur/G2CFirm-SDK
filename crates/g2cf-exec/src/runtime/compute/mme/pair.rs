@@ -608,6 +608,8 @@ mod tests {
             passthrough_wds: 0,
             resets_wd_seq: true,
             passthrough_zero_spans: vec![],
+            trains: 1,
+            fused_trains: 0,
         };
         let after_single = before.map(|mut c| {
             c.patched_count = 35;

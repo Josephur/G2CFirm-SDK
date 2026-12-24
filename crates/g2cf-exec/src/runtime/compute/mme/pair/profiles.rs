@@ -432,6 +432,8 @@ mod tests {
             passthrough_wds: 0,
             resets_wd_seq: false,
             passthrough_zero_spans: vec![],
+            trains: 1,
+            fused_trains: 0,
         }
     }
 

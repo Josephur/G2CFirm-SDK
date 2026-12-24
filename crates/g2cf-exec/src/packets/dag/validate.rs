@@ -786,7 +786,7 @@ pub(super) fn order(
         let mut compact_wds = 0u32;
         let mut passthrough_wds = 0u32;
         let mut mme_wd_dispatches = 0u32;
-        let mut any_tpc_wait = false;
+        let (mut trains, mut fused_trains) = (0u32, 0u32);
         let mut route_base: Option<u64> = None;
         let mut runs: Vec<G2cfMmeCompactRun> = Vec::new();
 
@@ -815,7 +815,8 @@ pub(super) fn order(
                     }
                 }
                 Operation::CompactMme(t) => {
-                    any_tpc_wait |= fused;
+                    trains += 1;
+                    fused_trains += u32::from(fused);
                     let start = wd_offset;
                     let expected_base = t
                         .routes()
@@ -904,7 +905,7 @@ pub(super) fn order(
         if resets_wd_seq {
             flags |= CTRL_FLAG_RESET_ON_DISPATCH_ECB;
         }
-        if any_tpc_wait {
+        if fused_trains != 0 {
             flags |= CTRL_FLAG_WAIT_VIRT_TPC_SOB;
         }
         let cfg = G2cfMmeCtrlV1 {
@@ -927,6 +928,8 @@ pub(super) fn order(
             passthrough_wds,
             resets_wd_seq,
             passthrough_zero_spans,
+            trains,
+            fused_trains,
         })
     } else {
         for &step in &schedule {
