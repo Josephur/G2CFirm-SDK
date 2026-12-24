@@ -48,6 +48,7 @@ cargo run --locked --offline -p g2cf-exec --example fp32_tiles -- offline
 cargo run --locked --offline -p g2cf-exec --example host_compile -- offline
 cargo run --locked --offline -p g2cf-exec --example idle_table -- offline
 cargo run --locked --offline -p g2cf-exec --example table_pool -- offline
+cargo run --locked --offline -p g2cf-exec --example refused_route -- offline
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- audit
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- image-sweep
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- axes-audit
@@ -70,6 +71,47 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### A refused route word has its own error
+
+Signatures, image pins, descriptors, command images and error texts are
+unchanged. `RouteRefusal`, `RouteFault`, `report::read_pair` and
+`report::validate_pair` are new.
+
+The MME firmware refuses a route word that names a matrix past the end of its
+table, or that asks for no rows or too many. It then completes every later
+slot without work, so the program still drains. The session now returns an
+error you can tell from all others:
+
+```rust
+if let Some(refusal) = error.downcast_ref::<RouteRefusal>() {
+    log(refusal.engines(), refusal.program(), refusal.window());
+}
+```
+
+It is returned only if everything submitted has drained, all eight completion
+counters are exact, both engines passed every descriptor, and nothing else
+differs from the configuration. A timeout, a CPU exception, a missing signal or
+a fault during setup keeps its plain error. Converting the error to text loses
+the type, so check it before you wrap it.
+
+Discard the results of the program, close the session and open a new one.
+Products after the refused word did not run, but the programs behind them did.
+Flights share one check at the last wait. After a refusal, treat every flight
+since the queue was last empty as invalid, and `program()` is `None`.
+
+On one HL-225, 13 cases covered single programs, sequences, streamed programs,
+retained profiles, route words written by a TPC program, several completion
+windows and a flight. After each one a new session opened normally and its
+first run was exact. A refusal on only one engine, two flights at once and the
+image with pitched views were not tested on a card.
+
+```sh
+cargo run --locked --release -p g2cf-exec --example refused_route -- offline
+```
+
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/e09f8d08b2dc5389d32086f1bdbba8f548746c1d)
+corresponds to upstream revision `9d1eef55`.
+
 ### Large graphs are checked much faster
 
 Signatures, image pins, inferred edges, command images and errors are
@@ -88,9 +130,10 @@ If you pass complete edges only to skip the inference, you can go back to
 `with_tiled_dependencies` or `with_tiled_reuse`. The constructor still checks
 every graph in full.
 
-Old and new code gave equal results on 100,000 random graphs. No card run was
-made, because the command images are the same bytes. A session still prepares
-programs only while nothing is in flight.
+Old and new code gave equal results on 100,000 random graphs, with the same
+command images. A user later measured a complete model on a card: one prepare
+call fell from 217–334 to 24–41 ms, with equal outputs and step times. A session
+still prepares programs only while nothing is in flight.
 The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/5a7dd4717cc1a70e9e5e51ef4f47c8fc88c15d27)
 corresponds to upstream revision `f670f76a`.
 
@@ -907,6 +950,9 @@ The report of late uploads at a close comes from upstream revision
 
 The faster graph checks come from upstream revision
 `9d1eef556cb5f85a76e246419d82c4ec02033150`.
+
+The error for a refused route word comes from upstream revision
+`f8f58069154fb8b35eb0ecc2e7b3000af2db163c`.
 
 ## License
 

@@ -142,6 +142,15 @@ impl PortV1 {
 /// complete RX drain. Check the returned configuration, counters and cursor
 /// against the exact submitted work before any subsequent publication.
 pub fn decode_pair(bytes: &[u8], request: u32) -> Result<[G2cfMmeCtrlV1; 2], u32> {
+    let cores = read_pair(bytes, request)?;
+    validate_pair(&cores)?;
+    Ok(cores)
+}
+
+/// Read two intact records of `request`, whatever state the engines report.
+/// A record of a CPU exception is an error. Pass the result to
+/// [validate_pair] before relying on it.
+pub fn read_pair(bytes: &[u8], request: u32) -> Result<[G2cfMmeCtrlV1; 2], u32> {
     if bytes.len() != PAIR_BYTES || !(1..ERROR).contains(&request) {
         return Err(FAULT_BAD_MODE);
     }
@@ -164,11 +173,16 @@ pub fn decode_pair(bytes: &[u8], request: u32) -> Result<[G2cfMmeCtrlV1; 2], u32
             return Err(FAULT_EXCEPTION);
         }
     }
-    validate_compact_pair(&cores)?;
+    Ok(cores)
+}
+
+/// Require two healthy engines with the same configuration.
+pub fn validate_pair(cores: &[G2cfMmeCtrlV1; 2]) -> Result<(), u32> {
+    validate_compact_pair(cores)?;
     if cores[0].caps != cores[1].caps || cores[0].cfg_seq != cores[1].cfg_seq {
         return Err(FAULT_BAD_MODE);
     }
-    Ok(cores)
+    Ok(())
 }
 
 #[cfg(test)]

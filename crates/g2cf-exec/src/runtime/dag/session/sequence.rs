@@ -170,7 +170,8 @@ impl DagSession {
                     |s, d| encode(i, s, d),
                     &mut observe,
                 )
-                .inspect_err(|_| self.taint_and_restore())?;
+                .inspect_err(|_| self.taint_and_restore())
+                .map_err(|e| RouteRefusal::at(e, i))?;
             runs.push(ProfiledRun {
                 report,
                 host,

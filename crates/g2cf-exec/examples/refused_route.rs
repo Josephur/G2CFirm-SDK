@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Refuse one route word on purpose and go on with a new session.
+//! Offline by default. The live check requires an exclusive lease, the
+//! default Reports MME image and its SCAL override.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[path = "refused_route/live.rs"]
+mod live;
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn main() -> live::Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        [] | ["offline"] => live::offline(),
+        ["preflight"] => live::preflight(),
+        ["check"] => live::check(),
+        _ => Err("usage: refused_route [offline | preflight | check]".into()),
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+fn main() -> Result<(), &'static str> {
+    Err("the Direct-SCAL example targets x86-64 Linux")
+}

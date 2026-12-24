@@ -21,7 +21,7 @@ use crate::{
         h6::{READBACK_BYTES, VerifiedH6},
     },
     runtime::{
-        compute::mme::pair::{self, Pair, check_activation},
+        compute::mme::pair::{self, Pair, RouteRefusal, check_activation},
         sync::ALL_SOBS,
     },
     tpc::{Authenticated, Cache, Coefficients, H6_BYTES, IndexSpace, KERNEL_BYTES, Launch, Tensor},
@@ -4058,13 +4058,15 @@ impl DagSession {
             .state
             .take_carried_idle(self.compact_setup.carry_verified_idle_state);
         for (i, program) in programs.iter().enumerate() {
-            let (report, drained, _) = self.run_validated::<false>(
-                program,
-                &program.graph,
-                prior,
-                i > 0,
-                Session::encode_graph,
-            )?;
+            let (report, drained, _) = self
+                .run_validated::<false>(
+                    program,
+                    &program.graph,
+                    prior,
+                    i > 0,
+                    Session::encode_graph,
+                )
+                .map_err(|e| RouteRefusal::at(e, i))?;
             reports.push(report);
             prior = Some(drained);
         }
@@ -4150,11 +4152,14 @@ impl DagSession {
     // Only after the exact CG drain. Preserve cumulative thresholds on
     // intermediate windows. Independent G2R1 writers can run while the host
     // reads the eight SOBs. Charge overlapping time to the SOB phases once.
+    //
+    // `passed` is what a table active since its snapshot must have counted.
     fn check_window<const PROFILE: bool>(
         &mut self,
         expected: [u32; 4],
         final_window: bool,
         sparse: bool,
+        passed: Option<pair::Passed>,
         profile: &mut RunProfile,
     ) -> Result<([u32; 8], Option<[G2cfMmeCtrlV1; 2]>, Duration)> {
         // A sparse check reads only the words this run signals. The next
@@ -4188,11 +4193,13 @@ impl DagSession {
             Ok(spent)
         };
         let cores = if let Some(pair) = &mut self.mme {
-            Some(pair.read_boundary::<PROFILE>(
-                &mut self.session,
-                &mut profile.mme_readback,
-                check,
-            )?)
+            let cores =
+                pair.read_boundary::<PROFILE>(&mut self.session, &mut profile.mme_readback, check);
+            Some(cores.map_err(|e| {
+                // A checked final window has also cleared the counters.
+                let expected = if final_window { [0; 4] } else { expected };
+                pair.explain(e, passed, || check_sobs(self.sync.all_counters(), expected))
+            })?)
         } else {
             check(&self.session)?;
             None
@@ -4243,6 +4250,15 @@ impl DagSession {
         // A cursor reset can change PI. Select the encoding only now.
         let mut doorbell = Duration::ZERO;
         let mut drained = Duration::ZERO;
+        let passed = |window: usize, resets: bool, slots: u32| {
+            mme_before.map(|before| pair::Passed {
+                before,
+                resets,
+                slots,
+                program: Some(0),
+                window,
+            })
+        };
         let timing = if STREAM {
             let port = &self.session.compute;
             let batches = commands.stream_batches(
@@ -4269,7 +4285,7 @@ impl DagSession {
             // The following CCBs were encoded using this exact CG configuration.
             let depth = self.session.compute.state.sos_num;
             let cg = self.session.compute.completion();
-            for (part, w) in prefix.into_iter().zip(&commands.windows) {
+            for (i, (part, w)) in prefix.into_iter().zip(&commands.windows).enumerate() {
                 let timing = self
                     .session
                     .compute
@@ -4298,6 +4314,7 @@ impl DagSession {
                     [w.counters[0], w.counters[1], w.edma, w.edma_bank],
                     false,
                     sparse,
+                    passed(i, false, w.routed + w.stock),
                     &mut profile,
                 )?;
                 match (mme_before, cores) {
@@ -4333,6 +4350,10 @@ impl DagSession {
             [program.counters()[0], program.counters()[1], edma0, edma1],
             true,
             sparse,
+            program.graph.compact_plan().and_then(|p| {
+                let last = commands.windows.len().saturating_sub(1);
+                passed(last, p.resets_wd_seq, p.total_mme_wds)
+            }),
             &mut profile,
         )?;
         let (mme_patched, mme_skipped, mme_passthrough) = match (mme_before, mme_after) {

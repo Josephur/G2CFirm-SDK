@@ -553,18 +553,29 @@ impl<'p> FlightQueue<'_, 'p> {
         let mut mme_totals = None;
         let mut profile = RunProfile::default();
         if self.pending.is_empty() {
+            let progress = self.progress;
+            let compact = pending
+                .plan
+                .program
+                .graph
+                .compact_plan()
+                .map(|m| (m.resets_wd_seq, progress.routed, progress.stock));
+            // Only the shared total is known, not which flight was refused.
+            let passed = progress
+                .before
+                .zip(compact)
+                .map(|(before, c)| pair::Passed {
+                    before,
+                    resets: c.0,
+                    slots: c.1 + c.2,
+                    program: None,
+                    window: 0,
+                });
             let (_, after, spent) =
                 self.owner
-                    .check_window::<PROFILE>([0; 4], true, false, &mut profile)?;
-            let progress = self.progress;
+                    .check_window::<PROFILE>([0; 4], true, false, passed, &mut profile)?;
             match (progress.before, after) {
                 (Some(a), Some(b)) => {
-                    let compact = pending
-                        .plan
-                        .program
-                        .graph
-                        .compact_plan()
-                        .map(|m| (m.resets_wd_seq, progress.routed, progress.stock));
                     mme_totals = Some(pair::check_progress(a, b, compact, progress.stock)?);
                 }
                 (None, None) => {}

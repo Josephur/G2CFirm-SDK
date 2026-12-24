@@ -16,18 +16,22 @@ pub(super) struct Reporter {
     audit: bool,
 }
 
-fn checked_records(bytes: &[u8], seq: u32) -> Result<Cores> {
+/// Two intact records. The text says what is wrong with their contents.
+type Records = (Cores, Option<String>);
+
+fn checked_records(bytes: &[u8], seq: u32) -> Result<Records> {
     if bytes.len() != GUARDED
         || bytes[..GUARD] != [POISON; GUARD]
         || bytes[GUARD + PAIR_BYTES..] != [POISON; GUARD]
     {
         return Err("MME report guard or length mismatch".into());
     }
-    report::decode_pair(&bytes[GUARD..GUARD + PAIR_BYTES], seq)
-        .map_err(|e| format!("invalid MME report pair for request {seq}, fault {e}").into())
+    let text = |e| format!("invalid MME report pair for request {seq}, fault {e}");
+    let cores = report::read_pair(&bytes[GUARD..GUARD + PAIR_BYTES], seq).map_err(text)?;
+    Ok((cores, report::validate_pair(&cores).err().map(text)))
 }
 
-fn compare(cores: Cores, serial: Cores) -> Result<()> {
+pub(super) fn compare(cores: Cores, serial: Cores) -> Result<()> {
     for (mut c, reference) in cores.into_iter().zip(serial) {
         // The live heartbeat continues advancing between the two snapshots.
         c.heartbeat = reference.heartbeat;
@@ -157,7 +161,11 @@ impl Pair {
             r.check_ports(self, true)?;
             // First request is always checked independently over MMIO.
             let mut ignored = Duration::ZERO;
-            let probe = self.fetch_reports(s, None, &mut ignored, |_| Ok(Duration::ZERO))?;
+            let (probe, wrong) =
+                self.fetch_reports(s, None, &mut ignored, |_| Ok(Duration::ZERO))?;
+            if let Some(text) = wrong {
+                return Err(text.into());
+            }
             compare(probe, self.read()?)?;
         }
         let r = self.reporter.as_mut().ok_or("missing report owner")?;
@@ -172,7 +180,7 @@ impl Pair {
         start: Option<Instant>,
         elapsed: &mut Duration,
         check_sobs: impl FnOnce(&Session) -> Result<Duration>,
-    ) -> Result<Cores> {
+    ) -> Result<Records> {
         let r = self.reporter.as_ref().ok_or("missing MME report owner")?;
         let seq = end_sequence(r.last, [1])?;
         let area = r.area;
@@ -240,8 +248,11 @@ impl Pair {
         elapsed: &mut Duration,
         check_sobs: impl FnOnce(&Session) -> Result<Duration>,
     ) -> Result<Cores> {
-        let cores = self.fetch_reports(s, start, elapsed, check_sobs)?;
-        check_pair(self.layout, cores, self.config, self.boot)?;
+        let (cores, wrong) = self.fetch_reports(s, start, elapsed, check_sobs)?;
+        if let Some(text) = wrong {
+            return Err(self.classify(cores, text.into()));
+        }
+        self.check_drained(cores)?;
         if self
             .reporter
             .as_ref()
@@ -316,8 +327,19 @@ mod tests {
                 g2cf_proto::write_u32_le(raw, 128 + 4 * j, value);
             }
         }
-        assert!(checked_records(&data, 1).is_ok());
+        assert_eq!(checked_records(&data, 1).unwrap().1, None);
         assert!(checked_records(&data[..GUARDED - 1], 1).is_err());
+        // An intact record of a refused word keeps its contents.
+        let mut faulted = data;
+        for (off, mask) in [(0x1c, 0), (128 + 0x1c, 1)] {
+            g2cf_proto::write_u32_le(&mut faulted[GUARD + off..], 0, FAULT_TABLE_OOB ^ mask);
+        }
+        let (cores, text) = checked_records(&faulted, 1).unwrap();
+        assert_eq!(cores.map(|c| c.fault_code), [FAULT_TABLE_OOB, 0]);
+        let text = text.unwrap();
+        assert_eq!(text, "invalid MME report pair for request 1, fault 4");
+        faulted[GUARD + 0x1c] ^= 1;
+        assert!(checked_records(&faulted, 1).is_err());
         for i in (0..GUARD).chain(GUARD + PAIR_BYTES..GUARDED) {
             data[i] ^= 1;
             assert!(checked_records(&data, 1).is_err());

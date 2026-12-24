@@ -6,8 +6,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 pub(in crate::runtime) mod profiles;
 mod reader;
+mod refusal;
 pub(in crate::runtime) mod reports;
 use reader::Reader;
+pub(in crate::runtime) use refusal::Passed;
+pub use refusal::{RouteFault, RouteRefusal};
 
 type Cores = [G2cfMmeCtrlV1; 2];
 
@@ -277,13 +280,11 @@ impl Pair {
         }
     }
 
-    fn decode_and_check(&self, bytes: [[u8; G2CF_MME_CTRL_SIZE]; 2]) -> Result<Cores> {
-        let cores = [
+    fn decode(bytes: [[u8; G2CF_MME_CTRL_SIZE]; 2]) -> Result<Cores> {
+        Ok([
             G2cfMmeCtrlV1::from_le_bytes(&bytes[0]).map_err(|e| e.to_string())?,
             G2cfMmeCtrlV1::from_le_bytes(&bytes[1]).map_err(|e| e.to_string())?,
-        ];
-        check_pair(self.layout, cores, self.config, self.boot)?;
-        Ok(cores)
+        ])
     }
 
     pub fn read(&self) -> Result<Cores> {
@@ -296,8 +297,9 @@ impl Pair {
     /// verification. Uses the opt-in sleeping helper when `parallel_setup` is
     /// active, and serial MMIO otherwise. Always joins before returning.
     pub fn read_setup(&mut self) -> Result<Cores> {
-        let bytes = self.read_bytes(self.parallel_setup)?;
-        self.decode_and_check(bytes)
+        let cores = Self::decode(self.read_bytes(self.parallel_setup)?)?;
+        check_pair(self.layout, cores, self.config, self.boot)?;
+        Ok(cores)
     }
 
     // Read both complete control blocks after the exact drain. Attribute only
@@ -318,7 +320,9 @@ impl Pair {
         if let Some(start) = start {
             *elapsed += start.elapsed();
         }
-        self.decode_and_check(bytes)
+        let cores = Self::decode(bytes)?;
+        self.check_drained(cores)?;
+        Ok(cores)
     }
 
     pub(in crate::runtime) fn capabilities(&self) -> u32 {
