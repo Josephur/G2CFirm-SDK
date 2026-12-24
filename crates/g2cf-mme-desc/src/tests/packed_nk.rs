@@ -71,7 +71,15 @@ fn packed_nk_dimensions_preserve_one_full_reduction_and_column_offsets() {
                 );
                 if !fp8 || k > MAX_FP8_K {
                     assert_eq!(g.with_b_address(B + 2), Err(Error::Address));
-                    assert_eq!(g.with_b_address(SRAM_BASE_ADDR), Err(Error::Address));
+                    // FP8-143 B stays in HBM. BF16 B may move to SRAM.
+                    let sram = g.with_b_address(SRAM_BASE_ADDR);
+                    if fp8 {
+                        assert_eq!(sram, Err(Error::Address));
+                    } else if 2 * u64::from(n * k) <= SRAM_SIZE {
+                        assert_eq!(sram.unwrap().matrix_spans()[1].0, SRAM_BASE_ADDR);
+                    } else {
+                        assert_eq!(sram, Err(Error::Address));
+                    }
                 }
             }
         }
@@ -110,7 +118,11 @@ fn packed_nk_boundaries_and_view_checks_do_not_expand_other_constructors() {
         assert_eq!(call(v), Err(LayoutError::Matrix(Error::Address)));
         v = [a, b, c];
         v[i].address = SRAM_BASE_ADDR;
-        assert_eq!(call(v), Err(LayoutError::Matrix(Error::Address)));
+        if i == 1 {
+            assert!(call(v).is_ok());
+        } else {
+            assert_eq!(call(v), Err(LayoutError::Matrix(Error::Address)));
+        }
         v = [a, b, c];
         v[i].row_stride += 128;
         assert_eq!(call(v), Err(LayoutError::Stride));
@@ -250,4 +262,71 @@ fn tall_nk_agus_cover_all_input_rows_per_engine_and_each_output_once() {
             }
         }
     }
+}
+
+#[test]
+fn bf16_b_in_sram_changes_only_its_address() {
+    let end = SRAM_BASE_ADDR + SRAM_SIZE;
+    for (m, k, n, limit) in [
+        (1, 128, 384, None),
+        (16, 1024, 16384, Some(32768)),
+        (8, 6656, 2560, Some(2048)),
+        (16, 4096, 4096, Some(32768)),
+        (16, 19968, 896, None),
+        (256, 32768, 512, None),
+    ] {
+        let base = plan(m, k, n, false).unwrap();
+        let hbm = limit.map_or(base, |w| base.with_repeated_nk(w).unwrap());
+        let bytes = 2 * u64::from(n) * u64::from(k);
+        let at = |b| {
+            let len = |r: u32, c: u32| 2 * u64::from(r) * u64::from(c);
+            let a = Bf16Matrix::new(A, len(m, k), k);
+            let c = Bf16Matrix::new(C, len(m, n), n);
+            let g = Gemm::bf16_long_nk(m, k, n, a, Bf16Matrix::new(b, bytes, k), c)?;
+            Ok::<_, LayoutError>(limit.map_or(g, |w| g.with_repeated_nk(w).unwrap()))
+        };
+        // The first and the last place in SRAM.
+        for b in [SRAM_BASE_ADDR, end - bytes] {
+            let g = at(b).unwrap();
+            assert_eq!(hbm.with_b_address(b), Ok(g));
+            assert_eq!(g.with_b_address(B), Ok(hbm));
+            assert_eq!(g.matrix_spans()[1], (b, bytes));
+            assert_eq!(g.tile_count(), hbm.tile_count());
+            for tile in 0..g.tile_count() {
+                for engine in 0..2 {
+                    let [x, y] = [g, hbm].map(|g| g.descriptor(tile, engine, 0).unwrap());
+                    let (x, y) = (x.words(), y.words());
+                    assert_eq!(address(x, 6) - b, address(y, 6) - B);
+                    for i in (0..WORDS).filter(|i| !matches!(i, 6 | 7)) {
+                        assert_eq!(x[i], y[i], "word {i}");
+                    }
+                }
+            }
+        }
+        // Past either end, off a line and below the base.
+        for b in [
+            end - bytes + 128,
+            end,
+            SRAM_BASE_ADDR - 128,
+            SRAM_BASE_ADDR + 64,
+        ] {
+            assert_eq!(at(b), Err(LayoutError::Matrix(Error::Address)), "{b:#x}");
+            assert_eq!(hbm.with_b_address(b), Err(Error::Address), "{b:#x}");
+        }
+    }
+    // Other walks and FP8-143 keep B in HBM.
+    let tall = plan(128, 4096, 512, false).unwrap().with_tall_nk().unwrap();
+    assert_eq!(tall.with_b_address(SRAM_BASE_ADDR), Err(Error::Address));
+    let moved = plan(128, 4096, 512, false).unwrap();
+    let moved = moved.with_b_address(SRAM_BASE_ADDR).unwrap();
+    assert!(moved.with_tall_nk().is_none());
+    let (a, c) = (
+        Fp8Matrix::new(A, 8320, 8320, 7),
+        Bf16Matrix::new(C, 1024, 512),
+    );
+    let b = Fp8Matrix::new(SRAM_BASE_ADDR, 512 * 8320, 8320, 7);
+    assert_eq!(
+        Gemm::fp8_143_long_nk(1, 8320, 512, a, b, c),
+        Err(LayoutError::Matrix(Error::Address))
+    );
 }

@@ -166,6 +166,14 @@ pub(super) fn packed_columns(k: u32, n: u32) -> Result<(), LayoutError> {
     Ok(())
 }
 
+// A and C of the packed N×K products stay in user HBM.
+fn packed_bases(input: Input, [a, b, c]: [u64; 3]) -> bool {
+    [a, c]
+        .iter()
+        .all(|&base| base.is_multiple_of(128) && super::is_valid_user_hbm_va(base))
+        && input.takes_packed_b(b)
+}
+
 impl Gemm {
     /// Logical dimensions [M, K, N] before tiling.
     pub const fn dimensions(&self) -> [u32; 3] {
@@ -335,10 +343,11 @@ impl Gemm {
     /// writes BF16 once. The final N mod 1024 columns use their own walk.
     ///
     /// `max_columns` is a multiple of 1024 from 2048 through 32768. Requires
-    /// 1–16 rows, dense 128-byte aligned HBM views in [`BLayout::Nk`], N of
+    /// 1–16 rows, dense 128-byte aligned views in [`BLayout::Nk`], N of
     /// at least 2048, and the K and N of [Self::bf16_long_nk] or
     /// [Self::fp8_143_long_nk]. A port can hold at most 2176 qualified lines
     /// of A. FP8-143 has been qualified with both exponent biases set to 7.
+    /// A and C are in user HBM. BF16 B may be in device SRAM.
     ///
     /// This changes descriptor, completion and route counts. Build the
     /// schedule from the returned [`Self::tile_count`]. Leave the original
@@ -361,10 +370,7 @@ impl Gemm {
                         bias_b: 7
                     }
             )
-            || self
-                .matrix_spans()
-                .iter()
-                .any(|&(base, _)| !base.is_multiple_of(128) || !super::is_valid_user_hbm_va(base))
+            || !packed_bases(self.input, self.matrix_spans().map(|(base, _)| base))
         {
             return None;
         }
@@ -396,10 +402,7 @@ impl Gemm {
         if views.map(|(_, _, step)| step) != [k, k, n] {
             return Err(LayoutError::Stride);
         }
-        if views
-            .iter()
-            .any(|&(addr, _, _)| !addr.is_multiple_of(128) || !super::is_valid_user_hbm_va(addr))
-        {
+        if !packed_bases(input, views.map(|(base, _, _)| base)) {
             return Err(Error::Address.into());
         }
         Self::checked([m, k, n], input, BLayout::Nk, false, views, 32768)

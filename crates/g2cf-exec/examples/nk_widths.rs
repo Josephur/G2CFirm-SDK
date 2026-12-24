@@ -17,9 +17,13 @@ fn main() -> cases::Result<()> {
     if mode == "offline" {
         return cases::offline();
     }
-    if !["pilot", "tails", "listed", "wide", "forward", "reverse"].contains(&mode.as_str()) {
+    if ![
+        "pilot", "tails", "listed", "wide", "sram", "forward", "reverse",
+    ]
+    .contains(&mode.as_str())
+    {
         return Err(
-            "usage: nk_widths [fp8] [offline | pilot | tails | listed | wide | forward | reverse]"
+            "usage: nk_widths [fp8] [offline | pilot | tails | listed | wide | sram | forward | reverse]"
                 .into(),
         );
     }

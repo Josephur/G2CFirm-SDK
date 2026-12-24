@@ -9,6 +9,28 @@ use g2cf_mme_desc::Gemm;
 const PAD: usize = 4096;
 const CHUNK: usize = 64 << 20;
 
+/// K and N of BF16 products whose B fits in SRAM, up to 34 MiB.
+const SRAM_SHAPES: [(usize, usize); 17] = [
+    (128, 384),
+    (128, 131072),
+    (640, 896),
+    (1024, 1536),
+    (1024, 16384),
+    (1152, 128),
+    (1536, 6144),
+    (3840, 2176),
+    (4096, 4096),
+    (6656, 2560),
+    (8192, 2048),
+    (8320, 1024),
+    (8704, 2048),
+    (16384, 1024),
+    (19968, 640),
+    (19968, 896),
+    (32768, 512),
+];
+const SRAM_B: u64 = 36 << 20;
+
 /// Buffers of the product under test and of its padded control.
 struct Side {
     k: usize,
@@ -115,6 +137,7 @@ pub fn run(mode: &str, fp8: bool) -> Result<()> {
             .collect(),
         "listed" => listed(fp8).0.to_vec(),
         "wide" => listed(fp8).1.to_vec(),
+        "sram" => SRAM_SHAPES.to_vec(),
         // Without padding there is nothing to compare.
         _ => [listed(fp8).0, listed(fp8).1]
             .concat()
@@ -126,6 +149,7 @@ pub fn run(mode: &str, fp8: bool) -> Result<()> {
         shapes.reverse();
     }
     let heights: Vec<usize> = match mode {
+        "sram" => (1..=16).chain([33, 64, 100, 128, 200, 256]).collect(),
         "tails" if fp8 => vec![1, 2, 7, 16, 33, 100, 128, 200, 256, 512],
         "tails" => vec![1, 2, 7, 16, 128, 256, 512],
         "forward" | "reverse" if fp8 => vec![1, 8, 16, 128, 256, 512],
@@ -169,6 +193,11 @@ fn sweep(
             buffers.push(s.alloc_hbm_aligned(bytes, PAD as u64)?);
         }
     }
+    let sram = match mode {
+        "sram" if fp8 => return Err("FP8-143 B stays in HBM".into()),
+        "sram" => Some(s.alloc_sram_aligned(SRAM_B, PAD as u64)?),
+        _ => None,
+    };
     let (mut calls, mut values) = (0, 0);
     for (index, &(k, n)) in shapes.iter().enumerate() {
         let d = Data::new(k, n, 0x9e37 + index as u32);
@@ -187,8 +216,13 @@ fn sweep(
             b: b[1],
             c: b[2],
         };
-        let sides = [side(k, n, &buffers[..3]), side(kk, nn, &buffers[3..])];
-        let full = [d.c(ROWS, n), d.c(ROWS, nn)];
+        let mut sides = vec![side(k, n, &buffers[..3]), side(kk, nn, &buffers[3..])];
+        let mut full = vec![d.c(ROWS, n), d.c(ROWS, nn)];
+        if let Some(b) = sram {
+            // The same product with B in SRAM. A and C are shared.
+            sides.push(side(k, n, &[buffers[0], b, buffers[2]]));
+            full.push(full[0].clone());
+        }
         for x in &sides {
             x.inputs(s, &d, ROWS, false)?;
         }
@@ -221,11 +255,17 @@ fn sweep(
                 if matches!(m, 1 | 16) {
                     arms.push((0, Walk::Long, true));
                 }
+                if sram.is_some() {
+                    for w in [Walk::Long, Walk::Repeated(2048), Walk::Repeated(32768)] {
+                        arms.extend([(2, w, false), (2, w, true)]);
+                    }
+                }
             }
-            let want = [0, 1].map(|i| {
-                let x = &sides[i];
-                x.guarded(&full[i][..2 * m * x.n])
-            });
+            let want: Vec<_> = sides
+                .iter()
+                .zip(&full)
+                .map(|(x, c)| x.guarded(&c[..2 * m * x.n]))
+                .collect();
             let mut programs = vec![];
             arms.retain(|(_, w, _)| allowed(w));
             for (i, walk, mixed) in arms {
@@ -247,7 +287,7 @@ fn sweep(
                     values += m * sides[*i].n;
                     println!(
                         "ROW {mode} {m} {k} {n} {} {walk:?} {} {round} {pos} {} {} {ns}",
-                        if *i == 0 { "exact" } else { "padded" },
+                        ["exact", "padded", "sram"][*i],
                         if *mixed { "mixed" } else { "windows" },
                         g.tile_count(),
                         p.increments(),

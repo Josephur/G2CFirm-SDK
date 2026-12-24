@@ -680,6 +680,7 @@ fn short_k_and_partial_columns_share_packed_lists() {
         };
         g.unwrap().with_panel_walk(512, width, false).unwrap()
     };
+    let sram = Arena::sram(crate::arena::SRAM_BYTES).unwrap().backing();
     let check = |g: Gemm, tiled_mixed: bool, starts: &[u32]| {
         let nodes = [
             Node {
@@ -697,7 +698,7 @@ fn short_k_and_partial_columns_share_packed_lists() {
         ];
         let d = Dag::new_with_capabilities(
             &nodes,
-            &[data(), span(32 << 20, 2600 << 20)],
+            &[data(), span(32 << 20, 2600 << 20), sram],
             commands(),
             &[KernelBinding::from_authenticated(code(), &auth)],
             &pool(),
@@ -757,4 +758,21 @@ fn short_k_and_partial_columns_share_packed_lists() {
     check(g, false, &[0]);
     check(g, true, &[0, 1]);
     check(long(true, 128, 1024, 512), true, &[0]);
+    // B in SRAM takes the lists of B in HBM. The narrow products that
+    // bf16_nk accepted there before keep one dispatch per tile.
+    let move_b = |g: Gemm| g.with_b_address(sram.address()).unwrap();
+    for mixed in [false, true] {
+        for g in [
+            long(false, 16, 1024, 16384),
+            long(false, 200, 8320, 1024),
+            long(false, 1, 19968, 896),
+            long(false, 16, 4096, 2560).with_repeated_nk(32768).unwrap(),
+        ] {
+            check(move_b(g), mixed, &[0]);
+        }
+        check(move_b(long(false, 256, 128, 131072)), mixed, &[0, 64]);
+    }
+    let narrow = move_b(long(false, 128, 1024, 256));
+    check(narrow, false, &[0]);
+    check(narrow, true, &[0, 1]);
 }

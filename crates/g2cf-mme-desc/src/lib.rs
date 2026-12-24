@@ -105,6 +105,15 @@ impl Input {
         }
     }
 
+    /// Whether B of [Gemm::bf16_long_nk], [Gemm::fp8_143_long_nk] and
+    /// [Gemm::with_repeated_nk] may start at `address`: on a 128-byte line of
+    /// user HBM or, for BF16, of device SRAM. The plan checks its whole extent.
+    pub fn takes_packed_b(self, address: u64) -> bool {
+        let sram = SRAM_BASE_ADDR..SRAM_BASE_ADDR + SRAM_SIZE;
+        address.is_multiple_of(128)
+            && (is_valid_user_hbm_va(address) || (self == Self::Bf16 && sram.contains(&address)))
+    }
+
     // The FP8 biases that row blocks, row loops and diagonal halves have run
     // with. The bias is one descriptor word and does not change the walk.
     const fn biases_3_or_7(self) -> bool {
@@ -208,11 +217,16 @@ impl Gemm {
         // unqualified SRAM or sub-line destination after construction.
         // Short row blocks have been qualified with B in either memory.
         let short = self.layout.rows == rows::Rows::Short;
+        // So have dense BF16 N×K products, plain or in a repeated walk.
+        let packed = self.layout.rows == rows::Rows::Standard
+            && self.layout.trans_b()
+            && !self.layout.fp32
+            && self.input == Input::Bf16;
         if (self.layout.rows != rows::Rows::Standard
             || self.layout.repeat_n != 0
             || self.layout.k > MAX_FP8_K
             || (!self.layout.fp32 && self.layout.trans_b() && self.input == Input::Bf16))
-            && (!address.is_multiple_of(128) || !(short || is_valid_user_hbm_va(address)))
+            && (!address.is_multiple_of(128) || !(short || packed || is_valid_user_hbm_va(address)))
         {
             return Err(Error::Address);
         }

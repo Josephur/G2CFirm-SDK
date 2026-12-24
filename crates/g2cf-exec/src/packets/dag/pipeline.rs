@@ -51,7 +51,11 @@ fn packed_nk(g: &g2cf_mme_desc::Gemm) -> bool {
                 // Only 256-, 512- and 1024-row panels may read A from SRAM.
                 address.is_multiple_of(128)
                     && (g2cf_proto::mme_indirect::is_valid_user_hbm_va(address)
-                        || (i == 0 && g.is_panel() && matches!(m, 256 | 512 | 1024)))
+                        || (i == 0 && g.is_panel() && matches!(m, 256 | 512 | 1024))
+                        || (i == 1 && !g.is_panel() && g.input().takes_packed_b(address)
+                            // Gemm::bf16_nk took these from SRAM before. They
+                            // keep one completion per tile.
+                            && (k > 1024 || !matches!(n, 128 | 256))))
             })
 }
 

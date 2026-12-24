@@ -70,6 +70,24 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### BF16 weights in SRAM for long N×K products
+
+Descriptors of existing plans and image pins are unchanged.
+
+`Gemm::bf16_long_nk` and `with_repeated_nk` take B on a 128-byte line of
+device SRAM, for K through 32,768. `with_b_address` moves such a plan between
+HBM and SRAM. A and C stay in user HBM. FP8-143 products, `with_tall_nk` and
+panels still need B in HBM. `Input::takes_packed_b` tells which addresses are
+accepted.
+
+`with_b_address` also accepts SRAM for plans of `Gemm::bf16_nk`, whose
+constructor did so before. Code that relied on that error needs its own check.
+
+On one HL-225, 1,260 calls with B in SRAM matched an exact reference in every
+byte. Speed was not compared and no complete model was run.
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/f216be89635fd687286fe21b59feaba3de3951a6)
+corresponds to upstream revision `8a9f6088`.
+
 ### FP8 at exponent bias 3 in row blocks, row loops and halves
 
 Descriptors of existing plans and image pins are unchanged.
@@ -373,7 +391,7 @@ For dense projections with B already stored as N rows of K, use
 `Gemm::bf16_long_nk` or `Gemm::fp8_143_long_nk`. Both accept 1–256
 rows and K up to 32768 in steps of 128. BF16 takes K from 128 and N in
 steps of 128, and so does FP8-143. Use 128-byte-aligned user HBM addresses with element strides
-K, K and N. Each output traverses K before one final BF16 conversion.
+K, K and N. BF16 B may also be in device SRAM. Each output traverses K before one final BF16 conversion.
 FP8-143 exponent biases are independent. Channel scaling remains a
 separate operation. The original constructors keep their limits.
 
@@ -795,6 +813,9 @@ Taller Compact slots and early list ends come from upstream revision
 
 FP8 exponent bias 3 in the row walks comes from upstream revision
 `8a9f6088768587c6b5a5c0464a7527f4e8666edc`.
+
+BF16 weights in SRAM for long N×K products come from upstream revision
+`4aa486c7f74a3e1916ee63db14d055d29401d9eb`.
 
 ## License
 
