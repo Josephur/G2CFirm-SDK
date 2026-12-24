@@ -69,6 +69,7 @@ fn case(fp32: bool) -> Case {
         shape: SHAPE,
         fp32,
         sram: false,
+        bias: [7; 2],
     }
 }
 

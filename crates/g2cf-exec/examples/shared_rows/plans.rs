@@ -5,6 +5,9 @@ use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp8Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Checked FP8 exponent biases of A and B. Split rows take only the first.
+pub const BIASES: [[u8; 2]; 4] = [[7, 7], [3, 3], [3, 7], [7, 3]];
+
 /// Rows of B in every product.
 pub const PAGE_ROWS: u32 = 4096;
 
@@ -78,6 +81,8 @@ pub struct Product {
     pub shape: [u32; 3],
     pub layout: BLayout,
     pub fp8: bool,
+    /// FP8 exponent biases of A and B.
+    pub bias: [u8; 2],
     pub fp32: bool,
     /// Elements between the rows of B.
     pub ldb: u32,
@@ -102,12 +107,14 @@ impl Product {
         let used = size(rows - 1, self.ldb) + u64::from(width);
         let el = self.element();
         let bf = |at, elements, step| Bf16Matrix::new(at, 2 * elements, step);
-        let byte = |at, elements, step| Fp8Matrix::new(at, elements, step, 7);
+        let byte = |at, elements, step, bias| Fp8Matrix::new(at, elements, step, bias);
+        let [bias_a, bias_b] = self.bias;
         assert!(a % 128 == 0 && b % 128 == 0 && c % 128 == 0 && el * used > 0);
         if self.fp32 {
             let c = Fp32Matrix::new(c, 4 * size(m, n), n);
             let g = if self.fp8 {
-                let (a, b) = (byte(a, size(m, k), k), byte(b, used, self.ldb));
+                let a = byte(a, size(m, k), k, bias_a);
+                let b = byte(b, used, self.ldb, bias_b);
                 Fp32Gemm::fp8_143(m, k, n, self.layout, a, b, c)?
             } else {
                 let (a, b) = (bf(a, size(m, k), k), bf(b, used, self.ldb));
@@ -125,7 +132,8 @@ impl Product {
         }
         let c = bf(c, size(m, n), n);
         let g = if self.fp8 {
-            let (a, b) = (byte(a, size(m, k), k), byte(b, used, self.ldb));
+            let a = byte(a, size(m, k), k, bias_a);
+            let b = byte(b, used, self.ldb, bias_b);
             Gemm::fp8_143(m, k, n, self.layout, a, b, c)?
         } else {
             let (a, b) = (bf(a, size(m, k), k), bf(b, used, self.ldb));
@@ -191,12 +199,18 @@ pub fn gather(rows: &[u8], pitch: usize, from: usize, width: usize) -> Vec<u8> {
     rows.chunks_exact(pitch).flat_map(part).collect()
 }
 
+/// BF16, and FP8 at each pair of [BIASES].
+pub fn formats() -> impl Iterator<Item = (bool, [u8; 2])> {
+    let fp8 = BIASES.into_iter().map(|bias| (true, bias));
+    std::iter::once((false, [7; 2])).chain(fp8)
+}
+
 pub fn offline() -> Result<()> {
     let base = 0x1001_6000_1000_0000;
     let at = [0u64, 1, 2].map(|v| base + (v << 30));
     let mut plans = 0;
     for s in JOINT {
-        for fp8 in [false, true] {
+        for (fp8, bias) in formats() {
             for (layout, dims, fp32) in [
                 (BLayout::Nk, [s.height(), s.columns(), PAGE_ROWS], false),
                 (BLayout::Nk, [s.height(), s.columns(), PAGE_ROWS], true),
@@ -206,6 +220,7 @@ pub fn offline() -> Result<()> {
                     shape: dims,
                     layout,
                     fp8,
+                    bias,
                     fp32,
                     ldb: s.pitch,
                     at,

@@ -97,7 +97,13 @@ struct Bound {
     descriptors: u32,
 }
 
-fn sweep(s: &mut DagSession, series: Series, rounds: usize, reverse: bool) -> Result<()> {
+fn sweep(
+    s: &mut DagSession,
+    series: Series,
+    bias: [u8; 2],
+    rounds: usize,
+    reverse: bool,
+) -> Result<()> {
     let hbm = s.alloc_hbm_aligned(POOL, PAD as u64)?;
     let sram = s.alloc_sram_aligned(SRAM, PAD as u64)?;
     let pages = s.free_command_pages();
@@ -106,7 +112,8 @@ fn sweep(s: &mut DagSession, series: Series, rounds: usize, reverse: bool) -> Re
         Series::Check => checked(),
         Series::Timed => timed(),
     };
-    let mut cases: Vec<_> = cases.into_iter().enumerate().collect();
+    let cases = cases.into_iter().map(|c| Case { bias, ..c });
+    let mut cases: Vec<_> = cases.enumerate().collect();
     if reverse {
         cases.reverse();
     }
@@ -252,6 +259,7 @@ fn lists(s: &mut DagSession) -> Result<()> {
                 shape,
                 fp32,
                 sram: false,
+                bias: [7; 2],
             };
             let place = Place([0, 16, 32].map(|v| (hbm, v << 20)));
             let bases = place.0.map(|(b, at)| b.address() + at + PAD as u64);
@@ -316,13 +324,13 @@ pub fn run_lists() -> Result<()> {
     result
 }
 
-pub fn run(series: Series, rounds: usize, reverse: bool) -> Result<()> {
+pub fn run(series: Series, bias: [u8; 2], rounds: usize, reverse: bool) -> Result<()> {
     offline()?;
     let mut s = DagSession::open(DagConfig {
         hbm_bytes: POOL + (16 << 20),
         shared_bytes: 32 << 20,
     })?;
-    let result = sweep(&mut s, series, rounds, reverse);
+    let result = sweep(&mut s, series, bias, rounds, reverse);
     s.close()?;
     result
 }

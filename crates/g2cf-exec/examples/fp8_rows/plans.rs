@@ -22,6 +22,8 @@ pub struct Case {
     pub fp32: bool,
     /// A, B and C in SRAM instead of HBM.
     pub sram: bool,
+    /// Exponent biases of A and B.
+    pub bias: [u8; 2],
 }
 
 impl Case {
@@ -67,8 +69,8 @@ impl Case {
             let row = u64::from(n * self.out_bytes());
             let a = a + u64::from(first * k);
             let c = c + u64::from(first) * row;
-            let a = Fp8Matrix::new(a, u64::from(rows * k), k, 7);
-            let b = Fp8Matrix::new(b, u64::from(n * k), k, 7);
+            let a = Fp8Matrix::new(a, u64::from(rows * k), k, self.bias[0]);
+            let b = Fp8Matrix::new(b, u64::from(n * k), k, self.bias[1]);
             let bytes = u64::from(rows) * row;
             let missing = || format!("{arm:?} refused for {self:?}");
             ops.push(if self.fp32 {
@@ -146,7 +148,12 @@ fn both(shapes: &[[u32; 3]], sram: bool) -> Vec<Case> {
         .iter()
         .flat_map(|&s| [false, true].map(move |f| (s, f)));
     stores
-        .map(|(shape, fp32)| Case { shape, fp32, sram })
+        .map(|(shape, fp32)| Case {
+            shape,
+            fp32,
+            sram,
+            bias: [7; 2],
+        })
         .collect()
 }
 
@@ -241,6 +248,8 @@ pub fn bf16(x: f32) -> [u8; 2] {
 /// The product of [Data::Exact] operands, rounded once for a BF16 store.
 pub fn reference(case: &Case, [a, b]: &[Vec<u8>; 2]) -> Vec<u8> {
     let [_, k, n] = case.shape.map(|v| v as usize);
+    // A lower bias makes every value of its operand larger.
+    let scale = 2f32.powi(14 - i32::from(case.bias[0]) - i32::from(case.bias[1]));
     let quarters = |v: &[u8]| -> Vec<i32> { v.iter().map(|&v| (4.0 * decode(v)) as i32).collect() };
     let (a, b) = (quarters(a), quarters(b));
     let mut columns = vec![0; k * n];
@@ -266,7 +275,7 @@ pub fn reference(case: &Case, [a, b]: &[Vec<u8>; 2]) -> Vec<u8> {
                         }
                     }
                     for (&s, out) in sums.iter().zip(out.chunks_exact_mut(width / n)) {
-                        let x = s as f32 / 16.0;
+                        let x = s as f32 / 16.0 * scale;
                         if out.len() == 4 {
                             out.copy_from_slice(&x.to_le_bytes());
                         } else {

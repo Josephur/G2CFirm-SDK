@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::plans::{
-    JOINT, PAGE_ROWS, PROMPT, Product, Result, Rng, Shape, Walk, gather, offline, tiles,
+    JOINT, PAGE_ROWS, PROMPT, Product, Result, Rng, Shape, Walk, formats, gather, offline, tiles,
 };
 use g2cf_exec::{
     packets::dag::{Node, Operation},
@@ -179,7 +179,13 @@ struct Inputs {
 }
 
 /// Upload both forms of the operands of one shape.
-fn load(card: &mut Card, s: Shape, scores: bool, fp8: bool, seed: u32) -> Result<Inputs> {
+fn load(
+    card: &mut Card,
+    s: Shape,
+    scores: bool,
+    (fp8, bias): (bool, [u8; 2]),
+    seed: u32,
+) -> Result<Inputs> {
     let mut rng = Rng(seed);
     let el = if fp8 { 1 } else { 2 };
     let pitch = s.pitch as usize * el;
@@ -217,6 +223,7 @@ fn load(card: &mut Card, s: Shape, scores: bool, fp8: bool, seed: u32) -> Result
         },
         layout: if scores { BLayout::Nk } else { BLayout::Kn },
         fp8,
+        bias,
         fp32: true,
         ldb: s.pitch,
         at: [hbm + A_AT, hbm + B_AT, 0],
@@ -232,15 +239,16 @@ pub fn check(card: &mut Card) -> Result<()> {
     let mut seed = 0x0141_1111;
     let mut checks = 0;
     let shapes = JOINT.iter().chain(&PROMPT);
-    for (&s, scores, fp8) in shapes.flat_map(|s| {
-        [(true, false), (true, true), (false, false), (false, true)].map(|(k, f)| (s, k, f))
-    }) {
+    let cases = shapes.flat_map(|s| [true, false].map(|scores| (s, scores)));
+    for (&s, scores, (fp8, bias)) in
+        cases.flat_map(|(s, scores)| formats().map(move |f| (s, scores, f)))
+    {
         // A joint value product takes 512 or 1024 columns.
         if !scores && s.columns() > 1024 {
             continue;
         }
         seed += 2;
-        let inputs = load(card, s, scores, fp8, seed)?;
+        let inputs = load(card, s, scores, (fp8, bias), seed)?;
         for (fp32, sram) in [(false, false), (false, true), (true, false), (true, true)] {
             // Longer BF16 reductions with a BF16 store keep C in HBM.
             let long = scores && !fp8 && !fp32 && s.columns() > 1024;
@@ -261,7 +269,8 @@ pub fn check(card: &mut Card) -> Result<()> {
             let (base, head) = (place(inputs.base), place(inputs.head));
             let wide = if scores { PAGE_ROWS } else { s.width };
             let bytes = (s.height() * wide * store) as usize;
-            let name = format!("{s:?} scores={scores} fp8={fp8} fp32={fp32} sram={sram}");
+            let name =
+                format!("{s:?} scores={scores} fp8={fp8} bias={bias:?} fp32={fp32} sram={sram}");
             // The reference: every head's own dense product.
             let [want, _] = card.output(heads(s, head, true, Walk::Std)?, c, bytes, &name)?;
             let shared = Product {
@@ -275,6 +284,9 @@ pub fn check(card: &mut Card) -> Result<()> {
                 w.extend([128, 256, 512].map(Walk::Block));
                 w.extend((s.rows > 512).then_some(Walk::Loop));
                 w
+            } else if bias != [7; 2] {
+                // Split rows take biases of 7 only.
+                vec![Walk::Std]
             } else {
                 let mut w = vec![Walk::Std, Walk::Split];
                 w.extend((s.rows > 512).then_some(Walk::SplitLoop(false)));
@@ -375,6 +387,7 @@ pub fn graph(card: &mut Card) -> Result<()> {
         shape: [256, 1024, PAGE_ROWS],
         layout: BLayout::Nk,
         fp8: false,
+        bias: [7; 2],
         fp32: true,
         ldb: 1024,
         at: [hbm + A_AT, hbm + B_AT, c],
@@ -510,6 +523,7 @@ pub fn timed(card: &mut Card, reverse: bool) -> Result<()> {
                 },
                 layout: if scores { BLayout::Nk } else { BLayout::Kn },
                 fp8,
+                bias: [7; 2],
                 fp32: !scores,
                 ldb: s.pitch,
                 at: [

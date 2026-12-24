@@ -210,10 +210,10 @@ fn taller_and_looped_plans_reject_unqualified_inputs() {
         let ldb = if layout == Kn { 512 } else { 256 };
         let fp8 = |bias| Fp8Matrix::new(A, u64::from(m * 256), 256, bias);
         let b8 = Fp8Matrix::new(B, u64::from(b_rows * ldb), ldb, 7);
-        // FP8 row blocks need both exponent biases at 7.
-        for bias in [3, 7] {
+        // FP8 row blocks take exponent biases of 3 and 7.
+        for bias in [3, 7, 11] {
             let g = Gemm::fp8_143(m, 256, 512, layout, fp8(bias), b8, bf(C, m, 512));
-            if layout == Nk && bias == 7 {
+            if layout == Nk && bias != 11 {
                 assert_eq!(g.unwrap().tile_count(), m / 512);
             } else {
                 assert_eq!(g, rows);

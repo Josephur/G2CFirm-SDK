@@ -19,14 +19,15 @@ fn main() -> plans::Result<()> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match args[..] {
         [] | ["offline"] => plans::offline(),
-        ["pilot"] => live::run(live::Series::Pilot, 0, false),
-        ["check"] => live::run(live::Series::Check, 0, false),
+        ["pilot"] => live::run(live::Series::Pilot, [7; 2], 0, false),
+        ["check"] => live::run(live::Series::Check, [7; 2], 0, false),
+        ["check", a, b] => live::run(live::Series::Check, [a.parse()?, b.parse()?], 0, false),
         ["lists"] => live::run_lists(),
-        ["forward"] => live::run(live::Series::Timed, 20, false),
-        ["reverse"] => live::run(live::Series::Timed, 20, true),
+        ["forward"] => live::run(live::Series::Timed, [7; 2], 20, false),
+        ["reverse"] => live::run(live::Series::Timed, [7; 2], 20, true),
         ["chunks", add] => chunks::run(add, 20, false),
         ["chunks-reverse", add] => chunks::run(add, 20, true),
-        _ => Err("usage: fp8_rows [offline | pilot | check | lists | forward | reverse | {chunks | chunks-reverse} fp32-add.bin]".into()),
+        _ => Err("usage: fp8_rows [offline | pilot | check [BIAS_A BIAS_B] | lists | forward | reverse | {chunks | chunks-reverse} fp32-add.bin]".into()),
     }
 }
 

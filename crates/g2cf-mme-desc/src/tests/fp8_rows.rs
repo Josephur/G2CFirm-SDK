@@ -170,6 +170,41 @@ fn fp8_row_plans_keep_the_walk_of_bf16() {
     }
 }
 
+pub(super) fn only_the_bias_differs(x: &[u32], y: &[u32], [a, b]: [u8; 2]) {
+    assert_eq!((x[164], y[164]), (u32::from(a | b << 4), 0x77));
+    for i in (0..WORDS).filter(|&i| i != 164) {
+        assert_eq!(x[i], y[i], "word {i}");
+    }
+}
+
+#[test]
+fn fp8_row_plans_take_each_bias_of_3_or_7() {
+    for biases in [[3, 3], [3, 7], [7, 3]] {
+        for [m, k, n] in [[96, 128, 128], [1024, 512, 4096], [4096, 1024, 512]] {
+            for fp32 in [false, true] {
+                let low = fp8([m, k, n], fp32, biases, [0; 3], BASES).unwrap();
+                let seven = dense([m, k, n], fp32).unwrap();
+                let walks = |g: Gemm| {
+                    let blocks = [128, 256, 512].map(|rows| g.with_row_block(rows));
+                    blocks.into_iter().chain([g.with_row_loop()])
+                };
+                for (x, y) in walks(low).zip(walks(seven)) {
+                    assert_eq!(x.is_some(), y.is_some());
+                    let Some((x, y)) = x.zip(y) else { continue };
+                    replay_plan(&x);
+                    assert_eq!(x.tile_count(), y.tile_count());
+                    for tile in 0..x.tile_count() {
+                        for engine in 0..2 {
+                            let [x, y] = [x, y].map(|g| g.descriptor(tile, engine, 0).unwrap());
+                            only_the_bias_differs(x.words(), y.words(), biases);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // The FP8 panel walk that holds A has run on a device with this block.
 #[test]
 fn fp8_row_blocks_with_a_bf16_store_equal_the_panel_walk() {
@@ -217,7 +252,7 @@ fn fp8_row_plans_refuse_other_biases_shapes_and_views() {
         assert!(g.with_row_loop().is_none());
     };
     for fp32 in [false, true] {
-        for biases in [[3, 7], [7, 11], [11, 7], [15, 15]] {
+        for biases in [[3, 11], [7, 11], [11, 7], [15, 15]] {
             let at = |m| fp8([m, 256, 512], fp32, biases, [0; 3], BASES);
             refused(at(1024));
             assert_eq!(at(4096), rows);

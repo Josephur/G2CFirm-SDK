@@ -70,6 +70,21 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### FP8 at exponent bias 3 in row blocks, row loops and halves
+
+Descriptors of existing plans and image pins are unchanged.
+
+`with_row_block`, `with_row_loop` and `with_diagonal_halves` take FP8-143
+inputs at an exponent bias of 3 or 7, for A and B each on its own. They took
+only 7 before. `Gemm::fp8_143` and `Fp32Gemm::fp8_143` also return a plan at
+these biases for N×K products of 2,560 to 8,192 rows that fit
+`with_row_block`. Split rows, panels and repeated walks still need 7.
+
+On one HL-225 all pairs of 3 and 7 gave the same bits as the ordinary
+products. Speed at bias 3 was not measured and no complete model was run.
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/538303734e5d42d6482b9c41f9f855c9f6c965be)
+corresponds to upstream revision `1d91e0a8`.
+
 ### Compact slots of up to 128 rows and early list ends
 
 The current Reports and SRAM B images of the matrix engine are new. Resident
@@ -450,7 +465,7 @@ boundaries. Keep the original plan where a shorter list costs more.
 
 | Operation | Input views | Choice |
 | --- | --- | --- |
-| Wide columns, short K | Dense BF16 or FP8-143 (both biases 7) A and transposed B. K 128–1024 by 128, N 128, 256 or 512–4096 by 512 | `Gemm::bf16_nk` stores BF16. Use `Fp32Gemm::new` with `BLayout::Nk` for FP32 output, or the `fp8_143` constructors for FP8 inputs. All support `with_row_block(rows)` with 128, 256 or 512 rows for M = 96–2048 in steps of 32. M may also be a multiple of 512 through 8192 with 512-row blocks. |
+| Wide columns, short K | Dense BF16 or FP8-143 (each bias 3 or 7) A and transposed B. K 128–1024 by 128, N 128, 256 or 512–4096 by 512 | `Gemm::bf16_nk` stores BF16. Use `Fp32Gemm::new` with `BLayout::Nk` for FP32 output, or the `fp8_143` constructors for FP8 inputs. All support `with_row_block(rows)` with 128, 256 or 512 rows for M = 96–2048 in steps of 32. M may also be a multiple of 512 through 8192 with 512-row blocks. |
 | Narrow columns | Dense BF16 or FP8-143 A and B, `BLayout::Kn`, K 256–4096 by 128, N = 128 or 256 | `Fp32Gemm::with_split_rows()` divides a block of up to 512 rows between both engines. Requires M divisible by 16. Both engines read B, which can cost more for small M. The FP32 constructors select this mapping for M above 2048, in multiples of 512 through 8192. |
 | Long K | Dense BF16 or FP8-143, B in HBM as N rows of K. M 256–1024 by 256. K 128–32768 and N 128–262144, both by 128 | `Gemm::bf16_panel_nk` and `Gemm::fp8_143_panel_nk` store BF16. `with_panel_walk(height, width, hold)` selects a height of 256 or 512 dividing M and a width of 512–32768 by 512. |
 
@@ -465,7 +480,8 @@ with `keep = true` when K × input bytes ≤ 4096. A shorter command
 list can save space without reducing elapsed time. Compare both
 versions on matching inputs before changing an existing schedule.
 
-Align all bases to 128 bytes and set both FP8-143 biases to 7. Use
+Align all bases to 128 bytes and set both FP8-143 biases to 7. Row blocks,
+row loops and diagonal halves also take 3, for A and B each on its own. Use
 `hold = true` only for FP8-143 panels with K ≤ 5120. This reuses A in
 the matrix engines' own scratch buffers. With `false`, each column
 iteration reads A again. A panel keeps B and C in HBM.
@@ -776,6 +792,9 @@ from upstream revision `e54552fcc717e3a9170f61eeea05ffa20a07b5f3`.
 
 Taller Compact slots and early list ends come from upstream revision
 `1d91e0a863c363ee22a23ae81452e5ea6d6fcb84`.
+
+FP8 exponent bias 3 in the row walks comes from upstream revision
+`8a9f6088768587c6b5a5c0464a7527f4e8666edc`.
 
 ## License
 

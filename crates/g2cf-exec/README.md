@@ -214,6 +214,10 @@ in `Gemm::bf16_nk`, `with_row_block`, `with_row_loop`, `with_split_rows` and
 first half of the heads and the second with the second. It is a different
 result than the whole product, so it is opt-in.
 
+FP8-143 inputs of `with_row_block`, `with_row_loop` and
+`with_diagonal_halves` take an exponent bias of 3 or 7, for A and B each on
+its own. Split rows need 7.
+
 | Storage of B | Shapes | Result |
 | --- | --- | --- |
 | N rows of K, `Gemm` and `Fp32Gemm` | M even through 2,048. K a multiple of 256 through 2,048. N a multiple of 512 through 4,096 | All N columns. Equal to the whole product only if each half of the rows of A is zero in the other half of K, which the plan cannot check |
