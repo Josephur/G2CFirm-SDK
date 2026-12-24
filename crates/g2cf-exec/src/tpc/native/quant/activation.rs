@@ -11,7 +11,7 @@ use crate::tpc::{
     Element::Bf16,
     IndexSpace, KernelSpec, Operand,
     Operand::{Input, Output},
-    Tensor, ValidateArgs,
+    Tensor, ValidateArgs, hazard,
     native::bf16,
     scan,
 };
@@ -84,6 +84,7 @@ impl Plan {
         if !scan::needs_h6(text)? || sha384(text) != self.pin()? {
             return Err(Error::Job);
         }
+        hazard::none(text)?;
         Ok(report)
     }
 

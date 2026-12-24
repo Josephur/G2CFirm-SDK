@@ -68,6 +68,10 @@ pub enum PacketError {
         /// The most that one publication or window can hold.
         limit: u32,
     },
+    /// The kernel text loses a scalar register write, because an
+    /// auto-incrementing local access through the register follows it
+    /// directly. Names both byte offsets.
+    StaleAddress(crate::tpc::StaleAddress),
 }
 
 impl fmt::Display for PacketError {
@@ -84,6 +88,15 @@ impl fmt::Display for PacketError {
                     f,
                     "{total} completions exceed the limit of {limit}, and the {tiles} tiles \
                      of the product at node {node} take {completions} of them"
+                );
+            }
+            Self::StaleAddress(p) => {
+                return write!(
+                    f,
+                    "the auto-increment through S{0} at byte {1:#x} of the kernel text directly \
+                     follows a write of S{0} at byte {2:#x} and would use the old value; put \
+                     another instruction between them",
+                    p.register, p.reader, p.writer
                 );
             }
             Self::Alignment => "invalid CCB alignment or byte PI",

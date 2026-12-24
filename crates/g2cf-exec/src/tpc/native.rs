@@ -180,6 +180,7 @@ impl Plan {
         {
             return Err(Error::Job);
         }
+        super::hazard::none(text)?;
         Ok(report)
     }
 }

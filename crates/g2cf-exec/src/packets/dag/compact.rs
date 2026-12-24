@@ -401,6 +401,7 @@ impl CompactTrain {
         let slots = product.tile_count();
         if product.input() != Input::Bf16
             || product.b_layout() != BLayout::Nk
+            || product.is_diagonal_halves()
             || ldb != k
             || rows > MAX_COMPACT_ROWS
             || !m.is_multiple_of(rows)

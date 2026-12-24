@@ -3,9 +3,12 @@
 //! The opt-in compute queue retains byte and completion credits until observed.
 mod credits;
 mod reads;
+mod uploads;
 pub(super) use credits::Credits;
 pub use credits::StreamStats;
 pub(super) use reads::PIECE as READ_PIECE;
+pub use uploads::UploadError;
+pub(super) use uploads::{PIECE as UPLOAD_PIECE, Uploads};
 
 use super::*;
 use crate::packets::{Ccb, Completion, Direction, Job, Transfer};
@@ -184,6 +187,10 @@ impl Port {
     // Call only when the ring is idle, or after reserving the complete
     // padded byte range and all its force-ordered CG slots in Credits.
     fn publish(&mut self, dev: &Device, words: &[u32]) -> Result<(Instant, Duration)> {
+        // Callers finish uploads first. Never let a program race one.
+        if dev.uploading.get() && self.info.index == COMPUTE_INDEX {
+            return Err("compute submission with uploads in flight".into());
+        }
         let bytes = std::mem::size_of_val(words);
         let align = self.info.submission_alignment;
         let (offset, first, next) = ring_parts(self.info.current_pi, bytes, align)?;
@@ -295,6 +302,7 @@ impl Session {
         if dst.bytes() != src.len() as u64 {
             return Err("upload size mismatch".into());
         }
+        self.finish_uploads()?;
         for (i, part) in src.chunks(STAGING as usize).enumerate() {
             let target = dst.subspan(i as u64 * STAGING, part.len() as u64)?;
             // SAFETY: part fits the isolated pinned staging allocation, and
@@ -325,6 +333,7 @@ impl Session {
 
     pub(super) fn download_poisoned(&mut self, src: Span, poison: u8) -> Result<Vec<u8>> {
         self.owned(src)?;
+        self.finish_uploads_to(src)?;
         let len = usize::try_from(src.bytes()).map_err(|_| "download size overflow")?;
         let mut result = vec![0; len];
         for (i, part) in result.chunks_mut(STAGING as usize).enumerate() {
@@ -347,6 +356,7 @@ impl Session {
             return consume(&self.download(src)?);
         }
         self.owned(src)?;
+        self.finish_uploads_to(src)?;
         consume(self.rx_chunk(src, 0xd3)?)
     }
 

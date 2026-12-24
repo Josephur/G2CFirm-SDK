@@ -387,13 +387,16 @@ impl Dag {
                         // A short dense transposed BF16 product fits
                         // one complete N walk per row tile on this path.
                         // So does an FP8 product cut into row blocks. Its
-                        // 64-row tiles keep their earlier lists.
+                        // 64-row tiles keep their earlier lists. Diagonal
+                        // halves reduce over K / 2 with one signal a tile.
                         Operation::Gemm(g)
                             if tiled
                                 && partition.is_stock_only()
                                 && g.b_layout() == g2cf_mme_desc::BLayout::Nk
-                                && (g.input() == g2cf_mme_desc::Input::Bf16 || row_blocked(g))
-                                && g.dimensions()[1] <= 1024
+                                && (g.is_diagonal_halves()
+                                    || (g.input() == g2cf_mme_desc::Input::Bf16
+                                        || row_blocked(g))
+                                        && g.dimensions()[1] <= 1024)
                                 && (2..=LONG_LIMIT).contains(&(g.tile_count() as usize)) =>
                         {
                             Some(g.tile_count() as usize)

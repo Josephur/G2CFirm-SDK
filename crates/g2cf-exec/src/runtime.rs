@@ -49,6 +49,7 @@ pub mod custom;
 pub mod dag;
 mod edma;
 pub mod pdma;
+mod pinned;
 pub mod rot;
 mod sched;
 mod submit;
@@ -58,11 +59,12 @@ use crate::arena::{Arena, SRAM_BYTES, Span};
 use crate::scal::{
     self, Api, BufferInfo, ClusterInfo, CompletionGroupInfoV3, Handle, PoolInfo, StreamInfo,
 };
-use std::{env, ffi::CStr, fs, path::Path, ptr};
+use std::{cell::Cell, env, ffi::CStr, fs, path::Path, ptr, sync::Arc};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CCB: u64 = 64 << 10;
 const STAGING: u64 = 8 << 20;
+const COMPUTE_INDEX: u32 = 1;
 const MME_SRAM_B: &str = "bbd277507535dece55d1e35405271544efadf85b8a5c35acad4599891294a713";
 const CONFIG: &[u8] = include_bytes!("../full-sram.json");
 const STOCK_SRAM_CONFIG: &[u8] = include_bytes!("../stock-sram.json");
@@ -532,11 +534,16 @@ fn pause_before_reopen(attempts: u32) -> bool {
 }
 
 struct Device {
-    api: Api,
+    api: Arc<Api>,
     fd: i32,
     scal: Handle,
     buffers: Vec<Handle>,
     firmware: Box<[u32; 16]>,
+    lent: Arc<pinned::Lent>,
+    // Device address and handle of each upload buffer, also in `buffers`.
+    upload_handles: Vec<(u64, Handle)>,
+    // Set while the card may still read an upload buffer.
+    uploading: Cell<bool>,
     // Keep H6 verification tied to the scheduler selected at DAG open.
     dag_scheduler: Option<std::path::PathBuf>,
 }
@@ -607,12 +614,19 @@ impl Device {
             }
             return Err(message.into());
         };
+        // Upload buffers can outlive the device and then unload the libraries
+        // from their thread. See pinned::Closing.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let api = Arc::new(api);
         let mut dev = Self {
             api,
             fd,
             scal: ptr::null_mut(),
             buffers: Vec::new(),
             firmware: Box::new(scal::GAUDI2_COMPUTE_CONFIG),
+            lent: Arc::default(),
+            upload_handles: Vec::new(),
+            uploading: Cell::new(false),
             dag_scheduler: None,
         };
         // Take ownership before propagating a failed application callback.
@@ -786,41 +800,6 @@ impl Device {
             bytes,
         })
     }
-
-    fn close(&mut self) -> Result<()> {
-        let mut errors = Vec::new();
-        let mut restored = Ok(());
-        // SAFETY: runtime methods are synchronous. All work has drained before
-        // either mappings or their parent instance can be destroyed.
-        for h in self.buffers.drain(..).rev() {
-            let rc = unsafe { (self.api.scal_free_buffer)(h) };
-            if rc != 0 {
-                errors.push(format!("scal_free_buffer returned {rc}"));
-            }
-        }
-        if !self.scal.is_null() {
-            // SAFETY: this is the sole owner of the live SCAL handle.
-            unsafe { (self.api.scal_destroy)(self.scal) };
-            self.scal = ptr::null_mut();
-            restored = scal::restore_signals();
-        }
-        if self.fd >= 0 {
-            // SAFETY: device shutdown precedes the single descriptor close.
-            let rc = unsafe { (self.api.hlthunk_close)(self.fd) };
-            self.fd = -1;
-            restored = restored.and(scal::restore_signals());
-            if rc != 0 {
-                errors.push(format!("hlthunk_close returned {rc}"));
-            }
-        }
-        if let Err(e) = restored {
-            errors.push(e.to_owned());
-        }
-        if !errors.is_empty() {
-            return Err(errors.join(". ").into());
-        }
-        Ok(())
-    }
 }
 
 impl Drop for Device {
@@ -927,6 +906,7 @@ struct Session {
     compute: Port,
     tx: Port,
     rx: Port,
+    uploads: submit::Uploads,
     staging: Allocation,
     shared: Allocation,
     hbm: Span,
@@ -962,7 +942,12 @@ impl Session {
         }
         let mme = dev.cluster(c"mme", 2)?;
         let tpc = dev.cluster(c"compute_tpc", 24)?;
-        let compute = Port::bind(&mut dev, c"compute1", c"compute_completion_queue1", 1)?;
+        let compute = Port::bind(
+            &mut dev,
+            c"compute1",
+            c"compute_completion_queue1",
+            COMPUTE_INDEX,
+        )?;
         let tx = Port::bind(&mut dev, c"pdma_tx0", c"pdma_tx_completion_queue0", 6)?;
         let rx = Port::bind(&mut dev, c"pdma_rx0", c"pdma_rx_completion_queue0", 3)?;
         let staging = dev.allocate(c"host_shared", STAGING, 4096)?;
@@ -985,6 +970,7 @@ impl Session {
             compute,
             tx,
             rx,
+            uploads: submit::Uploads::default(),
             staging,
             shared,
             hbm,
@@ -1110,7 +1096,12 @@ impl Session {
         }
         let mme = dev.cluster(c"mme", 2)?;
         let tpc = dev.cluster(c"compute_tpc", 24)?;
-        let compute = Port::bind(&mut dev, c"compute1", c"compute_completion_queue1", 1)?;
+        let compute = Port::bind(
+            &mut dev,
+            c"compute1",
+            c"compute_completion_queue1",
+            COMPUTE_INDEX,
+        )?;
         let tx = Port::bind(&mut dev, c"pdma_tx0", c"pdma_tx_completion_queue0", 6)?;
         let rx = Port::bind(&mut dev, c"pdma_rx0", c"pdma_rx_completion_queue0", 3)?;
         let staging = dev.allocate(c"host_shared", STAGING, PAGE)?;
@@ -1213,6 +1204,7 @@ impl Session {
                 compute,
                 tx,
                 rx,
+                uploads: submit::Uploads::default(),
                 staging,
                 shared,
                 hbm: private_span,

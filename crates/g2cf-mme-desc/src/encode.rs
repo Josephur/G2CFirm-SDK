@@ -109,9 +109,15 @@ impl Gemm {
         // tall geometry repeats narrower walks in the second loop.
         // A short row block fills both A ports of the wide routing with 64
         // interleaved rows each (Gaudi 2 `gaudi2_geo_attr.cpp`, 4xW: 128 rows).
-        let short = self.layout.rows == super::rows::Rows::Short;
+        let diagonal = self.layout.rows == super::rows::Rows::Diagonal;
+        // On transposed B a diagonal half is a product of its own, all of
+        // whose columns belong to one engine.
+        let whole = diagonal && trans_b;
+        let short = self.layout.rows == super::rows::Rows::Short
+            || (diagonal && rows > 64 && (whole || cols > 512));
         let (capacity, split) = match rows {
             _ if short => (128, 1),
+            _ if whole => (rows, 1),
             1..=64 if cols <= 512 => (rows, 2),
             1..=64 => (rows, 1),
             65..=128 => (128, 2),
@@ -130,7 +136,7 @@ impl Gemm {
         // still executes the normal completion protocol. In a 512-row
         // block each engine owns alternate rows, so both stay active.
         let planes = if cols <= 256 && split != 4 { 2 } else { 1 };
-        let n_step = N / split / planes;
+        let n_step = if whole { N / 2 } else { N / split / planes };
         let loops = cols.div_ceil(n_step);
         let engine_col = if split == 4 || planes == 2 {
             0

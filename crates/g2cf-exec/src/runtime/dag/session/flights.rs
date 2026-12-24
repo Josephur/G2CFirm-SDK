@@ -373,6 +373,7 @@ impl DagSession {
         f: impl FnOnce(&mut FlightQueue<'_, 'p>) -> Result<T>,
     ) -> Result<T> {
         self.state.check_healthy()?;
+        self.settle_uploads(Session::finish_uploads)?;
         // Flights sample the other bank: start from fully verified words.
         self.audit_sobs()?;
         self.state.clear_carried_idle();
@@ -611,7 +612,7 @@ impl<'p> FlightQueue<'_, 'p> {
         self.owner.state.check_passthrough_upload(span, data)?;
         self.owner
             .session
-            .upload(span, data)
+            .upload_pieces(span, data)
             .inspect_err(|_| self.abort())
     }
 

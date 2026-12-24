@@ -109,6 +109,11 @@ fn encode_mme_stage(stage: &MmeStage, slot_span: Span) -> Result<(wire::MmeDesc,
         MmeStage::Stock(g) => encode_single_gemm_page(slot_span, g.tile_count(), |engine| {
             g.descriptor(0, engine, 0)
         }),
+        // One descriptor can hold a panel wider than the stock list policies
+        // accept. None has run in this program format.
+        MmeStage::Fp32(g) if g.is_panel() => {
+            Err("V5 programs do not support FP32 panel products".into())
+        }
         MmeStage::Fp32(g) => encode_single_gemm_page(slot_span, g.tile_count(), |engine| {
             g.descriptor(0, engine, 0)
         }),

@@ -228,6 +228,7 @@ impl Program {
         if native::excluded(text, &sha384(text)) || crate::tpc::scan::needs_h6(text) != Ok(false) {
             return Err("excluded image or unexpected lookup dependency".into());
         }
+        crate::tpc::hazard::none(text).map_err(|e| e.to_string())?;
         Ok(report)
     }
 

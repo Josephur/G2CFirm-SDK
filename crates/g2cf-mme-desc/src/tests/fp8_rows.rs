@@ -51,6 +51,7 @@ fn bf16([m, k, n]: [u32; 3], fp32: bool) -> Gemm {
 fn replay_plan(g: &Gemm) {
     let [m, k, n] = g.dimensions();
     let [(a, a_len), (b, b_len), (c, c_len)] = g.matrix_spans();
+    let apart = u64::from(g.row_strides()[1]);
     let mut lines = Lines::new(m, n);
     for tile in 0..g.tile_count() {
         for engine in 0..2 {
@@ -78,9 +79,9 @@ fn replay_plan(g: &Gemm) {
             }
             let mut reads = vec![0u32; n as usize];
             replay::b_reads(d, |r| {
-                assert_eq!((r.column, r.flat % u64::from(k)), (0, 0));
+                assert_eq!((r.column, r.flat % apart), (0, 0));
                 assert!(r.flat + u64::from(k) <= b_len);
-                reads[(r.flat / u64::from(k)) as usize] += 1;
+                reads[(r.flat / apart) as usize] += 1;
             });
             // An engine reads each B row it stores once per row step. At
             // 256 columns or fewer a shorter block leaves engine 1 idle.
@@ -233,10 +234,16 @@ fn fp8_row_plans_refuse_other_biases_shapes_and_views() {
             refused(dense([1024, k, n], fp32));
             assert_eq!(dense([4096, k, n], fp32), rows);
         }
-        for gap in [[128, 0, 0], [0, 128, 0], [0, 0, 128]] {
+        for gap in [[128, 0, 0], [0, 64, 0], [0, 0, 128]] {
             let at = |m| fp8([m, 256, 512], fp32, [7; 2], gap, BASES);
             refused(at(1024));
             assert_eq!(at(4096), rows);
+        }
+        // The rows of B may lie whole lines apart.
+        for gap in [128, 768] {
+            let at = |m| fp8([m, 256, 512], fp32, [7; 2], [0, gap, 0], BASES);
+            replay_plan(&at(1024).unwrap().with_row_loop().unwrap());
+            replay_plan(&at(4096).unwrap());
         }
         for i in 0..3 {
             let mut bases = BASES;

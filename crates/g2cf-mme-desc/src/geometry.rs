@@ -139,6 +139,7 @@ impl Layout {
             Rows::Split => return (512, 256),
             Rows::Short => return (128, self.n),
             Rows::Loop(_) => return (m, self.n),
+            Rows::Diagonal => return (256, self.n),
             Rows::Panel { height, width, .. } => return (height as u32, width as u32),
         }
         let [a, b, c] = self.strides;
@@ -374,6 +375,8 @@ impl Gemm {
         if lines > 2176 {
             return None;
         }
+        // The repeated walk covers the whole product, not its two halves.
+        self.layout.rows = super::rows::Rows::Standard;
         // Even at the largest K, one B tile fits in 2^30 elements.
         self.layout.repeat_n = u8::try_from(max_columns / N).ok()?;
         Some(self)

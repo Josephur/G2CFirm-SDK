@@ -204,6 +204,50 @@ a 128-byte line. Device runs used a BF16 output in SRAM from a row loop and
 an FP8 A in SRAM for a split loop, with identical results. Other SRAM
 placements are checked offline only.
 
+### Rows that hold several heads
+
+The rows of B may lie further apart than their width, in whole 128-byte lines,
+in `Gemm::bf16_nk`, `with_row_block`, `with_row_loop`, `with_split_rows` and
+`with_split_loop` (K through 4,096). A and C stay dense.
+
+`with_diagonal_halves()` computes the first half of the rows of A with the
+first half of the heads and the second with the second. It is a different
+result than the whole product, so it is opt-in.
+
+| Storage of B | Shapes | Result |
+| --- | --- | --- |
+| N rows of K, `Gemm` and `Fp32Gemm` | M even through 2,048. K a multiple of 256 through 2,048. N a multiple of 512 through 4,096 | All N columns. Equal to the whole product only if each half of the rows of A is zero in the other half of K, which the plan cannot check |
+| K rows of N, `Fp32Gemm` | M even through 2,048. K 256 to 4,096. N 512 or 1,024 | Two blocks of N / 2 columns by M / 2 rows. The rest of C keeps its bytes |
+
+A graph treats the two blocks as separate writes. A reader must take one whole
+block. A graph can also read columns out of rows that it wrote densely before.
+
+For 8 heads of 128 columns and 32 rows of A a head, 4,096 positions took:
+
+| Product | Input | One product a head | Halves |
+| --- | --- | ---: | ---: |
+| K rows of N, FP32 store | BF16 | 22.7 µs | 8.0 µs |
+| K rows of N, FP32 store | FP8-143 | 12.8 µs | 5.6 µs |
+| N rows of K | BF16 | 6.6 µs | 6.3 µs |
+| N rows of K | FP8-143 | 5.8 µs | 4.5 µs |
+
+Above 256 rows of A each engine reads its half of B more than once. Cut such a
+step into two products and measure it: 512 rows over N rows of K took 10.5 µs
+as halves against 6.8 µs. The [example](examples/shared_rows.rs) checks the bits.
+
+### Panels with an FP32 store
+
+`Fp32Gemm::bf16_panel_nk` and `Fp32Gemm::fp8_143_panel_nk` take the shapes of
+the `Gemm` panels: M 256 to 1,024 by 256, K through 32,768 and N through
+262,144, both by 128. Widths above 8,192 need `prepare_tiled_windows`. B and C
+are in HBM. A may be in SRAM for 256, 512 or 1,024 rows. FP8 inputs need bias 7.
+
+Choose the walk with `with_panel_walk(height, width, hold)`. The initial walk of
+256 by 512 can be slower than the 64-row tiles of `Fp32Gemm::new` at K = 128.
+With a chosen walk panels were 1.10 to 2.55 times as fast. `hold` needs FP8
+inputs and K up to 5,120, and returns `None` for BF16. V5 mixed programs refuse
+FP32 panels. The [example](examples/fp32_panels.rs) lists all plans offline.
+
 ## Native FP32 batches
 
 Use `g2cf_mme_desc::DenseF32Batch` for independent products with FP32
@@ -364,6 +408,35 @@ allocation outside the caller's segments.
 The standalone fixtures accept `--dag ADD`, `--dag-resident ADD SPECIAL H6`
 or `--dag-slices PAIR`. Use a separate exclusive lease for each mode.
 Build the packed pair with `crates/g2cf-exec/tpc/build-pair.sh target/pair.bin`.
+
+### Uploading from worker threads
+
+`DagSession::upload_buffers(count, bytes)` lends pinned buffers of up to 8 MiB
+that any thread can fill. `upload_from(dst, offset, buffer, bytes)` sends one
+without a host copy and returns while the transfer runs. The session owns the
+buffer until the card has read it. Take it back with `uploaded`,
+`wait_uploaded` or `finish_uploads`. Offsets and lengths need no alignment.
+At most three transfers are in flight. Reads, programs and `upload_range` wait
+for the uploads that they depend on.
+
+Ask `upload_space` for the free pinned bytes first. A fresh session had room
+for 59 buffers of 2 MiB. A request that does not fit allocates nothing. If a
+buffer outlives its session, the card stays open until the buffer is dropped.
+A refused `upload_from` returns the buffer in its `UploadError`. A failed
+transfer taints the session.
+
+On one busy server 4 GiB in 2 MiB buffers, filled by eight threads, took these
+median times:
+
+| Buffers | Earlier `upload_range` | `upload_range` | `upload_from` |
+| ---: | ---: | ---: | ---: |
+| 1 | 1,867 ms | 1,867 ms | 1,278 ms |
+| 8 | 622 ms | 493 ms | 415 ms |
+| 36 | 717 ms | 548 ms | 427 ms |
+
+The documentation of `upload_buffers` has a complete loader. The
+[example](examples/upload_buffers.rs) runs offline by default. Its `check` and
+`time` modes need an exclusive card lease.
 
 ### Shared memory sizing
 
@@ -771,6 +844,7 @@ per call, including the marker download. The 50 MHz clock has a
 ## Checked TPC special functions
 
 `KernelSpec::authenticate` scans full and paired compressed Gaudi 2 bundles.
+It refuses a text that [loses a register write](#kernels-that-lose-a-register-write).
 Recognized table-free programs can use `Authenticated::launch`. Lookup and
 interval instructions require a stock `runtime::TpcContext` or resident DAG session with verified
 `tpc::Coefficients`. Supported immediate lookups are BV32 IDs 0, 1, 0x80, 0x81 and 0x100
@@ -795,6 +869,43 @@ or `Launch::small_vlm()`. The special-function build script also produces
 `vlm-rmsnorm.bin` for the `--special-vlm VLM_RMSNORM.bin H6` and
 `--dag-vlm ADD.bin VLM_RMSNORM.bin H6` checks. Both use 12 KiB of static
 vector local memory and a reciprocal square root lookup.
+
+## Kernels that lose a register write
+
+HL-225 runs this pair without a fault and with a wrong address:
+
+```text
+mov.i32 S0, S24;  nop; nop; nop      // S0 gets a new address
+ld_l_v auto_inc=1 V4, S0; nop; ...   // loads from the old one
+```
+
+`tpc-clang` can emit it, and a pinned digest does not protect against it.
+The write of Sn is lost when the next instruction is `ld_l_v` or `st_l_v`,
+or a `low` or `high` form, with `auto_inc` through Sn and both of these hold:
+
+1. The first instruction writes a scalar register from the load slot (`mov`,
+   `ld_l` or `ld_g`) or by an `auto_inc`. This can be the write of Sn or
+   another one beside a scalar-unit write of Sn.
+2. The first instruction leaves the number n in the slot that the second one
+   uses. An empty slot counts as 0, so S0 is the usual victim. A local vector
+   access through Sm leaves m.
+
+Accesses without `auto_inc` and consecutive increments in one slot are right.
+Put any instruction between the two, or drop `auto_inc`. The two halves of a
+compressed word, loop back edges and loop exits count as neighbours. Jumps
+are not followed.
+
+`KernelSpec::authenticate` returns `PacketError::StaleAddress` with the
+register and both byte offsets. `Kernel::stale_addresses` lists every pair.
+Check raw texts or ELF objects before you update their pins:
+
+```sh
+cargo run --locked -p g2cf-exec --example stale_scalar -- scan kernel.o other.bin
+```
+
+The check found every lost write among 6,994 cases on one HL-225. It also
+refuses a loop exit that would be right after two or more passes, because
+the text does not show the count.
 
 ## Isolated firmware tests
 

@@ -14,7 +14,10 @@
 
 mod add;
 mod h6;
+mod hazard;
 pub use h6::{Coefficients, H6_BYTES, H6_SHA256, H6_VERSION};
+pub use hazard::StaleAddress;
+pub(crate) use hazard::stale_addresses;
 mod launch;
 pub mod native;
 mod pair;

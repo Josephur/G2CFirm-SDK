@@ -110,6 +110,13 @@ impl<'a> Kernel<'a> {
     pub fn text(&self) -> &'a [u8] {
         self.0
     }
+    /// Every place where this text loses a scalar register write because an
+    /// auto-incrementing local access follows it directly.
+    /// [`crate::tpc::KernelSpec::authenticate`] refuses a text with any. The
+    /// rule and its limits are in the crate README.
+    pub fn stale_addresses(&self) -> Result<Vec<crate::tpc::StaleAddress>, Error> {
+        crate::tpc::stale_addresses(self.0)
+    }
     pub fn image(&self) -> Vec<u8> {
         let mut out = vec![0; KERNEL_BYTES as usize];
         out[..self.0.len()].copy_from_slice(self.0);

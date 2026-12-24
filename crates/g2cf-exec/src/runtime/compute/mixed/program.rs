@@ -176,6 +176,7 @@ pub enum MmeStage {
     Stock(Gemm),
     /// Single full-K stock tile with BF16 or FP8-143 inputs and direct
     /// FP32 output. The same route-word rules as [Self::Stock] apply.
+    /// Panels ([Fp32Gemm::is_panel]) are refused.
     Fp32(Fp32Gemm),
     /// Routed Compact Mode 3 MME train (`1..=64` WDs). When `fenced` is true,
     /// the train waits on `route_sob` via `CTRL_FLAG_ROUTER_SYNC_SOB` published

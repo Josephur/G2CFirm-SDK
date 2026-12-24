@@ -280,6 +280,7 @@ impl Plan {
         if super::super::scan::needs_h6(text)? || sha384(text) != self.pin()? {
             return Err(Error::Job);
         }
+        super::super::hazard::none(text)?;
         Ok(report)
     }
 

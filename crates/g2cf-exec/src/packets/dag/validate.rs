@@ -231,7 +231,11 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
         Operation::DenseF32(g) => ((m, k), g.count()),
         _ => ((m, k), 1),
     };
-    [a, b, (m, n)]
+    let halves = match op {
+        Operation::Fp32(g) => g.is_diagonal_halves() && layout == BLayout::Kn,
+        _ => false,
+    };
+    let mut views: Vec<Access> = [a, b, (m, n)]
         .into_iter()
         .enumerate()
         .map(|(i, (rows, cols))| {
@@ -255,7 +259,27 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
                 },
             })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    if halves {
+        // Only the two blocks on the diagonal are stored. C is dense, so
+        // the second one starts half the rows and half a row later.
+        let c = views.pop().ok_or(PacketError::Address)?;
+        let (rows, cols) = (m / 2, n / 2);
+        let elements = u64::from(rows - 1) * u64::from(n) + u64::from(cols);
+        for block in 0..2 {
+            let first = block * (u64::from(rows) * u64::from(n) + u64::from(cols));
+            views.push(Access {
+                span: c
+                    .span
+                    .subspan(first * c.kind.bytes(), elements * c.kind.bytes())
+                    .map_err(|_| PacketError::Address)?,
+                dense: rows == 1,
+                axes: axes([(cols, 1), (rows, n)]),
+                ..c
+            });
+        }
+    }
+    Ok(views)
 }
 
 /// A native FP32 batch that adds to its initialized output.
@@ -321,6 +345,9 @@ pub(super) fn retire(views: &[Access], previous: &mut Vec<(usize, Access)>) {
     }
 }
 
+// A read of bytes that this graph wrote. No operation stores an element of
+// its output twice, so `dense` on a writer means that it stores every byte
+// of its span. All elements of a view lie inside the span of the view.
 fn check_read(v: &Access, ancestors: &[bool], previous: &[(usize, Access)]) -> Result<()> {
     let mut writers: Vec<(usize, &Access)> = previous
         .iter()
@@ -332,18 +359,20 @@ fn check_read(v: &Access, ancestors: &[bool], previous: &[(usize, Access)]) -> R
     }
     if writers.len() == 1 && writers[0].1.span == v.span {
         let (id, old) = writers[0];
-        if !ancestors[id] || old.kind != v.kind || (!(old.dense && v.dense) && old.axes != v.axes) {
+        if !ancestors[id] || old.kind != v.kind || (!old.dense && old.axes != v.axes) {
             return Err(PacketError::Address);
         }
         return Ok(());
     }
-    // Dense subviews (fan-out) and adjacent disjoint partitions (fan-in):
-    // every contributing writer must be dense, ordered before the reader,
-    // use the same element format on aligned boundaries, and leave no holes.
+    // Subviews (fan-out) and adjacent disjoint partitions (fan-in): every
+    // contributing writer must be dense, ordered before the reader, use the
+    // same element format on aligned boundaries, and leave no holes.
+    // Together they then store every byte from the first to the last of the
+    // view, so the view itself may skip elements anywhere in its span.
     let elem = v.kind.bytes();
     let start = v.span.address();
     let end = start + v.span.bytes();
-    if !v.dense || !start.is_multiple_of(elem) || !v.span.bytes().is_multiple_of(elem) {
+    if !start.is_multiple_of(elem) || !v.span.bytes().is_multiple_of(elem) {
         return Err(PacketError::Address);
     }
     for &(id, old) in &writers {
@@ -928,5 +957,140 @@ mod tests {
             )
             .is_err()
         );
+    }
+    /// `rows` rows of `width` elements, `pitch` elements apart.
+    fn rows_access(off: u64, [width, rows, pitch]: [u32; 3], write: bool, kind: Element) -> Access {
+        let elements = u64::from(rows - 1) * u64::from(pitch) + u64::from(width);
+        Access {
+            dense: rows == 1 || width == pitch,
+            axes: axes([(width, 1), (rows, pitch)]),
+            ..dense_access(off, elements * kind.bytes(), write, kind)
+        }
+    }
+
+    #[test]
+    fn a_strided_read_needs_dense_ancestors_under_its_whole_span() {
+        let kind = Element::Bf16;
+        let write = |off, bytes| dense_access(off, bytes, true, kind);
+        // Two columns of every 8-element row, four rows: bytes 4..56.
+        let view = rows_access(4, [2, 4, 8], false, kind);
+        assert_eq!(view.span.bytes(), 52);
+        let check = |view: &Access, writers: &[(usize, Access)], ancestors: &[bool]| {
+            check_read(view, ancestors, writers).is_ok()
+        };
+        let accept = |writers: &[(usize, Access)]| check(&view, writers, &[true; 4]);
+        // Inside one writer, at either end of it and exactly over it.
+        assert!(accept(&[(0, write(0, 64))]));
+        assert!(accept(&[(0, write(4, 60))]));
+        assert!(accept(&[(0, write(0, 56))]));
+        assert!(accept(&[(0, write(4, 52))]));
+        // Across two adjacent writers that meet between rows, inside a row
+        // of the view and in one of its gaps, in either order.
+        for cut in [16, 22, 28, 34, 38] {
+            assert!(accept(&[(0, write(0, cut)), (1, write(cut, 64 - cut))]));
+            assert!(accept(&[(0, write(cut, 64 - cut)), (1, write(0, cut))]));
+        }
+        assert!(accept(&[
+            (0, write(0, 16)),
+            (1, write(32, 32)),
+            (2, write(16, 16)),
+        ]));
+        // Past the last or before the first written byte, one element off.
+        assert!(!accept(&[(0, write(0, 54))]));
+        assert!(!accept(&[(0, write(6, 58))]));
+        assert!(!accept(&[(0, write(0, 32)), (1, write(32, 22))]));
+        // A gap between the writers, even where the view skips elements.
+        assert!(!accept(&[(0, write(0, 20)), (1, write(22, 42))]));
+        assert!(!accept(&[(0, write(0, 10)), (1, write(12, 52))]));
+        // One of the writers is no ancestor, alone or as a partner, even
+        // if only skipped elements lie in it.
+        let two = [(0, write(0, 32)), (1, write(32, 32))];
+        assert!(!check(&view, &[(0, write(0, 64))], &[false]));
+        assert!(!check(&view, &[(0, write(4, 52))], &[false]));
+        assert!(!check(&view, &two, &[true, false]));
+        assert!(!check(&view, &two, &[false, true]));
+        let three = [(0, write(0, 10)), (1, write(10, 6)), (2, write(16, 48))];
+        assert!(check(&view, &three, &[true; 3]));
+        assert!(!check(&view, &three, &[true, false, true]));
+        // Another element type, over the span exactly or around it.
+        for (off, bytes) in [(0, 64), (4, 52)] {
+            let other = dense_access(off, bytes, true, Element::F32);
+            assert!(!accept(&[(0, other)]));
+        }
+        assert!(!accept(&[
+            (0, write(0, 32)),
+            (1, dense_access(32, 32, true, Element::Fp8_143)),
+        ]));
+        // Half an element off, and writers that end inside an element.
+        let odd = rows_access(5, [2, 4, 8], false, kind);
+        assert!(!check(&odd, &[(0, write(0, 64))], &[true]));
+        assert!(!accept(&[(0, write(0, 33)), (1, write(33, 31))]));
+        // A writer with gaps serves only the view of exactly its rows.
+        let pitched = |off, shape| [(0, rows_access(off, shape, true, kind))];
+        assert!(accept(&pitched(4, [2, 4, 8])));
+        assert!(!accept(&pitched(0, [4, 4, 8])));
+        assert!(!accept(&pitched(4, [6, 3, 10])));
+        assert!(!accept(&[
+            (0, write(0, 32)),
+            (1, rows_access(32, [4, 2, 8], true, kind)),
+        ]));
+    }
+
+    // Every small view against every pair of writers. A model marks each
+    // byte that an ancestor of the same type stored. An accepted view finds
+    // all of its elements marked, and a view over dense ancestors is
+    // refused only if its span holds an unmarked byte.
+    #[test]
+    fn accepted_views_read_only_bytes_of_ancestors() {
+        const N: u32 = 12;
+        let kind = Element::Bf16;
+        let mut shapes = Vec::new();
+        for width in 1..=N {
+            for (rows, pitch) in (1..=3).flat_map(|r| (width..=N).map(move |p| (r, p))) {
+                let extent = (rows - 1) * pitch + width;
+                if rows == 1 && pitch != width {
+                    continue;
+                }
+                shapes.extend(
+                    (0..(N + 1).saturating_sub(extent)).map(|at| (at, [width, rows, pitch])),
+                );
+            }
+        }
+        let elements = |(at, [width, rows, pitch]): (u32, [u32; 3])| {
+            (0..rows).flat_map(move |r| (0..width).map(move |c| at + r * pitch + c))
+        };
+        let access = |(at, shape), write| rows_access(u64::from(at) * 2, shape, write, kind);
+        let (mut accepted, mut strided) = (0, 0);
+        for (i, &x) in shapes.iter().enumerate() {
+            for &y in &shapes[i..] {
+                let writers = [(0, access(x, true)), (1, access(y, true))];
+                // The graph keeps the spans of live writers apart.
+                if writers[0].1.span.overlaps(writers[1].1.span) {
+                    continue;
+                }
+                let dense = writers.iter().all(|(_, w)| w.dense);
+                for ancestors in [[true, true], [true, false]] {
+                    let mut stored = [false; N as usize];
+                    for (at, ok) in [(x, ancestors[0]), (y, ancestors[1])] {
+                        elements(at).for_each(|e| stored[e as usize] |= ok);
+                    }
+                    for &v in &shapes {
+                        let view = access(v, false);
+                        let touched = writers.iter().any(|(_, w)| w.span.overlaps(view.span));
+                        let ok = check_read(&view, &ancestors, &writers).is_ok();
+                        let last = elements(v).last().unwrap();
+                        let full = (v.0..=last).all(|e| stored[e as usize]);
+                        if ok && touched {
+                            assert!(elements(v).all(|e| stored[e as usize]), "{x:?} {y:?} {v:?}");
+                            accepted += 1;
+                            strided += u32::from(!view.dense);
+                        } else if touched && dense {
+                            assert!(!full, "{x:?} {y:?} {v:?} refused");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(accepted > 1000 && strided > 1000, "{accepted} {strided}");
     }
 }

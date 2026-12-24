@@ -54,6 +54,25 @@ impl Credits {
         self.published
     }
 
+    pub(in crate::runtime) fn observed(&self) -> u64 {
+        self.observed
+    }
+
+    /// Note finished work without waiting for more.
+    pub(in crate::runtime) fn poll(&mut self, port: &mut Port, dev: &Device) -> Result<()> {
+        let mut now = CompletionGroupInfoV3::default();
+        // SAFETY: the CG is live and the output is full sized.
+        let status = unsafe { (dev.api.scal_completion_group_get_infoV3)(port.cg, &mut now) };
+        check("completion info", status)?;
+        if !same_binding(&now, &self.initial) {
+            return Err("completion group changed while polling".into());
+        }
+        // Take a new value only through the checks of a normal wait. One
+        // beyond the published target fails there.
+        self.wait(port, dev, now.current_value.min(self.published))?;
+        Ok(())
+    }
+
     // Earliest safe observation. Leave one slot and a full fetch free.
     fn required(&self, bytes: usize, increments: u32) -> Result<(u64, u64)> {
         if !(1..=AVAILABLE).contains(&bytes)

@@ -24,7 +24,8 @@ mod slices;
 mod sram_placement;
 mod tpc_trains;
 pub use crate::packets::dag::MmeContextDmaStats;
-pub use crate::runtime::submit::{MAX_COMPLETION_SPIN, StreamStats};
+pub use crate::runtime::pinned::UploadBuffer;
+pub use crate::runtime::submit::{MAX_COMPLETION_SPIN, StreamStats, UploadError};
 pub use compact::{
     AlternatingConfig, ArenaImage, capacity_sweep, compact_alternating_sweep, compact_arena_check, compact_arena_edge_check, compact_branch_sweep,
     compact_fast_sync_sweep, compact_fusion_sweep, compact_independent_sweep,

@@ -257,6 +257,34 @@ impl Gemm {
             };
             return Ok(self.encode(0, self.m, col, cols, engine, sob_lbw));
         }
+        if self.layout.rows == rows::Rows::Diagonal {
+            let half = self.m / 2;
+            let at = tile * 128;
+            if self.layout.trans_b() {
+                // Both engines walk every column, each over its half of K.
+                let mut own = *self;
+                own.layout.k /= 2;
+                let shift = u64::from(engine) * u64::from(own.layout.k * self.input.bytes());
+                own.a += shift;
+                own.b += shift;
+                return Ok(own.encode(
+                    engine * half + at,
+                    (half - at).min(128),
+                    0,
+                    self.layout.n,
+                    0,
+                    sob_lbw,
+                ));
+            }
+            return Ok(self.encode(
+                engine * half + at,
+                (half - at).min(128),
+                0,
+                self.layout.n,
+                engine,
+                sob_lbw,
+            ));
+        }
         let (height, width) = self.layout.tile_shape(self.m);
         let across = self.layout.n.div_ceil(width);
         let first = tile / across * height;

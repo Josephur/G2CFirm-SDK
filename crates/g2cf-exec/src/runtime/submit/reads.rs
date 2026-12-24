@@ -205,6 +205,7 @@ impl Session {
         consume: impl FnMut(&[u8]) -> Result<()>,
     ) -> std::result::Result<(), Stop> {
         self.owned(src).map_err(Stop::transfer)?;
+        self.finish_uploads_to(src).map_err(Stop::transfer)?;
         read(self, src, consume)
     }
 

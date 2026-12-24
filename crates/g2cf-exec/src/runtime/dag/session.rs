@@ -2195,6 +2195,7 @@ pub struct DagSession {
 
 impl Drop for DagSession {
     fn drop(&mut self) {
+        self.session.drop_uploads();
         if self.mme.as_ref().is_some_and(Pair::has_profiles) && self.state.check_healthy().is_ok() {
             if let Err(e) = self.evict_compact_profiles() {
                 eprintln!("MME profile eviction on DagSession drop failed: {e}");
@@ -2870,17 +2871,184 @@ impl DagSession {
         self.upload_range(dst, 0, bytes)
     }
 
+    /// Bytes in each transfer of [Self::upload_range], except a shorter last
+    /// one. Uploads count one TX completion per transfer.
+    pub const UPLOAD_PIECE_BYTES: u64 = crate::runtime::submit::UPLOAD_PIECE;
+
     /// Upload bytes into a checked subrange of an owned resident data buffer.
+    /// Returns when they are on the card. One piece of
+    /// [Self::UPLOAD_PIECE_BYTES] is copied while the card reads another.
+    /// [Self::upload_from] needs no copy.
     pub fn upload_range(&mut self, dst: ResidentBuffer, offset: u64, bytes: &[u8]) -> Result<()> {
         let target = self
             .state
             .check_data_transfer(dst, offset, bytes.len() as u64)?;
         self.state.check_passthrough_upload(target, bytes)?;
-        let result = self.session.upload(target, bytes);
+        let result = self.session.upload_pieces(target, bytes);
         if result.is_err() {
             self.state.taint();
         }
         result
+    }
+
+    /// The largest size of an [UploadBuffer].
+    pub const MAX_UPLOAD_BUFFER_BYTES: u64 = crate::runtime::pinned::MAX_BYTES;
+
+    /// Bytes of pinned host memory that are free for [Self::upload_buffers].
+    /// Each buffer takes its size rounded up to 4 KiB. After buffers of
+    /// different sizes came and went, the free bytes can be in several parts.
+    pub fn upload_space(&mut self) -> Result<u64> {
+        self.state.check_healthy()?;
+        Ok(self.session.dev.upload_space()?.0)
+    }
+
+    /// Lend `count` pinned buffers of `bytes` each, up to
+    /// [Self::MAX_UPLOAD_BUFFER_BYTES]. Any thread can fill one, and
+    /// [Self::upload_from] sends it to the card without a copy.
+    ///
+    /// Either all buffers are allocated or none. A request that does not fit
+    /// names the free bytes and leaves the session usable. Ask
+    /// [Self::upload_space] first. Drop a buffer to give its memory back.
+    ///
+    /// ```no_run
+    /// use g2cf_exec::runtime::dag::{DagSession, ResidentBuffer};
+    /// use std::sync::{Mutex, mpsc};
+    /// # type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    /// /// Fill `dst` from `threads` threads. `make` writes the bytes at an offset.
+    /// fn load(
+    ///     session: &mut DagSession,
+    ///     dst: ResidentBuffer,
+    ///     threads: usize,
+    ///     make: impl Fn(u64, &mut [u8]) + Sync,
+    /// ) -> Result<()> {
+    ///     const BYTES: u64 = 2 << 20;
+    ///     let count = (session.upload_space()? / BYTES).min(36) as usize;
+    ///     let (free, empty) = mpsc::channel();
+    ///     for buffer in session.upload_buffers(count, BYTES)? {
+    ///         free.send(buffer)?;
+    ///     }
+    ///     let (full, filled) = mpsc::sync_channel(count);
+    ///     let work = Mutex::new((empty, (0..dst.bytes()).step_by(BYTES as usize)));
+    ///     std::thread::scope(|scope| {
+    ///         let (make, work) = (&make, &work);
+    ///         for _ in 0..threads {
+    ///             let full = full.clone();
+    ///             scope.spawn(move || {
+    ///                 loop {
+    ///                     let (mut buffer, at) = {
+    ///                         let mut work = work.lock().unwrap();
+    ///                         let Some(at) = work.1.next() else { break };
+    ///                         let Ok(buffer) = work.0.recv() else { break };
+    ///                         (buffer, at)
+    ///                     };
+    ///                     let len = BYTES.min(dst.bytes() - at);
+    ///                     make(at, &mut buffer[..len as usize]);
+    ///                     if full.send((buffer, at, len)).is_err() {
+    ///                         break;
+    ///                     }
+    ///                 }
+    ///             });
+    ///         }
+    ///         drop(full);
+    ///         // Drop the sender on every way out, so that no thread waits.
+    ///         let free = free;
+    ///         loop {
+    ///             // Without a filled buffer, finish an upload first. The
+    ///             // threads can be waiting for its buffer.
+    ///             let next = match filled.try_recv() {
+    ///                 Ok(next) => next,
+    ///                 Err(_) => match session.wait_uploaded()? {
+    ///                     Some(buffer) => {
+    ///                         let _ = free.send(buffer);
+    ///                         continue;
+    ///                     }
+    ///                     None => match filled.recv() {
+    ///                         Ok(next) => next,
+    ///                         Err(_) => return Ok(()),
+    ///                     },
+    ///                 },
+    ///             };
+    ///             let (buffer, at, len) = next;
+    ///             session.upload_from(dst, at, buffer, len)?;
+    ///             for buffer in session.uploaded()? {
+    ///                 let _ = free.send(buffer);
+    ///             }
+    ///         }
+    ///     })
+    /// }
+    /// ```
+    pub fn upload_buffers(&mut self, count: usize, bytes: u64) -> Result<Vec<UploadBuffer>> {
+        self.state.check_healthy()?;
+        self.session.upload_buffers(count, bytes)
+    }
+
+    /// Start a transfer of the first `bytes` of `buffer` to `offset` in
+    /// `dst` and return while it runs. No byte is copied on the host.
+    ///
+    /// `offset` and `bytes` need no alignment. `bytes` is 1 up to the length
+    /// of the buffer. At most three transfers are in flight, so a further
+    /// call first waits for the oldest one.
+    ///
+    /// The session owns the buffer until the card has read it. Get it back
+    /// with [Self::uploaded], [Self::wait_uploaded] or
+    /// [Self::finish_uploads], in the order of the calls. Reads, programs and
+    /// [Self::upload_range] see all earlier uploads: they first wait for
+    /// those they could depend on.
+    ///
+    /// A refused request returns the buffer in the [UploadError] and changes
+    /// nothing. The range must belong to `dst`, the buffer to this session,
+    /// and reserved Compact route words must stay zero, as in
+    /// [Self::upload_range]. A failed transfer taints the session. It can
+    /// also be reported by the later call that waits for it.
+    pub fn upload_from(
+        &mut self,
+        dst: ResidentBuffer,
+        offset: u64,
+        buffer: UploadBuffer,
+        bytes: u64,
+    ) -> std::result::Result<(), UploadError> {
+        let checked = self
+            .state
+            .check_data_transfer(dst, offset, bytes)
+            .and_then(|target| {
+                self.session.check_upload(target, &buffer)?;
+                self.state
+                    .check_passthrough_upload(target, &buffer[..bytes as usize])?;
+                Ok(target)
+            });
+        let target = match checked {
+            Ok(target) => target,
+            Err(error) => return Err(UploadError::refused(buffer, error)),
+        };
+        self.session.upload_from(target, buffer).map_err(|error| {
+            self.state.taint();
+            UploadError::failed(error)
+        })
+    }
+
+    /// Buffers of finished [Self::upload_from] calls, oldest first, without
+    /// waiting. Each one is returned once.
+    pub fn uploaded(&mut self) -> Result<Vec<UploadBuffer>> {
+        self.settle_uploads(Session::uploaded)
+    }
+
+    /// The buffer of the oldest [Self::upload_from] call that was not given
+    /// back yet, after waiting for its transfer. `None` if there is none.
+    pub fn wait_uploaded(&mut self) -> Result<Option<UploadBuffer>> {
+        self.settle_uploads(Session::wait_uploaded)
+    }
+
+    /// Wait for all uploads and take back all their buffers, oldest first.
+    pub fn finish_uploads(&mut self) -> Result<Vec<UploadBuffer>> {
+        self.settle_uploads(|s| {
+            s.finish_uploads()?;
+            s.uploaded()
+        })
+    }
+
+    fn settle_uploads<T>(&mut self, run: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+        self.state.check_healthy()?;
+        run(&mut self.session).inspect_err(|_| self.state.taint())
     }
 
     /// Selectively download an entire owned resident data buffer after drain.
@@ -3411,6 +3579,7 @@ impl DagSession {
                 return Err("ordered control differs from resident image".into());
             }
         }
+        self.settle_uploads(Session::finish_uploads)?;
         check_sobs(self.sync.all_counters(), [0; 2])?;
         let start = Instant::now();
         let mut sum = Duration::ZERO;
@@ -4000,6 +4169,7 @@ impl DagSession {
         encode: impl FnOnce(&Session, &Dag) -> Result<(Ccb, Vec<Ccb>)>,
         mut observe: impl FnMut((u32, Timing)),
     ) -> Result<(RunReport, Drained, RunProfile)> {
+        self.session.finish_uploads()?;
         let mut last = PROFILE.then(Instant::now);
         let mut elapsed = || {
             last.as_mut().map_or(Duration::ZERO, |t| {
@@ -4174,6 +4344,7 @@ impl DagSession {
     }
 
     /// Cumulative `[compute, tx, rx]` completion group counters for this owner.
+    /// Counts an [Self::upload_from] transfer once a call has seen its end.
     pub fn completions(&self) -> [u64; 3] {
         self.session.counts()
     }
@@ -4187,7 +4358,11 @@ impl DagSession {
     /// DCCM mappings, and close the exclusive SCAL context.
     /// The registered signal hook runs during teardown even on failure.
     /// For implicit drop, check [crate::runtime::signal_restore_status].
+    ///
+    /// Returns an error if an [UploadBuffer] is still in use. The session
+    /// ends anyway, but the card stays open until the last one is dropped.
     pub fn close(mut self) -> Result<()> {
+        self.session.drop_uploads();
         let mut restore_err = if self.mme.as_ref().is_some_and(Pair::has_profiles)
             && self.state.check_healthy().is_ok()
         {

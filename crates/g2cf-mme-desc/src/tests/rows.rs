@@ -175,10 +175,13 @@ fn refuse_unsupported_layouts_and_short_views() {
         Gemm::bf16_nk(m, k, n, a, bf(B + 2, n, k), c),
         Err(LayoutError::Matrix(Error::Address))
     );
-    assert_eq!(
-        Gemm::bf16_nk(m, k, n, a, bf(B, n, k + 128), c),
-        Err(LayoutError::Stride)
-    );
+    for stride in [k - 64, k + 32] {
+        assert_eq!(
+            Gemm::bf16_nk(m, k, n, a, bf(B, n, stride), c),
+            Err(LayoutError::Stride)
+        );
+    }
+    assert!(Gemm::bf16_nk(m, k, n, a, bf(B, n, k + 128), c).is_ok());
     assert_eq!(
         Gemm::bf16_nk(m, k, n, a, b, bf(B, m, n)),
         Err(LayoutError::Matrix(Error::Overlap))

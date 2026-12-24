@@ -2,8 +2,8 @@
 //! Optional row mappings for dense full-K products.
 use super::geometry::{MAX_BLOCKED_M, packed_columns};
 use super::{
-    BLayout, Bf16Matrix, Error, Fp8Matrix, Fp32Gemm, Gemm, Input, LayoutError, MAX_DENSE_KN_K,
-    MAX_M,
+    BLayout, Bf16Matrix, Error, Fp8Matrix, Fp32Gemm, Fp32Matrix, Gemm, Input, LayoutError,
+    MAX_DENSE_KN_K, MAX_M,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,7 +14,13 @@ pub(super) enum Rows {
     Split,
     Short,
     Loop(bool),
-    Panel { height: u16, width: u16, hold: bool },
+    /// Engine e owns half e of the rows and half e of the columns of B.
+    Diagonal,
+    Panel {
+        height: u16,
+        width: u16,
+        hold: bool,
+    },
 }
 
 // Longest split reduction for every input format, height and memory.
@@ -26,6 +32,14 @@ const fn block_columns(n: u32) -> bool {
 }
 
 impl Gemm {
+    // Dense A and C. The rows of B, `width` elements each, may lie further
+    // apart in whole 128-byte lines.
+    fn strided_b(&self, width: u32) -> bool {
+        let [_, k, n] = self.dimensions();
+        let [a, b, c] = self.row_strides();
+        [a, c] == [k, n] && b >= width && (b * self.input().bytes()).is_multiple_of(128)
+    }
+
     // Every matrix starts on a 128-byte line. Construction has already
     // kept each whole extent inside user HBM or inside device SRAM.
     pub(super) fn line_aligned(&self) -> bool {
@@ -38,10 +52,10 @@ impl Gemm {
     }
 
     /// BF16 A and B, full K, one rounded BF16 output. B is stored as
-    /// N dense rows of K. Use the FP32 variant to preserve score precision.
+    /// N rows of K. Use the FP32 variant to preserve score precision.
     /// Requires 128-byte aligned HBM or SRAM, K in 128..=1024 in steps of 128,
-    /// N of 128, 256 or 512..=4096 in steps of 512 and packed leading
-    /// dimensions.
+    /// N of 128, 256 or 512..=4096 in steps of 512 and dense A and C. The
+    /// rows of B may lie further apart in whole 128-byte lines.
     /// M is 1..=2048, or a multiple of 512 through 8192. A taller plan
     /// starts with 512-row blocks, one activation per block.
     pub fn bf16_nk(
@@ -66,7 +80,7 @@ impl Gemm {
         if !block_columns(n) {
             return Err(LayoutError::Columns);
         }
-        if g.row_strides() != [k, k, n] {
+        if !g.strided_b(k) {
             return Err(LayoutError::Stride);
         }
         if !g.line_aligned() {
@@ -102,13 +116,59 @@ impl Gemm {
             || k > 1024
             || !k.is_multiple_of(128)
             || !block_columns(n)
-            || self.row_strides() != [k, k, n]
+            || !self.strided_b(k)
             || !self.line_aligned()
         {
             return None;
         }
         self.layout.rows = Rows::Block(rows as u16);
         Some(self)
+    }
+
+    /// Two products side by side: engine e reduces the first or second half
+    /// of the rows of A over half e of K alone, into all N columns. For A
+    /// whose two halves of rows hold values in opposite halves of K only,
+    /// this is the whole product at half the work, and neither engine reads
+    /// the other's half of the columns of B.
+    ///
+    /// Takes BF16 inputs, or FP8-143 inputs at exponent bias 7, over N×K
+    /// storage with M even through [MAX_M], K a multiple of 256 through 2048,
+    /// N a multiple of 512 through 4096, dense A and C and 128-byte aligned
+    /// views in HBM or SRAM. The rows of B may lie further apart in whole
+    /// 128-byte lines. Each activation covers up to 128 rows of each half.
+    /// Returns `None` otherwise. Recompute [Self::tile_count] before
+    /// budgeting lists.
+    pub fn with_diagonal_halves(mut self) -> Option<Self> {
+        let [m, k, n] = self.dimensions();
+        if self.b_layout() != BLayout::Nk
+            || !m.is_multiple_of(2)
+            || m > MAX_M
+            || !matches!(
+                self.input(),
+                Input::Bf16
+                    | Input::Fp8_143 {
+                        bias_a: 7,
+                        bias_b: 7
+                    }
+            )
+            || !(256..=2048).contains(&k)
+            || !k.is_multiple_of(256)
+            || !(512..=4096).contains(&n)
+            || !n.is_multiple_of(512)
+            || !self.strided_b(k)
+            || !self.line_aligned()
+        {
+            return None;
+        }
+        self.layout.rows = Rows::Diagonal;
+        // A repeated walk covers all rows at once and would take precedence.
+        self.layout.repeat_n = 0;
+        Some(self)
+    }
+
+    /// True for the two products of [Self::with_diagonal_halves].
+    pub const fn is_diagonal_halves(&self) -> bool {
+        matches!(self.layout.rows, Rows::Diagonal)
     }
 }
 
@@ -120,12 +180,15 @@ impl Fp32Gemm {
 
     /// Divide narrow Kn output rows evenly between engines. Each plane
     /// owns its local rows and uses a full-K reduction. Both read B.
-    /// Requires dense aligned HBM or SRAM, N=128 or 256, K=256..=4096 in steps of 128
+    /// Requires dense A and C, 128-byte aligned views in HBM or SRAM, N=128
+    /// or 256, K=256..=4096 in steps of 128
     /// and M a multiple of 16. This changes the tile count and B traffic.
     /// The FP32 constructors select this mapping for M above 2048.
     ///
     /// BF16 products also take K above 4096, in steps of 128 through
     /// [MAX_DENSE_KN_K], with M at most 2048 and all operands in user HBM.
+    /// They need dense rows of B. Up to K = 4096 the rows of B may lie
+    /// further apart in whole 128-byte lines.
     /// Each tile still covers up to 512 rows. Device runs used K = 4224,
     /// 8192 and the lengths listed at [Self::new].
     pub fn with_split_rows(mut self) -> Option<Self> {
@@ -133,6 +196,7 @@ impl Fp32Gemm {
         if !m.is_multiple_of(16)
             || !matches!(n, 128 | 256)
             || (k > SPLIT_K && !self.long_split())
+            || (k > SPLIT_K && self.row_strides()[1] != n)
             || k < 256
             || !k.is_multiple_of(128)
             || self.b_layout() != BLayout::Kn
@@ -144,7 +208,7 @@ impl Fp32Gemm {
                         bias_b: 7
                     }
             )
-            || self.row_strides() != [k, n, n]
+            || !self.0.strided_b(n)
             || !self.0.line_aligned()
         {
             return None;
@@ -164,6 +228,50 @@ impl Fp32Gemm {
                 .matrix_spans()
                 .iter()
                 .all(|&(at, _)| super::is_valid_user_hbm_va(at))
+    }
+
+    /// Compute only two blocks on the diagonal. Engine 0 takes the first
+    /// half of the rows by the first half of the columns, and engine 1 the
+    /// second halves. Each engine reads only its half of the columns of B,
+    /// once for every 128 of its rows. The other half of every row of C is
+    /// not written and keeps its earlier bytes.
+    ///
+    /// Takes BF16 inputs, or FP8-143 inputs at exponent bias 7, over K×N
+    /// storage with M even through [MAX_M], N = 512 or 1024, K in 256..=4096,
+    /// dense A and C and 128-byte aligned views in HBM or SRAM. The rows of
+    /// B may lie further apart in whole 128-byte lines. Returns `None`
+    /// otherwise. On N×K storage the halves are those of
+    /// [Gemm::with_diagonal_halves], which writes every row of C in full.
+    pub fn with_diagonal_halves(mut self) -> Option<Self> {
+        let [m, k, n] = self.dimensions();
+        if self.b_layout() == BLayout::Nk {
+            return self.0.with_diagonal_halves().map(Self);
+        }
+        if !m.is_multiple_of(2)
+            || m > MAX_M
+            || !matches!(
+                self.input(),
+                Input::Bf16
+                    | Input::Fp8_143 {
+                        bias_a: 7,
+                        bias_b: 7
+                    }
+            )
+            || !matches!(n, 512 | 1024)
+            || !(256..=4096).contains(&k)
+            || !self.0.strided_b(n)
+            || !self.0.line_aligned()
+        {
+            return None;
+        }
+        self.0.layout.rows = Rows::Diagonal;
+        Some(self)
+    }
+
+    /// True for the two blocks of [Self::with_diagonal_halves]. On K×N
+    /// storage only those blocks of C are written.
+    pub const fn is_diagonal_halves(&self) -> bool {
+        self.0.is_diagonal_halves()
     }
 
     /// True for the two disjoint, simultaneously active row planes.
@@ -196,6 +304,7 @@ impl Gemm {
         Self::panel_nk(
             [m, k, n],
             Input::Bf16,
+            false,
             [
                 (a.address, a.bytes, a.row_stride),
                 (b.address, b.bytes, b.row_stride),
@@ -221,6 +330,7 @@ impl Gemm {
                 bias_a: a.bias,
                 bias_b: b.bias,
             },
+            false,
             [
                 (a.address, a.bytes, a.row_stride),
                 (b.address, b.bytes, b.row_stride),
@@ -232,6 +342,7 @@ impl Gemm {
     fn panel_nk(
         [m, k, n]: [u32; 3],
         input: Input,
+        fp32: bool,
         views: [(u64, u64, u32); 3],
     ) -> Result<Self, LayoutError> {
         if !(256..=1024).contains(&m) || !m.is_multiple_of(256) {
@@ -266,7 +377,11 @@ impl Gemm {
         {
             return Err(Error::Address.into());
         }
-        let mut g = Self::checked([m, k, n], input, BLayout::Nk, false, views, 32768)?;
+        // The descriptor counts elements. A tile spans at most 2^27 of C,
+        // which is 2^29 bytes with an FP32 store. Its columns start at a
+        // multiple of 512 and N is one of 128, so every row of a tile
+        // starts on a 128-byte line for both stores.
+        let mut g = Self::checked([m, k, n], input, BLayout::Nk, fp32, views, 32768)?;
         g.layout.rows = Rows::Panel {
             height: 256,
             width: 512,
@@ -330,6 +445,75 @@ impl Gemm {
             hold,
         };
         Some(self)
+    }
+}
+
+impl Fp32Gemm {
+    /// As [Gemm::bf16_panel_nk], with one FP32 store per complete
+    /// reduction. C takes 4 bytes an element. The limits on M, K, N,
+    /// pitches, alignment and memory are the same, and so is the initial
+    /// walk of 256 by 512. Choose [Self::with_panel_walk] before budgeting
+    /// commands.
+    ///
+    /// Rounded to BF16, C has the bits of the BF16 panel. Where
+    /// [Self::new] takes the shape, C has the bits of its 64-row tiles.
+    pub fn bf16_panel_nk(
+        m: u32,
+        k: u32,
+        n: u32,
+        a: Bf16Matrix,
+        b: Bf16Matrix,
+        c: Fp32Matrix,
+    ) -> Result<Self, LayoutError> {
+        Gemm::panel_nk(
+            [m, k, n],
+            Input::Bf16,
+            true,
+            [
+                (a.address, a.bytes, a.row_stride),
+                (b.address, b.bytes, b.row_stride),
+                (c.address, c.bytes, c.row_stride),
+            ],
+        )
+        .map(Self)
+    }
+
+    /// As [Self::bf16_panel_nk] with two FP8-143 inputs at exponent
+    /// bias 7. Only these inputs allow `hold` in [Self::with_panel_walk].
+    pub fn fp8_143_panel_nk(
+        m: u32,
+        k: u32,
+        n: u32,
+        a: Fp8Matrix,
+        b: Fp8Matrix,
+        c: Fp32Matrix,
+    ) -> Result<Self, LayoutError> {
+        Gemm::panel_nk(
+            [m, k, n],
+            Input::Fp8_143 {
+                bias_a: a.bias,
+                bias_b: b.bias,
+            },
+            true,
+            [
+                (a.address, a.bytes, a.row_stride),
+                (b.address, b.bytes, b.row_stride),
+                (c.address, c.bytes, c.row_stride),
+            ],
+        )
+        .map(Self)
+    }
+
+    /// As [Gemm::with_panel_walk], preserving the direct FP32 store. Only
+    /// a plan that [Self::is_panel] can change its walk. `hold` returns
+    /// `None` with BF16 inputs.
+    pub fn with_panel_walk(self, height: u32, width: u32, hold: bool) -> Option<Self> {
+        self.0.with_panel_walk(height, width, hold).map(Self)
+    }
+
+    /// See [Gemm::is_panel].
+    pub const fn is_panel(&self) -> bool {
+        self.0.is_panel()
     }
 }
 

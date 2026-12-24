@@ -2,7 +2,9 @@
 use super::*;
 
 mod dense_f32;
+mod diagonal;
 mod fp32;
+mod fp32_panels;
 mod fp8;
 mod fp8_rows;
 mod geometry;
@@ -15,6 +17,7 @@ mod repeated_nk;
 mod replay;
 mod rows;
 mod short_rows;
+mod strided_b;
 
 const FP8: Input = Input::Fp8_143 {
     bias_a: 7,

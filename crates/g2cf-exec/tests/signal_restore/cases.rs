@@ -881,6 +881,69 @@ fn simulated_device_lifetime() {
     device_child();
 }
 
+/// Real allocation and teardown code of upload buffers on the fixture's pool,
+/// which starts with stale bytes and is unmapped by scal_destroy.
+#[test]
+fn upload_buffers_are_zeroed_reclaimed_and_outlive_the_device() {
+    if !is_child() {
+        let fixture = FixtureDir::build("upload_buffers", FixtureKind::Full);
+        run_isolated_child(
+            "upload_buffers_are_zeroed_reclaimed_and_outlive_the_device",
+            &fixture,
+            &[],
+        );
+        return;
+    }
+    const PAGE: u64 = 4096;
+    const TOTAL: u64 = 64 * PAGE;
+    let mut dev = Device::initialize(simulated_api(), Images::Stock).unwrap();
+    let mut buffers = dev.upload_buffers(3, 5000).unwrap();
+    assert_eq!(dev.upload_space().unwrap(), (TOTAL - 6 * PAGE, TOTAL));
+    for buffer in &mut buffers {
+        assert!(buffer.len() == 5000 && buffer.iter().all(|&b| b == 0));
+        assert!(buffer.belongs_to(&dev.lent));
+        buffer.fill(0x5a);
+    }
+
+    // Dropped buffers come back from any thread, and as zeros.
+    std::thread::spawn(move || drop(buffers)).join().unwrap();
+    assert_eq!(dev.upload_space().unwrap(), (TOTAL, TOTAL));
+    let all = dev.upload_buffers(64, PAGE).unwrap();
+    assert!(all.iter().all(|b| b.iter().all(|&b| b == 0)));
+    let error = dev.upload_buffers(1, 1).unwrap_err().to_string();
+    assert!(error.contains(" 0 of 262144 bytes"), "{error}");
+    drop(all);
+
+    // The fourth allocation fails although the pool has room.
+    // SAFETY: no other thread runs in this child.
+    unsafe { std::env::set_var("G2CF_BUFFER_LIMIT", "3") };
+    let error = dev.upload_buffers(5, PAGE).unwrap_err().to_string();
+    assert!(error.starts_with("upload buffer 4 of 5"), "{error}");
+    assert_eq!(dev.upload_space().unwrap(), (TOTAL, TOTAL));
+
+    let mut kept = dev.upload_buffers(3, PAGE).unwrap();
+    drop(kept.pop());
+    let frees = |trace: &[String]| trace.iter().filter(|e| *e == "scal:free").count();
+    let before = frees(&read_trace());
+    let error = dev.finish(Ok(())).unwrap_err().to_string();
+    assert!(error.starts_with("2 upload buffers"), "{error}");
+    for (left, mut buffer) in kept.into_iter().enumerate().rev() {
+        assert_eq!(frees(&read_trace()), before);
+        assert!(!read_trace().iter().any(|e| e == "scal:destroy"));
+        std::thread::spawn(move || {
+            buffer.fill(left as u8);
+            assert!(buffer.iter().all(|&b| b == left as u8));
+        })
+        .join()
+        .unwrap();
+    }
+    let trace = read_trace();
+    assert_eq!(frees(&trace), before + 3);
+    let last: Vec<_> = trace.iter().rev().filter(|e| !e.ends_with("tor")).collect();
+    assert_eq!(last[..2], ["thunk:close", "scal:destroy"]);
+    assert_eq!(trace.iter().filter(|e| *e == "scal:dtor").count(), 1);
+}
+
 // Each child waits out the shipped pauses, so run them side by side.
 #[test]
 fn enomem_open_is_retried() {

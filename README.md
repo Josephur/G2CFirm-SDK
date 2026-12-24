@@ -36,6 +36,10 @@ cargo run --locked --offline -p g2cf-exec --example dense_f32 -- offline
 cargo run --locked --offline -p g2cf-exec --example long_kn -- offline
 cargo run --locked --offline -p g2cf-exec --example fp8_rows -- offline
 cargo run --locked --offline -p g2cf-exec --example host_reads -- offline
+cargo run --locked --offline -p g2cf-exec --example upload_buffers -- offline
+cargo run --locked --offline -p g2cf-exec --example shared_rows -- offline
+cargo run --locked --offline -p g2cf-exec --example fp32_panels -- offline
+cargo run --locked --offline -p g2cf-exec --example stale_scalar -- offline
 cargo run --locked --offline -p g2cf-exec --example window_timeline
 cargo run --locked --offline -p g2cf-exec --example compact_tiles -- offline
 cargo run --locked --offline -p g2cf-exec --example compact_windows -- offline
@@ -64,6 +68,46 @@ use a C11 compiler (`cc` or `CC`) to build temporary test libraries.
 They need no vendor installation or hardware.
 
 ## Snapshots
+
+### Uploads from worker threads, shared K/V rows, FP32 panels and a kernel check
+
+Descriptors of existing plans and image pins are unchanged.
+
+* `DagSession::upload_buffers` lends pinned memory that worker threads fill,
+  and `upload_from` sends it without a host copy or a wait. On one busy server
+  4 GiB took 415 ms instead of 622 ms with eight 2 MiB buffers. `upload_range`
+  now copies and transfers at the same time and took 493 ms. See
+  [uploading](crates/g2cf-exec/README.md#uploading-from-worker-threads).
+* Rows of B may lie further apart in the taller walks, and
+  `with_diagonal_halves()` computes only the blocks that belong together, so
+  one product can read rows that hold several heads. FP32 values of 8 heads
+  took 8.0 µs instead of 22.7 µs. See
+  [rows that hold several heads](crates/g2cf-exec/README.md#rows-that-hold-several-heads).
+* A graph can read columns out of rows that it wrote densely before.
+* `Fp32Gemm::bf16_panel_nk` and `fp8_143_panel_nk` store FP32 results of panels
+  with K through 32,768. With a chosen walk they were 1.10 to 2.55 times as
+  fast as 64-row tiles. See
+  [FP32 panels](crates/g2cf-exec/README.md#panels-with-an-fp32-store).
+* `KernelSpec::authenticate` refuses TPC texts in which HL-225 silently uses an
+  old local memory address. See
+  [the rule](crates/g2cf-exec/README.md#kernels-that-lose-a-register-write).
+
+When upgrading:
+
+* Scan your TPC kernels with `--example stale_scalar -- scan FILE...` first. A
+  text with the pair now returns `PacketError::StaleAddress`. An exhaustive
+  `match` on `PacketError` needs the new arm.
+* `completions()` counts one TX completion per
+  `DagSession::UPLOAD_PIECE_BYTES` (512 KiB) of `upload` and `upload_range`
+  instead of one per 8 MiB.
+* `Gemm::bf16_nk` and the walks above accept strided rows of B that they
+  refused before.
+* `DagSession::close` returns an error if an `UploadBuffer` is still in use.
+
+Outputs matched ordinary products bit for bit on one HL-225. Failed transfers
+were tested against a model only. No complete model was run.
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/b5dbe94147c3aabbdfc561382f84ec8ad9cfb70b)
+corresponds to upstream revision `cf5d911c`.
 
 ### Longer reductions, strict FP32, FP8 row loops and faster host reads
 
@@ -694,6 +738,9 @@ upstream revision `1d45aa8542700a9393653b40234720e5c9af3551`.
 
 Longer BF16 reductions, strict FP32 accumulation, FP8 row loops and host
 reads in pieces come from upstream revision `cf5d911c0aec643f9de45503fe0686d098e4f1bb`.
+
+Upload buffers, shared K/V rows, FP32 panels and the stale address check come
+from upstream revision `e54552fcc717e3a9170f61eeea05ffa20a07b5f3`.
 
 ## License
 

@@ -3,7 +3,7 @@
 //! All shapes and strides use elements, fastest dimension first. Only
 //! explicitly authenticated 32-bit index kernels can enter this encoder.
 
-use super::{Fetch, KERNEL_BYTES, TPCS, encode};
+use super::{Fetch, KERNEL_BYTES, StaleAddress, TPCS, encode, hazard};
 use crate::{
     arena::{Arena, CACHE_LINE, Span},
     kernel::Kernel,
@@ -255,7 +255,31 @@ impl<'a> KernelSpec<'a> {
     }
 
     /// Only raw instruction bytes are pinned, including for an ELF input.
+    ///
+    /// Refuses a text that loses a scalar register write with
+    /// [`Error::StaleAddress`], which names the byte offsets of the first
+    /// such pair. See the crate README.
     pub fn authenticate(self, kernel: Kernel<'a>) -> Result<Authenticated<'a>, Error> {
+        let auth = self.admit(kernel)?;
+        hazard::none(auth.kernel.text())?;
+        Ok(auth)
+    }
+
+    /// Admit a text that loses scalar register writes on purpose, to measure
+    /// what the engine does. Not for work: the kernel uses old addresses.
+    /// `expected` must name exactly the pairs in the text, and at least one.
+    pub fn authenticate_stale_address_probe(
+        self,
+        kernel: Kernel<'a>,
+        expected: &[StaleAddress],
+    ) -> Result<Authenticated<'a>, Error> {
+        if expected.is_empty() || kernel.stale_addresses()? != expected {
+            return Err(Error::Job);
+        }
+        self.admit(kernel)
+    }
+
+    fn admit(self, kernel: Kernel<'a>) -> Result<Authenticated<'a>, Error> {
         if !(1..=MAX_TENSORS).contains(&self.operands.len())
             || self.scalar_words > MAX_SCALARS
             || !kernel.text().len().is_multiple_of(32)

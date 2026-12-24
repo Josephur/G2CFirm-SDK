@@ -328,7 +328,10 @@ pub fn chain_sweep(path: &Path, reverse: bool) -> Result<()> {
             let counts = delta(s.completions(), before);
             let advance = s.compute_pi().wrapping_sub(pi);
             let count = |bytes| first_bytes.div_ceil(bytes) + last.bytes().div_ceil(bytes);
-            let (bank_copies, bank_reads) = (count(STAGING), count(DagSession::READ_PIECE_BYTES));
+            let (bank_copies, bank_reads) = (
+                count(DagSession::UPLOAD_PIECE_BYTES),
+                count(DagSession::READ_PIECE_BYTES),
+            );
             let executions = 2 * (WARM + TIMED + 1) as u64;
             // Four rows per trial, one program, two trace images (read back
             // before and after), four bank checks and two final image checks.

@@ -222,6 +222,7 @@ impl Image {
         if super::super::scan::needs_h6(text)? != plan.needs_h6() || sha384(text) != self.pin()? {
             return Err(Error::Job);
         }
+        super::super::hazard::none(text)?;
         Ok(report)
     }
 

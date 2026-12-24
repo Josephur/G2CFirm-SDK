@@ -682,7 +682,7 @@ fn reject_holes_conflicts_omitted_edges_mismatches_and_races() {
     ));
 
     // 6. Padded-stride mismatches: pitched producer -> dense subview,
-    //    dense producer -> pitched subview, and pitched slice inside fan-in.
+    //    and pitched slice inside fan-in.
     let pitched_prod = Node {
         op: Operation::Gemm(
             Gemm::bf16(
@@ -715,8 +715,17 @@ fn reject_holes_conflicts_omitted_edges_mismatches_and_races() {
         ),
         after: vec![0],
     };
+    // The dense producer stored every row and every gap of the view. The
+    // same view needs its edge, and may not reach past the last row.
+    assert!(build(&[product(0, 1, 2, vec![]), pitched_sub_read.clone()]).is_ok());
+    let mut unordered = pitched_sub_read.clone();
+    unordered.after.clear();
     assert!(matches!(
-        build(&[product(0, 1, 2, vec![]), pitched_sub_read]),
+        build(&[product(0, 1, 2, vec![]), unordered]),
+        Err(PacketError::Address)
+    ));
+    assert!(matches!(
+        build(&[slice_prod(0, vec![]), pitched_sub_read]),
         Err(PacketError::Address)
     ));
     let pitched_fanin_slice = Node {
@@ -2294,6 +2303,8 @@ mod branches;
 mod capacity;
 mod dense_f32;
 mod fast_sync;
+mod fp32_panels;
+mod halves;
 mod long_runs;
 mod mixed_pipeline;
 mod parallel_gemms;

@@ -275,3 +275,29 @@ fn packed_weight_producer_and_feedback_use_typed_dependencies() -> Result<()> {
     assert!(err.to_string().contains("incompatible V5 input"));
     Ok(())
 }
+
+// One panel tile fits one descriptor page, yet no panel has run here.
+#[test]
+fn fp32_panels_are_refused() -> Result<()> {
+    let l = layout()?;
+    let [m, k, n] = [256, 512, 512];
+    let [a, b, c] = [
+        l.data().subspan(0, 256 << 10)?,
+        l.data().subspan(1 << 20, 512 << 10)?,
+        l.data().subspan(2 << 20, 512 << 10)?,
+    ];
+    let g = Fp32Gemm::bf16_panel_nk(
+        m,
+        k,
+        n,
+        Bf16Matrix::new(a.address(), a.bytes(), k),
+        Bf16Matrix::new(b.address(), b.bytes(), k),
+        Fp32Matrix::new(c.address(), c.bytes(), n),
+    )?;
+    assert_eq!(g.tile_count(), 1);
+    let stages = [MmeStage::Fp32(g)];
+    let refused = l.compile(request(&[a, b], &[c], &stages, &[StepStage::Mme(0)]));
+    let error = refused.err().ok_or("panel accepted")?;
+    assert!(error.to_string().contains("FP32 panel"), "{error}");
+    Ok(())
+}
