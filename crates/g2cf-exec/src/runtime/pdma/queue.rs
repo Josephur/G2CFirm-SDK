@@ -480,7 +480,7 @@ impl Bound {
             }
         };
         let waited = credits.wait(port, dev, target);
-        credits.settle(port, dev);
+        let drained = credits.settle(port, dev);
         if port.state.current_value != target
             || resources.all_counters() != expected
             || !stable(next.control(), control(&self.worker))
@@ -493,6 +493,7 @@ impl Bound {
         *totals = expected;
         retain.0 = None;
         waited?;
+        drained?;
         if late {
             return Err("PDMA completion arrived late".into());
         }

@@ -12,7 +12,7 @@ use g2cf_proto::{
     pdma::{DCCM_QUEUE_POISON, PdmaWindow, Role},
     topology::ArcCore,
 };
-use std::path::Path;
+use std::{io::Write as _, path::Path};
 
 const STOCK: &str = "/opt/habanalabs/engines_fw";
 
@@ -33,7 +33,10 @@ struct Flight<'a> {
 
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
-        self.credits.settle(self.port, self.dev);
+        if let Err(e) = self.credits.settle(self.port, self.dev) {
+            // Keep going even if the diagnostic pipe has closed.
+            let _ = writeln!(std::io::stderr().lock(), "PDMA capture drain failed: {e}");
+        }
     }
 }
 

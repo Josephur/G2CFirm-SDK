@@ -313,13 +313,16 @@ impl Session {
     }
 
     /// Before a close: let every started transfer end, also after an error,
-    /// and drop the buffers.
-    pub(in crate::runtime) fn drop_uploads(&mut self) {
-        if let Some(mut credits) = self.uploads.credits.take() {
-            credits.settle(&mut self.tx, &self.dev);
-        }
+    /// and drop the buffers. The error reports a late or unexpected end. All
+    /// transfers have ended in that case too.
+    pub(in crate::runtime) fn drop_uploads(&mut self) -> Result<()> {
+        let drained = match self.uploads.credits.take() {
+            Some(mut credits) => credits.settle(&mut self.tx, &self.dev),
+            None => Ok(()),
+        };
         self.dev.uploading.set(false);
         self.uploads.list = List::default();
+        drained
     }
 
     /// [Self::upload] with two staging halves in turn: the CPU copies into
@@ -351,8 +354,8 @@ impl Session {
                 src,
             )
         };
-        credits.settle(&mut self.tx, &self.dev);
-        result
+        let drained = credits.settle(&mut self.tx, &self.dev);
+        Device::combine(result, drained)
     }
 }
 

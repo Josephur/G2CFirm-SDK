@@ -70,6 +70,21 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Late uploads are reported when a session closes
+
+Image pins, descriptors, command lists and signatures are unchanged.
+
+`DagSession::close` lets uploads that are still running end first. If the last
+one ended late or unexpectedly, `close` now returns that error, where it
+returned `Ok` before. The session still closes completely. Dropping a session
+prints the error. You no longer need `finish_uploads` before `close` to see it.
+If several steps of a close fail, the error names each of them.
+
+On one HL-225, sessions closed and dropped with uploads in flight ended without
+an error. A late transfer was not provoked there. An offline test covers it.
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/f78aa5f106dd8f6cbb46f6979038b0f1f70bfa21)
+corresponds to upstream revision `135a0fe4`.
+
 ### Early list ends only where they are faster
 
 Image pins and descriptors are unchanged. A Compact program leaves out the
@@ -86,8 +101,9 @@ When upgrading:
 * If you set `end_trains_early` to `false` only because it was slower, you can
   go back to the default.
 
-This was measured on one HL-225 with programs of four layers. No complete
-model was run.
+This was measured on one HL-225 with programs of four layers. Afterwards a
+complete FP8 mixture-of-experts model ran a step as fast as with the early end
+off, with the same replies.
 The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/5e3b63f527343fd08b460ee521c61c8bb7b93f27)
 corresponds to upstream revision `de940c0a`.
 
@@ -103,8 +119,9 @@ ancestors. See
 [rows that hold several heads](crates/g2cf-exec/README.md#rows-that-hold-several-heads)
 for the axes. In the same way a view may now skip holes between dense writes.
 
-The check was tested offline, also against 20,000 random views. A launch with
-such a view has not run on a card yet.
+The check was tested offline, also against 20,000 random views. Since
+then a complete 27B model used such views on a card with BF16 and with FP8
+weights and gave the same replies as before.
 The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/75b9dea8451a6345ec325439430409e1c0853091)
 corresponds to upstream revision `4aa486c7`.
 
@@ -860,6 +877,9 @@ Views of many value products come from upstream revision
 
 The choice of programs with early list ends comes from upstream revision
 `135a0fe457879af85c76c761bf70fe0a7b686df6`.
+
+The report of late uploads at a close comes from upstream revision
+`f670f76abf093d0f53254674eb9627f1a6f59e1e`.
 
 ## License
 

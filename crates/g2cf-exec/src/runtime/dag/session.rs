@@ -2232,7 +2232,9 @@ pub struct DagSession {
 
 impl Drop for DagSession {
     fn drop(&mut self) {
-        self.session.drop_uploads();
+        if let Err(e) = self.end_uploads() {
+            eprintln!("Upload drain on DagSession drop failed: {e}");
+        }
         if self.mme.as_ref().is_some_and(Pair::has_profiles) && self.state.check_healthy().is_ok() {
             if let Err(e) = self.evict_compact_profiles() {
                 eprintln!("MME profile eviction on DagSession drop failed: {e}");
@@ -4406,23 +4408,27 @@ impl DagSession {
     ///
     /// Returns an error if an [UploadBuffer] is still in use. The session
     /// ends anyway, but the card stays open until the last one is dropped.
+    /// Uploads that are still running end first. If the last one ended late or
+    /// unexpectedly, the session closes completely and this returns the error.
     pub fn close(mut self) -> Result<()> {
-        self.session.drop_uploads();
-        let mut restore_err = if self.mme.as_ref().is_some_and(Pair::has_profiles)
-            && self.state.check_healthy().is_ok()
-        {
-            self.evict_compact_profiles().err()
-        } else {
-            None
-        };
+        let mut result = self.end_uploads();
+        if self.mme.as_ref().is_some_and(Pair::has_profiles) && self.state.check_healthy().is_ok() {
+            result = Device::combine(result, self.evict_compact_profiles());
+        }
         if let Some(mut pair) = self.mme.take() {
-            if let Err(e) = pair.restore_passthrough() {
-                restore_err = Some(e);
-            }
+            result = Device::combine(result, pair.restore_passthrough().map(|_| ()));
             drop(pair);
         }
-        let result = Device::combine(restore_err.map_or(Ok(()), Err), self.session.dev.close());
+        let result = Device::combine(result, self.session.dev.close());
         after_unload(self, result)
+    }
+
+    /// Let all uploads end before a close. A failure taints the session, as in
+    /// [Self::finish_uploads].
+    fn end_uploads(&mut self) -> Result<()> {
+        self.session
+            .drop_uploads()
+            .inspect_err(|_| self.state.taint())
     }
 }
 

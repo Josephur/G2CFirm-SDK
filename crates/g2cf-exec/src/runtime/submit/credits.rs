@@ -148,15 +148,24 @@ impl Credits {
 
     // A caller that sees an error must retire every earlier publication
     // before restoring modes, freeing storage, or releasing the card.
-    pub(in crate::runtime) fn settle(&mut self, port: &mut Port, dev: &Device) {
-        if self.observed < self.published {
-            let _ = port.wait_through(dev, self.published, self.published);
+    // Everything has retired when this returns, also with an error. The error
+    // says that the last completion was late or unexpected.
+    pub(in crate::runtime) fn settle(&mut self, port: &mut Port, dev: &Device) -> Result<()> {
+        self.settle_with(|target| port.wait_through(dev, target, target))
+    }
+
+    fn settle_with(&mut self, wait: impl FnOnce(u64) -> Result<Instant>) -> Result<()> {
+        let drained = if self.observed < self.published {
             // Even on a late completion wait_through retains all mappings
             // until the original binding has reached at least this target.
-            self.observed = self.published;
-        }
+            wait(self.published).map(|_| ())
+        } else {
+            Ok(())
+        };
+        self.observed = self.published;
         self.ring.clear();
         self.reserved = 0;
+        drained
     }
 
     pub(in crate::runtime) fn issue(
@@ -226,8 +235,8 @@ impl Session {
                 credits.stats,
             ))
         })();
-        credits.settle(port, &self.dev);
-        result
+        let drained = credits.settle(port, &self.dev);
+        Device::combine(result, drained)
     }
 }
 
@@ -264,6 +273,36 @@ mod tests {
         q.observe(state(128, 968), 968).unwrap();
         assert!(q.ring.is_empty());
         assert_eq!(q.reserved, 0);
+    }
+
+    #[test]
+    fn settling_waits_once_for_the_last_target_and_reports_a_late_end() {
+        for late in [false, true] {
+            let mut q = Credits::new(state(128, 40)).unwrap();
+            q.record(41, 256);
+            q.record(43, 256);
+            let mut targets = Vec::new();
+            let drained = q.settle_with(|target| {
+                targets.push(target);
+                if late {
+                    return Err("late completion".into());
+                }
+                Ok(Instant::now())
+            });
+            assert_eq!(targets, [43]);
+            assert_eq!(
+                drained.map_err(|e| e.to_string()),
+                if late {
+                    Err("late completion".into())
+                } else {
+                    Ok(())
+                }
+            );
+            // Everything has retired in both cases, so nothing is left to wait for.
+            assert_eq!((q.observed, q.reserved, q.ring.len()), (43, 0, 0));
+            q.settle_with(|_| panic!("waited for a retired target"))
+                .unwrap();
+        }
     }
 
     #[test]

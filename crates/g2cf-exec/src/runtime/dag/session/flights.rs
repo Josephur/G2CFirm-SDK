@@ -410,7 +410,10 @@ impl<'p> FlightQueue<'_, 'p> {
     fn abort(&mut self) {
         if let Some(mut q) = self.credits.take() {
             let s = &mut self.owner.session;
-            q.settle(&mut s.compute, &s.dev);
+            // The caller already has the error that led here.
+            if let Err(e) = q.settle(&mut s.compute, &s.dev) {
+                eprintln!("DagSession flight drain failed: {e}");
+            }
         }
         self.pending.clear();
         self.owner.taint_and_restore();
