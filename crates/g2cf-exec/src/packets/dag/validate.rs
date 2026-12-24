@@ -8,6 +8,8 @@ use g2cf_proto::mme_indirect::{
 };
 
 mod dataflow;
+mod live;
+use live::{Ancestors, Live, lowest_first};
 
 const MAX_NODES: usize = (RING - 256) / 56;
 pub(super) const MAX_WINDOWED_NODES: usize = 4096;
@@ -291,8 +293,8 @@ pub(super) fn updates_output(op: &Operation) -> bool {
 // dense FP32 store in the same graph, its seed. Nothing else may overlap
 // it yet: no reader of the seed, no other seed (a recomposed region) and
 // no earlier update. Disjoint updates can slice one seed. Returns the seed.
-pub(super) fn check_seed(v: &Access, previous: &[(usize, Access)]) -> Result<usize> {
-    let mut hits = previous.iter().filter(|(_, a)| v.span.overlaps(a.span));
+fn check_seed(v: &Access, live: &Live<'_>) -> Result<usize> {
+    let mut hits = live.overlapping(v.span);
     let Some((id, old)) = hits.next() else {
         return Err(PacketError::Address);
     };
@@ -307,7 +309,7 @@ pub(super) fn check_seed(v: &Access, previous: &[(usize, Access)]) -> Result<usi
     {
         return Err(PacketError::Address);
     }
-    Ok(*id)
+    Ok(id)
 }
 
 // Single assignment per byte: a plain write may not cover bytes that an
@@ -316,52 +318,59 @@ pub(super) fn check_seed(v: &Access, previous: &[(usize, Access)]) -> Result<usi
 // view of those bytes lies entirely inside this write and belongs to an
 // ancestor, so all of its reads and writes complete first. The operation
 // must not also read the bytes it rewrites.
-pub(super) fn check_reuse(
+fn check_reuse(
     v: &Access,
     own: &[Access],
-    ancestors: &[bool],
-    previous: &[(usize, Access)],
+    ancestor: &dyn Fn(usize) -> bool,
+    live: &Live<'_>,
     reuse: &[Span],
 ) -> Result<()> {
-    let mut earlier = previous.iter().filter(|(_, old)| old.span.overlaps(v.span));
-    if earlier.clone().next().is_none() {
+    let mut earlier = live.overlapping(v.span).peekable();
+    if earlier.peek().is_none() {
         return Ok(());
     }
     if !reuse.iter().any(|r| r.contains(v.span))
         || own.iter().any(|r| !r.write && r.span.overlaps(v.span))
-        || earlier.any(|(id, old)| !ancestors[*id] || !v.span.contains(old.span))
+        || earlier.any(|(id, old)| !ancestor(id) || !v.span.contains(old.span))
     {
         return Err(PacketError::Address);
     }
     Ok(())
 }
 
-// After an ordered reuse, later operations see only the new contents. Drop
-// the superseded views that lie inside the operation's plain writes.
-pub(super) fn retire(views: &[Access], previous: &mut Vec<(usize, Access)>) {
-    let writes: Vec<Span> = views.iter().filter(|v| v.write).map(|v| v.span).collect();
-    if !writes.is_empty() {
-        previous.retain(|(_, old)| !writes.iter().any(|w| w.overlaps(old.span)));
-    }
-}
-
 // A read of bytes that this graph wrote. No operation stores an element of
 // its output twice, so `dense` on a writer means that it stores every byte
 // of its span. All elements of a view lie inside the span of the view.
-pub(super) fn check_read(
+fn check_read(v: &Access, ancestor: &dyn Fn(usize) -> bool, live: &Live<'_>) -> Result<()> {
+    let writers: Vec<(usize, &Access)> = live.writers(v.span).collect();
+    if writers.is_empty() {
+        return Ok(());
+    }
+    check_stored(v, ancestor, &writers)
+}
+
+// The checks for tests that state each earlier view and its operation.
+#[cfg(test)]
+fn after<T>(previous: &[(usize, Access)], check: impl FnOnce(&Live<'_>) -> T) -> T {
+    let mut live = Live::new(previous.iter().map(|(_, old)| std::slice::from_ref(old)));
+    (0..previous.len()).for_each(|i| live.add(i));
+    check(&live)
+}
+
+#[cfg(test)]
+pub(super) fn check_read_of(
     v: &Access,
     ancestors: &[bool],
     previous: &[(usize, Access)],
 ) -> Result<()> {
-    let writers: Vec<(usize, &Access)> = previous
-        .iter()
-        .filter(|(_, old)| old.write && v.span.overlaps(old.span))
-        .map(|(id, old)| (*id, old))
-        .collect();
-    if writers.is_empty() {
-        return Ok(());
-    }
-    check_stored(v, ancestors, &writers)
+    after(previous, |live| {
+        check_read(v, &|i| ancestors[previous[i].0], live)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn check_seed_of(v: &Access, previous: &[(usize, Access)]) -> Result<usize> {
+    after(previous, |live| check_seed(v, live)).map(|i| previous[i].0)
 }
 
 // The views at each index of the outermost axis of `v`, `most` at most. The
@@ -401,7 +410,11 @@ fn outer_parts(v: &Access, most: usize) -> Result<Vec<Access>> {
 
 // Whether ancestors among the operations of `all` stored every element of
 // `v` in its format. No writer at all is an error here.
-fn check_stored(v: &Access, ancestors: &[bool], all: &[(usize, &Access)]) -> Result<()> {
+fn check_stored(
+    v: &Access,
+    ancestor: &dyn Fn(usize) -> bool,
+    all: &[(usize, &Access)],
+) -> Result<()> {
     let mut writers: Vec<(usize, &Access)> = all
         .iter()
         .filter(|(_, old)| v.span.overlaps(old.span))
@@ -409,7 +422,7 @@ fn check_stored(v: &Access, ancestors: &[bool], all: &[(usize, &Access)]) -> Res
         .collect();
     if writers.len() == 1 && writers[0].1.span == v.span {
         let (id, old) = writers[0];
-        if !ancestors[id] || old.kind != v.kind || (!old.dense && old.axes != v.axes) {
+        if !ancestor(id) || old.kind != v.kind || (!old.dense && old.axes != v.axes) {
             return Err(PacketError::Address);
         }
         return Ok(());
@@ -422,7 +435,7 @@ fn check_stored(v: &Access, ancestors: &[bool], all: &[(usize, &Access)]) -> Res
         return Err(PacketError::Address);
     }
     for &(id, old) in &writers {
-        if !ancestors[id]
+        if !ancestor(id)
             || old.kind != v.kind
             || !old.span.address().is_multiple_of(elem)
             || !old.span.bytes().is_multiple_of(elem)
@@ -450,7 +463,7 @@ fn check_stored(v: &Access, ancestors: &[bool], all: &[(usize, &Access)]) -> Res
     // writers and the parts together.
     outer_parts(v, writers.len())?
         .iter()
-        .try_for_each(|part| check_stored(part, ancestors, &writers))
+        .try_for_each(|part| check_stored(part, ancestor, &writers))
 }
 
 // Collect checked access footprints for opt-in flight admission. Keep all
@@ -500,7 +513,7 @@ pub(super) fn order(
 ) -> Result<ValidatedGraph> {
     let nodes = graph.nodes;
     // Bound the quadratic ancestor matrix before allocating it. Windowed
-    // Compact and tiled compute graphs may use up to 16 MiB. In either
+    // Compact and tiled compute graphs may use up to 2 MiB. In either
     // case every CCB must still fit the ring at its actual producer index.
     let limit = if large_closure {
         MAX_WINDOWED_NODES
@@ -558,7 +571,7 @@ pub(super) fn order(
         return Err(PacketError::Address);
     }
     Arena::hbm(base, commands.bytes()).map_err(|_| PacketError::Address)?;
-    let mut parents = vec![vec![false; n]; n];
+    let mut parents = Ancestors::new(n);
     for (i, node) in nodes.iter().enumerate() {
         // Each edge costs at least one MSG_LONG and one FENCE on each
         // of two CPs. Reject impossible fan-in before traversing the graph.
@@ -566,29 +579,25 @@ pub(super) fn order(
             return Err(PacketError::Length);
         }
         for &p in &node.after {
-            if p >= n || std::mem::replace(&mut parents[i][p], true) {
+            if p >= n || parents.mark(i, p) {
                 return Err(PacketError::Job);
             }
         }
     }
-    let mut order = Vec::with_capacity(n);
-    let mut done = vec![false; n];
+    let order = lowest_first(n, |i| &nodes[i].after);
     let mut graph_needs_h6 = false;
     let mut has_compact = false;
-    let mut previous: Vec<(usize, Access)> = Vec::new();
+    // Views of a node that fails are reported when its turn comes.
+    let accesses: Vec<_> = nodes
+        .iter()
+        .map(|node| graph.parallel.accesses(&node.op, buffers))
+        .collect();
+    let mut live = Live::new(accesses.iter().map(|v| v.as_deref().unwrap_or_default()));
     let mut route_writers: Vec<Vec<usize>> = vec![Vec::new(); n];
-    while order.len() < n {
-        let i = (0..n)
-            .find(|&i| !done[i] && nodes[i].after.iter().all(|&p| done[p]))
-            .ok_or(PacketError::Job)?;
+    for &i in &order {
         let node = &nodes[i];
         for &p in &node.after {
-            let [child, ancestor] = parents
-                .get_disjoint_mut([i, p])
-                .map_err(|_| PacketError::Job)?;
-            for (flag, inherited) in child.iter_mut().zip(ancestor) {
-                *flag |= *inherited;
-            }
+            parents.include(i, p);
         }
         match &node.op {
             Operation::Tpc(t) => {
@@ -615,40 +624,40 @@ pub(super) fn order(
             | Operation::Reduction(_)
             | Operation::Edma(_) => {}
         }
-        let views = graph.parallel.accesses(&node.op, buffers)?;
+        let views = accesses[i].as_ref().map_err(|e| *e)?;
         let update = updates_output(&node.op);
-        for v in &views {
+        let ancestor = |node| parents.has(i, node);
+        for v in views {
             if v.write && update {
                 // The only second write of a byte: a single update ordered
                 // after the store that initialized it in this graph.
-                if !parents[i][check_seed(v, &previous)?] {
+                if !ancestor(check_seed(v, &live)?) {
                     return Err(PacketError::Address);
                 }
             } else if v.write {
                 // Single assignment per byte, or an ordered reuse of it.
-                check_reuse(v, &views, &parents[i], &previous, graph.reuse)?;
+                check_reuse(v, views, &ancestor, &live, graph.reuse)?;
             } else {
-                check_read(v, &parents[i], &previous)?;
+                check_read(v, &ancestor, &live)?;
             }
         }
         if let Operation::CompactMme(t) = &node.op {
-            for (writer_id, old) in &previous {
-                if old.write && old.span.overlaps(t.routes()) {
-                    if !matches!(nodes[*writer_id].op, Operation::Tpc(_)) {
-                        return Err(PacketError::Sync);
-                    }
-                    if !route_writers[i].contains(writer_id) {
-                        route_writers[i].push(*writer_id);
-                    }
+            for (writer_id, _) in live.writers(t.routes()) {
+                if !matches!(nodes[writer_id].op, Operation::Tpc(_)) {
+                    return Err(PacketError::Sync);
+                }
+                if !route_writers[i].contains(&writer_id) {
+                    route_writers[i].push(writer_id);
                 }
             }
         }
         if !update {
-            retire(&views, &mut previous);
+            live.retire(i);
         }
-        previous.extend(views.into_iter().map(|v| (i, v)));
-        done[i] = true;
-        order.push(i);
+        live.add(i);
+    }
+    if order.len() < n {
+        return Err(PacketError::Job);
     }
 
     // Determine fused (TPC route producer, Compact MME consumer) pairs so the
@@ -683,15 +692,16 @@ pub(super) fn order(
         let mut candidate = None;
         for &t in &order {
             if !matches!(nodes[t].op, Operation::Tpc(_))
-                || !parents[m][t]
+                || !parents.has(m, t)
                 || pair_for_tpc[t].is_some()
             {
                 continue;
             }
-            if !uncovered.iter().all(|&w| w == t || parents[t][w]) {
+            if !uncovered.iter().all(|&w| w == t || parents.has(t, w)) {
                 continue;
             }
-            let has_between = (0..n).any(|x| parents[x][t] && parents[m][x]);
+            // The last node of any such path is a direct predecessor of `m`.
+            let has_between = nodes[m].after.iter().any(|&x| parents.has(x, t));
             if !has_between {
                 candidate = Some(t);
                 // Prefer the exact route writer itself when there is a single direct writer.
@@ -703,9 +713,9 @@ pub(super) fn order(
         let t = candidate.ok_or(PacketError::Sync)?;
         pair_for_compact[m] = Some(t);
         pair_for_tpc[t] = Some(m);
-        for a in 0..n {
-            if (a == t || parents[t][a]) && covered_by[a].is_none() {
-                covered_by[a] = Some(m);
+        for (a, by) in covered_by.iter_mut().enumerate() {
+            if (a == t || parents.has(t, a)) && by.is_none() {
+                *by = Some(m);
             }
         }
     }
@@ -742,14 +752,12 @@ pub(super) fn order(
             }
         }
     }
-    let mut schedule = Vec::with_capacity(u);
-    let mut u_done = vec![false; u];
-    while schedule.len() < u {
-        let next = (0..u)
-            .find(|&idx| !u_done[idx] && unit_deps[idx].iter().all(|&d| u_done[d]))
-            .ok_or(PacketError::Job)?;
-        u_done[next] = true;
-        schedule.push(units[next]);
+    let schedule: Vec<ScheduleStep> = lowest_first(u, |idx| &unit_deps[idx])
+        .into_iter()
+        .map(|idx| units[idx])
+        .collect();
+    if schedule.len() < u {
+        return Err(PacketError::Job);
     }
 
     // Verify TPC Cache::Resident strictly against the actual execution order.
@@ -883,10 +891,7 @@ pub(super) fn order(
                     u64::from(run.end - first) * COMPACT_SLOT_BYTES as u64,
                 )
                 .map_err(|_| PacketError::Address)?;
-            if previous
-                .iter()
-                .any(|(_, acc)| acc.write && acc.span.overlaps(p_span))
-            {
+            if live.writers(p_span).next().is_some() {
                 return Err(PacketError::Address);
             }
             passthrough_zero_spans.push(p_span);
@@ -977,7 +982,7 @@ mod tests {
         let ancestors = [true, false];
         // Aligned 4-byte subview passes.
         assert!(
-            check_read(
+            check_read_of(
                 &dense_access(4, 16, false, Element::F32),
                 &ancestors,
                 &writer
@@ -986,7 +991,7 @@ mod tests {
         );
         // Half-element offset (+2 bytes into F32) fails.
         assert!(
-            check_read(
+            check_read_of(
                 &dense_access(2, 16, false, Element::F32),
                 &ancestors,
                 &writer
@@ -995,7 +1000,7 @@ mod tests {
         );
         // Non-multiple length (6 bytes for F32) fails.
         assert!(
-            check_read(
+            check_read_of(
                 &dense_access(4, 6, false, Element::F32),
                 &ancestors,
                 &writer
@@ -1005,7 +1010,7 @@ mod tests {
         // Odd-byte BF16 offset fails.
         let bf_writer = vec![(0, dense_access(0, 64, true, Element::Bf16))];
         assert!(
-            check_read(
+            check_read_of(
                 &dense_access(1, 16, false, Element::Bf16),
                 &ancestors,
                 &bf_writer
@@ -1031,7 +1036,7 @@ mod tests {
         let view = rows_access(4, [2, 4, 8], false, kind);
         assert_eq!(view.span.bytes(), 52);
         let check = |view: &Access, writers: &[(usize, Access)], ancestors: &[bool]| {
-            check_read(view, ancestors, writers).is_ok()
+            check_read_of(view, ancestors, writers).is_ok()
         };
         let accept = |writers: &[(usize, Access)]| check(&view, writers, &[true; 4]);
         // Inside one writer, at either end of it and exactly over it.
@@ -1103,13 +1108,13 @@ mod tests {
             axes: axes(dims.iter().copied()),
             ..rows_access(0, [4, 2, 16], false, kind)
         };
-        let accept = |v: &Access| check_read(v, &[true; 2], &writers).is_ok();
+        let accept = |v: &Access| check_read_of(v, &[true; 2], &writers).is_ok();
         assert!(accept(&view(&[(4, 1), (2, 16)])));
         assert!(!accept(&view(&[(2, 1), (2, 16), (2, 2)])));
         // A third part would lie in the hole.
         assert!(!accept(&view(&[(4, 1), (3, 8)])));
         assert!(
-            check_read(&view(&[(4, 1), (2, 16)]), &[true, false], &writers).is_err(),
+            check_read_of(&view(&[(4, 1), (2, 16)]), &[true, false], &writers).is_err(),
             "one writer is no ancestor"
         );
     }
@@ -1155,7 +1160,7 @@ mod tests {
                     for &v in &shapes {
                         let view = access(v, false);
                         let touched = writers.iter().any(|(_, w)| w.span.overlaps(view.span));
-                        let ok = check_read(&view, &ancestors, &writers).is_ok();
+                        let ok = check_read_of(&view, &ancestors, &writers).is_ok();
                         let last = elements(v).last().unwrap();
                         let full = (v.0..=last).all(|e| stored[e as usize]);
                         if ok && touched {

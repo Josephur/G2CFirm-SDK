@@ -70,6 +70,30 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Large graphs are checked much faster
+
+Signatures, image pins, inferred edges, command images and errors are
+unchanged.
+
+The dependency helpers and the constructors no longer compare each node with
+all nodes before it. In an offline graph of 3,000 nodes the inference fell from
+98 to 3 ms and the constructor with its encoding from 79 to 8 ms. Measure your
+own graph, or this one:
+
+```sh
+cargo run --locked --release -p g2cf-exec --example prepare_time
+```
+
+If you pass complete edges only to skip the inference, you can go back to
+`with_tiled_dependencies` or `with_tiled_reuse`. The constructor still checks
+every graph in full.
+
+Old and new code gave equal results on 100,000 random graphs. No card run was
+made, because the command images are the same bytes. A session still prepares
+programs only while nothing is in flight.
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/5a7dd4717cc1a70e9e5e51ef4f47c8fc88c15d27)
+corresponds to upstream revision `f670f76a`.
+
 ### Late uploads are reported when a session closes
 
 Image pins, descriptors, command lists and signatures are unchanged.
@@ -880,6 +904,9 @@ The choice of programs with early list ends comes from upstream revision
 
 The report of late uploads at a close comes from upstream revision
 `f670f76abf093d0f53254674eb9627f1a6f59e1e`.
+
+The faster graph checks come from upstream revision
+`9d1eef556cb5f85a76e246419d82c4ec02033150`.
 
 ## License
 

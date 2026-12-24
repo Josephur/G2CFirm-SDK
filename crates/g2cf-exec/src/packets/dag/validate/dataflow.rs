@@ -3,13 +3,6 @@
 use super::*;
 mod pairs;
 
-fn include(parent: usize, known: &[Vec<bool>], covered: &mut [bool]) {
-    covered[parent] = true;
-    for (flag, &inherited) in covered.iter_mut().zip(&known[parent]) {
-        *flag |= inherited;
-    }
-}
-
 impl Dag {
     /// Add dependencies for declared reads of previously written data.
     /// Supply operations in execution order and list all mandatory control
@@ -93,20 +86,24 @@ impl Dag {
             return Err(PacketError::Address);
         }
         let parallel = parallel::Plan::new(&nodes, pairs)?;
-        let mut known = Vec::with_capacity(nodes.len());
-        let mut previous: Vec<(usize, Access)> = Vec::new();
-        for (id, node) in nodes.iter_mut().enumerate() {
+        // Views of a node that fails are reported when its turn comes.
+        let views: Vec<_> = nodes
+            .iter()
+            .map(|node| parallel.accesses(&node.op, buffers))
+            .collect();
+        let mut live = Live::new(views.iter().map(|v| v.as_deref().unwrap_or_default()));
+        let mut known = Ancestors::new(nodes.len());
+        for (id, (node, views)) in nodes.iter_mut().zip(&views).enumerate() {
             if node.after.len() > MAX_EDGES {
                 return Err(PacketError::Length);
             }
-            let mut covered = vec![false; id];
             for (i, &parent) in node.after.iter().enumerate() {
                 if parent >= id || node.after[..i].contains(&parent) {
                     return Err(PacketError::Job);
                 }
-                include(parent, &known, &mut covered);
+                known.include(id, parent);
             }
-            let views = parallel.accesses(&node.op, buffers)?;
+            let views = views.as_ref().map_err(|e| *e)?;
             // An output update also waits for its seed. Only the tiled
             // inference admits one, for the plain stock tiled windows.
             let update = updates_output(&node.op);
@@ -115,41 +112,42 @@ impl Dag {
                     return Err(PacketError::Job);
                 }
                 for view in views.iter().filter(|v| v.write) {
-                    check_seed(view, &previous)?;
+                    check_seed(view, &live)?;
                 }
             }
-            let mut inferred = Vec::new();
+            // A plain write over earlier bytes is an ordered reuse. Its
+            // ordering must already be explicit (checked below).
+            let mut producers: Vec<usize> = views
+                .iter()
+                .filter(|view| !view.write || update)
+                .flat_map(|view| live.writers(view.span).map(|(producer, _)| producer))
+                .collect();
+            producers.sort_unstable();
             // Newest first. Including a writer also covers all earlier
             // ancestors, so there is no duplicate or redundant wait.
-            for (producer, old) in previous.iter().rev() {
-                for view in &views {
-                    // A plain write over earlier bytes is an ordered reuse.
-                    // Its ordering must already be explicit (checked below).
-                    if !old.span.overlaps(view.span) || view.write && !update {
-                        continue;
+            let mut inferred = Vec::new();
+            for producer in producers.into_iter().rev() {
+                if !known.has(id, producer) {
+                    if node.after.len() + inferred.len() >= MAX_EDGES {
+                        return Err(PacketError::Length);
                     }
-                    if old.write && !covered[*producer] {
-                        if node.after.len() + inferred.len() >= MAX_EDGES {
-                            return Err(PacketError::Length);
-                        }
-                        inferred.push(*producer);
-                        include(*producer, &known, &mut covered);
-                    }
+                    inferred.push(producer);
+                    known.include(id, producer);
                 }
             }
-            for view in &views {
+            let ancestor = |node| known.has(id, node);
+            for view in views {
                 if !view.write {
-                    check_read(view, &covered, &previous)?;
+                    check_read(view, &ancestor, &live)?;
                 } else if !update {
-                    check_reuse(view, &views, &covered, &previous, reuse)?;
+                    check_reuse(view, views, &ancestor, &live, reuse)?;
                 }
             }
             node.after.extend(inferred.into_iter().rev());
             if !update {
-                retire(&views, &mut previous);
+                live.retire(id);
             }
-            previous.extend(views.into_iter().map(|v| (id, v)));
-            known.push(covered);
+            live.add(id);
         }
         Ok(nodes)
     }

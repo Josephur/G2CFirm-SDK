@@ -2,7 +2,7 @@
 //! Explicit FP32 selections: a K half is an ordinary store, an output
 //! update adds once to a single dense FP32 seed written in the same graph.
 use super::*;
-use crate::packets::dag::validate::{Access, accesses, check_seed};
+use crate::packets::dag::validate::{Access, accesses, check_seed_of};
 use g2cf_mme_desc::{DenseF32Selection, KHalf};
 
 fn kn(count: u32, [a, b, c]: [Span; 3]) -> Node {
@@ -299,15 +299,18 @@ fn seed_rules_cover_every_overlap_format_and_extent() {
         true,
     );
     let seed = view(c, true, Element::F32, true);
-    assert_eq!(check_seed(&out, &[(7, seed.clone())]), Ok(7));
+    assert_eq!(check_seed_of(&out, &[(7, seed.clone())]), Ok(7));
     let elsewhere = view(other, true, Element::F32, true);
     assert_eq!(
-        check_seed(&out, &[(1, elsewhere.clone()), (4, seed.clone())]),
+        check_seed_of(&out, &[(1, elsewhere.clone()), (4, seed.clone())]),
         Ok(4)
     );
     let reader = view(c.subspan(0, 1 << 16).unwrap(), false, Element::F32, true);
     // Adjacent to the destination, but not overlapping it.
-    assert_eq!(check_seed(&out, &[(4, seed.clone()), (5, reader)]), Ok(4));
+    assert_eq!(
+        check_seed_of(&out, &[(4, seed.clone()), (5, reader)]),
+        Ok(4)
+    );
     for previous in [
         vec![],
         vec![(1, elsewhere)],
@@ -325,7 +328,7 @@ fn seed_rules_cover_every_overlap_format_and_extent() {
         ],
         vec![(4, seed.clone()), (5, out.clone())],
     ] {
-        assert_eq!(check_seed(&out, &previous), Err(PacketError::Address));
+        assert_eq!(check_seed_of(&out, &previous), Err(PacketError::Address));
     }
     for bad in [
         view(out.span, false, Element::F32, true),
@@ -333,7 +336,7 @@ fn seed_rules_cover_every_overlap_format_and_extent() {
         view(out.span, true, Element::Bf16, true),
     ] {
         assert_eq!(
-            check_seed(&bad, &[(4, seed.clone())]),
+            check_seed_of(&bad, &[(4, seed.clone())]),
             Err(PacketError::Address)
         );
     }

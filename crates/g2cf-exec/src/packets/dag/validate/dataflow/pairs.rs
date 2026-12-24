@@ -75,7 +75,7 @@ fn independent(left: &Operation, right: &Operation, buffers: &[Span]) -> Result<
 // every path through L->R except that one edge. No new path is created.
 // Prune redundant joins using the *new* prefix, including earlier pairs.
 fn fork_join(nodes: &mut [Node], paired: &[bool]) -> Result<()> {
-    let mut known = Vec::with_capacity(nodes.len());
+    let mut known = Ancestors::new(nodes.len());
     for i in 0..nodes.len() {
         let (past, current) = nodes.split_at_mut(i);
         let edges = &mut current[0].after;
@@ -84,24 +84,22 @@ fn fork_join(nodes: &mut [Node], paired: &[bool]) -> Result<()> {
             edges.retain(|&p| p != i - 1);
             joins.extend_from_slice(&past[i - 1].after);
         }
-        let mut covered = vec![false; i];
         for &p in edges.iter() {
-            include(p, &known, &mut covered);
+            known.include(i, p);
             if paired[p] {
                 joins.push(p - 1);
             }
         }
         joins.sort_unstable();
         for p in joins.into_iter().rev() {
-            if !covered[p] {
+            if !known.has(i, p) {
                 if edges.len() >= MAX_EDGES {
                     return Err(PacketError::Length);
                 }
                 edges.push(p);
-                include(p, &known, &mut covered);
+                known.include(i, p);
             }
         }
-        known.push(covered);
     }
     Ok(())
 }

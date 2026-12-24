@@ -452,7 +452,7 @@ fn a_view_of_blocks_waits_for_their_newest_writers_only() {
 /// blocks passes whenever that holds.
 #[test]
 fn views_of_blocks_match_a_map_of_the_stored_elements() {
-    use super::super::validate::{Access, axes, check_read};
+    use super::super::validate::{Access, axes, check_read_of};
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut roll = |n: u32| {
         state ^= state << 13;
@@ -536,7 +536,7 @@ fn views_of_blocks_match_a_map_of_the_stored_elements() {
         let view = access(first, &dims, false, Element::F32);
         let touched = previous.iter().any(|(_, old)| old.span.overlaps(view.span));
         let all = read.iter().all(|c| *c == Some(true));
-        match check_read(&view, &ancestors, &previous) {
+        match check_read_of(&view, &ancestors, &previous) {
             Ok(()) => {
                 assert!(all || !touched, "{dims:?} from {first}");
                 passed += 1;
