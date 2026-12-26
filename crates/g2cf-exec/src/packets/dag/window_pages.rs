@@ -68,7 +68,7 @@ impl Dag {
     /// [`DagSession::prepare_tiled_windows_reusing`]: crate::runtime::dag::DagSession::prepare_tiled_windows_reusing
     pub fn tiled_window_pages(nodes: &[Node], reuse: &[Span], depth: u32) -> Result<usize> {
         let bound = Self::command_pages_upper_bound(nodes)?;
-        let buffers = operand_extents(nodes)?;
+        let buffers = operand_extents(nodes, reuse)?;
         let mut kernels: Vec<KernelBinding> = vec![];
         for node in nodes {
             if let Operation::Tpc(t) = &node.op {
@@ -97,15 +97,22 @@ impl Dag {
     }
 }
 
-// The smallest disjoint spans that hold every operand. Validation then
-// accepts any location and still checks all edges and overlapping writes.
-fn operand_extents(nodes: &[Node]) -> Result<Vec<Span>> {
+// The smallest disjoint spans that hold every operand and declared reuse
+// span. Validation then accepts any location inside HBM/SRAM and still
+// checks all edges and overlapping writes.
+fn operand_extents(nodes: &[Node], reuse: &[Span]) -> Result<Vec<Span>> {
     let hbm = Arena::hbm(u64::from(G2CF_HBM_VA_PREFIX_VAL) << 32, 1 << 40);
     let sram = Arena::sram(crate::arena::SRAM_BYTES);
     let spaces = [hbm, sram].map(|a| a.map(|a| a.backing()));
     let [hbm, sram] = spaces.map(|s| s.map_err(|_| PacketError::Address));
     let spaces = [hbm?, sram?];
-    let mut spans = vec![];
+    let mut spans = Vec::with_capacity(nodes.len() + reuse.len());
+    for &r in reuse {
+        if !spaces.iter().any(|s| s.contains(r)) {
+            return Err(PacketError::Address);
+        }
+        spans.push(r);
+    }
     for node in nodes {
         if let Operation::Tpc(t) = &node.op {
             // A launch must own its whole buffer, not only the view.

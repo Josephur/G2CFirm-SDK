@@ -312,6 +312,41 @@ fn check_seed(v: &Access, live: &Live<'_>) -> Result<usize> {
     Ok(id)
 }
 
+/// Every declared reuse span must lie inside one caller-owned data buffer.
+pub(super) fn check_reuse_spans(reuse: &[Span], buffers: &[Span]) -> Result<()> {
+    if !reuse.iter().all(|r| buffers.iter().any(|b| b.contains(*r))) {
+        return Err(PacketError::Address);
+    }
+    Ok(())
+}
+
+/// Compact MME trains may read `A` or `B` from a declared reuse span once
+/// ordered after the writer, but cannot place output `C` or route words in a
+/// reused span (zero-row `NULL_DESC` skips and clipped heights cannot guarantee
+/// a complete overwrite, and route lines/early-end/passthrough zeros require
+/// immutable route storage). Routed FP32 products (`CompactTrain::from_fp32`)
+/// are refused whenever any operand overlaps a reused span.
+pub(super) fn check_reuse_op(op: &Operation, reuse: &[Span]) -> Result<()> {
+    if reuse.is_empty() {
+        return Ok(());
+    }
+    let Operation::CompactMme(t) = op else {
+        return Ok(());
+    };
+    let overlaps = |span: Span| reuse.iter().any(|r| r.overlaps(span));
+    if t.product().is_some()
+        && [t.a(), t.b_accessed(), t.c(), t.routes()]
+            .into_iter()
+            .any(overlaps)
+    {
+        return Err(PacketError::RoutedReuse);
+    }
+    if overlaps(t.c()) || overlaps(t.routes()) {
+        return Err(PacketError::RoutedReuse);
+    }
+    Ok(())
+}
+
 // Single assignment per byte: a plain write may not cover bytes that an
 // earlier operation of the same graph read or wrote. The only exception is
 // an ordered reuse inside a span the caller declared for it: each earlier
@@ -371,6 +406,19 @@ pub(super) fn check_read_of(
 #[cfg(test)]
 pub(super) fn check_seed_of(v: &Access, previous: &[(usize, Access)]) -> Result<usize> {
     after(previous, |live| check_seed(v, live)).map(|i| previous[i].0)
+}
+
+#[cfg(test)]
+pub(super) fn check_reuse_of(
+    v: &Access,
+    own: &[Access],
+    ancestors: &[bool],
+    previous: &[(usize, Access)],
+    reuse: &[Span],
+) -> Result<()> {
+    after(previous, |live| {
+        check_reuse(v, own, &|i| ancestors[previous[i].0], live, reuse)
+    })
 }
 
 // The views at each index of the outermost axis of `v`, `most` at most. The
@@ -571,6 +619,7 @@ pub(super) fn order(
         return Err(PacketError::Address);
     }
     Arena::hbm(base, commands.bytes()).map_err(|_| PacketError::Address)?;
+    check_reuse_spans(graph.reuse, buffers)?;
     let mut parents = Ancestors::new(n);
     for (i, node) in nodes.iter().enumerate() {
         // Each edge costs at least one MSG_LONG and one FENCE on each
@@ -625,6 +674,7 @@ pub(super) fn order(
             | Operation::Edma(_) => {}
         }
         let views = accesses[i].as_ref().map_err(|e| *e)?;
+        check_reuse_op(&node.op, graph.reuse)?;
         let update = updates_output(&node.op);
         let ancestor = |node| parents.has(i, node);
         for v in views {
@@ -873,6 +923,9 @@ pub(super) fn order(
             .ok_or(PacketError::RouteBase)?;
         if !compact::share_hbm2_window(table_span, route_span) {
             return Err(PacketError::Address);
+        }
+        if graph.reuse.iter().any(|r| r.overlaps(route_span)) {
+            return Err(PacketError::RoutedReuse);
         }
 
         // Derive the exact zero checks from the same validated exclusive

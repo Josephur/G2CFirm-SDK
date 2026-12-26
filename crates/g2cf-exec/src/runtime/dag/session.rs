@@ -2069,8 +2069,10 @@ impl DagBinder<'_> {
         )?)
     }
 
-    /// Infer edges before [DagSession::prepare_tiled_windows_reusing] with
-    /// the same `reuse` spans. See [Dag::with_tiled_reuse].
+    /// Infer edges before [DagSession::prepare_tiled_windows_reusing],
+    /// [DagSession::prepare_tiled_mixed_pipeline_reusing], or
+    /// [DagSession::prepare_mixed_pipeline_reusing] with the same `reuse`
+    /// spans. See [Dag::with_tiled_reuse].
     pub fn with_tiled_reuse(&self, nodes: Vec<Node>, reuse: &[Span]) -> Result<Vec<Node>> {
         self.state.check_healthy()?;
         Ok(Dag::with_tiled_reuse(
@@ -2880,8 +2882,8 @@ impl DagSession {
         self.session.compute.state.sos_num
     }
 
-    /// Limits of this session for [Dag::new_tiled_mixed_routed], or `None`
-    /// on a stock owner.
+    /// Limits of this session for [Dag::new_tiled_mixed_routed] and
+    /// [Dag::new_tiled_mixed_routed_reusing], or `None` on a stock owner.
     pub fn compact_owner(&self) -> Option<CompactOwner> {
         Some(CompactOwner {
             table: self.state.compact.as_ref()?.table_pool,
@@ -3396,7 +3398,33 @@ impl DagSession {
         &mut self,
         bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
     ) -> Result<PreparedDag> {
-        self.prepare_optimized(Fusion::MixedThroughput, bind)
+        self.prepare_mixed_pipeline_reusing(&[], bind)
+    }
+
+    /// Like [Self::prepare_mixed_pipeline], for a graph that rewrites caller
+    /// scratch in order inside `reuse` spans. Plain writes inside `reuse` may
+    /// cover bytes that earlier operations (including Compact MME trains
+    /// reading `A` or `B`) read or wrote, when each earlier view lies inside
+    /// the write and its operation is already an ancestor through explicit
+    /// `after` edges. Compact MME outputs (`C`), route words, and routed FP32
+    /// products ([`CompactTrain::from_fp32`]) cannot overlap `reuse`. Infer
+    /// data edges with [DagBinder::with_tiled_reuse] and the same spans. Every
+    /// span must lie inside one owned data buffer. Other bytes keep single
+    /// assignment.
+    pub fn prepare_mixed_pipeline_reusing(
+        &mut self,
+        reuse: &[Span],
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_reusing(
+            Signaling::Fused {
+                table: None,
+                depth: self.completion_depth(),
+                policy: Fusion::MixedThroughput,
+            },
+            reuse,
+            bind,
+        )
     }
 
     /// Pack eligible BF16 and FP8-143 tiles, and the tiles of every
@@ -3409,7 +3437,36 @@ impl DagSession {
         &mut self,
         bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
     ) -> Result<PreparedDag> {
-        self.prepare_optimized(Fusion::TiledMixed, bind)
+        self.prepare_tiled_mixed_pipeline_reusing(&[], bind)
+    }
+
+    /// Like [Self::prepare_tiled_mixed_pipeline], for a graph that rewrites
+    /// caller scratch in order inside `reuse` spans, including graphs that
+    /// hold [Operation::CompactMme] trains reading `A` or `B` from reused
+    /// banks (such as alternating SRAM banks). Plain writes inside `reuse`
+    /// may cover bytes that earlier operations read or wrote, when each
+    /// earlier view lies inside the write and its operation is already an
+    /// ancestor through explicit `after` edges. Compact MME outputs (`C`),
+    /// route words, and routed FP32 products ([`CompactTrain::from_fp32`])
+    /// cannot overlap `reuse`. Infer data edges with
+    /// [DagBinder::with_tiled_reuse] and the same spans, and compile or count
+    /// pages offline with [Dag::new_tiled_mixed_routed_reusing]. Every span
+    /// must lie inside one owned data buffer. Other bytes keep single
+    /// assignment.
+    pub fn prepare_tiled_mixed_pipeline_reusing(
+        &mut self,
+        reuse: &[Span],
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_reusing(
+            Signaling::Fused {
+                table: None,
+                depth: self.completion_depth(),
+                policy: Fusion::TiledMixed,
+            },
+            reuse,
+            bind,
+        )
     }
 
     /// Pack tiled MME and TPC work, splitting publication only after a
@@ -3466,6 +3523,15 @@ impl DagSession {
         reuse: &[Span],
         bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
     ) -> Result<PreparedDag> {
+        self.prepare_reusing(Signaling::tiled_windows(self.completion_depth()), reuse, bind)
+    }
+
+    fn prepare_reusing(
+        &mut self,
+        signaling: Signaling,
+        reuse: &[Span],
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
         if !reuse
             .iter()
             .all(|r| self.state.data_buffers.iter().any(|b| b.contains(*r)))
@@ -3479,7 +3545,6 @@ impl DagSession {
             let binder = DagBinder { state: &self.state };
             bind(&binder)?
         };
-        let signaling = Signaling::tiled_windows(self.completion_depth());
         self.prepare_graph(&GraphNodes::plain(&nodes).reusing(reuse), signaling, None)
     }
 

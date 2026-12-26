@@ -191,9 +191,23 @@ impl Dag {
         kernels: &[(Span, &Authenticated<'_>)],
         pool: &SyncPool,
     ) -> Result<Self> {
-        Self::pipeline_policy(
+        Self::new_mixed_pipeline_reusing(nodes, buffers, &[], commands, kernels, pool)
+    }
+
+    /// Like [Self::new_mixed_pipeline], admitting ordered scratch rewrites
+    /// inside `reuse` spans (see [Self::with_tiled_reuse]).
+    pub fn new_mixed_pipeline_reusing(
+        nodes: &[Node],
+        buffers: &[Span],
+        reuse: &[Span],
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+    ) -> Result<Self> {
+        Self::pipeline_policy_reusing(
             nodes,
             buffers,
+            reuse,
             commands,
             kernels,
             pool,
@@ -222,7 +236,29 @@ impl Dag {
         kernels: &[(Span, &Authenticated<'_>)],
         pool: &SyncPool,
     ) -> Result<Self> {
-        Self::pipeline_policy(nodes, buffers, commands, kernels, pool, Fusion::TiledMixed)
+        Self::new_tiled_mixed_pipeline_reusing(nodes, buffers, &[], commands, kernels, pool)
+    }
+
+    /// Like [Self::new_tiled_mixed_pipeline], admitting ordered scratch
+    /// rewrites inside `reuse` spans (see [Self::with_tiled_reuse]). For
+    /// Compact MME trains, use [Self::new_tiled_mixed_routed_reusing].
+    pub fn new_tiled_mixed_pipeline_reusing(
+        nodes: &[Node],
+        buffers: &[Span],
+        reuse: &[Span],
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+    ) -> Result<Self> {
+        Self::pipeline_policy_reusing(
+            nodes,
+            buffers,
+            reuse,
+            commands,
+            kernels,
+            pool,
+            Fusion::TiledMixed,
+        )
     }
 
     /// Opt-in variant of [Self::new_mixed_pipeline] that reduces MME context
@@ -262,9 +298,22 @@ impl Dag {
         pool: &SyncPool,
         policy: Fusion,
     ) -> Result<Self> {
-        Self::stock(
+        Self::pipeline_policy_reusing(nodes, buffers, &[], commands, kernels, pool, policy)
+    }
+
+    fn pipeline_policy_reusing(
+        nodes: &[Node],
+        buffers: &[Span],
+        reuse: &[Span],
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+        policy: Fusion,
+    ) -> Result<Self> {
+        Self::stock_reusing(
             nodes,
             buffers,
+            reuse,
             commands,
             kernels,
             pool,

@@ -405,3 +405,148 @@ fn capabilities_and_lookup_kernels_are_admitted_as_in_a_session() {
     )
     .unwrap();
 }
+
+#[test]
+fn reusing_host_compile_matches_session_plan_byte_for_byte() {
+    let mut state = make_compact_state(HBM_BASE, 64 << 20, 8 << 20);
+    let k = table_free_kernel();
+    let staged = stage_offline(&mut state, &k);
+    let bank0 = state.alloc_data(Memory::Sram, 16384, PAGE).unwrap();
+    let bank1 = state.alloc_data(Memory::Sram, 16384, PAGE).unwrap();
+    let src_tpc = state.alloc_data(Memory::Hbm, 16384, PAGE).unwrap();
+    let a = state.alloc_data(Memory::Hbm, 4 * 4 * 64 * 2, PAGE).unwrap();
+    let c_pool = state.alloc_data(Memory::Hbm, 4 << 20, PAGE).unwrap();
+    let routes = state.alloc_compact_routes(4096).unwrap();
+
+    let reuse = [bank0.span(), bank1.span()];
+    let binder = DagBinder { state: &state };
+    let mut raw = Vec::new();
+    let mut readers: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    let mut c_off = 0u64;
+    let mut wd_cursor = 0u64;
+    for r in 0..10usize {
+        let b = r % 2;
+        let bank = reuse[b];
+        let cache = if r == 0 {
+            Cache::Prefetch
+        } else {
+            Cache::Resident
+        };
+        let launch = binder
+            .tpc_launch(
+                staged,
+                &k,
+                &[
+                    Tensor::dense(src_tpc.span(), &[128, 64]).unwrap(),
+                    Tensor::dense(bank, &[128, 64]).unwrap(),
+                ],
+                &[0x4000],
+                IndexSpace {
+                    base: [0; 5],
+                    grid: [1, 64, 1, 1, 1],
+                    box_size: [1, 3, 1, 1, 1],
+                    first_tpc: 0,
+                },
+                cache,
+            )
+            .unwrap();
+        raw.push(Node {
+            op: Operation::Tpc(launch),
+            after: std::mem::take(&mut readers[b]),
+        });
+        let c = c_pool.span().subspan(c_off, 4 * 4 * 64 * 2).unwrap();
+        c_off += 4096;
+        let tr = CompactTrain::with_layout(
+            64,
+            64,
+            4,
+            4,
+            &[(4, Input::Bf16)],
+            a.span(),
+            bank,
+            2,
+            64 * 64 * 2,
+            c,
+            routes.span().subspan(wd_cursor * 4, 16).unwrap(),
+            BLayout::Kn,
+            [64, 64, 64],
+        )
+        .unwrap();
+        let id = raw.len();
+        raw.push(Node {
+            op: Operation::CompactMme(tr),
+            after: vec![],
+        });
+        readers[b].push(id);
+        wd_cursor += 4;
+    }
+
+    let nodes = binder.with_tiled_reuse(raw, &reuse).unwrap();
+    let caps = CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES;
+    let kernels = [(staged.span, &k)];
+    for depth in [8, DEPTH] {
+        let input = GraphNodes::plain(&nodes).reusing(&reuse);
+        let signaling = Signaling::Fused {
+            table: None,
+            depth,
+            policy: Fusion::TiledMixed,
+        };
+        let (_, pages, live_dag, _) = state
+            .plan_dag_with_sharing(&input, &sync_pool(), signaling, false, EarlyEnd::Never)
+            .unwrap();
+        assert_eq!(pages, live_dag.command_pages());
+        let bound = Dag::command_pages_upper_bound(&nodes).unwrap();
+        let commands = state.shared.find_command_slot(bound, true).unwrap().1;
+        let owner = CompactOwner {
+            table: state.compact.as_ref().unwrap().table_pool,
+            depth,
+            caps,
+        };
+        let host_dag = Dag::new_tiled_mixed_routed_reusing(
+            &nodes,
+            &state.data_buffers,
+            &reuse,
+            commands,
+            &kernels,
+            &sync_pool(),
+            owner,
+        );
+        same(host_dag, Ok(live_dag), "reusing tiled mixed").unwrap();
+
+        // MixedThroughput (`prepare_mixed_pipeline_reusing`) also plans cleanly.
+        let throughput = Signaling::Fused {
+            table: None,
+            depth,
+            policy: Fusion::MixedThroughput,
+        };
+        let (_, t_pages, t_dag, _) = state
+            .plan_dag_with_sharing(&input, &sync_pool(), throughput, false, EarlyEnd::Never)
+            .unwrap();
+        assert_eq!(t_pages, t_dag.command_pages());
+        assert_eq!(t_dag.compact_records(), Some(10));
+    }
+
+    // Foreign reuse span is refused by both binder and offline constructor.
+    let foreign = Arena::hbm(HBM_BASE + (1 << 30), 16384).unwrap().backing();
+    assert!(binder.with_tiled_reuse(nodes.clone(), &[foreign]).is_err());
+    let bound = Dag::command_pages_upper_bound(&nodes).unwrap();
+    let commands = state.shared.find_command_slot(bound, true).unwrap().1;
+    let owner = CompactOwner {
+        table: state.compact.as_ref().unwrap().table_pool,
+        depth: DEPTH,
+        caps,
+    };
+    assert_eq!(
+        Dag::new_tiled_mixed_routed_reusing(
+            &nodes,
+            &state.data_buffers,
+            &[foreign],
+            commands,
+            &kernels,
+            &sync_pool(),
+            owner,
+        )
+        .err(),
+        Some(PacketError::Address)
+    );
+}

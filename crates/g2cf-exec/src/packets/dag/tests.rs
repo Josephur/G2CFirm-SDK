@@ -2307,6 +2307,7 @@ mod fp32_panels;
 mod halves;
 mod long_runs;
 mod mixed_pipeline;
+mod mixed_reuse;
 mod parallel_gemms;
 mod pipeline;
 mod reduction_pipeline;

@@ -47,17 +47,23 @@ impl Dag {
     /// wrote. Each such earlier view must lie inside the new write and its
     /// operation must already be an ancestor through explicit edges, for
     /// example a write-after-read edge from the last reader of a scratch
-    /// slot to its next writer. These edges are never inferred. Prepare the
-    /// graph with [crate::runtime::dag::DagSession::prepare_tiled_windows_reusing]
-    /// and the same spans, so the DAG constructor admits the same rewrites.
+    /// slot to its next writer. These edges are never inferred.
+    ///
+    /// Compact MME trains may read `A` or `B` from a reused span, while
+    /// Compact outputs (`C`), route words, and routed FP32 products
+    /// ([CompactTrain::from_fp32]) cannot overlap a reused span and fail with
+    /// [PacketError::RoutedReuse]. Prepare the graph with the same spans via
+    /// [crate::runtime::dag::DagSession::prepare_tiled_windows_reusing],
+    /// [crate::runtime::dag::DagSession::prepare_tiled_mixed_pipeline_reusing],
+    /// [crate::runtime::dag::DagSession::prepare_mixed_pipeline_reusing], or
+    /// [Self::new_tiled_mixed_routed_reusing], so the DAG constructor admits
+    /// the same rewrites.
     pub fn with_tiled_reuse(
         nodes: Vec<Node>,
         buffers: &[Span],
         reuse: &[Span],
     ) -> Result<Vec<Node>> {
-        if !reuse.iter().all(|r| buffers.iter().any(|b| b.contains(*r))) {
-            return Err(PacketError::Address);
-        }
+        check_reuse_spans(reuse, buffers)?;
         Self::infer_dependencies(nodes, &[], buffers, true, reuse)
     }
 
@@ -104,6 +110,7 @@ impl Dag {
                 known.include(id, parent);
             }
             let views = views.as_ref().map_err(|e| *e)?;
+            check_reuse_op(&node.op, reuse)?;
             // An output update also waits for its seed. Only the tiled
             // inference admits one, for the plain stock tiled windows.
             let update = updates_output(&node.op);

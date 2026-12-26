@@ -225,11 +225,31 @@ impl Dag {
         pool: &SyncPool,
         owner: CompactOwner,
     ) -> Result<Self> {
+        Self::new_tiled_mixed_routed_reusing(nodes, buffers, &[], commands, kernels, pool, owner)
+    }
+
+    /// Like [Self::new_tiled_mixed_routed], admitting ordered rewrites inside
+    /// `reuse` spans as [`DagSession::prepare_tiled_mixed_pipeline_reusing`]
+    /// does. Every span in `reuse` must lie inside `buffers`, every rewrite
+    /// must contain all earlier views it overlaps with explicit ancestor
+    /// edges, and Compact MME outputs, route words, and routed FP32 products
+    /// cannot overlap `reuse` ([`PacketError::RoutedReuse`]).
+    ///
+    /// [`DagSession::prepare_tiled_mixed_pipeline_reusing`]: crate::runtime::dag::DagSession::prepare_tiled_mixed_pipeline_reusing
+    pub fn new_tiled_mixed_routed_reusing(
+        nodes: &[Node],
+        buffers: &[Span],
+        reuse: &[Span],
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+        owner: CompactOwner,
+    ) -> Result<Self> {
         let staged: Vec<_> = kernels
             .iter()
             .map(|&(w, k)| KernelBinding::from_authenticated(w, k))
             .collect();
-        let graph = GraphNodes::plain(nodes);
+        let graph = GraphNodes::plain(nodes).reusing(reuse);
         let signaling = Signaling::Fused {
             table: None,
             depth: owner.depth,

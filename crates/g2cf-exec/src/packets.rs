@@ -53,6 +53,9 @@ pub enum PacketError {
     /// `route_base + 4 * n`, with room for one word per descriptor of the
     /// program inside one buffer. Ordinary products count as well.
     RouteBase,
+    /// A Compact MME train cannot write output or route words inside a
+    /// declared reuse span, and a routed FP32 product cannot touch one.
+    RoutedReuse,
     /// The program needs more completions than one publication or window
     /// holds, and a product of several tiles takes more than one of them.
     /// Names the product with the most. [Self::Completion] is the same
@@ -112,6 +115,9 @@ impl fmt::Display for PacketError {
             Self::Pitch => "row pitch exceeds the 65,536 element limit of Compact MME runs",
             Self::RouteBase => {
                 "Compact route words not at route_base + 4 * preceding MME work descriptors in one buffer"
+            }
+            Self::RoutedReuse => {
+                "Compact MME output, route words and routed FP32 products cannot overlap a reused span"
             }
         })
     }

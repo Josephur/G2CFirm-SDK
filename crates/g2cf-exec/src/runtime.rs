@@ -398,22 +398,36 @@ fn validate_environment(images: Images) -> Result<()> {
     check_stock_override(bin_set, debug_set, cfg.as_deref(), expected, name)
 }
 
+// Accepted vendor library builds, by SHA-256. SCAL ships as one binary. The
+// thunk package compiles its bundled source at install time, so one package
+// version has a different digest on each host. Both builds below come from
+// habanalabs-thunk 1.24.2-481 and have run live.
+const LIBRARIES: [(&str, &[&str]); 2] = [
+    (
+        "libscal.so",
+        &["14f8b63e2592569a7b79ddd5215382d9ac959416f759bc34112e348343cccaa0"],
+    ),
+    (
+        "libhl-thunk.so",
+        &[
+            "2ce07b127bdb39f558a7b8e90b98ea7e86a1e844be48203279dbe9bf51683628",
+            "7c5823520b19228013c89d9440a48bab19da9f12f779765bd4c68519468b4bb4",
+        ],
+    ),
+];
+
+fn library_digest_ok(sha256sum: &[u8], accepted: &[&str]) -> bool {
+    let digest = sha256sum.split(|&b| b == b' ').next();
+    accepted.iter().any(|a| digest == Some(a.as_bytes()))
+}
+
 fn libraries() -> Result<Api> {
     let api = Api::load()?;
     let maps = fs::read_to_string("/proc/self/maps")?;
     if maps.contains("libSynapse.so") {
         return Err("unexpected Synapse mapping".into());
     }
-    for (name, expected) in [
-        (
-            "libscal.so",
-            "14f8b63e2592569a7b79ddd5215382d9ac959416f759bc34112e348343cccaa0",
-        ),
-        (
-            "libhl-thunk.so",
-            "2ce07b127bdb39f558a7b8e90b98ea7e86a1e844be48203279dbe9bf51683628",
-        ),
-    ] {
+    for (name, accepted) in LIBRARIES {
         let paths: std::collections::BTreeSet<_> = maps
             .lines()
             .filter_map(|l| l.split_whitespace().nth(5))
@@ -425,9 +439,7 @@ fn libraries() -> Result<Api> {
         let digest = std::process::Command::new("sha256sum")
             .arg(paths.first().unwrap())
             .output()?;
-        if !digest.status.success()
-            || digest.stdout.split(|&b| b == b' ').next() != Some(expected.as_bytes())
-        {
+        if !digest.status.success() || !library_digest_ok(&digest.stdout, accepted) {
             return Err(
                 format!("unverified {name} build, check ABI and default configuration").into(),
             );
@@ -1423,6 +1435,22 @@ pub fn scheduler(boot_only: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_digests_accept_only_listed_builds() {
+        for (name, accepted) in LIBRARIES {
+            for a in accepted {
+                assert!(a.len() == 64 && a.bytes().all(|b| b.is_ascii_hexdigit()));
+                let line = format!("{a}  /usr/lib/{name}\n");
+                assert!(library_digest_ok(line.as_bytes(), accepted));
+                assert!(!library_digest_ok(&line.as_bytes()[1..], accepted));
+            }
+            assert!(!library_digest_ok(b"", accepted));
+            assert!(!library_digest_ok(format!("{}  x", "0".repeat(64)).as_bytes(), accepted));
+        }
+        let [(_, scal), (_, thunk)] = LIBRARIES;
+        assert!(!library_digest_ok(format!("{}  x", thunk[0]).as_bytes(), scal));
+    }
 
     #[test]
     fn dag_shared_region_includes_private_setup() {

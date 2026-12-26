@@ -71,6 +71,46 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### SRAM banks can be reused inside one Compact MME program
+
+Existing signatures, descriptors, command images and image pins are unchanged.
+The names below and `PacketError::RoutedReuse` are new.
+
+One program can now unpack weights into two SRAM banks in turn while Compact
+MME trains read the other bank. Before, each bank could be written once per
+program, so long work needed one program per round or one HBM bank per round.
+
+```rust
+let program = s.prepare_tiled_mixed_pipeline_reusing(&[bank0, bank1], |bind| {
+    bind.with_tiled_reuse(nodes, &[bank0, bank1])
+})?;
+```
+
+| Function | Use |
+| --- | --- |
+| `prepare_tiled_mixed_pipeline_reusing` | Tiled mixed programs, with or without Compact trains |
+| `prepare_mixed_pipeline_reusing` | The untiled throughput policy |
+| `Dag::new_tiled_mixed_routed_reusing` | Compile and count pages on the host |
+
+- Each rewrite needs an `after` edge from every earlier reader and writer of
+  the bank. A missing edge is refused, never guessed.
+- A Compact train may read `A` or `B` from a reused bank. Its output, its
+  route words and routed FP32 products may not touch one (`RoutedReuse`).
+
+On one HL-225 all outputs matched exactly in three shapes. The program with
+two SRAM banks drained in 55.6 us against 67.7 us with one HBM bank per round
+(10 rounds, 4 slots of 4 rows), and in 118.1 us against 156.4 us (12 rounds,
+16 slots of 128 rows). Run `examples/mixed_bank_reuse.rs` to compare your own
+shapes.
+
+This snapshot also accepts a second build of `libhl-thunk.so`. The vendor
+package compiles that library when it is installed, so its digest differs
+between hosts. If your host is refused with `unverified libhl-thunk.so build`,
+report the digest and the package version.
+
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/9846555b6e6e15b0673374f02e1f9a2dfbae5db1)
+corresponds to upstream revision `c8d33b22`.
+
 ### A pause of the host no longer loses an MME answer
 
 Signatures, descriptors, command images and image pins are unchanged.
@@ -1069,6 +1109,9 @@ The limit for completion reports comes from upstream revision
 
 The second look after the limit comes from upstream revision
 `c8d33b22fa45ffddd5bff4987190ae6abe221bea`.
+
+The reuse of SRAM banks with Compact MME comes from upstream revision
+`907655b08c1541dc6af548c745d46344d17fb171`.
 
 ## License
 

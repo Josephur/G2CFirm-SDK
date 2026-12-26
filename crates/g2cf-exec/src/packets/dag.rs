@@ -282,12 +282,24 @@ impl Dag {
         pool: &SyncPool,
         signaling: Signaling,
     ) -> Result<Self> {
+        Self::stock_reusing(nodes, buffers, &[], commands, kernels, pool, signaling)
+    }
+
+    fn stock_reusing(
+        nodes: &[Node],
+        buffers: &[Span],
+        reuse: &[Span],
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+        signaling: Signaling,
+    ) -> Result<Self> {
         let bindings: Vec<_> = kernels
             .iter()
             .map(|&(w, k)| KernelBinding::from_authenticated(w, k))
             .collect();
         Self::build(
-            &GraphNodes::plain(nodes),
+            &GraphNodes::plain(nodes).reusing(reuse),
             buffers,
             commands,
             &bindings,

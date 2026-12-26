@@ -746,7 +746,8 @@ separate lists, so you can plan node order around it.
 
 ### Ordered reuse of scratch
 
-A stock tiled graph can rewrite storage that you declare as scratch. For
+A stock tiled graph or a mixed pipeline can rewrite storage that you declare
+as scratch. For
 example, a producer and a consumer can pass a long input through two SRAM
 slots in turn. All other bytes keep single assignment.
 
@@ -766,6 +767,10 @@ let program = s.prepare_tiled_windows_reusing(&[slot], |bind| {
   usual.
 - Each declared span must lie inside one data buffer of the session. Pass
   the same spans to both calls, because preparation repeats every check.
+- For programs with Compact MME trains, use
+  `prepare_tiled_mixed_pipeline_reusing`. A train may read `A` or `B` from a
+  reused span. Its output, its route words and routed FP32 products may not
+  touch one. `examples/mixed_bank_reuse.rs` shows two alternating SRAM banks.
 
 ### Sparse counter checks
 
