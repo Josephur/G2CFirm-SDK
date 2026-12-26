@@ -134,7 +134,12 @@ impl CopyGuard {
             return Err(Fault::Sequence);
         }
         let mut q = [0; 8];
-        q[..4].copy_from_slice(&[0x8000_0001, 0xa300_0000, self.proof(), 0x1000_007f]);
+        q[..4].copy_from_slice(&[
+            super::sm2::SOB_ADD_ONE,
+            0xa300_0000,
+            self.proof(),
+            0x1000_007f,
+        ]);
         q[4..].copy_from_slice(&local_marker(LOCAL_PROBE));
         Ok(q)
     }
@@ -258,7 +263,7 @@ impl CopyGuard {
             0x81b8_bc00,
             self.proof(),
             0x81b8_c000,
-            0x8000_0001,
+            super::sm2::SOB_ADD_ONE,
             0x81b8_c400,
         ]);
         q[6..].copy_from_slice(&r.program);

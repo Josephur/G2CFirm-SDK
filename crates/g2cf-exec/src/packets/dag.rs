@@ -21,6 +21,19 @@ mod edma_issues;
 mod edma_pipeline;
 pub use edma::EdmaTransfer;
 pub use edma_issues::EdmaIssue;
+mod exchange;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod exchange_lists;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use exchange_lists::ExchangeList;
+pub use exchange::{
+    COMPUTE_MON_BASE, COMPUTE_MON_COUNT, COMPUTE_SOB_BASE, COMPUTE_SOB_COUNT,
+    DEFAULT_ACKREQ_STRIDE, DEFAULT_STRIPE_CUTOFF_BYTES, EXTERNAL_CALLER_SOBS, ExchangeError,
+    ExchangePlan, ExchangeStepSpec, ExchangeWaiter, ExternalSignal, ExternalWait,
+    MAX_EXCHANGE_BYTES, MAX_RESIDENT_PROGRAMS, PlanPort, PlannedExchange, ProgramBoundarySpans,
+    SIGNAL_ONLY_DUMMY_BYTES, SobBudget, validate_cross_step_receive_reuse,
+    verify_matching_schedule_digests,
+};
 mod fast_sync;
 mod independent;
 mod mme_replay;
@@ -75,7 +88,7 @@ pub enum Operation {
     Gemm(Gemm),
     Fp32(Fp32Gemm),
     /// Native FP32 operands and store. One work descriptor per engine.
-    /// Only supported in stock tiled windows.
+    /// Supported in stock tiled windows and stock exchange graphs.
     ///
     /// A [DenseF32Batch::k_half] selection is an ordinary store of that
     /// partial product. An [DenseF32Batch::add_to_output] selection updates
@@ -92,6 +105,12 @@ pub enum Operation {
     /// A checked compute eDMA transfer, striped across the five compute ranks.
     Edma(EdmaTransfer),
     CompactMme(CompactTrain),
+    /// Raise the per-lane SM2 network trigger SOBs for card-started exchange `k`
+    /// after all `after` predecessors have finished.
+    ExternalSignal(ExternalSignal),
+    /// Hold only dependants until all peer arrivals for card-started exchange `k`
+    /// have landed on SM2 `arr[k & 1]`.
+    ExternalWait(ExternalWait),
 }
 
 #[derive(Clone)]
@@ -130,6 +149,10 @@ enum Dispatch {
     // MME -> TPC. The next fenced TPC list signals all readers.
     Forward([(Job, u32, u32); 2]),
     Three([(Job, u32, u32); 3]),
+    // Paired static MME page raising network trigger SOBs for ExternalSignal.
+    ExternalSignal(Job),
+    // Paired static MME page arming row 640 on arr[k & 1], waiting, subtracting, clearing prev trig, waking CP1.
+    ExternalWait(Job),
 }
 
 // A few policies in these two enums are selected only by the live DAG
@@ -242,6 +265,7 @@ pub struct Dag {
     linear: dispatch_map::LinearGroups,
     widest: Option<dispatch_map::WideProduct>,
     updates_outputs: bool,
+    external_exchanges: u32,
 }
 
 impl Dag {
@@ -260,6 +284,27 @@ impl Dag {
         pool: &SyncPool,
     ) -> Result<Self> {
         Self::stock(nodes, buffers, commands, kernels, pool, Signaling::PerNode)
+    }
+
+    /// Like [`Self::new`], admitting ordered scratch and receive-buffer rewrites
+    /// inside `reuse` spans in the plain mixed DAG.
+    pub fn new_reusing(
+        nodes: &[Node],
+        buffers: &[Span],
+        reuse: &[Span],
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+    ) -> Result<Self> {
+        Self::stock_reusing(
+            nodes,
+            buffers,
+            reuse,
+            commands,
+            kernels,
+            pool,
+            Signaling::PerNode,
+        )
     }
 
     /// Same validation and work order as [`Self::new`]. Consecutive independent
@@ -474,6 +519,7 @@ impl Dag {
                         .checked_add(1)
                         .ok_or(PacketError::Length)?
                 }
+                Operation::ExternalSignal(_) | Operation::ExternalWait(_) => 1,
             };
             pages = pages.checked_add(add).ok_or(PacketError::Length)?;
         }
@@ -490,6 +536,40 @@ impl Dag {
         signaling: Signaling,
     ) -> Result<Self> {
         let nodes = graph.nodes;
+        let has_exchange = nodes.iter().any(|n| {
+            matches!(
+                n.op,
+                Operation::ExternalSignal(_) | Operation::ExternalWait(_)
+            )
+        });
+        if has_exchange {
+            // External pages use the two fixed MME CP rows. Only the stock
+            // per-node and tiled encoders cut both lanes at every such page.
+            if pool.sm_base() != g2cf_proto::network::sm2::SM2_BASE_64
+                || pool.first_sob() != COMPUTE_SOB_BASE || pool.first_monitor() != COMPUTE_MON_BASE
+            {
+                return Err(PacketError::Sync);
+            }
+            if !matches!(signaling, Signaling::PerNode | Signaling::Fused {
+                policy: Fusion::TiledMixed, table: None, ..
+            }) || !graph.parallel.is_empty() {
+                return Err(PacketError::UnsupportedExchangePath);
+            }
+            if nodes.iter().any(|n| {
+                !matches!(
+                    n.op,
+                    Operation::Tpc(_)
+                        | Operation::Gemm(_)
+                        | Operation::Fp32(_)
+                        | Operation::DenseF32(_)
+                        | Operation::Reduction(_)
+                        | Operation::ExternalSignal(_)
+                        | Operation::ExternalWait(_)
+                )
+            }) {
+                return Err(PacketError::UnsupportedExchangePath);
+            }
+        }
         // Partition ordinary stock work only when the owner requested it.
         // Keep the same work matcher and the same physical WD accounting.
         let stock_depth = match signaling {
@@ -517,7 +597,9 @@ impl Dag {
         // matchers. Admit it only under the measured stock list policy.
         if stock_depth.is_none()
             && nodes.iter().any(|n| match &n.op {
-                Operation::DenseF32(_) => true,
+                // A dense batch is one complete WD per engine on either
+                // exchange path. Keep loop walks on stock windows only.
+                Operation::DenseF32(_) => !has_exchange,
                 Operation::Gemm(g) => g.requires_stock_tiling(),
                 Operation::Fp32(g) => g.requires_stock_tiling(),
                 _ => false,
@@ -536,6 +618,8 @@ impl Dag {
                         | Operation::Tpc(_)
                         | Operation::Gemm(_)
                         | Operation::Fp32(_)
+                        | Operation::ExternalSignal(_)
+                        | Operation::ExternalWait(_)
                 )
             })
         {
@@ -612,6 +696,9 @@ impl Dag {
                     ..
                 }
             );
+        if has_exchange && background {
+            return Err(PacketError::UnsupportedExchangePath);
+        }
         let pair_copies = has_edma
             && matches!(
                 signaling,
@@ -625,6 +712,8 @@ impl Dag {
         // Only the two-group work matcher is replaced for a graph with copies.
         let mut partition = match stock_depth {
             Some(depth) => Partition::stock_only(depth),
+            // Use the stock tile matcher without creating host windows.
+            None if has_exchange && balance == Some(Fusion::TiledMixed) => Partition::stock_only(0),
             None => Partition::new(signaling),
         };
         let windowed = matches!(
@@ -652,14 +741,15 @@ impl Dag {
             kernels,
             verified_h6_table,
             compact_table,
-            windowed || (balance == Some(Fusion::TiledMixed) && !has_edma),
+            windowed || has_exchange || (balance == Some(Fusion::TiledMixed) && !has_edma),
         )?;
         let mut dag = Self::empty(
             commands,
             validated.needs_h6,
-            validated.compact,
+            validated.compact.take(),
             validated.stock_mme_wds,
         );
+        dag.external_exchanges = validated.exchange_sigs.len() as u32;
         dag.parallel = graph.parallel.clone();
         dag.updates_outputs = updates_outputs;
         dag.short_mme_programs = matches!(
@@ -852,6 +942,14 @@ impl Dag {
             schedule = &compute;
         }
         while let Some((&step, rest)) = schedule.split_first() {
+            if has_exchange {
+                let used = dag.stage_exchange_run(nodes, schedule, &validated, pool, &mut signals)?;
+                if used != 0 {
+                    dag.linear.push(planning::ids(&schedule[..used]));
+                    schedule = &schedule[used..];
+                    continue;
+                }
+            }
             if has_edma && !background {
                 let used = dag.copy_group(nodes, schedule, pool, &mut signals, pair_copies)?;
                 if used != 0 {
@@ -897,9 +995,12 @@ impl Dag {
                 let len = schedule
                     .iter()
                     .take_while(|step| match step {
-                        validate::ScheduleStep::Single(i) => {
-                            !matches!(nodes[*i].op, Operation::CompactMme(_))
-                        }
+                        validate::ScheduleStep::Single(i) => !matches!(
+                            nodes[*i].op,
+                            Operation::CompactMme(_)
+                                | Operation::ExternalSignal(_)
+                                | Operation::ExternalWait(_)
+                        ),
                         validate::ScheduleStep::FusedTpcCompact { .. } => false,
                     })
                     .count();
@@ -1252,7 +1353,10 @@ impl Dag {
                 | Operation::Fp32(_)
                 | Operation::DenseF32(_)
                 | Operation::Reduction(_) => Group::Mme,
-                Operation::Edma(_) | Operation::CompactMme(_) => return Err(PacketError::Job),
+                Operation::Edma(_)
+                | Operation::CompactMme(_)
+                | Operation::ExternalSignal(_)
+                | Operation::ExternalWait(_) => return Err(PacketError::Job),
             };
             if let Some(report) = &mut self.report {
                 if next == Group::Tpc {
@@ -1369,7 +1473,14 @@ impl Dag {
             widest: None,
             tpc_train_lengths: vec![],
             updates_outputs: false,
+            external_exchanges: 0,
         }
+    }
+
+    /// Number of card-started external exchanges (`ExternalSignal`/`ExternalWait`
+    /// pairs) compiled into this program (`0..=512`).
+    pub fn external_exchanges(&self) -> u32 {
+        self.external_exchanges
     }
 
     /// True if an operation adds to an output initialized earlier in this
@@ -1531,6 +1642,9 @@ impl Dag {
                 Dispatch::Single(job, dyn_c, st_c) => {
                     ccb.compute_lists_dispatch(stream, cg, &[(*job, *dyn_c, *st_c)])?;
                 }
+                Dispatch::ExternalSignal(job) | Dispatch::ExternalWait(job) => {
+                    ccb.compute_lists_dispatch(stream, cg, &[(*job, 1, 1)])?;
+                }
                 Dispatch::Three(jobs) => ccb.compute_lists_dispatch(stream, cg, jobs)?,
                 Dispatch::Fused(pair)
                 | Dispatch::Independent(pair)
@@ -1565,7 +1679,9 @@ impl Dag {
 
     fn work(&mut self, op: &Operation, gates: [Vec<u32>; 2]) -> Result<Group> {
         let tiles = match op {
-            Operation::Edma(_) => return Err(PacketError::Job),
+            Operation::Edma(_)
+            | Operation::ExternalSignal(_)
+            | Operation::ExternalWait(_) => return Err(PacketError::Job),
             Operation::Gemm(g) => g.tile_count(),
             Operation::Fp32(g) => g.tile_count(),
             Operation::DenseF32(g) => g.tile_count(),
@@ -1623,7 +1739,7 @@ impl Dag {
             }
             let desc = match op {
                 Operation::Gemm(g) => self.parallel.descriptor(g, tile, engine),
-                // Validated selections. Stock tiled windows only.
+                // Validated stock selection.
                 Operation::DenseF32(g) => g
                     .selected_descriptor(tile, engine as u32, 0)
                     .map_err(|_| PacketError::Job),
@@ -1633,7 +1749,9 @@ impl Dag {
                 Operation::Edma(_)
                 | Operation::Tpc(_)
                 | Operation::CompactMme(_)
-                | Operation::Reduction(_) => {
+                | Operation::Reduction(_)
+                | Operation::ExternalSignal(_)
+                | Operation::ExternalWait(_) => {
                     return Err(PacketError::Job);
                 }
             }?;
@@ -1732,6 +1850,144 @@ impl Dag {
         Ok(job)
     }
 
+    // Consecutive static exchanges need no dynamic WD commit. Publish each
+    // node from both CPs in the same page and retain its original gates.
+    // Any ordinary work ends the page, retaining its physical list fence.
+    fn stage_exchange_run(
+        &mut self,
+        nodes: &[Node],
+        schedule: &[validate::ScheduleStep],
+        validated: &validate::ValidatedGraph,
+        pool: &SyncPool,
+        signals: &mut Signals,
+    ) -> Result<usize> {
+        let mut pair = [Vec::new(), Vec::new()];
+        let mut used = 0;
+        for &step in schedule {
+            let validate::ScheduleStep::Single(id) = step else { break };
+            let node = &nodes[id];
+            let gates = || build_gates(pool, &node.after, &signals.targets, None);
+            let words = match &node.op {
+                Operation::ExternalSignal(sig) => Self::external_signal(sig, gates()?)?,
+                Operation::ExternalWait(wait) => {
+                    let previous = wait.exchange_id.checked_sub(1)
+                        .filter(|_| !validated.two_in_flight)
+                        .map(|k| validated.exchange_sigs[usize::from(k)]);
+                    Self::external_wait(wait, previous, gates()?, pool)?
+                }
+                _ => break,
+            };
+            if (pair[0].len() + words[0].len() + 4) * 8 > CONTEXT {
+                if used == 0 { return Err(PacketError::Length); }
+                break;
+            }
+            for (dst, src) in pair.iter_mut().zip(words) {
+                dst.extend(src);
+                dst.extend(pool.signal(0)?);
+            }
+            self.counters[0] = advance(self.counters[0], Group::Mme)?;
+            signals.targets[id] = (0, self.counters[0]);
+            used += 1;
+        }
+        if used != 0 {
+            let job = self.stage_page(Group::Mme, &pair.concat(), true, None)?;
+            let first = planning::ids(&schedule[..1]).next().ok_or(PacketError::Job)?;
+            self.dispatches.push(if matches!(nodes[first].op, Operation::ExternalSignal(_)) {
+                Dispatch::ExternalSignal(job)
+            } else {
+                Dispatch::ExternalWait(job)
+            });
+        }
+        Ok(used)
+    }
+
+    fn external_signal(
+        sig: &ExternalSignal,
+        mut gates: [Vec<u32>; 2],
+    ) -> Result<[Vec<u32>; 2]> {
+        use g2cf_proto::network::sm2::{NET_SOB_BASE, NET_TRIG_OFFSET, SM2_BASE_64, SOB_ADD_ONE};
+        if let Some(ts) = sig.timestamp {
+            gates[0].extend(engine::qman_timestamp(ts.address(), true)?);
+        }
+        for lane in 0..3u32 {
+            if (sig.active_lanes & (1u8 << lane)) != 0 {
+                let bank = u32::from(sig.trig_banks[lane as usize]);
+                let trig_addr =
+                    SM2_BASE_64 + 4 * u64::from(NET_SOB_BASE + NET_TRIG_OFFSET + lane * 3 + bank);
+                gates[0].extend(sync::message(trig_addr, SOB_ADD_ONE));
+            }
+        }
+        while gates[1].len() < gates[0].len() {
+            gates[1].extend(qman_nop());
+        }
+        if gates[0].len() != gates[1].len() {
+            return Err(PacketError::Length);
+        }
+        Ok(gates)
+    }
+
+    fn external_wait(
+        wait: &ExternalWait,
+        prev_sig: Option<(u8, [u8; 3])>,
+        mut gates: [Vec<u32>; 2],
+        pool: &SyncPool,
+    ) -> Result<[Vec<u32>; 2]> {
+        use g2cf_proto::network::sm2::{
+            NET_ARR_OFFSET, NET_SOB_BASE, NET_TRIG_OFFSET, SM2_BASE_64, sob_set, sob_sub,
+        };
+        if !wait.waiter.is_supported_v1() {
+            return Err(PacketError::Exchange(ExchangeError::UnsupportedWaiter(
+                wait.waiter,
+            )));
+        }
+        let arr_sob_id = NET_SOB_BASE + NET_ARR_OFFSET + u32::from(wait.arr_bank);
+        // Monitor row `pool.first_monitor()` (row 640 on SM2) is already configured
+        // for MME CP0 CP_FENCE3_RDATA_4 with MSB_SID == (pool.first_sob() >> 11).
+        // Verify SM2 and matching MSB_SID before arming on arr[k & 1].
+        if pool.sm_base() != SM2_BASE_64 || (pool.first_sob() >> 11) != (arr_sob_id >> 11) {
+            return Err(PacketError::Sync);
+        }
+        let mon_row = pool.first_monitor();
+        let arm_addr = SM2_BASE_64 + 0xe000 + 4 * u64::from(mon_row);
+        let mask = 0xffu32 ^ (1u32 << (arr_sob_id & 7));
+        let arm_val =
+            ((arr_sob_id >> 3) & 0xff) | (mask << 8) | (u32::from(wait.expected_arrivals) << 17);
+        let arr_addr = SM2_BASE_64 + 4 * u64::from(arr_sob_id);
+        let sub_word = sob_sub(wait.expected_arrivals).map_err(|_| PacketError::Sync)?;
+
+        // MME CP0: arm row 640 on arr[k & 1] >= T_k, stall on CP_FENCE3, optional
+        // timestamp, signed subtraction arr -= T_k (preserves surplus counts!),
+        // clear previous exchange's active trigger banks (Theorem 2), wake MME CP1.
+        gates[0].extend(sync::message(arm_addr, arm_val));
+        gates[0].extend(qman_fence3());
+        if let Some(ts) = wait.timestamp {
+            gates[0].extend(engine::qman_timestamp(ts.address(), false)?);
+        }
+        gates[0].extend(sync::message_nowait(arr_addr, sub_word));
+        if let Some((prev_lanes, prev_banks)) = prev_sig {
+            for lane in 0..3u32 {
+                if (prev_lanes & (1u8 << lane)) != 0 {
+                    let bank = u32::from(prev_banks[lane as usize]);
+                    let prev_trig_addr = SM2_BASE_64
+                        + 4 * u64::from(NET_SOB_BASE + NET_TRIG_OFFSET + lane * 3 + bank);
+                    let clear = sob_set(0).map_err(|_| PacketError::Sync)?;
+                    gates[0].extend(sync::message_nowait(prev_trig_addr, clear));
+                }
+            }
+        }
+        gates[0].extend(sync::message_nowait(sync::fence_address(Group::Mme, 1), 1));
+
+        // MME CP1: stall on CP_FENCE3 until MME CP0 releases it, padded to equal length.
+        gates[1].extend(qman_fence3());
+        while gates[1].len() < gates[0].len() {
+            gates[1].extend(qman_nop());
+        }
+        if gates[0].len() != gates[1].len() {
+            return Err(PacketError::Length);
+        }
+        Ok(gates)
+    }
+
     fn page(
         &mut self,
         group: Group,
@@ -1769,6 +2025,12 @@ impl Dag {
             let validate::ScheduleStep::Single(id) = step else {
                 return Err(PacketError::Job);
             };
+            if matches!(
+                nodes[id].op,
+                Operation::ExternalSignal(_) | Operation::ExternalWait(_)
+            ) {
+                return Err(PacketError::UnsupportedExchangePath);
+            }
             plan.work(&nodes[id].op, [vec![], vec![]])?;
         }
         let span = plan.image().0;
@@ -1826,4 +2088,11 @@ fn advance(total: u32, group: Group) -> Result<u32> {
         .checked_add(group.engines())
         .filter(|&n| n <= 0x7fff)
         .ok_or(PacketError::Sync)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Dag {
+    pub(crate) fn exchange_fence(group: Group, rank: u32) -> u64 {
+        sync::fence_address(group, rank)
+    }
 }

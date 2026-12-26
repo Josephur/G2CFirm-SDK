@@ -33,6 +33,12 @@ pub(super) struct MmeContextReplay {
 /// load that filled the slot it reads. A WD that retires nothing must read a
 /// slot with no queued load.
 pub(super) fn replay_mme_contexts(words: &[u32]) -> Result<MmeContextReplay> {
+    replay_contexts(words, MME_CONTEXT_BYTES)
+}
+
+// Both stock compute groups use the same eight-slot dynamic ECB protocol.
+// The TPC context stride is 88 bytes, the MME stride is 36 bytes.
+pub(super) fn replay_contexts(words: &[u32], stride: u32) -> Result<MmeContextReplay> {
     if words.is_empty() || !words.len().is_multiple_of(CHUNK_WORDS) {
         return Err(PacketError::Length);
     }
@@ -103,14 +109,14 @@ pub(super) fn replay_mme_contexts(words: &[u32]) -> Result<MmeContextReplay> {
                 let source = words[pos + 1];
                 if (word >> 5) & 7 != 2
                     || size == 0
-                    || !size.is_multiple_of(MME_CONTEXT_BYTES)
-                    || !offset.is_multiple_of(MME_CONTEXT_BYTES)
+                    || !size.is_multiple_of(stride)
+                    || !offset.is_multiple_of(stride)
                     || !source.is_multiple_of(4)
                 {
                     return Err(PacketError::Job);
                 }
-                let first = (offset / MME_CONTEXT_BYTES) as usize;
-                let count = (size / MME_CONTEXT_BYTES) as usize;
+                let first = (offset / stride) as usize;
+                let count = (size / stride) as usize;
                 if first + count > MME_CONTEXT_SLOTS || queued.len() == MME_CONTEXT_SLOTS {
                     return Err(PacketError::Sync);
                 }
@@ -121,7 +127,7 @@ pub(super) fn replay_mme_contexts(words: &[u32]) -> Result<MmeContextReplay> {
                     }
                     let k = u32::try_from(k).map_err(|_| PacketError::Length)?;
                     let at = k
-                        .checked_mul(MME_CONTEXT_BYTES)
+                        .checked_mul(stride)
                         .and_then(|d| source.checked_add(d))
                         .ok_or(PacketError::Length)?;
                     *s = ContextSlot::Pending(at);

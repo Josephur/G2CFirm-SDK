@@ -42,6 +42,7 @@ pub use budget::{CommandFootprint, StockCommandPlan};
 mod choice;
 pub use choice::{DagCandidate, PoolFree};
 pub(in crate::runtime) use choice::{Request, first_fit};
+mod exchange;
 mod flights;
 pub use flights::{Flight, FlightBank, FlightProfile, FlightQueue, FlightReport, PreparedFlight};
 mod prefetch;
@@ -1300,6 +1301,7 @@ struct ResidentState {
     sram_backing: Span,
     sram: Arena,
     data_buffers: Vec<Span>,
+    exchange_hbm: Option<Span>,
     shared: SharedPool,
     staged_kernels: Vec<StagedKernel>,
     generation: u64,
@@ -1438,6 +1440,7 @@ impl ResidentState {
             sram_backing,
             sram: sram_arena,
             data_buffers: Vec::new(),
+            exchange_hbm: None,
             shared,
             staged_kernels: Vec::new(),
             generation: 1,
@@ -1575,6 +1578,7 @@ impl ResidentState {
         let in_backing = match buf.memory {
             Memory::Hbm => {
                 self.hbm.contains(target)
+                    || self.exchange_hbm.is_some_and(|b| b.contains(target))
                     || self
                         .compact
                         .as_ref()
@@ -2230,6 +2234,8 @@ pub struct DagSession {
     session: Session,
     sync: Resources,
     state: ResidentState,
+    // Last so a standalone close checks device health after SCAL teardown.
+    exchange: Option<exchange::ExchangeStorage>,
 }
 
 impl Drop for DagSession {
@@ -2715,6 +2721,7 @@ impl DagSession {
             session,
             sync,
             state,
+            exchange: None,
         })
     }
 
@@ -3808,6 +3815,11 @@ impl DagSession {
         signaling: Signaling,
         flight: Option<FlightBank>,
     ) -> Result<PreparedDag> {
+        // Only ExchangeSession owns the matching NIC leases and remote waits.
+        if input.nodes.iter().any(|n| matches!(n.op,
+            Operation::ExternalSignal(_) | Operation::ExternalWait(_))) {
+            return Err(crate::packets::PacketError::UnsupportedExchangePath.into());
+        }
         let second = flight == Some(FlightBank::B);
         let alternate = second.then(|| self.sync.second_pool()).transpose()?;
         let pool = alternate.as_ref().unwrap_or(&self.sync.pool);
@@ -4552,7 +4564,12 @@ impl DagSession {
             drop(pair);
         }
         let result = Device::combine(result, self.session.dev.close());
-        after_unload(self, result)
+        let exchange = self.exchange.take();
+        let result = after_unload(self, result);
+        match exchange {
+            Some(mut storage) => Device::combine(result, storage.check_health()),
+            None => result,
+        }
     }
 
     /// Leave the mappings, SCAL and all memory in place if an engine can

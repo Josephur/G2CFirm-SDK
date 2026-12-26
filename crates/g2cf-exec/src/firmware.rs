@@ -350,6 +350,7 @@ pub struct Overrides {
     choices: [Choice; COUNT],
     layout: Layout,
     wide_shared: bool,
+    net_pools: bool,
 }
 
 impl Default for Overrides {
@@ -389,6 +390,7 @@ impl Overrides {
             choices: std::array::from_fn(|_| Choice::Inherit),
             layout,
             wide_shared: false,
+            net_pools: false,
         }
     }
 
@@ -400,6 +402,7 @@ impl Overrides {
             choices: std::array::from_fn(|_| Choice::Inherit),
             layout: self.layout,
             wide_shared: self.wide_shared,
+            net_pools: self.net_pools,
         }
     }
 
@@ -408,6 +411,18 @@ impl Overrides {
     }
     pub fn set_layout(&mut self, layout: Layout) {
         self.layout = layout;
+    }
+
+    /// Whether the patch adds the frozen multi-card SM2 network pools
+    /// (`g2cf_net_sos` `768+64`, `g2cf_net_monitors` `768+48`). Off by default
+    /// so existing single-card overrides and manifests stay byte-identical.
+    pub fn net_pools(&self) -> bool {
+        self.net_pools
+    }
+    /// Opt in to adding `g2cf_net_sos` (`768..=831`) and `g2cf_net_monitors`
+    /// (`768..=815`) on SM2 alongside the compute pools.
+    pub fn set_net_pools(&mut self, enabled: bool) {
+        self.net_pools = enabled;
     }
 
     /// Whether the patch raises the SCAL `hbm_shared` pool to 224 MiB.
@@ -488,6 +503,20 @@ impl Overrides {
             replacements,
             layout: self.layout,
             wide_shared: self.wide_shared,
+            net_pools: self.net_pools,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plan_for_offline_test(&self) -> Result<Plan> {
+        let files = self.resolve()?;
+        let replacements = vec![None; files.len()];
+        Ok(Plan {
+            files,
+            replacements,
+            layout: self.layout,
+            wide_shared: self.wide_shared,
+            net_pools: self.net_pools,
         })
     }
 }
@@ -500,6 +529,7 @@ pub struct Plan {
     replacements: Vec<Option<Box<[u8]>>>,
     layout: Layout,
     wide_shared: bool,
+    net_pools: bool,
 }
 
 impl Plan {
@@ -510,6 +540,11 @@ impl Plan {
     /// See [Overrides::set_wide_shared].
     pub fn wide_shared(&self) -> bool {
         self.wide_shared
+    }
+
+    /// See [Overrides::set_net_pools].
+    pub fn net_pools(&self) -> bool {
+        self.net_pools
     }
 
     pub fn image(&self, role: Role) -> &Image {

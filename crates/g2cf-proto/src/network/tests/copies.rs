@@ -2,6 +2,7 @@ use super::*;
 use crate::network::{
     command::{Command, copy as linear, fill},
     model,
+    sm2::SOB_ADD_ONE,
 };
 
 const SOB: u32 = 0xfc50_0000;
@@ -201,7 +202,7 @@ fn private_physical_proofs_are_disjoint_and_never_faked_by_ci() {
         assert_eq!(
             &p[..8],
             &[
-                0x1000007f, 0x81b8bc00, proof, 0x81b8c000, 0x80000001, 0x81b8c400, r.bytes,
+                0x1000007f, 0x81b8bc00, proof, 0x81b8c000, SOB_ADD_ONE, 0x81b8c400, r.bytes,
                 0x89000001
             ]
         );
@@ -215,7 +216,7 @@ fn private_physical_proofs_are_disjoint_and_never_faked_by_ci() {
             pulses: 1,
             reserved: [0; 10],
         };
-        for raw in [0, 2, 0x8000_0001, 0x8001] {
+        for raw in [0, 2, SOB_ADD_ONE, 0x8001] {
             assert_eq!(
                 guard.verify_release(&s, &lease, &done, raw),
                 Err(Fault::Sob)

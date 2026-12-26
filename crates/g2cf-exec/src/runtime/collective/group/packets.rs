@@ -105,7 +105,7 @@ fn replay(plan: &LocalExchange, data: &[&[u8]]) -> Vec<Vec<u8>> {
                     0x81b8_bc00,
                     FIRST + 4 * i as u32,
                     0x81b8_c000,
-                    0x8000_0001,
+                    g2cf_proto::network::sm2::SOB_ADD_ONE,
                     0x81b8_c400
                 ]
             );

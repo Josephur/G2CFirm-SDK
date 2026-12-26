@@ -80,6 +80,7 @@ impl Partition {
     pub(super) fn fits_work(&self, dag: &Dag, op: &Operation, gated: bool, signal: bool) -> bool {
         let work = match op {
             Operation::Tpc(_) => 1 + u32::from(gated),
+            Operation::ExternalSignal(_) | Operation::ExternalWait(_) => 1,
             _ => validate::stock_counts(op).1,
         };
         self.depth == 0

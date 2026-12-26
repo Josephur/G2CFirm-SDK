@@ -159,6 +159,7 @@ fn stamp_split_single(
 fn check_dispatch_admissible(dispatch: &Dispatch) -> Result<&[(Job, u32, u32)]> {
     match dispatch {
         Dispatch::Single(..) => Ok(&[]),
+        Dispatch::ExternalSignal(_) | Dispatch::ExternalWait(_) => Err(PacketError::Sync),
         Dispatch::Independent(pair) => Ok(pair),
         Dispatch::Three(triple) => Ok(triple),
         Dispatch::Fused(pair) => {
@@ -434,6 +435,9 @@ impl Dag {
             };
             match item {
                 Dispatch::Single(j, d, s) => mark(j, *d, s)?,
+                Dispatch::ExternalSignal(_) | Dispatch::ExternalWait(_) => {
+                    return Err(PacketError::Sync);
+                }
                 Dispatch::Independent(pair) => {
                     for (j, d, s) in pair {
                         mark(j, *d, s)?;
@@ -480,6 +484,7 @@ impl Dag {
                 linear: Default::default(),
                 tpc_train_lengths: self.tpc_train_lengths.clone(),
                 updates_outputs: self.updates_outputs,
+                external_exchanges: self.external_exchanges,
                 widest: self.widest,
             },
             slots,

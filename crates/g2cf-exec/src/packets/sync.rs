@@ -4,10 +4,11 @@
 //! one private monitor each, including every engine in a broadcast group.
 
 use super::{Group, PacketError, Result};
+use g2cf_proto::network::sm2::{SOB_ADD_ONE, sob_add};
 
 const SM0: u64 = 0x1000_007f_fc10_0000;
 const DCORE_STRIDE: u64 = 0x20_0000;
-const SOB_INCREMENT: u32 = 0x8000_0001;
+const SOB_INCREMENT: u32 = SOB_ADD_ONE;
 
 /// Two ordered phases of writes to the SCAL mapping for one Sync Manager.
 /// Each pair contains a **word index** from `scal_sm_info_t.objs` and a value.
@@ -78,6 +79,18 @@ impl SyncPool {
         Ok(self.sm + 4 * u64::from(self.first_sob + offset))
     }
 
+    pub(super) const fn sm_base(&self) -> u64 {
+        self.sm
+    }
+
+    pub(super) const fn first_sob(&self) -> u32 {
+        self.first_sob
+    }
+
+    pub(super) const fn first_monitor(&self) -> u32 {
+        self.first_monitor
+    }
+
     /// Ordered producer notification from a static QMAN program, adding
     /// one credit after the engine barrier. Use descriptor signaling for
     /// a WD, whose commit runs later on the other hardware queue.
@@ -105,13 +118,8 @@ impl SyncPool {
     // low half is a signed two's-complement operand. No long-SOB mode.
     // Only after the corresponding private monitor fence has retired.
     pub(super) fn adjust_after_wait(&self, offset: u32, delta: i16) -> Result<[u32; 4]> {
-        if delta == 0 || delta == i16::MIN {
-            return Err(PacketError::Sync);
-        }
-        Ok(message_nowait(
-            self.sob_address(offset)?,
-            (1 << 31) | u32::from(delta as u16),
-        ))
+        let word = sob_add(delta).map_err(|_| PacketError::Sync)?;
+        Ok(message_nowait(self.sob_address(offset)?, word))
     }
 
     /// Configure one private monitor to add one to a distinct short SOB.
@@ -220,7 +228,7 @@ pub(super) fn message(addr: u64, value: u32) -> [u32; 4] {
     ]
 }
 
-fn message_nowait(addr: u64, value: u32) -> [u32; 4] {
+pub(super) fn message_nowait(addr: u64, value: u32) -> [u32; 4] {
     [
         value,
         (3 << 24) | (1 << 31),

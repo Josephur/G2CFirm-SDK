@@ -14,7 +14,11 @@ pub use copy::*;
 mod packet;
 mod session;
 pub use session::{Fault, Session};
+pub mod sm2;
+pub mod topology;
 pub mod wqe;
+pub mod wtd;
+pub mod prog;
 pub use packet::{Kind, Packet, packet_supported, packet_valid};
 
 pub const NIC_UP: u32 = 1;

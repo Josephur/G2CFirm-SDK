@@ -115,13 +115,52 @@ fn clusters(ops: &mut Vec<String>) {
     }
 }
 
-fn resources(ops: &mut Vec<String>, layout: Layout) {
+fn sm2_stock_guards(ops: &mut Vec<String>) {
+    let sm = "sync/sync_managers/2";
+    ops.push(test(&format!("{sm}/dcore"), "2"));
+    ops.push(test(&format!("{sm}/map_to_userspace"), "true"));
+    // Guard every existing pool, including the absence of any later entry.
+    ops.push(test(
+        &format!("{sm}/sos_pools"),
+        concat!(
+            r#"[{"name":"completion_group_credits_sos","base_index":0,"size":54},"#,
+            r#"{"name":"distributed_completion_group_credits_sos","base_index":54,"size":8},"#,
+            r#"{"name":"compute_completion_queues_sfg_sos","base_index":62,"size":256},"#,
+            r#"{"name":"host_fence_counters_sos","base_index":318,"size":16}]"#,
+        ),
+    ));
+    ops.push(test(
+        &format!("{sm}/monitors_pools"),
+        concat!(
+            r#"[{"name":"completion_group_credits_monitors","base_index":0,"size":162},"#,
+            r#"{"name":"distributed_completion_group_credits_monitors","base_index":162,"size":24},"#,
+            r#"{"name":"compute_completion_queue_sfg_monitors","base_index":186,"size":384},"#,
+            r#"{"name":"host_fence_counters_monitors","base_index":570,"size":48}]"#,
+        ),
+    ));
+}
+
+fn resources(ops: &mut Vec<String>, layout: Layout, net_pools: bool) {
     for (index, name, region) in [(1, "host_shared", "9"), (2, "hbm_shared", "5")] {
         let pool = format!("memory/control_cores_memory_pools/{index}");
         ops.push(name_test(&format!("{pool}/name"), name));
         ops.push(test(&format!("{pool}/region_base"), region));
     }
+    let sm = "sync/sync_managers/2";
     if layout == Layout::Stock {
+        if net_pools {
+            sm2_stock_guards(ops);
+            ops.push(operation(
+                "add",
+                &format!("{sm}/sos_pools/-"),
+                r#"{"name":"g2cf_net_sos","base_index":768,"size":64}"#,
+            ));
+            ops.push(operation(
+                "add",
+                &format!("{sm}/monitors_pools/-"),
+                r#"{"name":"g2cf_net_monitors","base_index":768,"size":48}"#,
+            ));
+        }
         return;
     }
     let cg = "sync/sync_managers/3";
@@ -142,26 +181,8 @@ fn resources(ops: &mut Vec<String>, layout: Layout) {
     ] {
         ops.push(test(&format!("{cg}/completion_queues/0/{field}"), value));
     }
-    let sm = "sync/sync_managers/2";
     ops.push(test("memory/tpc_barrier_in_sram", "true"));
-    ops.push(test(&format!("{sm}/dcore"), "2"));
-    ops.push(test(&format!("{sm}/map_to_userspace"), "true"));
-    // Guard every existing pool, including the absence of any later entry.
-    ops.push(test(
-        &format!("{sm}/sos_pools"),
-        concat!(
-            r#"[{"name":"completion_group_credits_sos","base_index":0,"size":54},"#,
-            r#"{"name":"distributed_completion_group_credits_sos","base_index":54,"size":8},"#,
-            r#"{"name":"compute_completion_queues_sfg_sos","base_index":62,"size":256},"#,
-            r#"{"name":"host_fence_counters_sos","base_index":318,"size":16}]"#,
-        ),
-    ));
-    ops.push(test(&format!("{sm}/monitors_pools"),concat!(
-        r#"[{"name":"completion_group_credits_monitors","base_index":0,"size":162},"#,
-        r#"{"name":"distributed_completion_group_credits_monitors","base_index":162,"size":24},"#,
-        r#"{"name":"compute_completion_queue_sfg_monitors","base_index":186,"size":384},"#,
-        r#"{"name":"host_fence_counters_monitors","base_index":570,"size":48}]"#,
-    )));
+    sm2_stock_guards(ops);
     ops.push(operation(
         "add",
         &format!("{sm}/sos_pools/-"),
@@ -172,6 +193,18 @@ fn resources(ops: &mut Vec<String>, layout: Layout) {
         &format!("{sm}/monitors_pools/-"),
         r#"{"name":"g2cf_monitors","base_index":640,"size":24}"#,
     ));
+    if net_pools {
+        ops.push(operation(
+            "add",
+            &format!("{sm}/sos_pools/-"),
+            r#"{"name":"g2cf_net_sos","base_index":768,"size":64}"#,
+        ));
+        ops.push(operation(
+            "add",
+            &format!("{sm}/monitors_pools/-"),
+            r#"{"name":"g2cf_net_monitors","base_index":768,"size":48}"#,
+        ));
+    }
     if layout == Layout::FullSram {
         ops.push(operation("replace", "memory/tpc_barrier_in_sram", "false"));
     }
@@ -253,7 +286,7 @@ impl Plan {
         if self.wide_shared {
             ops.push(test(POOLS, DEFAULT_POOLS));
         }
-        resources(&mut ops, self.layout);
+        resources(&mut ops, self.layout, self.net_pools);
         if self.wide_shared {
             ops.push(operation("replace", &format!("{POOLS}/2/size"), "224"));
         }
@@ -282,6 +315,11 @@ impl Plan {
         } else {
             ""
         };
+        let net = if self.net_pools {
+            r#""net_pools":true,"#
+        } else {
+            ""
+        };
         let files = self
             .files
             .iter()
@@ -289,7 +327,7 @@ impl Plan {
             .collect::<Vec<_>>()
             .join(",\n    ");
         format!(
-            "{{\n  \"schema\":1,\"target\":\"gaudi2\",\"scal\":\"1.24.2\",\"layout\":\"{layout}\",{pool}\n  \"patch_sha256\":\"{patch_hash}\",\n  \"files\":[\n    {files}\n  ]\n}}\n"
+            "{{\n  \"schema\":1,\"target\":\"gaudi2\",\"scal\":\"1.24.2\",\"layout\":\"{layout}\",{pool}{net}\n  \"patch_sha256\":\"{patch_hash}\",\n  \"files\":[\n    {files}\n  ]\n}}\n"
         )
     }
 }

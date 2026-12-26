@@ -69,6 +69,10 @@ impl Resources {
         let api = &dev.api;
         let sob = dev.find(c"g2cf_sos", api.scal_get_so_pool_handle_by_name)?;
         let mon = dev.find(c"g2cf_monitors", api.scal_get_so_monitor_handle_by_name)?;
+        Self::from_pools(api, dev.scal, sob, mon)
+    }
+
+    pub(super) fn from_pools(api: &Api, scal: Handle, sob: Handle, mon: Handle) -> Result<Self> {
         let mut s = SoPoolInfo::default();
         let mut m = SoPoolInfo::default();
         let mut info = SmInfo::default();
@@ -82,7 +86,7 @@ impl Resources {
             )?;
             check(
                 "SM mapping",
-                (api.scal_get_sm_info)(dev.scal, SM, &mut info),
+                (api.scal_get_sm_info)(scal, SM, &mut info),
             )?;
         }
         eprintln!(
@@ -109,7 +113,7 @@ impl Resources {
             || [(&s, SOB, 8), (&m, MON, 24)]
                 .iter()
                 .any(|&(p, base, size)| {
-                    p.scal != dev.scal
+                    p.scal != scal
                         || p.sm_index != SM
                         || p.base_idx != base
                         || p.size != size

@@ -122,9 +122,9 @@ pub const RING_ENTRIES: usize = 16;
 pub const RING_BYTES: usize = 640;
 pub const RING_WORDS: usize = RING_BYTES / 4;
 pub const RING_MAX_REPEAT: u32 = 1024;
-pub const SOB_MAX: u32 = 32768;
-pub const SOB_VAL_MAX: u32 = 32767;
-pub const SOB_ADD_FLAG: u32 = 0x8000_0000;
+pub const SOB_MAX: u32 = crate::network::sm2::SOB_MAX_VAL + 1;
+pub const SOB_VAL_MAX: u32 = crate::network::sm2::SOB_MAX_VAL;
+pub const SOB_ADD_FLAG: u32 = crate::network::sm2::SOB_INC_BIT;
 pub const GATE_CANCEL_TICKET: u32 = 32767;
 pub const CG_COUNT: u32 = 16;
 
@@ -1697,14 +1697,15 @@ mod tests {
                         0x1001_6001
                     ],
                 );
+                let add3 = crate::network::sm2::sob_add(3).unwrap();
                 assert_eq!(
-                    encode_lin_dma_wrcomp(src, dst, 4096, fill, tag, 0xfc50_081c, 0x8000_0003),
+                    encode_lin_dma_wrcomp(src, dst, 4096, fill, tag, 0xfc50_081c, add3),
                     [
                         0x1000_007f,
                         0x81b8_bc00,
                         0xfc50_081c,
                         0x81b8_c000,
-                        0x8000_0003,
+                        add3,
                         0x81b8_c400,
                         4096,
                         ctl | 1,

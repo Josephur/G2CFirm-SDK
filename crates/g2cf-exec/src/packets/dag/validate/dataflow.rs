@@ -82,9 +82,14 @@ impl Dag {
         if nodes.len() > MAX_WINDOWED_NODES
             || nodes.len() > MAX_NODES
                 && (!tiled || nodes.iter().any(|n| matches!(n.op, Operation::Edma(_))))
-                && !nodes
-                    .iter()
-                    .any(|n| matches!(n.op, Operation::CompactMme(_)))
+                && !nodes.iter().any(|n| {
+                    matches!(
+                        n.op,
+                        Operation::CompactMme(_)
+                            | Operation::ExternalSignal(_)
+                            | Operation::ExternalWait(_)
+                    )
+                })
         {
             return Err(PacketError::Length);
         }

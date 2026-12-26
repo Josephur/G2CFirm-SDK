@@ -368,6 +368,9 @@ pub(super) fn replay_waits_and_rewrites(
                     (count, count, start + count == total)
                 }
                 Operation::Edma(_) => return Err("unexpected eDMA op".into()),
+                Operation::ExternalSignal(_) | Operation::ExternalWait(_) => {
+                    return Err("unexpected external exchange op".into());
+                }
             };
             if wd_cursor[g] + phys_wds > sequence[g].len() {
                 return Err(format!(
@@ -1121,6 +1124,7 @@ fn refuses_missing_edge_partial_rewrite_foreign_span_non_ancestor_self_read_and_
         kind: Element::Bf16,
         dense: true,
         axes: vec![(8192, 1)],
+        raw_bytes: false,
     };
     let write_self = Access {
         write: true,

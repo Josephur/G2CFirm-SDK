@@ -291,6 +291,7 @@ fn seed_rules_cover_every_overlap_format_and_extent() {
         kind,
         dense,
         axes: vec![],
+        raw_bytes: false,
     };
     let out = view(
         c.subspan(1 << 16, 2 << 16).unwrap(),

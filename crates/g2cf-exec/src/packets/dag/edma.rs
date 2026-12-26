@@ -372,6 +372,7 @@ impl Dag {
                 Operation::Edma(_) => Group::Edma,
                 Operation::Tpc(_) => Group::Tpc,
                 Operation::CompactMme(_) | Operation::Reduction(_) => Group::Mme,
+                Operation::ExternalSignal(_) | Operation::ExternalWait(_) => break,
                 op if validate::stock_counts(op).1 == 1 => Group::Mme,
                 _ => break,
             };

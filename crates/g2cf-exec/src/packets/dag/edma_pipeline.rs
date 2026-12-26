@@ -161,6 +161,9 @@ impl Dag {
                             return Err(PacketError::Sync);
                         }
                     }
+                    Operation::ExternalSignal(_) | Operation::ExternalWait(_) => {
+                        return Err(PacketError::UnsupportedExchangePath);
+                    }
                     Operation::DenseF32(_) => return Err(PacketError::Sync),
                     Operation::Gemm(_) | Operation::Fp32(_) | Operation::Reduction(_) => {
                         let (edma_deps, non_edma_deps) =

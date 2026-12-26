@@ -122,7 +122,7 @@ fn stock_front_ends_and_diagnostic_shapes() {
         ),
         (
             Role::UpRecv,
-            &[0x1807, 0x8000_0001, 3],
+            &[0x1807, crate::network::sm2::SOB_ADD_ONE, 3],
             Operation::Nic,
             0x201,
         ),
@@ -283,7 +283,7 @@ fn sync_boundaries_and_mailbox_receipts() {
             &[36, 0],
             &[0x1000],
             &[0x003f_0003],
-            &[1, 0xfc50_00fc, 0x8000_0001],
+            &[1, 0xfc50_00fc, crate::network::sm2::SOB_ADD_ONE],
             &[0x8000_0022, 0xf450_0000, 1],
             &[h, 0x3f03_0201, 0x0011_1100, 0xfc50_0000, 0],
         ] {

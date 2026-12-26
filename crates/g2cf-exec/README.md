@@ -18,6 +18,69 @@ and during cleanup. Check `runtime::signal_restore_status()` after drop.
 The [signal guide](../../FIRMWARE.md#preserve-shutdown-and-broken-pipe-handling)
 describes what can still happen inside a vendor call.
 
+## Exchanges between cards
+
+Two to four cards in one machine can gather each other's data inside one
+program. The [two-card](examples/card_exchange_two.rs) and
+[four-card](examples/card_exchange_four.rs) examples share a
+[complete producer and reader](examples/card_exchange/mod.rs) and run offline.
+
+```rust
+nodes.push(Node { op: Operation::ExternalSignal(plan.signal_op(card, 0)?), after: vec![0] });
+nodes.push(Node { op: Operation::ExternalWait(plan.wait_op(card, 0)?), after: vec![1] });
+nodes.push(Node { op: Operation::Tpc(reader), after: vec![2] });
+plan.append_closing_nodes(card, &mut nodes, vec![3])?;
+```
+
+The signal means "my send buffer is ready". The wait means "all peer parts
+are here". Bytes are gathered unchanged. For a sum, add a compute node with a
+fixed card order.
+
+1. Open every card with `DagSession::open_exchange(module, config, exchange_bytes)`.
+   Prepare ordinary programs, stage kernels and fill buffers as usual.
+2. Call `ExchangeSession::join(sessions, timeout_secs)` with the sessions in
+   module order. It checks the links and the image.
+3. Build one `ExchangePlan` for the group. Register it with
+   `prepare_exchange` or `prepare_tiled_exchange` in a slot from 0 to 23.
+4. Call `run(slot)`. Use `arm(slot)` early and `submit()` later to hide the
+   start. `run_local` runs an ordinary program of one card in between.
+5. Call `close()`.
+
+**Image.** Set `SCAL_CFG_OVERRIDE_PATH` to [compute-net.json](compute-net.json)
+and `HABANA_SCAL_BIN_PATH` to a private directory with links to the 16 other
+stock files and this scale-up NIC image:
+
+| File | SHA-256 |
+|---|---|
+| `eng_g2cf_nic_scale_up.bin` | `03bfe56d17411359fa58b5f646ec73fe1a7285aab46b94f96a8fa783cc9234a7` |
+
+**Rules**
+
+* One process owns all cards of the group, and one thread uses it. Hold an
+  exclusive lease for every card.
+* Only stock compute images. Custom network-engine roles and custom compute
+  images are refused in a group.
+* The exchange buffer is one range below 4 GiB per card, including a private
+  1 MiB. Other memory keeps its 64-bit addresses. `shared_bytes` is at most
+  96 MiB minus 8 KiB.
+* A send has at most 8 MiB per peer, 16-byte alignment and a length in
+  multiples of 16 bytes. TPC views need 128-byte alignment.
+* Keep a send buffer unchanged until the next wait, and the last one until
+  the program has drained. Every reader needs an edge from its wait.
+* One exchange is in flight at a time. `with_two_in_flight()` accepts
+  programs with exactly two exchanges.
+* A program must fit below 128 compute credits, and the group drains fully
+  between programs.
+* After an error the group is finished. On `NOT_DRAINED` the memory stays
+  mapped until the process exits: end the process, then run the printed
+  health check before using the cards again.
+
+Independent work may sit between a signal and its wait, and the transfer runs
+meanwhile. The MME queue looks for the arrival only after its own products
+there have finished, so long matrix work there delays the readers. A timestamp
+at the wait then includes that work. `g2cf-net --dry-run prog-exchange` compiles the
+measured cases without a card. Its other subcommands are bring-up tests.
+
 ## Bring your own firmware
 
 The [deployment guide](../../FIRMWARE.md) covers all 17 Stage 5 slots.

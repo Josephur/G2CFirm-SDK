@@ -203,6 +203,7 @@ impl Dag {
             linear: Default::default(),
             tpc_train_lengths: self.tpc_train_lengths.clone(),
             updates_outputs: self.updates_outputs,
+            external_exchanges: self.external_exchanges,
             widest: self.widest,
         })
     }
@@ -310,6 +311,7 @@ impl Dag {
         for entry in &self.dispatches {
             match entry {
                 Dispatch::Single(j, d, s) => count(j, *d, *s)?,
+                Dispatch::ExternalSignal(j) | Dispatch::ExternalWait(j) => count(j, 1, 1)?,
                 Dispatch::Three(triple) => {
                     for (j, d, s) in triple {
                         count(j, *d, *s)?;
@@ -355,6 +357,7 @@ impl Dag {
         for entry in &self.dispatches {
             match entry {
                 Dispatch::Single(j, d, s) => count(j, *d, *s)?,
+                Dispatch::ExternalSignal(j) | Dispatch::ExternalWait(j) => count(j, 1, 1)?,
                 Dispatch::Three(triple) => {
                     for (j, d, s) in triple {
                         count(j, *d, *s)?;

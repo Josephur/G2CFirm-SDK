@@ -432,7 +432,12 @@ impl Dag {
         for &step in &steps[used..] {
             let added = match step {
                 ScheduleStep::Single(id)
-                    if !matches!(plan.nodes[id].op, Operation::CompactMme(_)) =>
+                    if !matches!(
+                        plan.nodes[id].op,
+                        Operation::CompactMme(_)
+                            | Operation::ExternalSignal(_)
+                            | Operation::ExternalWait(_)
+                    ) =>
                 {
                     let count = match &plan.nodes[id].op {
                         Operation::DenseF32(_) if tiled && partition.is_stock_only() => Some(1),
@@ -471,6 +476,10 @@ impl Dag {
                         batch.try_ordinary(plan.nodes, id, LONG_LIMIT, true)?
                     }
                 }
+                // Neither lane may cross a trigger or an arrival wait. An
+                // independent list between the two remains eligible to run.
+                ScheduleStep::Single(id) if matches!(plan.nodes[id].op,
+                    Operation::ExternalSignal(_) | Operation::ExternalWait(_)) => break,
                 _ => batch.try_train(self, plan.nodes, Some(step))?.is_some(),
             };
             if !added {
@@ -490,7 +499,12 @@ impl Dag {
             // next product may require tiled lowering to fit the CG.
             if tiled
                 && matches!(steps.first(), Some(ScheduleStep::Single(id))
-                    if !matches!(plan.nodes[*id].op, Operation::CompactMme(_)))
+                    if !matches!(
+                        plan.nodes[*id].op,
+                        Operation::CompactMme(_)
+                            | Operation::ExternalSignal(_)
+                            | Operation::ExternalWait(_)
+                    ))
             {
                 self.grouped(plan, &steps[..1], None, pool, signals, partition)?;
                 return Ok(1);

@@ -206,6 +206,21 @@ fn index<'a>(
             {
                 DispatchInfo::SignalAndRelay
             }
+            Dispatch::ExternalSignal(job) | Dispatch::ExternalWait(job) => {
+                let (group, tile, ids, _) = work.next().ok_or(PacketError::Job)?;
+                let [id, ..] = *ids else {
+                    return Err(PacketError::Job);
+                };
+                let ok_op = matches!(
+                    (dispatch, &nodes[id].op),
+                    (Dispatch::ExternalSignal(_), Operation::ExternalSignal(_))
+                        | (Dispatch::ExternalWait(_), Operation::ExternalWait(_))
+                );
+                if !ok_op || job.group != Group::Mme || job.context.is_some() || !job.per_engine {
+                    return Err(PacketError::Job);
+                }
+                DispatchInfo::Work { group, tile }
+            }
             _ => {
                 let (group, tile, ids, kind) = work.next().ok_or(PacketError::Job)?;
                 let mut engines = [false; 3];
@@ -228,6 +243,9 @@ fn index<'a>(
                 };
                 match dispatch {
                     Dispatch::Single(j, ..) => add(j)?,
+                    Dispatch::ExternalSignal(_) | Dispatch::ExternalWait(_) => {
+                        return Err(PacketError::Job);
+                    }
                     Dispatch::Three(triple) => {
                         for (j, ..) in triple {
                             add(j)?;

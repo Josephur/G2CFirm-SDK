@@ -280,7 +280,9 @@ fn verify_work_order(d: &Dag, nodes: &[Node]) {
     for dispatch in &d.dispatches {
         let jobs = match dispatch {
             Dispatch::Three(_) => panic!("unexpected eDMA work in two-group fixture"),
-            Dispatch::Single(job, ..) => vec![*job],
+            Dispatch::Single(job, ..)
+            | Dispatch::ExternalSignal(job)
+            | Dispatch::ExternalWait(job) => vec![*job],
             Dispatch::Independent([(m, ..), (t, ..)]) => vec![*m, *t],
             Dispatch::Fused(_)
             | Dispatch::Prefixed(_)

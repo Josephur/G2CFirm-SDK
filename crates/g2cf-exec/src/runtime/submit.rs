@@ -143,7 +143,50 @@ fn ring_parts(pi: u32, bytes: usize, quantum: u32) -> Result<(usize, usize, u32)
     Ok((offset, first, pi.wrapping_add(bytes as u32)))
 }
 
+// A joined group must be able to abort the other cards. Qualify an exact
+// target against the original binding. A stop may interrupt ordinary group
+// polling, but must never abandon a published staging transfer or teardown.
+fn group_completion(
+    binding: &CompletionGroupInfoV3,
+    target: u64,
+    timeout: Duration,
+    mut proceed: impl FnMut() -> Result<()>,
+    mut wait: impl FnMut() -> i32,
+    mut read: impl FnMut(&mut CompletionGroupInfoV3) -> i32,
+) -> Result<Option<CompletionGroupInfoV3>> {
+    let start = Instant::now();
+    loop {
+        proceed()?;
+        let status = wait();
+        if status == scal::SCAL_SUCCESS {
+            let mut current = CompletionGroupInfoV3::default();
+            check("exchange CG info",read(&mut current))?;
+            if current.current_value != target || !same_binding(binding,&current) {
+                return Err("unexpected exchange CG count or binding".into());
+            }
+            fence(Ordering::SeqCst);
+            return Ok(Some(current));
+        }
+        if status != scal::SCAL_TIMED_OUT {
+            return Err(format!("exchange CG wait returned {status}").into());
+        }
+        if start.elapsed() >= timeout { return Ok(None); }
+        std::hint::spin_loop();
+    }
+}
+
 impl Port {
+    pub(super) fn poll_group(&mut self, dev: &Device, target: u64, timeout: Duration,
+        proceed: impl FnMut() -> Result<()>) -> Result<bool> {
+        let current = group_completion(&self.state,target,timeout,proceed,
+            // SAFETY: bound to this session. Timeout zero reads the mapped
+            // completion counter and the destination has the full V3 layout.
+            || unsafe { (dev.api.scal_completion_group_wait)(self.cg,target,0) },
+            |info| unsafe { (dev.api.scal_completion_group_get_infoV3)(self.cg,info) })?;
+        if let Some(info) = current { self.state = info; }
+        Ok(current.is_some())
+    }
+
     pub(super) fn builder(&self) -> Result<Ccb> {
         Ok(Ccb::new(
             self.info.current_pi,
@@ -175,7 +218,14 @@ impl Port {
             return Err("invalid submission".into());
         }
         let (submitted, doorbell) = self.publish(dev, &words)?;
-        let completed = self.wait_through(dev, target, target)?;
+        let completed = if let Some(timeout) = self.group_timeout {
+            if !self.poll_group(dev, target, timeout, || Ok(()))? {
+                return Err(format!("joined stream {} timeout at target {target}",self.info.index).into());
+            }
+            Instant::now()
+        } else {
+            self.wait_through(dev, target, target)?
+        };
         Ok(Timing {
             submitted,
             completed,
@@ -186,7 +236,7 @@ impl Port {
 
     // Call only when the ring is idle, or after reserving the complete
     // padded byte range and all its force-ordered CG slots in Credits.
-    fn publish(&mut self, dev: &Device, words: &[u32]) -> Result<(Instant, Duration)> {
+    pub(super) fn publish(&mut self, dev: &Device, words: &[u32]) -> Result<(Instant, Duration)> {
         // Callers finish uploads first. Never let a program race one.
         if dev.uploading.get() && self.info.index == COMPUTE_INDEX {
             return Err("compute submission with uploads in flight".into());
@@ -468,6 +518,24 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn group_completion_requires_exact_count_original_binding_and_drain_after_stop() {
+        let original = CompletionGroupInfoV3 {sos_num:128,current_value:33,..Default::default()};
+        let run = |value,sm,status,drain| group_completion(&original,34,Duration::ZERO,
+            || if drain { Ok(()) } else { Err("stop".into()) },
+            || status, |info| {
+                *info = CompletionGroupInfoV3 {current_value:value,sm,..original};
+                scal::SCAL_SUCCESS
+            });
+        assert!(run(34,0,scal::SCAL_SUCCESS,false).is_err());
+        assert!(run(34,0,scal::SCAL_SUCCESS,true).unwrap().is_some());
+        assert!(run(33,0,scal::SCAL_TIMED_OUT,true).unwrap().is_none());
+        assert!(run(33,0,scal::SCAL_SUCCESS,true).is_err());
+        assert!(run(35,0,scal::SCAL_SUCCESS,true).is_err());
+        assert!(run(34,1,scal::SCAL_SUCCESS,true).is_err());
+        assert!(run(34,0,-99,true).is_err());
+    }
+
     #[test]
     fn ring_wrap_and_credit() {
         assert_eq!(ring_parts(65532, 12, 4).unwrap(), (65532, 4, 65544));

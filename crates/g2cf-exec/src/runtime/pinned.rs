@@ -31,6 +31,10 @@ struct State {
 pub(in crate::runtime) struct Lent(Mutex<State>);
 
 impl Lent {
+    pub(super) fn outstanding(&self) -> bool {
+        self.state().live != 0
+    }
+
     // Nothing panics while the lock is held, and each update is complete.
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)

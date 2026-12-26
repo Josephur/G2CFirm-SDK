@@ -274,6 +274,7 @@ mod tests {
             replacements,
             layout: super::super::Layout::Stock,
             wide_shared: false,
+            net_pools: false,
         }
     }
 

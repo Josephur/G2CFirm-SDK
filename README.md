@@ -49,6 +49,8 @@ cargo run --locked --offline -p g2cf-exec --example host_compile -- offline
 cargo run --locked --offline -p g2cf-exec --example idle_table -- offline
 cargo run --locked --offline -p g2cf-exec --example table_pool -- offline
 cargo run --locked --offline -p g2cf-exec --example refused_route -- offline
+cargo run --locked --offline -p g2cf-exec --example card_exchange_two
+cargo run --locked --offline -p g2cf-exec --example card_exchange_four
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- audit
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- image-sweep
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- axes-audit
@@ -70,6 +72,48 @@ use a C11 compiler (`cc` or `CC`) to build temporary test libraries.
 They need no vendor installation or hardware.
 
 ## Snapshots
+
+### Two to four cards can exchange data inside one program
+
+Existing signatures, descriptors, command images and image pins are unchanged.
+The exchange API is new and opt-in. It is a first version: read the limits.
+
+A card starts its prepared sends when its own data is ready, and its TPC or
+MME queues wait until all peer parts have arrived. The host takes no step
+between exchanges. One program holds up to 512 of them.
+
+| Function | Use |
+| --- | --- |
+| `DagSession::open_exchange` | One compute session per card, with a buffer the peers may write |
+| `ExchangeSession::join` | Join two to four idle sessions into one group |
+| `ExchangePlan`, `ExternalSignal`, `ExternalWait` | Describe the exchanges and place them in a graph |
+| `prepare_exchange`, `prepare_tiled_exchange` | Register a program in one of 24 slots |
+| `run`, or `arm` and `submit` | Run it. `run_local` runs ordinary single-card programs in between |
+
+See [exchanges between cards](crates/g2cf-exec/README.md#exchanges-between-cards)
+for the image, the rules and a complete example.
+
+On HL-225 modules 0-3 every byte was exact in 11 runs with TPC readers and 6
+with stock MME readers, on two and four cards, and no card reset. The ranges
+below are the medians of the four cards, from 8 exchanges each.
+
+| Reader on four cards | 14 KiB per peer | 56 KiB per peer |
+| --- | ---: | ---: |
+| TPC, cards otherwise idle | 5.8-6.5 us | 7.4-8.1 us |
+| Stock MME, cards otherwise idle | 5.8-6.4 us | 7.4-8.2 us |
+| TPC, with an independent 8 MiB copy | 9.1-11.0 us | 9.2-13.1 us |
+| Stock MME, with that copy and a matrix product | 17.1-17.3 us | 17.4 us |
+
+The first exchange of a program took up to 17 us. A matrix product placed
+between a signal and its wait delays the arrival check, so the last row is not
+a transfer time. The rise with only the TPC copy is not explained yet.
+
+Not available yet: Compact MME, compute eDMA nodes in a joined session, one
+program across several submissions, more than four cards. A card that stops
+answering has been tested offline only.
+
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/0f2c3c29fd18bfc712aae278011677cc6e2a541a)
+corresponds to upstream revision `907655b0`.
 
 ### SRAM banks can be reused inside one Compact MME program
 
@@ -1112,6 +1156,9 @@ The second look after the limit comes from upstream revision
 
 The reuse of SRAM banks with Compact MME comes from upstream revision
 `907655b08c1541dc6af548c745d46344d17fb171`.
+
+Exchanges between two to four cards come from upstream revision
+`c5fc566ea1ee6deea518d8728a313fda4d8180c0`.
 
 ## License
 

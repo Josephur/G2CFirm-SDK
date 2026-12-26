@@ -238,6 +238,7 @@ mod tests {
                     kind: Element::U32,
                     dense: true,
                     axes: vec![],
+                    raw_bytes: false,
                 }
             };
             let nodes: Vec<Vec<Access>> = (0..count)

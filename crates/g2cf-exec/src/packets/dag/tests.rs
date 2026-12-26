@@ -219,7 +219,9 @@ fn thirty_one_edges_two_rows_and_one_sealed_ccb() {
     }
     let first_job = match d.dispatches[0] {
         Dispatch::Three(_) => panic!("unexpected eDMA work in two-group fixture"),
-        Dispatch::Single(job, _, _) => job,
+        Dispatch::Single(job, _, _)
+        | Dispatch::ExternalSignal(job)
+        | Dispatch::ExternalWait(job) => job,
         Dispatch::Fused([(job, _, _), _])
         | Dispatch::Independent([(job, _, _), _])
         | Dispatch::Pipeline([(job, _, _), _])
@@ -1686,7 +1688,9 @@ fn partial_route_writers_share_a_descriptor_base_but_keep_exact_edges() {
             .iter()
             .flat_map(|dispatch| match *dispatch {
                 Dispatch::Three(_) => panic!("unexpected eDMA work in two-group fixture"),
-                Dispatch::Single(job, _, _) => vec![job.ecb],
+                Dispatch::Single(job, _, _)
+                | Dispatch::ExternalSignal(job)
+                | Dispatch::ExternalWait(job) => vec![job.ecb],
                 Dispatch::Fused(pair)
                 | Dispatch::Independent(pair)
                 | Dispatch::Pipeline(pair)
@@ -1846,7 +1850,9 @@ fn check_worker_lists(original: &Dag) {
         let programs = base + workers * 256;
         let job = match marked.dispatches[slot.dispatch] {
             Dispatch::Three(_) => panic!("unexpected eDMA work in two-group fixture"),
-            Dispatch::Single(j, ..) => j,
+            Dispatch::Single(j, ..)
+            | Dispatch::ExternalSignal(j)
+            | Dispatch::ExternalWait(j) => j,
             Dispatch::Fused(pair)
             | Dispatch::Independent(pair)
             | Dispatch::Pipeline(pair)
@@ -2321,3 +2327,5 @@ mod wide_compact;
 
 mod edma;
 mod edma_pipeline;
+
+mod exchange_nodes;

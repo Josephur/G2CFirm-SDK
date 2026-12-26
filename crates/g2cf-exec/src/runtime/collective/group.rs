@@ -154,7 +154,7 @@ impl Cluster {
             scheduler.issue(&[4], sync, before)?; // NOP
             scheduler.issue(&[3], sync, before)?; // increment local fence 0
             scheduler.issue(&[1 << 12], sync, before)?; // consume one credit
-            scheduler.issue(&[1, sob, 0x8000_0001], sync, before)?;
+            scheduler.issue(&[1, sob, g2cf_proto::network::sm2::SOB_ADD_ONE], sync, before)?;
             verify(sync, [i as u32 + 1, 0, 0, 0, 0, 0, 0, 0])?;
         }
         sync.clear_mixed(&session.dev.api, [5, 0, 0, 0, 0, 0, 0, 0])?;
@@ -350,10 +350,18 @@ mod tests {
         for role in scheduler::ROLES {
             let cfg = scheduler::binding(role, 9, SOB);
             assert_eq!(cfg.up_ports | cfg.out_ports | cfg.streams | cfg.cg_limit, 0);
-            for op in [&[4][..], &[3], &[1 << 12], &[1, SOB, 0x8000_0001]] {
+            for op in [
+                &[4][..],
+                &[3],
+                &[1 << 12],
+                &[1, SOB, g2cf_proto::network::sm2::SOB_ADD_ONE],
+            ] {
                 assert_eq!(c::Frame::decode(&cfg, op).unwrap().engines(), 0);
             }
-            assert!(c::Frame::decode(&cfg, &[1, SOB + 8, 0x8000_0001]).is_err());
+            assert!(
+                c::Frame::decode(&cfg, &[1, SOB + 8, g2cf_proto::network::sm2::SOB_ADD_ONE])
+                    .is_err()
+            );
             if !PRODUCERS.contains(&role) {
                 assert!(Copy::new(&grants[0], role, 1).is_err());
                 assert!(Group::new(cfg, &grants, None).is_err());

@@ -155,6 +155,7 @@ impl Dag {
         };
         match self.dispatches.get(dispatch)? {
             Dispatch::Single(j, ..) => add(j),
+            Dispatch::ExternalSignal(_) | Dispatch::ExternalWait(_) => {}
             Dispatch::Three(jobs) => jobs.iter().for_each(|(j, ..)| add(j)),
             Dispatch::Fused(jobs)
             | Dispatch::Independent(jobs)
@@ -170,6 +171,7 @@ impl Dag {
             .iter()
             .map(|d| match d {
                 Dispatch::Single(j, d, s) => self.layout(j, *d, *s, packed).bytes,
+                Dispatch::ExternalSignal(_) | Dispatch::ExternalWait(_) => 0,
                 Dispatch::Three(triple) => triple
                     .iter()
                     .map(|(j, d, s)| self.layout(j, *d, *s, packed).bytes)
@@ -246,6 +248,7 @@ impl Dag {
             };
             match item {
                 Dispatch::Single(j, d, s) => mark(j, *d, s)?,
+                Dispatch::ExternalSignal(_) | Dispatch::ExternalWait(_) => {}
                 Dispatch::Three(triple) => {
                     for (j, d, s) in triple {
                         mark(j, *d, s)?;
@@ -288,6 +291,7 @@ impl Dag {
                 linear: Default::default(),
                 tpc_train_lengths: self.tpc_train_lengths.clone(),
                 updates_outputs: self.updates_outputs,
+                external_exchanges: self.external_exchanges,
                 widest: self.widest,
             },
             slots,

@@ -23,6 +23,7 @@ pub enum Fault {
     Unsupported,
     Route,
     Qman,
+    Timeout,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

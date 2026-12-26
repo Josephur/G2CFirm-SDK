@@ -402,7 +402,7 @@ fn validate_environment(images: Images) -> Result<()> {
 // thunk package compiles its bundled source at install time, so one package
 // version has a different digest on each host. Both builds below come from
 // habanalabs-thunk 1.24.2-481 and have run live.
-const LIBRARIES: [(&str, &[&str]); 2] = [
+pub(crate) const LIBRARIES: [(&str, &[&str]); 2] = [
     (
         "libscal.so",
         &["14f8b63e2592569a7b79ddd5215382d9ac959416f759bc34112e348343cccaa0"],
@@ -416,7 +416,7 @@ const LIBRARIES: [(&str, &[&str]); 2] = [
     ),
 ];
 
-fn library_digest_ok(sha256sum: &[u8], accepted: &[&str]) -> bool {
+pub(crate) fn library_digest_ok(sha256sum: &[u8], accepted: &[&str]) -> bool {
     let digest = sha256sum.split(|&b| b == b' ').next();
     accepted.iter().any(|a| digest == Some(a.as_bytes()))
 }
@@ -601,14 +601,27 @@ impl Device {
     // Only open() can admit a real API. Tests exercise the same cleanup
     // path in a child process using local, verified fixture functions.
     fn initialize(api: Api, images: Images) -> Result<Self> {
+        #[allow(clippy::arc_with_non_send_sync)]
+        let api = Arc::new(api);
+        Self::initialize_on(api, images, None)
+    }
+
+    // The exchange opener also verifies the network image and module identity.
+    fn initialize_on(api: Arc<Api>, images: Images, module: Option<u8>) -> Result<Self> {
         let mut attempts = 0;
         let (fd, restored) = loop {
             attempts += 1;
             // Some failures leave errno untouched. Discard stale state, then
             // snapshot the calling thread's error before any application hook.
             set_errno(0);
-            // SAFETY: a single device lease is held. NULL selects the first Gaudi 2.
-            let fd = unsafe { (api.hlthunk_open)(scal::HLTHUNK_DEVICE_GAUDI2, ptr::null()) };
+            // SAFETY: the caller holds the lease. A group never falls back
+            // to the first device if opening a particular module fails.
+            let fd = unsafe {
+                match module {
+                    Some(id) => (api.hlthunk_open_by_module_id)(u32::from(id)),
+                    None => (api.hlthunk_open)(scal::HLTHUNK_DEVICE_GAUDI2, ptr::null()),
+                }
+            };
             let open_error = (fd < 0).then(std::io::Error::last_os_error);
             // Restore before any pause so a stop reaches the application.
             let restored = scal::restore_signals();
@@ -635,8 +648,6 @@ impl Device {
         };
         // Upload buffers can outlive the device and then unload the libraries
         // from their thread. See pinned::Closing.
-        #[allow(clippy::arc_with_non_send_sync)]
-        let api = Arc::new(api);
         let mut dev = Self {
             api,
             fd,
@@ -842,6 +853,9 @@ struct Port {
     info: StreamInfo,
     state: CompletionGroupInfoV3,
     spin_limit: std::time::Duration,
+    // Only while owned by an exchange group. An uncertain group retains
+    // every device mapping until process exit instead of freeing it on timeout.
+    group_timeout: Option<std::time::Duration>,
 }
 
 impl Port {
@@ -914,6 +928,7 @@ impl Port {
             info,
             state,
             spin_limit: std::time::Duration::ZERO,
+            group_timeout: None,
         })
     }
 }

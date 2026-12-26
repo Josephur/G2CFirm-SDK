@@ -96,6 +96,7 @@ impl Dag {
             };
             match d {
                 Dispatch::Single(job, a, b) => visit(job, *a, *b)?,
+                Dispatch::ExternalSignal(_) | Dispatch::ExternalWait(_) => {}
                 Dispatch::Three(jobs) => {
                     for (job, a, b) in jobs {
                         visit(job, *a, *b)?;

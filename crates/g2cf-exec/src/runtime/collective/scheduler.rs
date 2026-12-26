@@ -115,7 +115,9 @@ impl Scheduler {
         let mut after = before;
         match frame.operation() {
             c::Operation::Write
-                if words == [1, self.owner.sob_base, 0x8000_0001] && before[0] < 32767 =>
+                if words
+                    == [1, self.owner.sob_base, g2cf_proto::network::sm2::SOB_ADD_ONE]
+                    && before[0] < g2cf_proto::network::sm2::SOB_MAX_VAL =>
             {
                 after[0] += 1
             }

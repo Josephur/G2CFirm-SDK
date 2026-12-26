@@ -7,7 +7,7 @@
 //! the size in a rendezvous control WQE cannot be the user transfer size.
 //! These methods do not select QP attributes or ring a doorbell.
 
-use super::is_sob;
+use super::{is_sob, wtd::reduction_ok};
 use crate::ProtoError;
 
 const LINEAR: u32 = 2;
@@ -77,14 +77,27 @@ pub struct Tx {
 
 impl Tx {
     pub fn encode(self) -> Result<[u32; 8], ProtoError> {
+        self.encode_with_reduction(0)
+    }
+
+    /// Encode a 32-byte linear TX WQE with an optional Gaudi 2 NIC in-flight
+    /// hardware reduction opcode in word 0 bits `[28:16]` (`0` = plain write).
+    ///
+    /// Tier B `gaudi2_prm.h:325-336`, `include/linux/net/intel/gaudi2.h:287`,
+    /// `tests/gaudi2/hlthunk_tests_gaudi2.c:661-664` (`wq_loc=host`, `reduction_en=yes`).
+    pub fn encode_with_reduction(self, reduction: u32) -> Result<[u32; 8], ProtoError> {
         let last = self.bytes.checked_sub(1).ok_or(ProtoError::OutOfRange)? as u64;
         if self.local.checked_add(last).is_none() || self.remote.checked_add(last).is_none() {
+            return Err(ProtoError::OutOfRange);
+        }
+        if !reduction_ok(reduction, self.local as u32, self.remote as u32, self.bytes) {
             return Err(ProtoError::OutOfRange);
         }
         let (completion, _) = self.completion.encode(false)?;
         Ok([
             LINEAR
                 | ((self.index as u32) << 8)
+                | (reduction << 16)
                 | (u32::from(self.solicited) << 29)
                 | (u32::from(self.request_ack) << 31),
             self.bytes,
@@ -98,6 +111,15 @@ impl Tx {
     }
 
     pub fn decode(w: [u32; 8]) -> Result<Self, ProtoError> {
+        let (tx, red) = Self::decode_with_reduction(w)?;
+        if red != 0 {
+            return Err(ProtoError::OutOfRange);
+        }
+        Ok(tx)
+    }
+
+    pub fn decode_with_reduction(w: [u32; 8]) -> Result<(Self, u32), ProtoError> {
+        let reduction = (w[0] >> 16) & 0x1fff;
         let candidate = Self {
             index: (w[0] >> 8) as u8,
             bytes: w[1],
@@ -108,10 +130,10 @@ impl Tx {
             solicited: w[0] & (1 << 29) != 0,
             request_ack: w[0] & (1 << 31) != 0,
         };
-        if candidate.encode()? != w {
+        if candidate.encode_with_reduction(reduction)? != w {
             return Err(ProtoError::OutOfRange);
         }
-        Ok(candidate)
+        Ok((candidate, reduction))
     }
 }
 

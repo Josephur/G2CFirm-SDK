@@ -1,20 +1,33 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Opt-in SCAL 1.24.2 qualification with both vendor NIC images.
-//! These profiles run isolated local jobs. No QP, NIC packet, HCCL
-//! stream or peer is configured, including with replacement schedulers.
+//! Local SCAL profiles and opt-in card-to-card exchanges.
+//! The local profiles use stock NIC images without a peer. [ExchangeSession]
+//! owns live scale-up connections. [ExchangeGraph::replay] runs offline.
+//! See [prog_exchange::session] for publishing and consuming a shard.
 use super::{Device, Images, Result, check_libraries, pdma, rot, topology, validate_environment};
 use super::{Session, control::RoleMapping, scheduler_program as v5, sync::Resources};
 use g2cf_proto::{collective as c, network as n, topology::ArcCore};
 use std::fmt::Debug;
 use std::time::{Duration, Instant};
 mod engine;
+#[cfg(test)]
+mod exchange_model;
 mod group;
 pub use group::ExchangeQueue;
+pub mod collectives;
 mod images;
+pub mod nic_card;
+pub mod nic_wtd;
+pub mod order_stress;
+pub mod ownership;
+pub mod prog_check;
+pub mod prog_exchange;
 mod post;
 mod probe;
+pub mod qprobe;
 mod retire;
 mod scheduler;
+pub mod sm2;
+pub mod uverbs;
 mod wire;
 
 const WAIT: Duration = Duration::from_secs(2);
@@ -191,3 +204,5 @@ fn moving(before: &[topology::ArcStatus], after: &[topology::ArcStatus]) -> Resu
     }
     Ok(all)
 }
+
+pub use prog_exchange::session::{ExchangeGraph, ExchangeMemory, ExchangeSession};

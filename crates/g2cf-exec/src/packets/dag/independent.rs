@@ -69,6 +69,12 @@ impl<'a> chains::Grouped<'a> {
         let &[Single(first), Single(_), ..] = schedule else {
             return None;
         };
+        if matches!(
+            self.nodes[first].op,
+            Operation::ExternalSignal(_) | Operation::ExternalWait(_)
+        ) {
+            return None;
+        }
         let mme_first = !matches!(self.nodes[first].op, Operation::Tpc(_));
         let limit = if self.wide() { Train::STOCK_LIMIT } else { 1 };
         let start = if mme_first {

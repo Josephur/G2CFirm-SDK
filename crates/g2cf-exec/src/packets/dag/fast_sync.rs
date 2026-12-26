@@ -260,6 +260,14 @@ impl FastSync {
             };
             plan.positions[id] = (Group::Mme, pos + 1);
             last_mme = Some(id);
+            if matches!(nodes[id].op, Operation::ExternalSignal(_) | Operation::ExternalWait(_)) {
+                // Static exchange pages re-arm both CPs on every direct
+                // predecessor. They can share one page, so neither the next
+                // list fence nor a virtual WD wait can stand in for a target.
+                for &dep in &nodes[id].after {
+                    plan.last_waiter[dep] = usize::MAX;
+                }
+            }
             // A signal after the last required TPC list covers the earlier
             // ones too. Keep a producer if *any* consumer needs it.
             if let Some(dep) = plan.latest(&nodes[id].after, Group::Tpc, skip) {

@@ -104,6 +104,7 @@ fn replay_dag(dag: &Dag, recipe_owner: Option<&Dag>) -> ReplaySummary {
         match *d {
             Dispatch::Three(_) => panic!("unexpected eDMA work in two-group fixture"),
             Dispatch::Single(j, dc, sc) => vec![(j, dc, sc)],
+            Dispatch::ExternalSignal(j) | Dispatch::ExternalWait(j) => vec![(j, 1, 1)],
             Dispatch::Fused(pair)
             | Dispatch::Pipeline(pair)
             | Dispatch::Independent(pair)
@@ -1480,6 +1481,7 @@ fn raw_mme_list_programs(dag: &Dag, list_idx: usize) -> Vec<Vec<u8>> {
         let jobs: Vec<(Job, u32, u32)> = match *d {
             Dispatch::Three(_) => panic!("unexpected eDMA work in two-group fixture"),
             Dispatch::Single(j, dc, sc) => vec![(j, dc, sc)],
+            Dispatch::ExternalSignal(j) | Dispatch::ExternalWait(j) => vec![(j, 1, 1)],
             Dispatch::Fused(p)
             | Dispatch::Pipeline(p)
             | Dispatch::Independent(p)

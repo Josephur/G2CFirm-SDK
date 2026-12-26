@@ -12,7 +12,9 @@ fn ordinary_tiles(op: &Operation) -> Option<usize> {
         | Operation::Edma(_)
         | Operation::Reduction(_)
         | Operation::Tpc(_)
-        | Operation::CompactMme(_) => None,
+        | Operation::CompactMme(_)
+        | Operation::ExternalSignal(_)
+        | Operation::ExternalWait(_) => None,
     }
 }
 

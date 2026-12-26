@@ -35,7 +35,7 @@ pub const OUTPUT_OFF: u32 = 2 * SLOT_BYTES;
 pub const POOL_BYTES: u32 = 2 * OUTPUT_OFF;
 pub const SOB_FIRST: u32 = 512;
 /// Short SOB increment by one, per Gaudi 2 sob_objs_regs.h.
-pub const SOB_ADD: u32 = 0x8000_0001;
+pub const SOB_ADD: u32 = crate::network::sm2::SOB_ADD_ONE;
 pub const MAX_SEQ: u32 = 4096;
 
 /// Little-endian DCCM control words. Publish direction and pool before seq.

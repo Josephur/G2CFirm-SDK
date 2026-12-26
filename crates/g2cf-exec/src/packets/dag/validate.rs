@@ -24,6 +24,9 @@ pub(crate) struct Access {
     // Merge contiguous dimensions so dense edges can reshape, while
     // preserving every physical gap of a strided view.
     pub(crate) axes: Vec<(u32, u32)>,
+    // Raw byte-preserving RDMA transfer (ExternalSignal / ExternalWait).
+    // Matches any dense producer/consumer element format on exact byte coverage.
+    pub(crate) raw_bytes: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +40,8 @@ pub(super) struct ValidatedGraph {
     pub(super) needs_h6: bool,
     pub(super) compact: Option<DagCompactPlan>,
     pub(super) stock_mme_wds: u32,
+    pub(super) exchange_sigs: Vec<(u8, [u8; 3])>,
+    pub(super) two_in_flight: bool,
 }
 
 pub(super) fn axes(dims: impl IntoIterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
@@ -64,7 +69,11 @@ pub(super) fn stock_counts(op: &Operation) -> (u32, u32) {
         Operation::Fp32(g) => (g.tile_count(), g.tile_count()),
         Operation::DenseF32(_) => (1, 1),
         Operation::Reduction(_) => (2, 1),
-        Operation::Tpc(_) | Operation::CompactMme(_) | Operation::Edma(_) => (0, 0),
+        Operation::Tpc(_)
+        | Operation::CompactMme(_)
+        | Operation::Edma(_)
+        | Operation::ExternalSignal(_)
+        | Operation::ExternalWait(_) => (0, 0),
     }
 }
 
@@ -133,6 +142,7 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
                     kind: Element::U32,
                     dense: true,
                     axes: axes([(t.slots(), 1)]),
+                    raw_bytes: false,
                 });
                 return Ok(views);
             }
@@ -154,6 +164,7 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
                     kind,
                     dense: rows == 1 || lda == t.k(),
                     axes: axes([(t.k(), 1), (rows, lda)]),
+                    raw_bytes: false,
                 },
                 Access {
                     span: b,
@@ -161,6 +172,7 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
                     kind,
                     dense: b_dense,
                     axes: axes([(b_width, 1), (b_rows, ldb), (t.count(), b_stride_elems)]),
+                    raw_bytes: false,
                 },
                 Access {
                     span: routes,
@@ -168,6 +180,7 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
                     kind: Element::U32,
                     dense: true,
                     axes: axes([(t.slots(), 1)]),
+                    raw_bytes: false,
                 },
                 Access {
                     span: c,
@@ -175,6 +188,7 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
                     kind: Element::Bf16,
                     dense: rows == 1 || ldc == t.n(),
                     axes: axes([(t.n(), 1), (rows, ldc)]),
+                    raw_bytes: false,
                 },
             ]);
         }
@@ -193,6 +207,7 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
                         kind: t.element(),
                         dense: rows == 1 || width == pitch,
                         axes: axes([(width, 1), (rows, pitch)]),
+                        raw_bytes: false,
                     })
                 })
                 .collect();
@@ -218,9 +233,105 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
                         dense: elements.and_then(|e| e.checked_mul(kind.bytes()))
                             == Some(v.span.bytes()),
                         axes: axes(v.tensor.size.into_iter().zip(v.tensor.stride)),
+                        raw_bytes: false,
                     })
                 })
                 .collect();
+        }
+        Operation::ExternalSignal(s) => {
+            let mut out = Vec::with_capacity(s.reads.len() + usize::from(s.timestamp.is_some()));
+            for &span in &s.reads {
+                if !buffers.iter().any(|b| b.contains(span)) {
+                    return Err(PacketError::Address);
+                }
+                let len = u32::try_from(span.bytes()).map_err(|_| PacketError::Length)?;
+                let addr = span.address();
+                let ok_hbm =
+                    g2cf_proto::network::wtd::safe_hbm_pool(addr as u32, (addr >> 32) as u32, len);
+                let ok_sram = g2cf_proto::network::wtd::safe_sram_pool(addr as u32, len)
+                    && (addr >> 32) == 0x1000_ffff;
+                if !ok_hbm && !ok_sram {
+                    return Err(PacketError::Exchange(ExchangeError::BadBufferSpan));
+                }
+                out.push(Access {
+                    span,
+                    write: false,
+                    kind: Element::U8,
+                    dense: true,
+                    axes: vec![],
+                    raw_bytes: true,
+                });
+            }
+            if let Some(ts) = s.timestamp {
+                if !buffers.iter().any(|b| b.contains(ts))
+                    || !ts.address().is_multiple_of(128)
+                    || ts.bytes() < 8
+                    || !g2cf_proto::network::wtd::safe_hbm_pool(
+                        ts.address() as u32, (ts.address() >> 32) as u32, 16)
+                    || out.iter().any(|a| a.span.overlaps(ts))
+                {
+                    return Err(PacketError::Address);
+                }
+                out.push(Access {
+                    span: ts,
+                    write: true,
+                    kind: Element::U32,
+                    dense: true,
+                    axes: vec![],
+                    raw_bytes: false,
+                });
+            }
+            return Ok(out);
+        }
+        Operation::ExternalWait(w) => {
+            if !w.waiter.is_supported_v1() {
+                return Err(PacketError::Exchange(ExchangeError::UnsupportedWaiter(
+                    w.waiter,
+                )));
+            }
+            let mut out = Vec::with_capacity(w.writes.len() + usize::from(w.timestamp.is_some()));
+            for &span in &w.writes {
+                if !buffers.iter().any(|b| b.contains(span)) {
+                    return Err(PacketError::Address);
+                }
+                let len = u32::try_from(span.bytes()).map_err(|_| PacketError::Length)?;
+                let addr = span.address();
+                let ok_hbm =
+                    g2cf_proto::network::wtd::safe_hbm_pool(addr as u32, (addr >> 32) as u32, len);
+                let ok_sram = g2cf_proto::network::wtd::safe_sram_pool(addr as u32, len)
+                    && (addr >> 32) == 0x1000_ffff;
+                if !ok_hbm && !ok_sram {
+                    return Err(PacketError::Exchange(ExchangeError::BadBufferSpan));
+                }
+                out.push(Access {
+                    span,
+                    write: true,
+                    kind: Element::U8,
+                    dense: true,
+                    axes: vec![],
+                    raw_bytes: true,
+                });
+            }
+            if let Some(ts) = w.timestamp {
+                if !buffers.iter().any(|b| b.contains(ts))
+                    || !ts.address().is_multiple_of(128)
+                    || ts.bytes() < 8
+                    || !g2cf_proto::network::wtd::safe_hbm_pool(
+                        ts.address() as u32, (ts.address() >> 32) as u32, 16)
+                    || out.iter().any(|a| a.span.overlaps(ts))
+                {
+                    return Err(PacketError::Address);
+                }
+                out.push(Access {
+                    span: ts,
+                    write: true,
+                    kind: Element::U32,
+                    dense: true,
+                    axes: vec![],
+                    raw_bytes: false,
+                });
+            }
+            return Ok(out);
         }
     };
     let b = if layout == BLayout::Nk {
@@ -259,6 +370,7 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
                     // Dense stacks are bounded to 128×128×1024 elements.
                     axes([(cols, 1), (rows, pitches[i]), (batches, rows * cols)])
                 },
+                raw_bytes: false,
             })
         })
         .collect::<Result<_>>()?;
@@ -468,6 +580,28 @@ fn check_stored(
         .filter(|(_, old)| v.span.overlaps(old.span))
         .copied()
         .collect();
+    let raw_bytes = v.raw_bytes || writers.iter().any(|(_, old)| old.raw_bytes);
+    if raw_bytes {
+        // Byte-preserving RDMA exchange read/write: every contributing writer
+        // must be a dense strict ancestor covering the entire requested byte span.
+        let start = v.span.address();
+        for &(id, old) in &writers {
+            if !ancestor(id) || !old.dense {
+                return Err(PacketError::Address);
+            }
+        }
+        writers.sort_unstable_by_key(|(_, old)| old.span.address());
+        let mut covered = start;
+        for (_, old) in &writers {
+            if old.span.address() <= covered {
+                covered = covered.max(old.span.address() + old.span.bytes());
+            }
+        }
+        if covered >= start + v.span.bytes() {
+            return Ok(());
+        }
+        return Err(PacketError::Address);
+    }
     if writers.len() == 1 && writers[0].1.span == v.span {
         let (id, old) = writers[0];
         if !ancestor(id) || old.kind != v.kind || (!old.dense && old.axes != v.axes) {
@@ -636,17 +770,43 @@ pub(super) fn order(
     let order = lowest_first(n, |i| &nodes[i].after);
     let mut graph_needs_h6 = false;
     let mut has_compact = false;
+    let has_exchange = nodes
+        .iter()
+        .any(|node| matches!(node.op, Operation::ExternalSignal(_) | Operation::ExternalWait(_)));
     // Views of a node that fails are reported when its turn comes.
     let accesses: Vec<_> = nodes
         .iter()
         .map(|node| graph.parallel.accesses(&node.op, buffers))
         .collect();
+    let validated_exchanges = if has_exchange {
+        if order.len() < n {
+            return Err(PacketError::Job);
+        }
+        for &i in &order {
+            for &p in &nodes[i].after {
+                parents.include(i, p);
+            }
+        }
+        let mut resolved_accesses: Vec<Vec<Access>> = vec![Vec::new(); n];
+        for &i in &order {
+            resolved_accesses[i] = accesses[i].as_ref().map_err(|e| *e)?.clone();
+        }
+        exchange::validate_dag_exchanges(nodes, &resolved_accesses, &|a, b| parents.has(a, b))
+            .map_err(PacketError::Exchange)?
+    } else {
+        exchange::ValidatedExchanges {
+            sig_lanes: Vec::new(),
+            two_in_flight: false,
+        }
+    };
     let mut live = Live::new(accesses.iter().map(|v| v.as_deref().unwrap_or_default()));
     let mut route_writers: Vec<Vec<usize>> = vec![Vec::new(); n];
     for &i in &order {
         let node = &nodes[i];
-        for &p in &node.after {
-            parents.include(i, p);
+        if !has_exchange {
+            for &p in &node.after {
+                parents.include(i, p);
+            }
         }
         match &node.op {
             Operation::Tpc(t) => {
@@ -671,7 +831,9 @@ pub(super) fn order(
             | Operation::Fp32(_)
             | Operation::DenseF32(_)
             | Operation::Reduction(_)
-            | Operation::Edma(_) => {}
+            | Operation::Edma(_)
+            | Operation::ExternalSignal(_)
+            | Operation::ExternalWait(_) => {}
         }
         let views = accesses[i].as_ref().map_err(|e| *e)?;
         check_reuse_op(&node.op, graph.reuse)?;
@@ -904,7 +1066,10 @@ pub(super) fn order(
                         .ok_or(PacketError::Length)?;
                 }
                 Operation::DenseF32(_) => return Err(PacketError::Sync),
-                Operation::Tpc(_) | Operation::Edma(_) => {}
+                Operation::Tpc(_)
+                | Operation::Edma(_)
+                | Operation::ExternalSignal(_)
+                | Operation::ExternalWait(_) => {}
             }
             if runs.len() > COMPACT_MAX_RUNS as usize {
                 return Err(PacketError::Length);
@@ -958,7 +1123,7 @@ pub(super) fn order(
             .subspan(0, table_bytes.len() as u64)
             .map_err(|_| PacketError::Length)?;
 
-        let resets_wd_seq = mme_wd_dispatches == 1;
+        let resets_wd_seq = mme_wd_dispatches == 1 && !has_exchange;
         let mut flags = CTRL_FLAG_COMPACT_BUCKETS;
         if resets_wd_seq {
             flags |= CTRL_FLAG_RESET_ON_DISPATCH_ECB;
@@ -1005,6 +1170,8 @@ pub(super) fn order(
         needs_h6: graph_needs_h6,
         compact,
         stock_mme_wds,
+        exchange_sigs: validated_exchanges.sig_lanes,
+        two_in_flight: validated_exchanges.two_in_flight,
     })
 }
 
@@ -1026,6 +1193,7 @@ mod tests {
             kind,
             dense: true,
             axes: vec![],
+            raw_bytes: false,
         }
     }
 

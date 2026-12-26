@@ -33,6 +33,7 @@ fn jobs(d: &Dag, i: usize) -> Vec<(Job, u32, u32)> {
     match d.dispatches[i] {
         Dispatch::Three(_) => panic!("unexpected eDMA work in two-group fixture"),
         Dispatch::Single(j, dc, sc) => vec![(j, dc, sc)],
+        Dispatch::ExternalSignal(j) | Dispatch::ExternalWait(j) => vec![(j, 1, 1)],
         Dispatch::Pipeline(pair)
         | Dispatch::Fused(pair)
         | Dispatch::Independent(pair)
@@ -761,6 +762,9 @@ fn audit_reduction_pipeline(d: &Dag, nodes: &[Node]) -> [u64; 2] {
                     prev_was_reduction = false;
                 }
                 Operation::CompactMme(_) => panic!("use compact auditor for CompactMme"),
+                Operation::ExternalSignal(_) | Operation::ExternalWait(_) => {
+                    panic!("unexpected external exchange op in two-group fixture")
+                }
             }
         }
         assert_eq!(mme_wd_cursor, dyn_contexts[0].len());

@@ -9,6 +9,15 @@ use std::{
 const HL_MEMORY: u64 = 0xc0286444;
 const PRIME_FD_TO_HANDLE: u64 = 0xc00c642e;
 const CLOEXEC: u32 = 0o2000000;
+const HL_MEM_OP_ALLOC: u32 = 0;
+const HL_MEM_OP_FREE: u32 = 1;
+const HL_MEM_OP_MAP: u32 = 2;
+const HL_MEM_OP_UNMAP: u32 = 3;
+const HL_MEM_OP_EXPORT_DMABUF_FD: u32 = 5;
+/// Out-of-tree HabanaLabs 1.24.2 reciprocal DMA-BUF import opcode
+/// (Tier B `include/uapi/drm/habanalabs_accel.h:2493, 2609`, `common/memory.c:280, 2936`).
+/// Maps a peer DMA-BUF FD into the importing device's Host PMMU VA range (`HL_VA_RANGE_TYPE_HOST`).
+const HL_MEM_OP_REG_DMABUF_FD: u32 = 99;
 
 #[derive(Default, Debug)]
 #[repr(C)]
@@ -52,11 +61,124 @@ impl Memory {
         }
         Ok(Self {
             args: [base, bytes, offset],
-            op: 5,
+            op: HL_MEM_OP_EXPORT_DMABUF_FD,
             flags: CLOEXEC,
             ..Self::default()
         })
     }
+    fn import_hl(dmabuf_fd: i32, bytes: u64) -> io::Result<Self> {
+        if dmabuf_fd < 0 || bytes == 0 || (bytes & 4095) != 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Self {
+            args: [dmabuf_fd as u64, bytes, 0],
+            op: HL_MEM_OP_REG_DMABUF_FD,
+            flags: 0,
+            ..Self::default()
+        })
+    }
+}
+
+/// Allocate and map a dedicated device HBM buffer directly on `dev` (`HL_MEM_OP_ALLOC` +
+/// `HL_MEM_OP_MAP`), returning `(handle, device_virt_addr)` suitable for [`export`].
+///
+/// # Safety
+/// `dev` must be an open habanalabs accelerator fd. The caller must release the mapping
+/// via [`unmap_and_free_hbm`] after all exported DMA-BUF consumers have unmapped and closed it.
+pub unsafe fn alloc_and_map_hbm(dev: BorrowedFd<'_>, bytes: u64) -> io::Result<(u64, u64)> {
+    if bytes == 0 || (bytes & 4095) != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let handle = Memory {
+        args: [bytes, 0, 0],
+        op: HL_MEM_OP_ALLOC,
+        ..Memory::default()
+    }
+    .call(dev)?;
+    match (Memory {
+        args: [0, handle, 0],
+        op: HL_MEM_OP_MAP,
+        ..Memory::default()
+    })
+    .call(dev)
+    {
+        Ok(va) if va != 0 => Ok((handle, va)),
+        Ok(_) => {
+            let _ = Memory {
+                args: [handle, 0, 0],
+                op: HL_MEM_OP_FREE,
+                ..Memory::default()
+            }
+            .call(dev);
+            Err(io::ErrorKind::InvalidData.into())
+        }
+        Err(e) => {
+            let _ = Memory {
+                args: [handle, 0, 0],
+                op: HL_MEM_OP_FREE,
+                ..Memory::default()
+            }
+            .call(dev);
+            Err(e)
+        }
+    }
+}
+
+/// Unmap and free a device HBM allocation returned by [`alloc_and_map_hbm`].
+///
+/// # Safety
+/// Every DMA-BUF exported from `va` must be unmapped by peers and closed before calling.
+pub unsafe fn unmap_and_free_hbm(dev: BorrowedFd<'_>, handle: u64, va: u64) -> io::Result<()> {
+    let r1 = Memory {
+        args: [va, 0, 0],
+        op: HL_MEM_OP_UNMAP,
+        ..Memory::default()
+    }
+    .call(dev);
+    let r2 = Memory {
+        args: [handle, 0, 0],
+        op: HL_MEM_OP_FREE,
+        ..Memory::default()
+    }
+    .call(dev);
+    r1.and(r2).map(|_| ())
+}
+
+/// Import a peer DMA-BUF FD into `dev`'s Host PMMU VA space via `HL_MEM_OP_REG_DMABUF_FD` (`op = 99`).
+///
+/// Returns the mapped `device_virt_addr` usable by PDMA (and TPC/MME) for zero-copy PCIe P2P DMA.
+/// Release with [`unmap_hl`] before closing the DMA-BUF FD or freeing the exporter's HBM buffer.
+///
+/// # Safety
+/// `dev` must be an open habanalabs fd supporting `HL_MEM_OP_REG_DMABUF_FD`, and `buf` must
+/// be a valid DMA-BUF FD whose backing allocation stays alive until [`unmap_hl`] completes.
+pub unsafe fn import_hl(
+    dev: BorrowedFd<'_>,
+    buf: BorrowedFd<'_>,
+    bytes: u64,
+) -> io::Result<u64> {
+    let va = Memory::import_hl(buf.as_raw_fd(), bytes)?.call(dev)?;
+    if va == 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(va)
+}
+
+/// Unmap a device VA previously returned by [`import_hl`] (`HL_MEM_OP_UNMAP`).
+///
+/// # Safety
+/// All in-flight DMA referencing `device_virt_addr` on `dev` must be drained first.
+pub unsafe fn unmap_hl(dev: BorrowedFd<'_>, device_virt_addr: u64) -> io::Result<()> {
+    if device_virt_addr == 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Memory {
+        args: [device_virt_addr, 0, 0],
+        op: HL_MEM_OP_UNMAP,
+        ..Memory::default()
+    }
+    .call(dev)
+    .map(|_| ())
 }
 /// Export from the exact mapped VA returned by HL_MEM_OP_MAP. Keep the
 /// backing allocation and mapping alive until all importers have drained.
@@ -153,6 +275,21 @@ mod tests {
         let m = Memory::export(4096, 16384, 4096, 8192).unwrap();
         assert_eq!(m.args, [4096, 8192, 4096]);
         assert_eq!((m.op, m.flags, m.ctx, m.elements), (5, CLOEXEC, 0, 0));
+        let imp = Memory::import_hl(7, 65536).unwrap();
+        assert_eq!(imp.args, [7, 65536, 0]);
+        assert_eq!((imp.op, imp.flags, imp.ctx, imp.elements), (99, 0, 0, 0));
+        assert_eq!(
+            Memory::import_hl(-1, 4096).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            Memory::import_hl(3, 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            Memory::import_hl(3, 4097).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
     #[test]
     fn rejects_unaligned_wrapping_and_empty() {

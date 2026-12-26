@@ -12,6 +12,7 @@ fn check_worker_stream(original: &Dag, marked: &Dag, slot: WorkerSlot) {
                 .find(|(j, _, _)| j.group == slot.group)
                 .unwrap(),
             Dispatch::Single(j, d, s) => (j, d, s),
+            Dispatch::ExternalSignal(j) | Dispatch::ExternalWait(j) => (j, 1, 1),
             Dispatch::Independent(pair)
             | Dispatch::Pipeline(pair)
             | Dispatch::Prefixed(pair)

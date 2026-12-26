@@ -471,6 +471,7 @@ fn views_of_blocks_match_a_map_of_the_stored_elements() {
             kind,
             dense: count == end,
             axes: axes(dims.iter().copied()),
+            raw_bytes: false,
         }
     };
     let cells = |first: u32, dims: &[(u32, u32)]| {

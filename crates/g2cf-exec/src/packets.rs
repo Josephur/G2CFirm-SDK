@@ -75,6 +75,11 @@ pub enum PacketError {
     /// auto-incrementing local access through the register follows it
     /// directly. Names both byte offsets.
     StaleAddress(crate::tpc::StaleAddress),
+    /// This DAG compilation path does not support external exchange nodes
+    /// (`Operation::ExternalSignal` / `Operation::ExternalWait`).
+    UnsupportedExchangePath,
+    /// Validation error on an external multi-card exchange node or plan.
+    Exchange(dag::ExchangeError),
 }
 
 impl fmt::Display for PacketError {
@@ -119,6 +124,10 @@ impl fmt::Display for PacketError {
             Self::RoutedReuse => {
                 "Compact MME output, route words and routed FP32 products cannot overlap a reused span"
             }
+            Self::UnsupportedExchangePath => {
+                "this DAG compilation path does not support external exchange nodes"
+            }
+            Self::Exchange(e) => return write!(f, "{e}"),
         })
     }
 }
