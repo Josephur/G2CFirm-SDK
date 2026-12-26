@@ -111,7 +111,7 @@ pub const NIC_PROG_SHA256: &str =
 const CCB_BYTES: u64 = 64 << 10;
 const STAGING_BYTES: u64 = 8 << 20;
 const SHARED_BYTES: u64 = 1 << 20;
-const SHARED_BYTES_UNIFIED_NET: u64 = 2 << 20;
+pub(super) const SHARED_BYTES_UNIFIED_NET: u64 = 2 << 20;
 const COMPUTE_INDEX: u32 = 1;
 
 const PROT_READ: c_int = 1;
@@ -361,6 +361,27 @@ pub fn verify_prog_environment_for_cards(
     Ok(())
 }
 
+/// Joined sessions accept exactly two configurations. The standalone
+/// network probes above retain their stock compute requirement.
+pub(in crate::runtime) fn verify_joined_images(card_count: usize) -> Result<bool> {
+    let cfg = crate::runtime::read_override()?.ok_or("missing exchange SCAL override")?;
+    joined_images(card_count, &cfg)
+}
+
+fn joined_images(card_count: usize, cfg: &[u8]) -> Result<bool> {
+    use super::ownership::{COMPUTE_NET_CONFIG, MME_SRAM_NET_CONFIG, SessionPolicy, validate_session_ownership};
+    validate_session_ownership(SessionPolicy::multi_card_exchange(card_count,true),Some(cfg))?;
+    let compact = cfg == MME_SRAM_NET_CONFIG;
+    if !compact && cfg != COMPUTE_NET_CONFIG {
+        return Err("joined sessions require compute-net.json or mme-sram-net.json".into());
+    }
+    let nic: crate::runtime::ImagePin = (NIC_WTD_IMAGE_NAME, &[NIC_PROG_SHA256]);
+    let mme: crate::runtime::ImagePin = ("eng_g2cf_mme.bin", &[crate::runtime::MME_REPORTS_DEFAULT]);
+    let pins = [nic,mme];
+    crate::runtime::check_images(cfg,&pins[..1+usize::from(compact)])?;
+    Ok(compact)
+}
+
 /// Single-card convenience wrapper for [`verify_prog_environment_for_cards`].
 pub fn verify_prog_environment(override_sha256: Option<&str>) -> Result<()> {
     verify_prog_environment_for_cards(1, override_sha256)
@@ -469,6 +490,15 @@ impl NicDccmMap {
     pub fn read_ctrl_fault(&self) -> u32 {
         const FAULT_OFF: u32 = core::mem::offset_of!(n::Ctrl, fault) as u32;
         self.read_words::<1>(n::CTRL + FAULT_OFF)[0]
+    }
+
+    /// Targeted 2-word BAR0 UC read of `(Ctrl.state, Ctrl.fault)` (avoids 30 unnecessary UC reads on hot poll).
+    pub fn read_ctrl_status(&self) -> (u32, u32) {
+        const STATE_OFF: u32 = core::mem::offset_of!(n::Ctrl, state) as u32;
+        const FAULT_OFF: u32 = core::mem::offset_of!(n::Ctrl, fault) as u32;
+        const { assert!(FAULT_OFF == STATE_OFF + 4) };
+        let w = self.read_words::<2>(n::CTRL + STATE_OFF);
+        (w[0], w[1])
     }
 
     pub fn read_wtd_ctrl(&self) -> wtd::WtdCtrl {
@@ -1021,6 +1051,10 @@ impl DerefMut for NicCard {
 }
 
 impl LocalNicCard {
+    pub(super) fn clock_tick(&self) -> Result<u64> {
+        Ok(self.core.api.time_sync(self.core.fd)?.device_time)
+    }
+
     /// Open SCAL + SM2 + HBM + SRAM + PDMA/compute streams with ZERO NIC ARC DCCMs
     /// and ZERO `/dev/infiniband/uverbs*` contexts (used for PCIe P2P `dma-buf` transfers).
     pub fn open_compute_only(api: Arc<Api>, sysfs: CardSysfs, hbm_bytes: u32) -> Result<Self> {

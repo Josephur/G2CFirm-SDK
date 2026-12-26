@@ -12,7 +12,8 @@ pub fn run(modules: &[u8]) -> Result<()> {
     let n = modules.len();
     // Same virtual addresses, distinct card backing. Live callers obtain
     // these spans from ExchangeSession::memory after opening the cards.
-    let m = ExchangeMemory::offline(Arena::hbm(0x1001_6000_8000_0000, 2 << 20)?.backing())?;
+    let m = ExchangeMemory::offline_for_cards(
+        Arena::hbm(0x1001_6000_8000_0000, 2 << 20)?.backing(), n)?;
     let mut hbm = Arena::hbm(m.hbm.address(), m.hbm.bytes())?;
     let code = hbm.persistent(KERNEL_BYTES, KERNEL_BYTES)?;
     let input = hbm.persistent(4096, 128)?;

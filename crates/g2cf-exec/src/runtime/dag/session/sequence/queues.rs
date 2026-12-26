@@ -164,7 +164,7 @@ impl QueueImage {
     }
 }
 
-fn parse_workers(
+pub(in crate::runtime::dag::session) fn parse_workers(
     clock: Bracket,
     last_words: &[[u32; 2]],
     slots: &[(usize, WorkerSlot)],

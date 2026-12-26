@@ -4,7 +4,7 @@
 mod credits;
 mod reads;
 mod uploads;
-pub(super) use credits::Credits;
+pub(super) use credits::{Credits, ExchangeQueue};
 pub use credits::StreamStats;
 pub(super) use reads::PIECE as READ_PIECE;
 pub use uploads::UploadError;

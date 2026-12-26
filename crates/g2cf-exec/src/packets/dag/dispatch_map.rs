@@ -206,6 +206,17 @@ fn index<'a>(
             {
                 DispatchInfo::SignalAndRelay
             }
+            Dispatch::Independent([(t, ..),(w,1,1)]) if w.context.is_none() && w.group == Group::Mme => {
+                let (group,tile,ids,_) = work.next().ok_or(PacketError::Job)?;
+                let [copy,wait] = *ids else { return Err(PacketError::Job); };
+                if !matches!(nodes[copy].op,Operation::Tpc(_))
+                    || !matches!(nodes[wait].op,Operation::ExternalWait(_))
+                    || t.group!=Group::Tpc || t.context.is_none() || !w.per_engine
+                {
+                    return Err(PacketError::Job);
+                }
+                DispatchInfo::Work {group,tile}
+            }
             Dispatch::ExternalSignal(job) | Dispatch::ExternalWait(job) => {
                 let (group, tile, ids, _) = work.next().ok_or(PacketError::Job)?;
                 let [id, ..] = *ids else {

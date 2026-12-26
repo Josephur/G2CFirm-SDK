@@ -205,4 +205,5 @@ fn moving(before: &[topology::ArcStatus], after: &[topology::ArcStatus]) -> Resu
     Ok(all)
 }
 
-pub use prog_exchange::session::{ExchangeGraph, ExchangeMemory, ExchangeSession};
+pub use prog_exchange::ExchangeScale;
+pub use prog_exchange::session::{ExchangeGraph, ExchangeLayout, ExchangeMemory, ExchangeQueueStats, ExchangeSession};

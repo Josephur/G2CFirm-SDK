@@ -4,6 +4,7 @@ use super::*;
 use crate::runtime::clock::{Bracket, read_clock};
 mod coresight;
 mod queues;
+pub(super) use queues::parse_workers;
 pub use coresight::CoreSightRun;
 mod timeline;
 pub use queues::{

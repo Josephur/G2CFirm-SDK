@@ -264,22 +264,24 @@ impl Resources {
     }
 
     pub(super) fn clear_compute(&self, api: &Api, secondary_edma: bool) -> Result<()> {
+        let zero = g2cf_proto::network::sm2::sob_set(0).expect("zero SOB");
         if secondary_edma {
             // SAFETY: all five rank completions for bank 1 and the full private
             // counter snapshot have been verified after the exact CG drain.
-            unsafe { (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + 3), 0) };
+            unsafe { (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + 3), zero) };
         }
         // SAFETY: all five rank completions and the full private counter
         // snapshot have been verified after the exact CG drain.
-        unsafe { (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + 2), 0) };
+        unsafe { (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + 2), zero) };
         self.clear_pair(api)
     }
 
     // Called only after a successful DAG drain and exact counter check.
     pub(super) fn clear_pair(&self, api: &Api) -> Result<()> {
+        let zero = g2cf_proto::network::sm2::sob_set(0).expect("zero SOB");
         for i in 0..2 {
             // SAFETY: discovery verified the mapped private SOB range.
-            unsafe { (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + i), 0) };
+            unsafe { (api.scal_write_mapped_reg)(self.objects.add(SOB as usize + i), zero) };
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         if self.all_counters() != [0; 8] {

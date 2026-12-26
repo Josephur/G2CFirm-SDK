@@ -136,6 +136,13 @@ pub(super) struct LiveProgExchangeFabric {
 }
 
 impl LiveProgExchangeFabric {
+    pub(super) fn clock_tick(&self, card:usize) -> Result<u64> {
+        match &self.cards[card].compute {
+            Compute::Probe(p) => p.clock_tick(),
+            Compute::Resident {..} => Err("standalone timing requires a probe session".into()),
+        }
+    }
+
     fn open(
         plan: &ProgExchangePlan,
         api: std::sync::Arc<crate::scal::Api>,
@@ -332,6 +339,13 @@ impl ProgExchangeFabric for LiveProgExchangeFabric {
             .get(&hw_port)
             .ok_or("missing NIC DCCM")?
             .read_ctrl())
+    }
+    fn read_ctrl_status(&self, card: usize, hw_port: u8) -> Result<(u32, u32)> {
+        Ok(self.cards[card]
+            .dccms()
+            .get(&hw_port)
+            .ok_or("missing NIC DCCM")?
+            .read_ctrl_status())
     }
     fn read_prog_ctrl(&self, card: usize, hw_port: u8) -> Result<ProgCtrl> {
         Ok(self.cards[card]
@@ -715,6 +729,29 @@ pub(super) fn teardown_uncoordinated_all_cards(
 
 pub(super) type Bindings = BTreeMap<(usize, u8), (n::Owner, WtdLease, u32)>;
 
+// Check the entire group before touching any counters, table or command
+// bytes. A rejected layout has no armed work and needs no disposal writes.
+pub(super) fn check_arenas(plan: &ProgExchangePlan, fab: &impl ProgExchangeFabric, standalone: bool) -> Result<()> {
+    if fab.card_count()!=plan.modules.len() { return Err("exchange card count mismatch".into()); }
+    for (c,module) in plan.modules.iter().enumerate() {
+        let va = fab.hbm_va(c);
+        let len = fab.hbm_bytes(c);
+        let required = plan.hbm_layout.total_hbm_bytes;
+        if len < required || !safe_hbm_pool(va as u32,(va>>32) as u32,len) {
+            return Err(format!("module {module} global_hbm {va:#x}+{len} invalid or shorter than {required} bytes").into());
+        }
+        let shared = fab.shared_device_va(c);
+        let core = fab.shared_core_addr(c);
+        let sb = fab.shared_bytes(c);
+        plan.check_shared_layout(core,sb,standalone).map_err(|e| format!("module {module}: {e}"))?;
+        if core!=shared as u32 || !safe_hbm_pool(core,(shared>>32) as u32,u32::try_from(sb)?)
+            || (shared < va+u64::from(len) && va < shared+sb) {
+            return Err(format!("module {module} invalid shared mapping or overlap with lease").into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn bind_and_probe(
     plan: &ProgExchangePlan,
     fab: &mut impl ProgExchangeFabric,
@@ -723,29 +760,7 @@ pub(super) fn bind_and_probe(
     edma: bool,
 ) -> std::result::Result<Bindings, (bool, String)> {
     let n_cards = plan.modules.len();
-    // ---- Stage 0: Validate every card's HBM & hbm_shared addresses BEFORE first doorbell ----
     for c in 0..n_cards {
-        let hbm_va = fab.hbm_va(c);
-        let hbm_bytes = fab.hbm_bytes(c);
-        if hbm_bytes < plan.hbm_layout.total_hbm_bytes
-            || !safe_hbm_pool(hbm_va as u32, (hbm_va >> 32) as u32, hbm_bytes)
-        {
-            return Err((
-                false,
-                format!(
-                    "card {c} (mod {}): global_hbm {hbm_va:#x}+{hbm_bytes:#x} fails first-128 MiB guard or size {}",
-                    plan.modules[c], plan.hbm_layout.total_hbm_bytes
-                ),
-            ));
-        }
-        let sc = fab.shared_core_addr(c);
-        let sb = fab.shared_bytes(c);
-        if sb < (2 << 20) || !hbm_shared_ok(sc, 0, plan.steps) {
-            return Err((
-                false,
-                format!("card {c} (mod {}): invalid hbm_shared core={sc:#x} bytes={sb}", plan.modules[c]),
-            ));
-        }
         fab.clear_all_sobs(c).map_err(|e| (false, e.to_string()))?;
         fab.audit_pool_monitors_idle(c)
             .map_err(|e| (false, format!("card {c} pre-run monitor audit failed: {e}")))?;

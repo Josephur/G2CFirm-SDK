@@ -169,7 +169,7 @@ impl Dag {
             // four-word MSG_LONG with EB and MB, adding one to the SOB.
             // A real copy and a padding slot both occupy six words.
             let first = words.get(at..n).ok_or(PacketError::Length)?;
-            let signal = matches!(first, [0x8000_0001, 0xa300_0000, ..]);
+            let signal = matches!(first, [g2cf_proto::network::sm2::SOB_ADD_ONE, 0xa300_0000, ..]);
             let wait = !signal && first.get(1) == Some(&0xa300_0000);
             let len = if signal { 4 } else { 6 };
             if first.len() < len

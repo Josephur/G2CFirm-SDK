@@ -95,7 +95,7 @@ impl EdmaTransfer {
         u64::from(self.rows) * u64::from(self.width)
     }
 
-    pub(super) fn views(&self) -> [(Span, u32, u32, u32); 2] {
+    pub(crate) fn views(&self) -> [(Span, u32, u32, u32); 2] {
         let size = self.kind.bytes() as u32;
         [0, 1].map(|i| {
             (
@@ -107,14 +107,14 @@ impl EdmaTransfer {
         })
     }
 
-    pub(super) fn packets(&self) -> usize {
+    pub(crate) fn packets(&self) -> usize {
         (self.rows as usize).div_ceil(RANKS)
     }
 
     // A linear transfer is divided into consecutive balanced stripes.
     // Strided rows are round-robin. A missing row becomes three 8-byte
     // QMAN NOPs, keeping every rank's static descriptor the same size.
-    pub(super) fn slice(&self, rank: usize, i: usize) -> Option<(u64, u64, u32)> {
+    pub(crate) fn slice(&self, rank: usize, i: usize) -> Option<(u64, u64, u32)> {
         if self.rows == 1 {
             let lines = self.width / LINE;
             let q = lines / RANKS as u32;

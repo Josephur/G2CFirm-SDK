@@ -13,7 +13,8 @@ fn usage() {
         "Usage: g2cf-net [OPTIONS] <COMMAND>\n\
          \n\
          Options:\n\
-           --modules M0[,M1[,M2[,M3]]] Comma-separated HLS2 module IDs (1 for single-card-check/nic-qprobe/nic-prog-check, 2..=4 otherwise)\n\
+           --modules M0[,M1,...]       Comma-separated HLS2 module IDs (one for single-card commands, 2..=4 by default)\n\
+           --qualify-5-8               Opt into unqualified five- to eight-card prog-exchange only (pinned images)\n\
            --wtd-sha HEX               Override expected eng_g2cf_nic_scale_up.bin SHA-256\n\
            --reps N                    Repetition count for single-card-check or nic-prog-check (default 3)\n\
            --hw-mask HEX               Scale-up HW port mask for single-card-check (default 0x00380000 = ports 19..21)\n\
@@ -24,10 +25,15 @@ fn usage() {
            --run 1|2|3|4|smoke         Preset run for order-stress (runs 1..4 = 103,552 exchanges total; default 1)\n\
            --mode MODE                 Mode for prog-exchange: one-way, both-ways, fan-in, or all-to-all (default all-to-all)\n\
            --sizes B1,B2,...           Comma-separated byte sizes per peer for prog-exchange (default 4096,14336,57344,65536,65537,262144)\n\
-           --waiter edma|tpc|mme       Reader for prog-exchange (default edma). TPC/MME use symmetric sends, default 8 steps of 4096,14336,57344 bytes, multiples of 256 only. MME up to 12 steps and 65536 bytes.\n\
-           --mme-plain                 Use one ordinary MME dispatch per tile (default tiled lists for --waiter mme).\n\
+           --waiter edma|dag-edma|tpc|mme|compact       Reader for prog-exchange (default edma). Joined readers use symmetric sends, default 8 steps of 4096,14336,57344 bytes, multiples of 256 only. MME up to 65536 bytes. Loaded trials up to 12 steps.\n\
+           --check-images              Verify joined SCAL configuration and binary pins too (with --dry-run)\n\
+           --mme-plain                 Use plain lists for --waiter mme or compact (default tiled).\n\
            --two-in-flight             Signal both exchanges before either wait (TPC, exactly two steps)\n\
+           --arrival-trace-mib 2|8     Trace CP0 relay, arrival checks and TPC copy ranks (--waiter tpc, up to 12 steps).\n\
+           --breakdown                 Time direct and NIC-local controls, 64 B, 14 and 56 KiB all-to-all and reversed 14 KiB submission (standalone eDMA).\n\
+           --endurance                 Cycle and replace 24 joined eDMA slots, with local TPC work (104400 all-to-all exchanges, default 120 s). Dry mode replays the full run.\n\
            --load                      Compare idle with independent TPC HBM copies and MME products (TPC/MME, up to 12 steps)\n\
+           --load-tpc-only             Compare idle with a timestamped 8 MiB TPC copy (--waiter tpc, up to 12 steps)\n\
            --wait-armed                Wait until every active port arms slot 0 before first trigger (default ON for prog-exchange; opt-in for nic-prog-check)\n\
            --no-wait-armed             Start immediately after LAUNCH without waiting for first slot arm (alias: --start-immediately)\n\
            --pace-us US                On-card inter-exchange pace delay in microseconds via LIN_DMA (0..=180, e.g. 0, 10, 40; default 0)\n\
@@ -43,7 +49,7 @@ fn usage() {
            single-card-check Single-card, zero-links setup + teardown check (repeated --reps times)\n\
            nic-qprobe        Single-card, zero-wire Q1 (self-arming SM2 monitor) probe (+ optional --with-hbm Q2 CQ4 HBM fetch); exits 0=YES 2=NO 3=INCONCLUSIVE 4=NOT_DRAINED\n\
            nic-prog-check    Single-card, zero-wire nic-up-prog (CAP_WTD_PROG) 512-exchange ring refill + re-registration + 50 MHz card-clock test; exits 0=PASS 2=FAIL 3=HW_ERROR 4=NOT_DRAINED\n\
-           prog-exchange     Multi-card (2..=4 cards) card-started wire exchanges on nic-up-prog (one-way, both-ways, fan-in, all-to-all; 200 chained steps, zero host steps, 50 MHz card clock); exits 0=PASS 2=FAIL 3=HW_ERROR 4=NOT_DRAINED\n\
+           prog-exchange     Multi-card (2..=4 by default) card-started wire exchanges on nic-up-prog (one-way, both-ways, fan-in, all-to-all; 200 chained steps, zero host steps, 50 MHz card clock); exits 0=PASS 2=FAIL 3=HW_ERROR 4=NOT_DRAINED\n\
            order-stress      Two-card payload-before-SOB ordering stress test on existing nic-up-wtd (0d277545) with on-card eDMA consumer + proven HBM load overlap; exits 0=PASS 2=VIOLATION 3=HW_ERROR 4=NOT_DRAINED 5=INCONCLUSIVE\n\
            arc-selftest      No-links dual/multi-card SCAL boot, NIC ARC auth+bind-probe, HBM/SRAM/eDMA check\n\
            audit             Live link proof, port-mask verification, ARC auth+bind probe, non-interference\n\
@@ -100,6 +106,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut hw_port: u8 = 19;
     let mut with_hbm = false;
     let mut dry_run = false;
+    let mut scale = prog_exchange::ExchangeScale::Standard;
     let mut steps_opt: Option<u32> = None;
     let mut qprobe_lengths: Option<Vec<u32>> = None;
     let mut hold_ms: u64 = 20;
@@ -111,6 +118,11 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut mme_plain = false;
     let mut pair = false;
     let mut load = false;
+    let mut arrival_mib = None;
+    let mut breakdown = false;
+    let mut endurance = false;
+    let mut trace_copy = false;
+    let mut check_images = false;
     let mut wait_armed_opt: Option<bool> = None;
     let mut pace_us: u32 = 0;
     let mut timeout_s: Option<u64> = None;
@@ -148,6 +160,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             "--with-hbm" => {
                 with_hbm = true;
             }
+            "--qualify-5-8" => scale = prog_exchange::ExchangeScale::QualifyFiveToEight,
             "--dry-run" => {
                 dry_run = true;
             }
@@ -169,13 +182,22 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 waiter = Some(match args.next().as_deref() {
                     Some("tpc") => "tpc",
                     Some("edma") => "edma",
+                    Some("dag-edma") => "dag-edma",
                     Some("mme") => "mme",
-                    _ => return Err("--waiter expects tpc, mme or edma".into()),
+                    Some("compact") => "compact",
+                    _ => return Err("--waiter expects tpc, dag-edma, mme, compact or edma".into()),
                 });
             }
             "--mme-plain" => mme_plain = true,
             "--two-in-flight" => pair = true,
+            "--arrival-trace-mib" => {
+                arrival_mib = Some(args.next().ok_or("--arrival-trace-mib requires 2 or 8")?.parse::<u32>()?);
+            }
+            "--breakdown" => breakdown = true,
+            "--endurance" => endurance = true,
             "--load" => load = true,
+            "--load-tpc-only" => trace_copy = true,
+            "--check-images" => check_images = true,
             "--wait-armed" => {
                 wait_armed_opt = Some(true);
             }
@@ -222,17 +244,46 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     let cmd = cmd.ok_or("missing command (use --help)")?;
     let sha = wtd_sha.as_deref();
+    if scale == prog_exchange::ExchangeScale::QualifyFiveToEight {
+        if cmd!="prog-exchange" || !modules.as_ref().is_some_and(|m| (5..=8).contains(&m.len()))
+            || endurance || breakdown || wtd_sha.is_some() {
+            return Err("--qualify-5-8 requires prog-exchange, five to eight modules and pinned images, without --endurance or --breakdown".into());
+        }
+        eprintln!("QUALIFICATION five to eight cards is unproven on hardware");
+    } else if cmd=="prog-exchange" && modules.as_ref().is_some_and(|m| (5..=8).contains(&m.len())) {
+        return Err("five to eight cards require --qualify-5-8 (unqualified on hardware)".into());
+    }
+    if arrival_mib.is_some() && (waiter!=Some("tpc") || trace_copy || pair || load || breakdown || endurance) {
+        return Err("--arrival-trace-mib requires --waiter tpc without other load or pairing options".into());
+    }
+    if breakdown && (cmd!="prog-exchange" || waiter.is_some_and(|w| w!="edma") ||
+        endurance || exch_sizes.is_some() || pair || load || trace_copy || mme_plain) {
+        return Err("--breakdown fixes the standalone eDMA path and size sweep for prog-exchange".into());
+    }
+    if endurance {
+        if waiter.is_some_and(|w| w != "dag-edma") || steps_opt.is_some() || exch_sizes.is_some()
+            || pair || load || trace_copy || mme_plain {
+            return Err("--endurance fixes the joined eDMA reader, sizes, steps and local work".into());
+        }
+        waiter = Some("dag-edma");
+    }
+    if check_images && (!dry_run || !matches!(waiter,Some("tpc"|"dag-edma"|"mme"|"compact"))) {
+        return Err("--check-images requires --dry-run and --waiter tpc, dag-edma, mme or compact".into());
+    }
+    if trace_copy && (waiter!=Some("tpc") || pair || load) {
+        return Err("--load-tpc-only requires --waiter tpc without --load or --two-in-flight".into());
+    }
     if (waiter.is_some() || pair || load) && cmd != "prog-exchange" {
         return Err("--waiter, --two-in-flight and --load require prog-exchange".into());
     }
-    if mme_plain && waiter != Some("mme") {
-        return Err("--mme-plain requires --waiter mme".into());
+    if mme_plain && !matches!(waiter,Some("mme"|"compact")) {
+        return Err("--mme-plain requires --waiter mme or compact".into());
     }
     if pair && waiter != Some("tpc") {
         return Err("--two-in-flight requires --waiter tpc".into());
     }
-    if load && !matches!(waiter,Some("tpc"|"mme")) {
-        return Err("--load requires --waiter tpc or mme".into());
+    if load && !matches!(waiter,Some("tpc"|"dag-edma"|"mme"|"compact")) {
+        return Err("--load requires --waiter tpc, dag-edma, mme or compact".into());
     }
     if cmd == "preflight" {
         nic_wtd::run_preflight(sha)?;
@@ -317,18 +368,34 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             dry_run,
             prog_sha: wtd_sha,
         };
-        if matches!(waiter,Some("tpc"|"mme")) {
+        if matches!(waiter,Some("tpc"|"dag-edma"|"mme"|"compact")) {
             let mut cfg = ecfg;
             if steps_opt.is_none() { cfg.steps = if pair {2} else {8}; }
             if !sizes_given { cfg.sizes = vec![4096, 14336, 57344]; }
-            let code = if waiter == Some("mme") {
-                prog_exchange::run_mme_exchange(cfg,!mme_plain,load)?
+            if check_images {
+                prog_exchange::verify_reader_images(cfg.modules.len(),waiter==Some("compact"))?;
+                println!("DRY_RUN images=verified");
+            }
+            let code = if endurance {
+                cfg.timeout_secs = timeout_s.unwrap_or(120);
+                prog_exchange::run_endurance(cfg)?
+            } else if let Some(mib) = arrival_mib {
+                scale.run_arrival_trace(cfg,mib)?
+            } else if trace_copy {
+                scale.run_tpc_load_trace(cfg)?
+            } else if waiter == Some("dag-edma") {
+                scale.run_dag_edma_exchange(cfg,load)?
+            } else if waiter == Some("compact") {
+                scale.run_compact_exchange(cfg,!mme_plain,load)?
+            } else if waiter == Some("mme") {
+                scale.run_mme_exchange(cfg,!mme_plain,load)?
             } else {
-                prog_exchange::run_tpc_exchange(cfg,pair,load)?
+                scale.run_tpc_exchange(cfg,pair,load)?
             };
             return Ok(ExitCode::from(code));
         }
-        let outcome = prog_exchange::run_prog_exchange(ecfg)?;
+        let outcome = if breakdown {prog_exchange::run_breakdown(ecfg)?}
+            else {scale.run_prog_exchange(ecfg)?};
         return Ok(ExitCode::from(outcome.exit_code()));
     }
     if cmd == "order-stress" {

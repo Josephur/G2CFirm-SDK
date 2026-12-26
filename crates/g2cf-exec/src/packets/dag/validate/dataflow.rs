@@ -35,7 +35,8 @@ impl Dag {
     }
 
     /// Like [Self::with_data_dependencies] for [Self::new_tiled_mixed_pipeline].
-    /// A compute graph may have up to 4096 logical nodes. Multiple nodes can
+    /// A local graph may have up to 4096 logical nodes and a joined graph
+    /// up to 8192. Multiple nodes can
     /// share one compute credit. The actual dispatches must still fit
     /// the completion credits and command ring for each submission.
     pub fn with_tiled_dependencies(nodes: Vec<Node>, buffers: &[Span]) -> Result<Vec<Node>> {
@@ -79,7 +80,7 @@ impl Dag {
         }
         // Dependency construction can precede the caller's choice of
         // window policy. The encoder still applies its own stricter bound.
-        if nodes.len() > MAX_WINDOWED_NODES
+        if nodes.len() > window_limit(&nodes)
             || nodes.len() > MAX_NODES
                 && (!tiled || nodes.iter().any(|n| matches!(n.op, Operation::Edma(_))))
                 && !nodes.iter().any(|n| {

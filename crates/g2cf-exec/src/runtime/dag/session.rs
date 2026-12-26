@@ -2238,6 +2238,16 @@ pub struct DagSession {
     exchange: Option<exchange::ExchangeStorage>,
 }
 
+// All address, capability, ownership and credit checks precede staging.
+// A joined group can plan every card before uploading the first one.
+pub(in crate::runtime) struct PlannedDag {
+    first_page: usize,
+    pages: usize,
+    graph: Dag,
+    shared_table_id: Option<u64>,
+    route_window_writes: Box<[Span]>,
+}
+
 impl Drop for DagSession {
     fn drop(&mut self) {
         if let Err(e) = self.end_uploads() {
@@ -2705,8 +2715,15 @@ impl DagSession {
                     dst.copy_from_slice(&w.to_le_bytes());
                 }
             }
-            session.upload(nop_page, &image)?;
-            if session.download(nop_page)? != image {
+            let staged = session.upload(nop_page, &image).and_then(|()| session.download(nop_page));
+            let actual = staged.map_err(|e| -> Box<dyn std::error::Error> {
+                if session.tx.group_timeout.is_some() {
+                    session.dev.hold();
+                    return format!("NOT_DRAINED staging Compact reset page: {e}").into();
+                }
+                e
+            })?;
+            if actual != image {
                 return Err("MME wd_seq reset NOP page readback mismatch".into());
             }
         }
@@ -3820,6 +3837,16 @@ impl DagSession {
             Operation::ExternalSignal(_) | Operation::ExternalWait(_))) {
             return Err(crate::packets::PacketError::UnsupportedExchangePath.into());
         }
+        let plan = self.plan_resident(input, signaling, flight)?;
+        self.stage_resident(plan, flight)
+    }
+
+    fn plan_resident(
+        &self,
+        input: &GraphNodes<'_>,
+        signaling: Signaling,
+        flight: Option<FlightBank>,
+    ) -> Result<PlannedDag> {
         let second = flight == Some(FlightBank::B);
         let alternate = second.then(|| self.sync.second_pool()).transpose()?;
         let pool = alternate.as_ref().unwrap_or(&self.sync.pool);
@@ -3872,6 +3899,12 @@ impl DagSession {
         } else {
             self.session.preflight_graph(&graph)?;
         }
+        Ok(PlannedDag { first_page, pages, graph, shared_table_id, route_window_writes })
+    }
+
+    fn stage_resident(&mut self, plan: PlannedDag, flight: Option<FlightBank>) -> Result<PreparedDag> {
+        let PlannedDag { first_page, pages, graph, shared_table_id, route_window_writes } = plan;
+        let second = flight == Some(FlightBank::B);
         let copies = graph.edma_workers() != 0;
         if copies {
             crate::runtime::edma::verify_cluster(&self.session.dev)?;
@@ -4077,6 +4110,12 @@ impl DagSession {
 
     fn taint_and_restore(&mut self) {
         self.state.taint();
+        // A bounded local submission may still be using the active table.
+        // The group retains mappings and handles the terminal drain.
+        if self.exchange.is_some() && self.session.compute.group_timeout.is_some() {
+            self.retain_exchange_device();
+            return;
+        }
         self.active_compact_table = None;
         self.compact_setup = CompactSetupPolicy::NONE;
         self.selective_clear = false;

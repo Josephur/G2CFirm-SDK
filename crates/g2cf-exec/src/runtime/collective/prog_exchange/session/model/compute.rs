@@ -9,7 +9,7 @@ use g2cf_mme_desc::{BLayout, CMD_COMMIT, Input};
 pub(super) struct Work {
     pub dispatch: usize,
     pub node: usize,
-    part: u32,
+    pub part: u32,
     pub last: bool,
     pub waits: [u32;2],
     pub increment: u32,
@@ -65,6 +65,8 @@ fn registers(bank: &mut [u32;182], mut w: &[u32], first: bool) -> Result<()> {
 
 fn descriptor(op: &Operation, cp: u32, part: u32) -> Result<[u32;182]> {
     let desc = match op {
+        Operation::CompactMme(t) => t.plans().get(part as usize)
+            .ok_or("Compact template outside train")?.descriptor(0,cp,0),
         Operation::Gemm(g) => g.descriptor(part,cp,0),
         Operation::Fp32(g) => g.descriptor(part,cp,0),
         Operation::DenseF32(g) => g.selected_descriptor(part,cp,0),
@@ -120,6 +122,7 @@ impl Card {
                 Operation::Fp32(g) => g.tile_count(),
                 Operation::DenseF32(_) => 1,
                 Operation::Reduction(_) => 2,
+                Operation::CompactMme(t) => t.slots(),
                 _ => return Err("unsupported modeled operation".into()),
             };
             let start = if wd == 0 {*tile} else {0};

@@ -543,15 +543,15 @@ impl Dag {
             )
         });
         if has_exchange {
-            // External pages use the two fixed MME CP rows. Only the stock
-            // per-node and tiled encoders cut both lanes at every such page.
+            // External pages use the two fixed MME CP rows. Keep the stock
+            // and routed partitions in topological order across each cut.
             if pool.sm_base() != g2cf_proto::network::sm2::SM2_BASE_64
                 || pool.first_sob() != COMPUTE_SOB_BASE || pool.first_monitor() != COMPUTE_MON_BASE
             {
                 return Err(PacketError::Sync);
             }
-            if !matches!(signaling, Signaling::PerNode | Signaling::Fused {
-                policy: Fusion::TiledMixed, table: None, ..
+            if !matches!(signaling, Signaling::PerNode | Signaling::Compact(_) | Signaling::Fused {
+                policy: Fusion::TiledMixed | Fusion::MixedThroughput | Fusion::MixedPipeline, ..
             }) || !graph.parallel.is_empty() {
                 return Err(PacketError::UnsupportedExchangePath);
             }
@@ -559,6 +559,8 @@ impl Dag {
                 !matches!(
                     n.op,
                     Operation::Tpc(_)
+                        | Operation::Edma(_)
+                        | Operation::CompactMme(_)
                         | Operation::Gemm(_)
                         | Operation::Fp32(_)
                         | Operation::DenseF32(_)
@@ -713,7 +715,7 @@ impl Dag {
         let mut partition = match stock_depth {
             Some(depth) => Partition::stock_only(depth),
             // Use the stock tile matcher without creating host windows.
-            None if has_exchange && balance == Some(Fusion::TiledMixed) => Partition::stock_only(0),
+            None if has_exchange && compact_table.is_none() && balance == Some(Fusion::TiledMixed) => Partition::stock_only(0),
             None => Partition::new(signaling),
         };
         let windowed = matches!(
@@ -721,7 +723,7 @@ impl Dag {
             Signaling::CompactWindowed(..) | Signaling::Fused { table: Some(_), .. }
         );
         let signal_policy = signaling;
-        let signaling = if has_edma && !background && !edma_pipeline {
+        let signaling = if has_edma && !has_exchange && !background && !edma_pipeline {
             if !pair_copies
                 && !matches!(
                     signaling,
@@ -943,9 +945,20 @@ impl Dag {
         }
         while let Some((&step, rest)) = schedule.split_first() {
             if has_exchange {
+                // A TPC sibling of a wait has no edge to the arrival. Keep
+                // both lists in one scheduler barrier, including on paths
+                // where the TPC normally emits a separate trailing signal.
+                if dag.stage_arrival_with_tpc(nodes,schedule,&validated,pool,&mut signals)? {
+                    dag.linear.push(planning::ids(&schedule[..2]));
+                    partition.boundary(&mut dag,0)?;
+                    schedule = &schedule[2..];
+                    continue;
+                }
                 let used = dag.stage_exchange_run(nodes, schedule, &validated, pool, &mut signals)?;
                 if used != 0 {
                     dag.linear.push(planning::ids(&schedule[..used]));
+                    // A static page consumes one CG credit and no route words.
+                    partition.boundary(&mut dag, 0)?;
                     schedule = &schedule[used..];
                     continue;
                 }
@@ -969,6 +982,25 @@ impl Dag {
                 }
             }
             if let Some(plan) = &grouped {
+                // Keep the final TPC sibling available for the arrival.
+                // Otherwise a mixed prefix can fold it into earlier work.
+                let work = if has_exchange {
+                    let cut = schedule.iter().position(|s| matches!(s,
+                        validate::ScheduleStep::Single(i) if matches!(nodes[*i].op,
+                            Operation::ExternalSignal(_) | Operation::ExternalWait(_))));
+                    match cut {
+                        Some(i) if i>1 && Self::arrival_siblings(nodes,&schedule[i-1..]).is_some()
+                            => &schedule[..i-1],
+                        _ => schedule,
+                    }
+                } else { schedule };
+                // A five-rank copy has its own monitor rows. Never fold it
+                // into a two-engine list, even between two external cuts.
+                let work = if has_exchange && has_edma {
+                    let end = work.iter().position(|s| matches!(s,
+                        validate::ScheduleStep::Single(i) if matches!(nodes[*i].op, Operation::Edma(_))));
+                    &work[..end.unwrap_or(work.len())]
+                } else { work };
                 // Each step retains its exact order. A mixed list may
                 // contain complete train steps and their later consumers.
                 let mixed = matches!(
@@ -978,7 +1010,7 @@ impl Dag {
                 if mixed && partition.fits_group(4) {
                     let used = dag.mixed_prefix(
                         plan,
-                        schedule,
+                        work,
                         pool,
                         &mut signals,
                         &mut partition,
@@ -992,7 +1024,7 @@ impl Dag {
                 // No node can move across a train. A checked pipeline
                 // may end with the intact train and its writer. The wide
                 // policy can share a barrier with an independent neighbor.
-                let len = schedule
+                let len = work
                     .iter()
                     .take_while(|step| match step {
                         validate::ScheduleStep::Single(i) => !matches!(
@@ -1020,7 +1052,7 @@ impl Dag {
                     ) {
                         let used_train = dag.pipeline_section(
                             plan,
-                            schedule,
+                            work,
                             len,
                             pool,
                             &mut signals,
@@ -1031,8 +1063,8 @@ impl Dag {
                     }
                     let used_next = dag.grouped(
                         plan,
-                        &schedule[..len],
-                        schedule.get(len).copied(),
+                        &work[..len],
+                        work.get(len).copied(),
                         pool,
                         &mut signals,
                         &mut partition,
@@ -1131,7 +1163,7 @@ impl Dag {
             dag.index_linear(nodes)?;
         }
         dag.parallel.finish()?;
-        if !has_edma {
+        if !has_edma && !has_exchange {
             if let (Some(plan), Some(policy)) = (&grouped, balance) {
                 return Ok(dag.balance_mixed(
                     plan,
@@ -1848,6 +1880,44 @@ impl Dag {
         chain::write_words(&mut page[CONTEXT..ECB], context.unwrap_or_default())?;
         chain::write_words(&mut page[ECB..], &lists)?;
         Ok(job)
+    }
+
+    fn arrival_siblings(nodes: &[Node], schedule: &[validate::ScheduleStep]) -> Option<(usize,usize)> {
+        use validate::ScheduleStep::Single;
+        let [Single(tpc),Single(wait),..] = *schedule else { return None; };
+        let [signal] = *nodes[tpc].after.as_slice() else { return None; };
+        (matches!(nodes[tpc].op,Operation::Tpc(_))
+            && matches!(nodes[signal].op,Operation::ExternalSignal(_))
+            && matches!(nodes[wait].op,Operation::ExternalWait(_))
+            && nodes[wait].after == [signal]).then_some((tpc,signal))
+    }
+
+    // Tier B, gaudi2_arc_sched_packets.h, sched_arc_cmd_alloc_barrier_v2_t.
+    // Separate lists under successive barriers can incur a B2B idle fence.
+    // Do not disable it: the relay must precede the copy and the subsequent
+    // TPC signal must follow the copy. Pair only exact siblings. Both MME
+    // lists still run their original monitor/fence words and consume no WD.
+    fn stage_arrival_with_tpc(
+        &mut self,
+        nodes: &[Node],
+        schedule: &[validate::ScheduleStep],
+        validated: &validate::ValidatedGraph,
+        pool: &SyncPool,
+        signals: &mut Signals,
+    ) -> Result<bool> {
+        let Some((tpc,signal)) = Self::arrival_siblings(nodes,schedule) else { return Ok(false); };
+        let gates = signals.gates(pool,Group::Tpc,&[signal],None)?;
+        let group = self.work(&nodes[tpc].op,gates)?;
+        let Some(Dispatch::Single(worker,d,s)) = self.dispatches.pop() else {
+            return Err(PacketError::Job);
+        };
+        self.stage_exchange_run(nodes,&schedule[1..2],validated,pool,signals)?;
+        let Some(Dispatch::ExternalWait(arrival)) = self.dispatches.pop() else {
+            return Err(PacketError::Job);
+        };
+        self.dispatches.push(Dispatch::Independent([(worker,d,s),(arrival,1,1)]));
+        self.emit_signal(pool,group,tpc,&mut signals.targets)?;
+        Ok(true)
     }
 
     // Consecutive static exchanges need no dynamic WD commit. Publish each

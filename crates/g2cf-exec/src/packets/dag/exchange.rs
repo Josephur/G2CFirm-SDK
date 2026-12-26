@@ -19,7 +19,7 @@ use g2cf_proto::network::{
         NET_ARR_OFFSET, NET_MON_BASE, NET_MON_COUNT, NET_SOB_BASE, NET_SOB_COUNT, SOB_ADD_ONE,
         SOB_MAX_VAL,
     },
-    topology::{HLS2_MODULES, ScaleUpLink, hls2_peer_links},
+    topology::{HLS2_INTERNAL_MASK, HLS2_MODULES, ScaleUpLink, hls2_peer_links},
     wtd::{WTD_FLAG_ACKREQ, WTD_FLAG_LOCAL_SOB, WTD_FLAG_REMOTE_SOB, WTD_FLAG_WAIT_FENCE},
 };
 use std::collections::BTreeSet;
@@ -374,7 +374,7 @@ pub struct SobBudget {
     pub max_compute_mme_sob_value: u32,
     /// Worst-case compute TPC SOB (`513`) value admitted by the compiler (24 per dispatch).
     pub max_compute_tpc_sob_value: u32,
-    /// Worst-case compute eDMA SOB (`514`) value if every exchange has an eDMA producer (`<= 2,560`).
+    /// Worst-case compute eDMA SOB (`514`) value with a producer and reader per exchange (`<= 5,120`).
     pub max_compute_edma_sob_value: u32,
 }
 
@@ -389,6 +389,11 @@ impl SobBudget {
         const fn contains(r: (u32, u32), id: u32) -> bool {
             id >= r.0 && id <= r.1
         }
+        if self.cards < 2 || self.cards > HLS2_MODULES
+            || self.total_exchanges > PROG_MAX_EXCHANGES || !self.total_exchanges.is_multiple_of(2) {
+            return false;
+        }
+        let links = 3 * (self.cards as u32 - 1);
         disjoint_ranges(self.compute_sob_range, self.net_sob_range)
             && disjoint_ranges(self.compute_mon_range, self.net_mon_range)
             && !contains(self.compute_sob_range, EXTERNAL_CALLER_SOBS[0])
@@ -397,8 +402,12 @@ impl SobBudget {
             && !contains(self.net_sob_range, EXTERNAL_CALLER_SOBS[1])
             && self.compute_monitors_used <= COMPUTE_MON_COUNT
             && self.net_monitors_per_card <= NET_MON_COUNT
-            && self.max_arr_sob_value <= SOB_MAX_VAL
-            && self.max_trig_sob_value <= SOB_MAX_VAL
+            && self.net_monitors_per_card <= links
+            && self.max_arr_sob_value <= self.net_monitors_per_card
+            && self.max_trig_sob_value <= 1
+            && self.max_local_ack_sob_value <= self.total_exchanges.div_ceil(DEFAULT_ACKREQ_STRIDE)
+            // Even a second full program added to a disposal release fits.
+            && 2 * self.total_exchanges * self.max_arr_sob_value <= SOB_MAX_VAL
             && self.max_local_ack_sob_value <= PROG_MAX_LOCAL_SOBS
             && self.max_compute_mme_sob_value <= SOB_MAX_VAL
             && self.max_compute_tpc_sob_value <= SOB_MAX_VAL
@@ -784,6 +793,9 @@ impl ExchangePlan {
         let ackreq_stride = DEFAULT_ACKREQ_STRIDE;
         let mut ports = Vec::new();
         for src in 0..n_cards {
+            // The physical port indexes both the monitor and the ACK
+            // counter. No two peers may share either, even on sparse runs.
+            let mut available = HLS2_INTERNAL_MASK;
             for dst in 0..n_cards {
                 if src == dst {
                     continue;
@@ -795,10 +807,13 @@ impl ExchangePlan {
                 for sub in 0..3u8 {
                     let link = fwd[usize::from(sub)];
                     let rlink = rev[usize::from(sub)];
-                    if link.remote_port != rlink.local_port || rlink.remote_port != link.local_port
+                    let bit = 1u32.checked_shl(u32::from(link.local_port)).unwrap_or(0);
+                    if available & bit == 0 || link.sub_nic != sub
+                        || link.remote_port != rlink.local_port || rlink.remote_port != link.local_port
                     {
                         return Err(ExchangeError::BadModules);
                     }
+                    available &= !bit;
                     let active_exchanges = lane_active_counts[usize::from(sub)];
                     let expected_local_acks = if active_exchanges == 0 {
                         0
@@ -940,7 +955,8 @@ impl ExchangePlan {
     }
 
     /// Compute the static SM2 SOB and monitor budget for this plan (valid for
-    /// 2..=8 cards and up to 512 exchanges).
+    /// 2..=8 cards and up to 512 exchanges). The eDMA allowance assumes one
+    /// producer and one reader per step. Compilation checks the actual count.
     pub fn sob_budget(&self, has_edma: bool) -> SobBudget {
         let total = self.steps.len() as u32;
         let max_arr = self
@@ -974,7 +990,7 @@ impl ExchangePlan {
             max_local_ack_sob_value: max_local_ack,
             max_compute_mme_sob_value: (SOB_MAX_VAL / 2) * 2,
             max_compute_tpc_sob_value: (SOB_MAX_VAL / 24) * 24,
-            max_compute_edma_sob_value: if has_edma { total * 5 } else { 0 },
+            max_compute_edma_sob_value: if has_edma { total * 10 } else { 0 },
         };
         debug_assert!(budget.is_valid());
         budget

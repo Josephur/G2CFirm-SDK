@@ -51,6 +51,7 @@ cargo run --locked --offline -p g2cf-exec --example table_pool -- offline
 cargo run --locked --offline -p g2cf-exec --example refused_route -- offline
 cargo run --locked --offline -p g2cf-exec --example card_exchange_two
 cargo run --locked --offline -p g2cf-exec --example card_exchange_four
+cargo run --locked --offline -p g2cf-exec --example card_exchange_eight
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- audit
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- image-sweep
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- axes-audit
@@ -72,6 +73,48 @@ use a C11 compiler (`cc` or `CC`) to build temporary test libraries.
 They need no vendor installation or hardware.
 
 ## Snapshots
+
+### Compact MME, joined eDMA, and multi-window card exchanges
+
+Existing signatures, descriptors, command images and image pins are unchanged.
+The additions below extend the opt-in card-to-card exchange API on two to four
+cards.
+
+- **Compact MME on joined sessions:** Routed `Operation::CompactMme` trains now
+  cross exchange barriers using [mme-sram-net.json](crates/g2cf-exec/mme-sram-net.json)
+  with the unified Compact MME image (`dca3b856`) and `nic-up-prog` (`03bfe56d`).
+- **Resident SRAM scratch reuse:** `ExchangeSession::prepare_exchange_reusing`
+  accepts reusable compute scratch spans (with `ExchangeLayout::Plain` or
+  `ExchangeLayout::Tiled`) while rejecting any overlap with receive buffers.
+- **Joined five-rank compute eDMA:** `Operation::Edma` nodes now act as
+  producers before `ExternalSignal` and readers after `ExternalWait`.
+- **Multi-window long programs:** One NIC schedule spans up to 512 exchanges
+  across multiple compute CG windows (up to 8,192 DAG nodes) without a full
+  drain. `ExchangeSession::queue_stats()` reports submissions, `empty_refills`,
+  and peak credits/bytes per card. The host poll loop samples one active NIC
+  port per round with a targeted 2-word BAR0 status read so multi-card refills
+  run without host polling stalls.
+- **Five to eight cards (opt-in, offline only):** `ExchangeScale::QualifyFiveToEight`
+  and `examples/card_exchange_eight.rs` pass offline packet replay across all
+  168 directed ports; live runs stay limited to two to four cards until
+  qualified on eight-card hardware.
+
+On HL-225 modules 0-3 (driver 1.24.2), all runs verified bit-exact outputs,
+exact ordinary local runs before/between/after exchanges, clean drains and zero
+hard resets through 45 s delayed health checks:
+
+| Check on four cards | Details | Measured result |
+| --- | --- | --- |
+| Compact MME idle and loaded | 56 payload checks, 448 timed steps | p50 10.88-13.52 us loaded (14 / 56 KiB per peer) |
+| Joined eDMA short | 24 payload checks, 28 local runs | p50 5.84-7.76 us idle, 12.96-13.76 us loaded (14 / 56 KiB) |
+| 512-step joined eDMA | 37 windows per card, 14 KiB per peer | `empty_refills=0` on all 4 cards, 7.13 ms total, p50 6.32 us, p99 7.04-7.20 us |
+
+Not qualified on hardware yet: continuous multi-window runs under concurrent
+load, 24-slot endurance, timing breakdown controls, five to eight cards, and
+missing-sender timeout/recovery.
+
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/33262c3ab516c6156ab06d0b8b8a9210a09a2528)
+corresponds to upstream revision `c5fc566e`.
 
 ### Two to four cards can exchange data inside one program
 
@@ -1159,6 +1202,9 @@ The reuse of SRAM banks with Compact MME comes from upstream revision
 
 Exchanges between two to four cards come from upstream revision
 `c5fc566ea1ee6deea518d8728a313fda4d8180c0`.
+
+Compact MME, joined eDMA, SRAM scratch reuse and multi-window card exchanges
+come from upstream revision `634b350c932b91cb303742036354088e8f29a6d0`.
 
 ## License
 

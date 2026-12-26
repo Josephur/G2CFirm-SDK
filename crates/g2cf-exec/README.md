@@ -42,6 +42,8 @@ fixed card order.
    module order. It checks the links and the image.
 3. Build one `ExchangePlan` for the group. Register it with
    `prepare_exchange` or `prepare_tiled_exchange` in a slot from 0 to 23.
+   Use `prepare_exchange_reusing` when compute scratch, such as SRAM
+   tiles, is rewritten inside the program.
 4. Call `run(slot)`. Use `arm(slot)` early and `submit()` later to hide the
    start. `run_local` runs an ordinary program of one card in between.
 5. Call `close()`.
@@ -54,12 +56,21 @@ stock files and this scale-up NIC image:
 |---|---|
 | `eng_g2cf_nic_scale_up.bin` | `03bfe56d17411359fa58b5f646ec73fe1a7285aab46b94f96a8fa783cc9234a7` |
 
+**Compact MME.** For routed `Operation::CompactMme` trains, set
+`SCAL_CFG_OVERRIDE_PATH` to [mme-sram-net.json](mme-sram-net.json) instead and
+add `eng_g2cf_mme.bin` (`dca3b85620811966ad48de8a38e012b0b15af9c268b9440633087f37a33fda00`)
+to the same directory. Allocate the route words with
+`alloc_compact_routes(card, bytes)`: one four-byte word per physical MME
+descriptor pair in execution order, zero for an ordinary one. Split a train at
+an exchange into two nodes with consecutive route slices.
+
 **Rules**
 
 * One process owns all cards of the group, and one thread uses it. Hold an
   exclusive lease for every card.
-* Only stock compute images. Custom network-engine roles and custom compute
-  images are refused in a group.
+* Only stock compute images or the Compact MME image above. Custom
+  network-engine roles and all other custom compute images are refused in a
+  group.
 * The exchange buffer is one range below 4 GiB per card, including a private
   1 MiB. Other memory keeps its 64-bit addresses. `shared_bytes` is at most
   96 MiB minus 8 KiB.
@@ -69,17 +80,29 @@ stock files and this scale-up NIC image:
   the program has drained. Every reader needs an edge from its wait.
 * One exchange is in flight at a time. `with_two_in_flight()` accepts
   programs with exactly two exchanges.
-* A program must fit below 128 compute credits, and the group drains fully
+* A program can be longer than the compute queue. The host refills the queue
+  while the cards run, in batches of at most 42 credits. `queue_stats()` shows
+  how often it found a queue empty before a refill. The group drains fully
   between programs.
+* Scratch spans passed to `prepare_exchange_reusing` need an edge from the last
+  reader to the next writer. `with_tiled_reuse` finds data edges only. Keep
+  receive buffers outside these spans. In a serial program, rewrite the send
+  source of exchange `k` only after the wait of exchange `k + 1`: its own wait
+  proves that this card received, not that the peers did.
 * After an error the group is finished. On `NOT_DRAINED` the memory stays
   mapped until the process exits: end the process, then run the printed
   health check before using the cards again.
 
 Independent work may sit between a signal and its wait, and the transfer runs
 meanwhile. The MME queue looks for the arrival only after its own products
-there have finished, so long matrix work there delays the readers. A timestamp
-at the wait then includes that work. `g2cf-net --dry-run prog-exchange` compiles the
+there have finished, so put unrelated matrix work after the wait. One
+independent TPC node directly before the wait can share its dispatch when both
+depend on just the same signal. `g2cf-net --dry-run prog-exchange` compiles the
 measured cases without a card. Its other subcommands are bring-up tests.
+
+**Five to eight cards** have never run on hardware. The packet model covers
+them, and `ExchangeScale::QualifyFiveToEight` or `--qualify-5-8` opens them for
+a first test. Without that choice they are refused.
 
 ## Bring your own firmware
 

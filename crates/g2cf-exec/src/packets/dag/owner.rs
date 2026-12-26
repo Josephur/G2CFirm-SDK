@@ -148,7 +148,8 @@ impl Dag {
     /// - [`PacketError::Completion`] if a submission needs `depth` or more
     ///   completions, or [`PacketError::Tiles`] if a product of several tiles
     ///   takes more than one of them. A graph with a routed product is split
-    ///   into windows. A graph without one is a single submission.
+    ///   into windows. A local graph without one is a single submission.
+    ///   For joined graphs use [Self::exchange_window_increments].
     /// - [`PacketError::Job`] if a train needs a capability missing in `caps`.
     ///   A session names this one in text.
     ///
@@ -283,7 +284,9 @@ impl Dag {
         counts: [u32; 2],
         depth: u32,
     ) -> Result<()> {
-        if self.windows.is_empty() {
+        if self.external_exchanges()!=0 {
+            self.exchange_batches(first,stream,cg,counts,depth)?;
+        } else if self.windows.is_empty() {
             self.enqueue(first, stream, cg, counts, depth)?;
         } else {
             self.window_ccbs(first, stream, cg, counts, depth)?;
@@ -291,7 +294,8 @@ impl Dag {
         Ok(())
     }
 
-    /// Completions of each submission in order, all below the depth of the
+    /// For joined graphs use [Self::exchange_window_increments] instead.
+    /// For local graphs, completions of each submission in order, all below the depth of the
     /// completion group. An owner may add one cursor reset before the graph.
     pub fn window_increments(&self) -> Vec<u32> {
         if self.windows.is_empty() {

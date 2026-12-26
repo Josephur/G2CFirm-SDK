@@ -230,7 +230,29 @@ impl Dag {
     // No device command or dependency is changed by a doorbell boundary.
     // At most one third of the CG per doorbell leaves two earlier portions
     // eligible to execute while the oldest credits are reclaimed.
-    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    /// Completions in each compute publication of this joined exchange
+    /// graph. Use depth 128 for the standard compute group. The session
+    /// checks the actual binding and encodes at the live ring position.
+    /// Returns an error for a graph without an external exchange.
+    pub fn exchange_window_increments(&self, depth: u32) -> Result<Vec<u32>> {
+        let cg = Completion {index:1,tdr:true,force_order_inc:1};
+        let batches = self.exchange_batches(Ccb::new(0,256,64)?,1,cg,[4,24],depth)?;
+        Ok(batches.into_iter().map(|(_,n)| n).collect())
+    }
+
+    // A joined exchange has a single final audit, including for routed
+    // graphs with diagnostic windows. Preserve the small-program bytes.
+    pub(crate) fn exchange_batches(&self, first: Ccb, stream: u32, cg: Completion,
+        counts: [u32;2], depth: u32) -> Result<Vec<(Vec<u32>,u32)>> {
+        if self.external_exchanges()==0 { return Err(PacketError::Job); }
+        if self.increments() < depth {
+            let words = self.enqueue(first,stream,cg,counts,depth)?.finish()?;
+            Ok(vec![(words,self.increments())])
+        } else {
+            self.stream_batches(first,stream,cg,counts,depth)
+        }
+    }
+
     pub(crate) fn stream_batches(
         &self,
         first: Ccb,

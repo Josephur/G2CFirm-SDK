@@ -13,6 +13,14 @@ use live::{Ancestors, Live, lowest_first};
 
 const MAX_NODES: usize = (RING - 256) / 56;
 pub(super) const MAX_WINDOWED_NODES: usize = 4096;
+
+// A long joined schedule may contain more than 4096 individual matrix
+// tiles. Bound its ancestor bitset to 8 MiB. Local graph limits stay put.
+fn window_limit(nodes: &[Node]) -> usize {
+    if nodes.iter().any(|n| matches!(n.op,Operation::ExternalSignal(_) | Operation::ExternalWait(_))) {
+        8192
+    } else { MAX_WINDOWED_NODES }
+}
 const MAX_EDGES: usize = CONTEXT / (2 * 24);
 
 #[derive(Clone)]
@@ -695,10 +703,10 @@ pub(super) fn order(
 ) -> Result<ValidatedGraph> {
     let nodes = graph.nodes;
     // Bound the quadratic ancestor matrix before allocating it. Windowed
-    // Compact and tiled compute graphs may use up to 2 MiB. In either
+    // Compact and tiled compute graphs may use 2 MiB, joined graphs 8 MiB. In either
     // case every CCB must still fit the ring at its actual producer index.
     let limit = if large_closure {
-        MAX_WINDOWED_NODES
+        window_limit(nodes)
     } else {
         MAX_NODES
     };

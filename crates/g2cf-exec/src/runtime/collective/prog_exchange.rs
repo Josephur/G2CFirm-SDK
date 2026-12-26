@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Multi-card card-started exchange live test (`g2cf-net prog-exchange`) using
 //! `nic-up-prog` (`03bfe56d`, `CAP_WTD_PROG`) and real scale-up wire RDMA sends
-//! across 2 to 4 Gaudi 2 cards with ZERO host steps between exchanges.
+//! on two to four cards by default. Only [ExchangeScale::QualifyFiveToEight]
+//! admits the unqualified larger all-to-all and fan-in layouts.
 //!
 //! Supported modes (each runnable as a separate short job, default 200 steps):
 //! - `one-way` (2 cards): Card 0 sends 3-port striped payload to Card 1; Card 1
@@ -11,12 +12,11 @@
 //! - `both-ways` (2 cards): both cards send full 3-port striped payloads on every
 //!   step; step `k + 1` on each card starts strictly after step `k` arrived and
 //!   copied (true cross-card dependency chain).
-//! - `fan-in` (3 cards = 2 senders -> 1 receiver, or 4 cards = 3 senders -> 1
-//!   receiver): all senders transmit 3-port striped payloads simultaneously to
+//! - `fan-in` (3 or 4 cards by default): all senders transmit 3-port striped payloads simultaneously to
 //!   the receiver (last module); receiver waits for `3 * S` arrivals in any
 //!   order, copies all `S` peer buffers on-card, and returns a 64 B ack to each
 //!   sender to release step `k + 1`.
-//! - `all-to-all` (2..=4 cards, primary 4 cards): every card sends its shard on
+//! - `all-to-all` (2..=4 cards by default): every card sends its shard on
 //!   all 3 ports to all `C - 1` peers (`3 * (C - 1)` active ports/card), waits
 //!   for `3 * (C - 1)` arrivals in any order, and copies all received shards
 //!   on-card before step `k + 1`.
@@ -108,10 +108,12 @@ const LINE_BYTES: u32 = 128;
 const TS_PAIR_STRIDE: usize = 256;
 const TS_POISON_WORD: u32 = 0xa5a5_a5a5;
 const WIRE_3PORT_GB_PER_S: f64 = 35.0; // Tier A HL-225 measured ~34-35 GB/s across 3 ports
-const BATCH_STEPS: u32 = 25; // <= 66 words/step -> 6,600 B <= 8,184 B STATIC_DESC limit (8 batches for 200 steps)
+const BATCH_STEPS: u32 = 25; // Keep the qualified grouping when it fits.
+const STATIC_DESC_MAX: u32 = ((1 << 13) - 1) & !7;
 const SHARED_TABLE_STRIDE: u64 = 0x0000_8000; // 32 KiB per active port (fits 512 x 64 B)
-const SHARED_EDMA_BASE_OFF: u64 = 0x0005_0000; // +320 KiB (past 9 x 32 KiB = 288 KiB max port tables)
-const SHARED_EDMA_BATCH_STRIDE: u64 = 0x0000_C000; // 48 KiB per batch (>= 5*7920 + 1536 = 41,136 B)
+const SHARED_EDMA_BASE_OFF: u64 = 320 << 10;
+const LARGE_EDMA_BASE_OFF: u64 = 704 << 10; // 21 full tables plus 32 KiB
+const SHARED_EDMA_BATCH_STRIDE: u64 = 0x0000_C000; // five rank lists and the static ECB
 const CG_TARGET_UNKNOWN: u64 = u64::MAX;
 /// Time for the last 8 ring slots per port to run out after `PROG_ABORT`: 8 steps of
 /// at most 256 KiB per peer plus the largest pace delay (180 us) stay below 3 ms.
@@ -136,9 +138,9 @@ pub enum ExchangeMode {
     OneWay,
     /// 2 cards: Card 0 <-> Card 1 simultaneous 3-port payload, chained on arrival.
     BothWays,
-    /// 3 or 4 cards: 2 or 3 senders simultaneously into 1 receiver (last module) + 64 B return ack.
+    /// All senders into one receiver (last module), with 64 B return ACKs.
     FanIn,
-    /// 2..=4 cards (primary 4): every card sends its shard to all peers and waits for all peers.
+    /// Every card sends its shard to all peers and waits for all peers.
     AllToAll,
 }
 
@@ -162,6 +164,36 @@ impl ExchangeMode {
             Self::BothWays => "both-ways",
             Self::FanIn => "fan-in",
             Self::AllToAll => "all-to-all",
+        }
+    }
+}
+
+/// Live group admission. Larger groups are experimental and have only
+/// been exercised in the packet model. No environment variable enables them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ExchangeScale {
+    /// Preserve the qualified two- to four-card layout and limits.
+    #[default]
+    Standard,
+    /// Explicit opt-in for a five- to eight-card qualification session.
+    QualifyFiveToEight,
+}
+
+impl ExchangeScale {
+    pub(in crate::runtime) const fn table_bytes(self) -> u64 {
+        match self {
+            Self::Standard => 8 << 20,
+            Self::QualifyFiveToEight => 16 << 20,
+        }
+    }
+
+    fn check(self, cards: usize) -> Result<()> {
+        match self {
+            Self::Standard if (5..=HLS2_MODULES).contains(&cards) =>
+                Err("five to eight cards require explicit --qualify-5-8 (unqualified on hardware)".into()),
+            Self::QualifyFiveToEight if !(5..=HLS2_MODULES).contains(&cards) =>
+                Err("--qualify-5-8 requires five to eight modules".into()),
+            _ => Ok(()),
         }
     }
 }
@@ -372,11 +404,20 @@ pub const fn step_uses_ackreq(k: u32, steps: u32) -> bool {
 
 impl ProgExchangePlan {
     pub fn build(cfg: &ProgExchangeConfig) -> Result<Self> {
+        Self::build_for_scale(cfg, ExchangeScale::Standard)
+    }
+
+    /// Validate group size and every static layout bound before opening devices.
+    pub fn build_for_scale(cfg: &ProgExchangeConfig, scale: ExchangeScale) -> Result<Self> {
         let n_cards = cfg.modules.len();
+        scale.check(n_cards)?;
+        if scale == ExchangeScale::QualifyFiveToEight && cfg.prog_sha.is_some() {
+            return Err("large-group qualification requires the pinned NIC image".into());
+        }
         let valid_count = match cfg.mode {
             ExchangeMode::OneWay | ExchangeMode::BothWays => n_cards == 2,
-            ExchangeMode::FanIn => matches!(n_cards, 3 | 4),
-            ExchangeMode::AllToAll => (2..=4).contains(&n_cards),
+            ExchangeMode::FanIn => (3..=HLS2_MODULES).contains(&n_cards),
+            ExchangeMode::AllToAll => (2..=HLS2_MODULES).contains(&n_cards),
         };
         if !valid_count {
             return Err(format!(
@@ -563,7 +604,7 @@ impl ProgExchangePlan {
         if max_arr_per_card == 0
             || max_arr_per_card > SOB_MAX_VAL
             || max_local_ack_per_port > PROG_MAX_LOCAL_SOBS
-            || max_drain_arr_write + 32 > SOB_MAX_VAL
+            || 2 * max_drain_arr_write > SOB_MAX_VAL
         {
             return Err("computed SOB bounds exceed safe 15-bit hardware envelope".into());
         }
@@ -574,7 +615,7 @@ impl ProgExchangePlan {
             max_drain_arr_write,
         };
 
-        Ok(Self {
+        let plan = Self {
             mode: cfg.mode,
             modules: cfg.modules.clone(),
             roles,
@@ -594,7 +635,43 @@ impl ProgExchangePlan {
                 .prog_sha
                 .clone()
                 .unwrap_or_else(|| NIC_PROG_SHA256.to_owned()),
-        })
+        };
+        plan.check_shared_layout(n::prog::PROG_HBM_SHARED_BASE, super::nic_card::SHARED_BYTES_UNIFIED_NET, true)?;
+        Ok(plan)
+    }
+
+    fn command_offset(&self) -> u64 {
+        if self.modules.len()>4 { LARGE_EDMA_BASE_OFF } else { SHARED_EDMA_BASE_OFF }
+    }
+
+    // Worst interior symmetric step includes three trigger clears. This
+    // also bounds the shorter sender and receiver lists in asymmetric modes.
+    fn batch_steps(&self) -> u32 {
+        let words = 42 + 6 * self.max_rx_peers as u32 + 6 * u32::from(self.pace_bytes!=0);
+        BATCH_STEPS.min(STATIC_DESC_MAX / (words * 4))
+    }
+
+    fn check_shared_layout(&self, core: u32, bytes: u64, standalone: bool) -> Result<()> {
+        let ports = 3 * (self.modules.len()-1) as u64;
+        let table_end = ports * SHARED_TABLE_STRIDE;
+        let required = if standalone {
+            let batches = self.steps.div_ceil(self.batch_steps());
+            if table_end > self.command_offset() || batches>32 {
+                return Err("standalone NIC tables overlap commands or exceed 32 eDMA jobs".into());
+            }
+            self.command_offset() + u64::from(batches) * SHARED_EDMA_BATCH_STRIDE
+        } else {
+            let scale = if self.modules.len()>4 {ExchangeScale::QualifyFiveToEight} else {ExchangeScale::Standard};
+            if table_end * u64::from(n::prog::PROG_SLOTS) > scale.table_bytes() {
+                return Err("resident NIC tables exceed reservation".into());
+            }
+            scale.table_bytes()
+        };
+        if !core.is_multiple_of(4096) || !hbm_shared_ok(core,0,self.steps) ||
+            bytes<required || bytes>u64::from(n::prog::PROG_HBM_SHARED_END.saturating_sub(core)) {
+            return Err(format!("hbm_shared at {core:#x} has {bytes} bytes, need {required} in region 5").into());
+        }
+        Ok(())
     }
 
     pub fn expected_arrivals_for_card(&self, card_idx: usize) -> u32 {
@@ -620,7 +697,7 @@ impl ProgExchangePlan {
             .collect()
     }
 
-    /// Unique unordered hardware pairs `(card_i, card_j, sub)` that need live IB QPs.
+    /// Both directed QP endpoints for every unique physical link.
     /// Every payload port on `(src -> dst, sub)` requires a connected QP on both sides
     /// `(src -> dst, sub)` and `(dst -> src, sub)` even when only one side sends on `sub`.
     pub fn required_qp_links(&self) -> Vec<(usize, usize, u8, ScaleUpLink)> {
@@ -691,6 +768,9 @@ impl ProgExchangePlan {
             self.sob_bounds.max_local_ack_per_port,
             PROG_MAX_LOCAL_SOBS
         );
+        let _ = writeln!(s, "  eDMA layout   : table_end={} command_offset={} batch_steps={} jobs={}",
+            (self.modules.len()-1) as u64*3*SHARED_TABLE_STRIDE,self.command_offset(),
+            self.batch_steps(),self.steps.div_ceil(self.batch_steps()));
         let _ = writeln!(s, "  Roles & ports :");
         for (c, &m) in self.modules.iter().enumerate() {
             let role_s = match self.roles[c] {
@@ -743,20 +823,28 @@ impl ProgExchangePlan {
 /// For any fixed `(size_idx, src_card, offset)`:
 /// - `poison_byte(size_idx, src_card, offset)` uses `step_tag = 0`,
 /// - steps `0..=253` use distinct non-zero `step_tag = (step % 254) + 1`,
+/// - later steps carry the wrap count on alternate bytes,
 ///
 /// so every step `0..200` differs from poison AND from every other step at **every single byte**.
 #[inline]
 pub const fn exchange_pattern_byte(size_idx: u8, src_card: u8, step: u32, offset: usize) -> u8 {
-    let step_tag = ((step % 254) as u8) + 1;
+    // Preserve the original 254-step digit cycle. Even and odd
+    // offsets carry distinct digits so the same-bank predecessor and a
+    // full 254-step-old shard cannot both match.
+    let digit = if offset & 1 == 0 { step % 254 } else { (step % 254 + step / 254) % 254 };
+    let step_tag = digit as u8 + 1;
     let base = exchange_poison_byte(size_idx, src_card, offset);
     base ^ step_tag
 }
 
-/// Deterministic poison byte distinct from every step `0..=253` at every offset.
+/// Deterministic poison byte distinct from every step at every offset.
 #[inline]
 pub const fn exchange_poison_byte(size_idx: u8, src_card: u8, offset: usize) -> u8 {
     let sm = size_idx.wrapping_add(1).wrapping_mul(0x1d);
-    let cm = src_card.wrapping_add(1).wrapping_mul(0x37);
+    // Vary the sender salt across each four-byte word so that a
+    // different sender and step cannot cancel each other under XOR.
+    let salt = src_card.wrapping_add(1).wrapping_mul(0x37);
+    let cm = if offset & 2 == 0 { salt } else { salt.rotate_left(1) };
     let o0 = (offset as u8).wrapping_mul(0x9d);
     let o1 = ((offset >> 8) as u8).wrapping_mul(0x53);
     let o2 = ((offset >> 16) as u8).wrapping_mul(0x1f);
@@ -853,9 +941,14 @@ pub fn build_card_edma_batch(
     batch_end: u32,
     hbm_va: u64,
 ) -> Result<[Vec<u32>; 5]> {
+    edma_batch(plan,card_idx,payload_bytes,batch_start,batch_end,hbm_va,false)
+}
+
+fn edma_batch(plan: &ProgExchangePlan, card_idx: usize, payload_bytes: u32,
+    batch_start: u32, batch_end: u32, hbm_va: u64, direct: bool) -> Result<[Vec<u32>;5]> {
     if batch_start >= batch_end
         || batch_end > plan.steps
-        || batch_end - batch_start > BATCH_STEPS
+        || batch_end - batch_start > plan.batch_steps()
     {
         return Err("invalid prog-exchange compute_edma batch range".into());
     }
@@ -1012,10 +1105,17 @@ pub fn build_card_edma_batch(
                     ts_start as u32,
                     (ts_start >> 32) as u32,
                 ]);
-                // 3. Raise trig[0..=2][k % 3] += 1 (launches all 3*P ports simultaneously!).
-                for &trig_base in &trig_bases {
-                    let trig_lbw = trig_base + (cur_tb << 2);
-                    eng0.extend_from_slice(&[SOB_ADD_ONE, PKT_MSG_LONG_MB_CTL, trig_lbw, LBW_HI32]);
+                if direct {
+                    // No NIC is armed. Supply the same threshold in one
+                    // local message to time the monitor/fence return path.
+                    let arrival = n::sm2::sob_add(i16::try_from(expected_arr)?)
+                        .map_err(|e| format!("invalid direct arrival {e:?}"))?;
+                    eng0.extend_from_slice(&[arrival,PKT_MSG_LONG_MB_CTL,arr_lbw,LBW_HI32]);
+                } else {
+                    for &trig_base in &trig_bases {
+                        let trig_lbw = trig_base + (cur_tb << 2);
+                        eng0.extend_from_slice(&[SOB_ADD_ONE, PKT_MSG_LONG_MB_CTL, trig_lbw, LBW_HI32]);
+                    }
                 }
                 // 4. Stall on CP_FENCE3 until all P*3 stripes from all peers arrive (in any order).
                 eng0.extend_from_slice(&qman_fence3());
@@ -1200,6 +1300,10 @@ pub trait ProgExchangeFabric {
 
     fn qpn(&self, src: usize, dst: usize, sub: u8) -> Result<u32>;
     fn read_ctrl(&self, card: usize, hw_port: u8) -> Result<n::Ctrl>;
+    fn read_ctrl_status(&self, card: usize, hw_port: u8) -> Result<(u32, u32)> {
+        let ctrl = self.read_ctrl(card, hw_port)?;
+        Ok((ctrl.state, ctrl.fault))
+    }
     fn read_prog_ctrl(&self, card: usize, hw_port: u8) -> Result<ProgCtrl>;
     fn read_prog_dir_entry(&self, card: usize, hw_port: u8, prog_id: u32) -> Result<ProgDirEntry>;
     fn read_prog_markers(&self, card: usize, hw_port: u8) -> Result<[u32; 8]>;
@@ -1249,6 +1353,8 @@ pub trait ProgExchangeFabric {
     }
 }
 
+mod timing;
+use timing::Path as TimingPath;
 mod transport;
 pub(in crate::runtime) use transport::check_closed;
 use transport::*;
@@ -1258,6 +1364,11 @@ pub fn execute_prog_exchange(
     plan: &ProgExchangePlan,
     fab: &mut impl ProgExchangeFabric,
 ) -> ProgExchangeOutcome {
+    execute_cases(plan,fab,None)
+}
+
+fn execute_cases<F: ProgExchangeFabric>(plan: &ProgExchangePlan, fab: &mut F,
+    sample: Option<timing::Sample<F>>) -> ProgExchangeOutcome {
     let start = Instant::now();
     let hard_deadline = start + Duration::from_secs(plan.timeout_secs);
     let n_cards = plan.modules.len();
@@ -1271,12 +1382,24 @@ pub fn execute_prog_exchange(
     let mut behavior_error: Option<String> = None;
     let mut hw_error: Option<String> = None;
 
+    if let Err(error) = check_arenas(plan,fab,true) {
+        return ProgExchangeOutcome {wiring_links_verified,cases,total_exchanges,total_bytes_checked,
+            total_byte_mismatches,drain:DrainState::NotNeeded,behavior_error,
+            hw_error:Some(error.to_string()),elapsed:start.elapsed()};
+    }
     let run_res: std::result::Result<(), (bool, String)> = (|| {
         let bound_meta = bind_and_probe(plan, fab, hard_deadline, &mut wiring_links_verified, true)?;
 
         // ---- Stage 3: Execute every payload size as a full card-started chained run ----
-        let exp_local_acks = expected_local_acks(plan.steps);
-        for (size_idx, &payload_bytes) in plan.sizes.iter().enumerate() {
+        let trials = if sample.is_some() { timing::trials() }
+            else { plan.sizes.iter().copied().map(timing::Trial::wire).collect() };
+        let mut split = timing::Split::default();
+        for (size_idx, trial) in trials.into_iter().enumerate() {
+            let payload_bytes = trial.bytes;
+            let control = trial.path!=TimingPath::Wire;
+            let direct = trial.path==TimingPath::Direct;
+            let ports = if direct { &[][..] } else { &plan.active_ports[..] };
+            let exp_local_acks = if control {0} else {expected_local_acks(plan.steps)};
             let size_u8 = size_idx as u8;
             let aligned = aligned_copy_bytes(payload_bytes) as usize;
             let prog_slot = (size_idx as u32) % 24;
@@ -1321,7 +1444,9 @@ pub fn execute_prog_exchange(
                     let mut snap_poison = vec![0x99u8; total_snap_slots * snap_stride];
                     for k in 0..plan.steps as usize {
                         for (slot, &src_c) in plan.rx_senders[c].iter().enumerate() {
-                            let p = build_rx_poison_buffer(size_u8, src_c as u8, aligned);
+                            // A control must copy the unchanged RX poison.
+                            let mut p = build_rx_poison_buffer(size_u8, src_c as u8, aligned);
+                            if control { for b in &mut p { *b = !*b; } }
                             let base = (k * plan.max_rx_peers + slot) * snap_stride;
                             snap_poison[base..base + aligned].copy_from_slice(&p);
                         }
@@ -1334,17 +1459,15 @@ pub fn execute_prog_exchange(
             // 3b. Build, validate, upload, and REGISTER resident descriptor tables on all active ports.
             let mut reg_gens: BTreeMap<(usize, u8), u32> = BTreeMap::new();
             let mut pulses_before: BTreeMap<(usize, u8), u64> = BTreeMap::new();
-            for p in &plan.active_ports {
+            for p in ports {
                 let hw = p.link.local_port;
                 let (owner, lease, _) = &bound_meta[&(p.src_card, hw)];
-                let descs = build_port_descs(
-                    plan,
-                    *p,
-                    payload_bytes,
-                    fab.hbm_va(p.src_card),
-                    fab.hbm_va(p.dst_card),
-                )
-                .map_err(|e| (false, e.to_string()))?;
+                let descs = if control {
+                    timing::echo(plan.steps)
+                } else {
+                    build_port_descs(plan,*p,payload_bytes,fab.hbm_va(p.src_card),fab.hbm_va(p.dst_card))
+                        .map_err(|e| (false,e.to_string()))?
+                };
                 let trig_base = trig_base_for_lane(p.trig_lane).unwrap();
                 validate_desc_table(owner, lease, trig_base, &descs).map_err(|e| {
                     (
@@ -1376,6 +1499,8 @@ pub fn execute_prog_exchange(
                     trig_base,
                     0,
                 );
+                cmd.validate(owner,lease,bound_meta[&key].2,seq)
+                    .map_err(|e| (false,format!("card {} hw {hw} invalid REGISTER {e:?}",p.src_card)))?;
                 fab.write_prog_cmd(p.src_card, hw, cmd)
                     .map_err(|e| (false, e.to_string()))?;
                 fab.publish_prog_arm(p.src_card, hw, seq)
@@ -1399,12 +1524,12 @@ pub fn execute_prog_exchange(
             let mut card_jobs: Vec<Vec<Job>> = vec![Vec::new(); n_cards];
             for (c, jobs) in card_jobs.iter_mut().enumerate().take(n_cards) {
                 let hbm_va = fab.hbm_va(c);
-                let mut offset = SHARED_EDMA_BASE_OFF;
+                let mut offset = plan.command_offset();
                 let mut bstart = 0u32;
                 while bstart < plan.steps {
-                    let bend = (bstart + BATCH_STEPS).min(plan.steps);
+                    let bend = (bstart + plan.batch_steps()).min(plan.steps);
                     let progs =
-                        build_card_edma_batch(plan, c, payload_bytes, bstart, bend, hbm_va)
+                        edma_batch(plan,c,payload_bytes,bstart,bend,hbm_va,direct)
                             .map_err(|e| (false, e.to_string()))?;
                     let job = fab
                         .upload_compute_edma_programs(c, offset, &progs)
@@ -1415,9 +1540,12 @@ pub fn execute_prog_exchange(
                 }
             }
 
+            let mut capture = sample.map(|read| timing::Capture::start(fab,n_cards,read,trial))
+                .transpose().map_err(|e| (false,e.to_string()))?;
+
             // 3d. Issue ONE short DCCM LAUNCH command per active port across all cards.
             let mut launch_seqs: BTreeMap<(usize, u8), u32> = BTreeMap::new();
-            for p in &plan.active_ports {
+            for p in ports {
                 let hw = p.link.local_port;
                 let key = (p.src_card, hw);
                 let prog_gen = reg_gens[&key];
@@ -1434,7 +1562,7 @@ pub fn execute_prog_exchange(
             //     its first slot (trig[lane][0]) BEFORE dispatching the first compute trigger!
             if plan.wait_armed {
                 let arm_dl = hard_deadline.min(Instant::now() + Duration::from_secs(1));
-                for p in &plan.active_ports {
+                for p in ports {
                     let hw = p.link.local_port;
                     let watched_sob = G2CF_NET_SOB_BASE + NET_TRIG_OFFSET + p.trig_lane * 3;
                     loop {
@@ -1478,7 +1606,9 @@ pub fn execute_prog_exchange(
                     1u8
                 }
             });
+            if trial.reverse { dispatch_order.reverse(); }
             for c in dispatch_order {
+                if let Some(cap) = &mut capture { cap.submitting(c); }
                 match fab.dispatch_compute_edma_chain(c, &card_jobs[c]) {
                     Ok(target) => active_cgs[c] = Some(target),
                     Err(e) => {
@@ -1491,6 +1621,7 @@ pub fn execute_prog_exchange(
                         ));
                     }
                 }
+                if let Some(cap) = &mut capture { cap.submitted(c); }
             }
 
             // 3g. Wait (bounded) for all cards' compute CGs, all active NIC ARCs, and all local ACKs.
@@ -1511,7 +1642,7 @@ pub fn execute_prog_exchange(
                         }
                     }
                 }
-                for p in &plan.active_ports {
+                for p in ports {
                     let ctrl = fab
                         .read_ctrl(p.src_card, p.link.local_port)
                         .map_err(|e| (false, e.to_string()))?;
@@ -1544,7 +1675,7 @@ pub fn execute_prog_exchange(
 
             // Wait for every active NIC ARC to retire all `steps` markers & return to IDLE,
             // AND verify exact cumulative pulses and local_ack_sob count!
-            for p in &plan.active_ports {
+            for p in ports {
                 let hw = p.link.local_port;
                 let key = (p.src_card, hw);
                 let seq = launch_seqs[&key];
@@ -1639,6 +1770,9 @@ pub fn execute_prog_exchange(
                     .map_err(|e| (true, format!("card {c} post-size monitor audit failed: {e}")))?;
             }
 
+            if let (Some(cap),Some(read)) = (&mut capture,sample) {
+                cap.finish(fab,read).map_err(|e| (false,e.to_string()))?;
+            }
             // 3i. Download and verify EVERY SINGLE BYTE OF EVERY STEP (plus trailing guard bytes
             //     for unaligned sizes!) on every receiving card!
             let mut case_bytes_checked = 0u64;
@@ -1660,7 +1794,7 @@ pub fn execute_prog_exchange(
                         let base = ((k as usize) * plan.max_rx_peers + slot) * snap_stride;
                         let slice = &snap[base..base + aligned];
                         for (off, &got) in slice.iter().enumerate() {
-                            let exp = if off < p_len {
+                            let exp = if !control && off < p_len {
                                 exchange_pattern_byte(size_u8, src_c as u8, k, off)
                             } else {
                                 exchange_poison_byte(size_u8, src_c as u8, off)
@@ -1680,7 +1814,7 @@ pub fn execute_prog_exchange(
                     }
                 }
             }
-            total_bytes_checked += case_bytes_checked;
+            if !control { total_bytes_checked += case_bytes_checked; }
             total_byte_mismatches += case_mismatches;
             if let Some(m) = first_mismatch {
                 return Err((
@@ -1701,6 +1835,9 @@ pub fn execute_prog_exchange(
                         .map_err(|e| (true, format!("card {c} size={payload_bytes}B: {e}")))?;
                 let stats = CardClockStats::from_samples(&deltas, &gaps)
                     .map_err(|e| (true, format!("card {c}: {e}")))?;
+                if let Some(cap) = &mut capture {
+                    cap.record(c,plan.modules[c],&raw_ts,&stats).map_err(|e| (true,e.to_string()))?;
+                }
                 let role_tag = match plan.roles[c] {
                     CardRole::PayloadSender { .. } => "sender_rtt".to_owned(),
                     CardRole::PayloadReceiver { .. } => {
@@ -1714,6 +1851,15 @@ pub fn execute_prog_exchange(
                 per_card_stats.push((plan.modules[c], role_tag, stats));
             }
 
+            if let Some(cap) = capture {
+                split.add(trial,cap,&per_card_stats);
+                if control {
+                    for (module,_,stats) in &per_card_stats {
+                        println!("{}",stats.format_lines(&format!("mod{module}_{}",trial.label())));
+                    }
+                    continue;
+                }
+            }
             let primary_stats = per_card_stats[0].2.clone();
             let rest_p50 = primary_stats
                 .rest
@@ -1747,6 +1893,8 @@ pub fn execute_prog_exchange(
             cases.push(report);
             total_exchanges += u64::from(plan.steps);
         }
+
+        if sample.is_some() { split.report(&plan.modules).map_err(|e| (true,e.to_string()))?; }
 
         // ---- Stage 4: Final monitor, arrival-after-drain, and 24-port non-interference audit ----
         fab.poll_progress().map_err(|e| (false, e.to_string()))?;
@@ -1802,8 +1950,55 @@ pub fn execute_prog_exchange(
 
 /// Top-level entry point for `g2cf-net prog-exchange`.
 pub fn run_prog_exchange(cfg: ProgExchangeConfig) -> Result<ProgExchangeOutcome> {
+    ExchangeScale::Standard.run_prog_exchange(cfg)
+}
+
+impl ExchangeScale {
+    /// Standalone eDMA qualification with this group size policy.
+    pub fn run_prog_exchange(self, cfg: ProgExchangeConfig) -> Result<ProgExchangeOutcome> {
+        run_standalone(cfg,false,self)
+    }
+}
+
+/// Repeat the standalone all-to-all path with local controls and a reversed
+/// host submission order. The pinned NIC program and wire packets are unchanged.
+/// This diagnostic fixes the payload sweep and requires at least two steps.
+pub fn run_breakdown(mut cfg: ProgExchangeConfig) -> Result<ProgExchangeOutcome> {
+    if cfg.mode!=ExchangeMode::AllToAll || cfg.steps<2 || !cfg.wait_armed ||
+        cfg.pace_us!=0 || cfg.prog_sha.is_some() {
+        return Err("breakdown requires pre-armed pinned all-to-all, at least two steps and zero pacing".into());
+    }
+    cfg.sizes = timing::SIZES.to_vec();
+    run_standalone(cfg,true,ExchangeScale::Standard)
+}
+
+fn run_standalone(cfg: ProgExchangeConfig, breakdown: bool, scale: ExchangeScale) -> Result<ProgExchangeOutcome> {
     install_graceful_shutdown();
-    let plan = ProgExchangePlan::build(&cfg)?;
+    let plan = ProgExchangePlan::build_for_scale(&cfg,scale)?;
+    if scale==ExchangeScale::QualifyFiveToEight {
+        // Exercise every actual batch boundary and the exact static ECB
+        // footprint before acquiring any device. Address relocation leaves
+        // packet lengths and rank counts unchanged.
+        for c in 0..plan.modules.len() {
+            let mut start = 0;
+            while start<plan.steps {
+                let end = (start+plan.batch_steps()).min(plan.steps);
+                let progs = build_card_edma_batch(&plan,c,plan.sizes[0],start,end,0x1001_6002_0000_0000)?;
+                let bytes = progs[0].len()*4;
+                let ecb = super::nic_card::build_edma_static_ecb(u32::try_from(bytes)?);
+                let reserved = ((5*bytes).next_multiple_of(256)+ecb.len()*4).next_multiple_of(4096);
+                if reserved as u64 > SHARED_EDMA_BATCH_STRIDE {
+                    return Err(format!("eDMA batch {start}..{end} needs {reserved} shared bytes").into());
+                }
+                start=end;
+            }
+        }
+    }
+    if breakdown && cfg.dry_run {
+        for trial in timing::trials() {
+            println!("DRY_RUN path={} bytes={} reverse={} steps={}",trial.label(),trial.bytes,trial.reverse,plan.steps);
+        }
+    }
     if cfg.dry_run {
         print!("{}", plan.format_dry_run());
         return Ok(ProgExchangeOutcome {
@@ -1820,7 +2015,8 @@ pub fn run_prog_exchange(cfg: ProgExchangeConfig) -> Result<ProgExchangeOutcome>
     }
 
     let (mut fab, pre_health) = connect(&plan, cfg.prog_sha.as_deref())?;
-    let mut out = execute_prog_exchange(&plan, &mut fab);
+    let mut out = if breakdown { execute_cases(&plan,&mut fab,Some(timing::sample)) }
+        else { execute_prog_exchange(&plan,&mut fab) };
     if let Err(err) = disconnect(fab, &pre_health, false) {
         out.hw_error.get_or_insert_with(|| err.to_string());
     }
@@ -2018,6 +2214,7 @@ mod tests {
         hbm: Vec<u8>,
         shared_va: u64,
         shared_core: u32,
+        shared_len: u64,
         shared_mem: BTreeMap<u64, Vec<u8>>,
         sobs: [u16; 64],
         max_sobs: [u16; 64],
@@ -2041,8 +2238,9 @@ mod tests {
             Self {
                 hbm_va: 0x1001_6000_2000_0000 + (card_idx as u64) * 0x4000_0000,
                 hbm: vec![0u8; hbm_bytes as usize],
-                shared_va: 0x1001_6000_1000_0000 + (card_idx as u64) * 0x0100_0000,
+                shared_va: 0x1001_6000_5000_0000,
                 shared_core: 0x5000_0000,
+                shared_len: 2 << 20,
                 shared_mem: BTreeMap::new(),
                 sobs: [0; 64],
                 max_sobs: [0; 64],
@@ -2087,7 +2285,7 @@ mod tests {
 
     /// Multi-card packet-executing offline fabric simulator:
     /// executes EVERY encoded `compute_edma` QMAN packet and EVERY encoded `NET_PROG_RING`
-    /// (`WtdDesc::slot_program`) packet across 2..=4 cards, routes EVERY SOB write through
+    /// (`WtdDesc::slot_program`) packet across 2..=8 cards, routes EVERY SOB write through
     /// `sob_apply_write` (overflow/underflow -> `"card reset"`), models out-of-order wire
     /// delivery, and tracks exact SOB high-water marks.
     struct FakeMultiCardFabric {
@@ -2277,9 +2475,11 @@ mod tests {
                 arc.ring_pi = (arc.ring_pi + 1) & 7;
                 arc.in_flight += 1;
                 arc.prog_issued += 1;
-                let wq_mask = (arc.lease.wq_size.min(256)) - 1;
-                arc.wqe_index = (arc.wqe_index + 1) & wq_mask;
-                arc.prog_ctrl.wqe_index = arc.wqe_index;
+                if d.flags & n::prog::DESC_FLAG_LOCAL_SIGNAL==0 {
+                    let wq_mask = (arc.lease.wq_size.min(256)) - 1;
+                    arc.wqe_index = (arc.wqe_index + 1) & wq_mask;
+                    arc.prog_ctrl.wqe_index = arc.wqe_index;
+                }
             }
             Ok(())
         }
@@ -2725,8 +2925,8 @@ mod tests {
         fn shared_core_addr(&self, card: usize) -> u32 {
             self.cards[card].shared_core
         }
-        fn shared_bytes(&self, _card: usize) -> u64 {
-            2 << 20
+        fn shared_bytes(&self, card: usize) -> u64 {
+            self.cards[card].shared_len
         }
         fn qpn(&self, src: usize, dst: usize, sub: u8) -> Result<u32> {
             self.qpn_map
@@ -2928,6 +3128,10 @@ mod tests {
                         a.active_mon_row = ent.mon_row;
                         a.active_trig_base = ent.trig_sob_base;
                         a.prog_total = ent.count;
+                        // The firmware indexes slots by per-launch issued
+                        // and retired counts. The WQE cursor stays on the QP.
+                        a.ring_pi = 0;
+                        a.ring_ci = 0;
                         a.prog_issued = 0;
                         a.prog_retired = 0;
                         a.prog_launch_seq = seq;
@@ -3026,7 +3230,7 @@ mod tests {
         }
         fn upload(&mut self, card: usize, dst_va: u64, data: &[u8]) -> Result<()> {
             if dst_va >= self.cards[card].shared_va
-                && dst_va < self.cards[card].shared_va + (2 << 20)
+                && dst_va.checked_add(data.len() as u64).is_some_and(|end| end <= self.cards[card].shared_va + self.shared_bytes(card))
             {
                 self.cards[card].shared_mem.insert(dst_va, data.to_vec());
                 return Ok(());
@@ -3045,6 +3249,18 @@ mod tests {
             shared_offset: u64,
             programs: &[Vec<u32>; 5],
         ) -> Result<Job> {
+            let bytes = programs[0].len()*4;
+            let ecb_len = crate::runtime::collective::nic_card::build_edma_static_ecb(bytes as u32).len()*4;
+            let len = ((5*bytes).next_multiple_of(256)+ecb_len).next_multiple_of(4096) as u64;
+            let start = self.shared_device_va(card)+shared_offset;
+            if bytes==0 || bytes>STATIC_DESC_MAX as usize || !bytes.is_multiple_of(8)
+                || programs.iter().any(|p| p.len()*4 != bytes)
+                || !shared_offset.is_multiple_of(4096) || len>SHARED_EDMA_BATCH_STRIDE
+                || shared_offset+len>self.shared_bytes(card)
+                || self.cards[card].shared_mem.iter().any(|(&base,table)|
+                    base<start+len && start<base+table.len() as u64) {
+                return Err("invalid or overlapping fake eDMA upload".into());
+            }
             let ecb = shared_offset as u32;
             self.cards[card].edma_store.insert(ecb, programs[0].clone());
             Ok(Job {
@@ -3058,6 +3274,7 @@ mod tests {
             })
         }
         fn dispatch_compute_edma_chain(&mut self, card: usize, jobs: &[Job]) -> Result<u64> {
+            if !(1..=32).contains(&jobs.len()) { return Err("invalid eDMA job count".into()); }
             for j in jobs {
                 let words = self.cards[card].edma_store[&j.ecb].clone();
                 self.cards[card].edma_jobs.push_back(words);
@@ -3081,7 +3298,8 @@ mod tests {
             _timeout: Duration,
         ) -> Result<bool> {
             self.step_all()?;
-            Ok(self.cards[card].cg_done >= target)
+            if self.cards[card].cg_done>target { return Err("unexpected CG overshoot".into()); }
+            Ok(self.cards[card].cg_done == target)
         }
         fn destroy_all_qps(&mut self) {
             if self.qps_alive {
@@ -3185,6 +3403,100 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn large_group_packet_replay_requires_opt_in_and_checks_every_link() -> Result<()> {
+        for (cards,mode) in [(5,ExchangeMode::AllToAll),(6,ExchangeMode::AllToAll),
+            (7,ExchangeMode::AllToAll),(8,ExchangeMode::AllToAll),(8,ExchangeMode::FanIn)] {
+            let long = cards==8 && mode==ExchangeMode::AllToAll;
+            let cfg = ProgExchangeConfig {modules:(0..cards).rev().collect(),mode,
+                sizes:vec![64,257],steps:if long {512} else {26},timeout_secs:120,
+                dry_run:true,..Default::default()};
+            assert!(ProgExchangePlan::build(&cfg).unwrap_err().to_string().contains("--qualify-5-8"));
+            let plan = ProgExchangePlan::build_for_scale(&cfg,ExchangeScale::QualifyFiveToEight)?;
+            let mut fab = FakeMultiCardFabric::new(&plan,WireDeliveryOrder::Reversed,FabricFaultMode::None);
+            let out = execute_prog_exchange(&plan,&mut fab);
+            assert_eq!(out.exit_code(),EXIT_PASS,"{cards} {mode:?} {out:?}");
+            assert_eq!(out.total_byte_mismatches,0);
+            assert_eq!(out.total_exchanges,2*u64::from(cfg.steps));
+            assert_eq!(out.wiring_links_verified,plan.active_ports.len());
+            let endpoints = if mode==ExchangeMode::AllToAll {usize::from(cards)} else {2};
+            assert_eq!(plan.required_qp_links().len(),3 * (usize::from(cards)-1) * endpoints);
+            assert!(fab.sob_reset_fault.is_none());
+            for (c,card) in fab.cards.iter().enumerate() {
+                assert_eq!(card.sobs,[0;64]);
+                assert_eq!(u32::from(card.max_sobs[SOB_ARR0_IDX as usize]),plan.expected_arrivals_for_card(c));
+                assert!(card.edma_store.keys().all(|&off| u64::from(off) >= LARGE_EDMA_BASE_OFF));
+                assert_eq!(card.shared_mem.len(),plan.active_ports_from(c).len());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_group_static_descriptor_edges_and_all_table_ranges() -> Result<()> {
+        for count in 2..=8 {
+            for pace_us in [0,40] {
+                let cfg = ProgExchangeConfig {modules:(0..count).collect(),steps:512,sizes:vec![64],
+                    pace_us,dry_run:true,..Default::default()};
+                let large = count>4;
+                let scale = if large {ExchangeScale::QualifyFiveToEight} else {ExchangeScale::Standard};
+                let plan = ProgExchangePlan::build_for_scale(&cfg,scale)?;
+                let cap = plan.batch_steps();
+                if count==8 { assert_eq!(cap,if pace_us==0 {24} else {22}); }
+                if !large {
+                    assert_eq!((cap,plan.command_offset()),(25,320<<10));
+                    assert!(ProgExchangePlan::build_for_scale(&cfg,ExchangeScale::QualifyFiveToEight).is_err());
+                }
+                let base = n::prog::PROG_HBM_SHARED_BASE;
+                let end = plan.command_offset()+u64::from(plan.steps.div_ceil(cap))*SHARED_EDMA_BATCH_STRIDE;
+                plan.check_shared_layout(base,end,true)?;
+                assert!(end<=2<<20 && plan.check_shared_layout(base,end-1,true).is_err());
+                assert!(plan.check_shared_layout(0x5fff_f000,end,true).is_err());
+                plan.check_shared_layout(base,scale.table_bytes(),false)?;
+                assert!(plan.check_shared_layout(base,scale.table_bytes()-1,false).is_err());
+                for port in &plan.active_ports {
+                    assert!((port.src_table_slot+1) as u64*SHARED_TABLE_STRIDE<=plan.command_offset());
+                }
+                let batch = |steps| build_card_edma_batch(&plan,0,64,1,1+steps,0x1001_6000_2000_0000);
+                let programs = batch(cap)?;
+                let bytes = (programs[0].len()*4) as u32;
+                assert_eq!(bytes,cap*4*(42+6*(u32::from(count)-1)+6*u32::from(pace_us!=0)));
+                assert!(bytes<=STATIC_DESC_MAX && (cap==25 || bytes+bytes/cap>STATIC_DESC_MAX));
+                assert!(batch(cap+1).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_group_rejects_short_last_card_before_issuing_any_work() -> Result<()> {
+        let cfg = ProgExchangeConfig {modules:(0..8).collect(),steps:2,sizes:vec![64],..Default::default()};
+        let plan = ProgExchangePlan::build_for_scale(&cfg,ExchangeScale::QualifyFiveToEight)?;
+        for shared in [false,true] {
+            let mut fab = FakeMultiCardFabric::new(&plan,WireDeliveryOrder::Fifo,FabricFaultMode::None);
+            if shared { fab.cards[7].shared_len = 672<<10; } else { fab.cards[7].hbm.pop(); }
+            let out = execute_prog_exchange(&plan,&mut fab);
+            assert_eq!(out.exit_code(),EXIT_HW_ERROR);
+            assert!(out.hw_error.unwrap().contains(if shared {"hbm_shared"} else {"global_hbm"}));
+            assert_eq!(out.wiring_links_verified,0);
+            assert!(fab.cards.iter().all(|c| c.clear_all_sobs_calls==0 && c.edma_store.is_empty()
+                && c.shared_mem.is_empty() && c.arcs.values().all(|a| a.ctrl.state==n::UNBOUND)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_group_unique_wire_tags_cover_all_512_steps() {
+        let mut tags = BTreeSet::new();
+        for src in 0..8 {
+            for k in 0..512 {
+                let bytes = build_tx_buffer(0,src,k,4);
+                assert!(bytes.iter().enumerate().all(|(off,&b)| b!=exchange_poison_byte(0,src,off)));
+                assert!(tags.insert(bytes));
+            }
+        }
     }
 
     #[test]
@@ -3501,6 +3813,28 @@ mod tests {
     }
 
     #[test]
+    fn exchange_abort_drains_only_published_targets_and_never_clears_on_uncertainty() {
+        let plan = ProgExchangePlan::build(&ProgExchangeConfig {
+            modules: vec![0,1], sizes: vec![4096], steps: 146, ..Default::default()
+        }).unwrap();
+        for (target,outcome) in [(127,DrainState::Drained),(128,DrainState::NotDrained),
+            (CG_TARGET_UNKNOWN,DrainState::NotDrained)] {
+            let mut fab = FakeMultiCardFabric::new(&plan, WireDeliveryOrder::Fifo, FabricFaultMode::None);
+            for (c,card) in fab.cards.iter_mut().enumerate() {
+                card.cg_seq=if c==0 {127} else {168};
+                card.cg_done=card.cg_seq;
+            }
+            let active = [Some(target),Some(168)];
+            assert_eq!(teardown_uncoordinated_all_cards(&plan,&mut fab,&mut BTreeMap::new(),&active),outcome);
+            assert_eq!(fab.destroy_qps_calls,1);
+            assert!(fab.sob_reset_fault.is_none());
+            for card in &fab.cards {
+                assert_eq!(card.clear_all_sobs_calls,u32::from(outcome==DrainState::Drained));
+            }
+        }
+    }
+
+    #[test]
     fn stop_during_unacknowledged_launch_preserves_all_counters() {
         let plan = ProgExchangePlan::build(&ProgExchangeConfig {
             modules: vec![0, 1], sizes: vec![4096], steps: 2, ..Default::default()
@@ -3668,6 +4002,35 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_controls_then_wire_use_the_same_fences_and_distinct_cursors() {
+        fn sample(f: &FakeMultiCardFabric, c: usize, _: Instant) -> Result<timing::Anchor> {
+            let tick = u64::from(f.cards[c].tick_cursor);
+            let lo = (tick-0x0100_0000*c as u64)*20;
+            Ok(timing::Anchor {tick,lo,hi:lo+40})
+        }
+        let plan = ProgExchangePlan::build(&ProgExchangeConfig {
+            modules:vec![0,1,2,3],steps:26,sizes:timing::SIZES.to_vec(),..Default::default()
+        }).unwrap();
+        let mut fab = FakeMultiCardFabric::new(&plan,WireDeliveryOrder::Reversed,FabricFaultMode::None);
+        let out = execute_cases(&plan,&mut fab,Some(sample));
+        assert_eq!(out.exit_code(),EXIT_PASS,"{out:?}");
+        assert_eq!(out.cases.len(),4);
+        assert_eq!(out.total_exchanges,4*26);
+        assert_eq!(out.total_bytes_checked,12*26*timing::SIZES.map(aligned_copy_bytes).map(u64::from).into_iter().sum::<u64>());
+        for (c,card) in fab.cards.iter().enumerate() {
+            assert_eq!(card.max_sobs[SOB_ARR0_IDX as usize],9);
+            assert_eq!(card.max_sobs[SOB_ARR1_IDX as usize],9);
+            assert!(card.sobs.iter().all(|&x| x==0));
+            for p in plan.active_ports_from(c) {
+                let a = &card.arcs[&p.link.local_port];
+                assert_eq!(a.prog_ctrl.pulses(),5*26);
+                assert_eq!(a.prog_ctrl.prog_runs,5);
+                assert_eq!(a.wqe_index,(1+4*26)%DEFAULT_WQ_SIZE);
+            }
+        }
+    }
+
+    #[test]
     fn helper_roles_are_refused_for_prog_exchange_multi_card_sessions() {
         let helper_policy = super::super::ownership::SessionPolicy {
             card_count: 4,
@@ -3697,4 +4060,13 @@ mod tests {
 
 pub mod session;
 mod stock;
-pub use stock::{run_tpc_exchange,run_mme_exchange};
+/// Check the exact override and binary pins without acquiring a device.
+/// Set `compact` for the combined MME and network image set.
+pub fn verify_reader_images(card_count: usize, compact: bool) -> Result<()> {
+    if crate::runtime::collective::nic_card::verify_joined_images(card_count)?!=compact {
+        return Err("use mme-sram-net.json for --waiter compact and compute-net.json for stock readers".into());
+    }
+    Ok(())
+}
+
+pub use stock::{run_arrival_trace,run_endurance,run_dag_edma_exchange,run_tpc_exchange,run_tpc_load_trace,run_mme_exchange,run_compact_exchange};

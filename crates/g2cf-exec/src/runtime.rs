@@ -65,6 +65,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CCB: u64 = 64 << 10;
 const STAGING: u64 = 8 << 20;
 const COMPUTE_INDEX: u32 = 1;
+const MME_REPORTS_DEFAULT: &str = "dca3b85620811966ad48de8a38e012b0b15af9c268b9440633087f37a33fda00";
 const MME_SRAM_B: &str = "26d0a54ac45332447ad3ac15ba38553566539019c040168747dc87fdc6147993";
 // Without G2CF_MME_EARLY_END and with 64 pitched rows.
 const MME_SRAM_B_64: &str = "bbd277507535dece55d1e35405271544efadf85b8a5c35acad4599891294a713";
@@ -336,7 +337,7 @@ fn validate_environment(images: Images) -> Result<()> {
                 // G2CF_MME_ASM_ECB=1, G2CF_MME_PROFILES=1, G2CF_MME_EARLY_END=1):
                 // G2R1 + paired ECB + direct-offset + deferred passthrough waits +
                 // G2P1 retained profiles + early end of Compact lists.
-                "dca3b85620811966ad48de8a38e012b0b15af9c268b9440633087f37a33fda00",
+                MME_REPORTS_DEFAULT,
                 // The same without profiles (G2CF_MME_PROFILES=0).
                 "41871b32a9e25e3dc91cbabb142bc327bf2eabbcb027b2291a9e026e52917e78",
                 // The default without the early end (G2CF_MME_EARLY_END=0).

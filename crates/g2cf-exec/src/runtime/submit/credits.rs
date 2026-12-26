@@ -191,6 +191,91 @@ impl Credits {
     }
 }
 
+/// Entirely encoded before LAUNCH. Partial observations free CG credits,
+/// and only whole retired batches free command bytes. Never block on one
+/// card while a peer may still need a publication to release its wait.
+pub(in crate::runtime) struct ExchangeQueue {
+    batches: Vec<(Vec<u32>,u32)>,
+    credits: Credits,
+    next: usize,
+    empty_refills: u32,
+}
+
+impl ExchangeQueue {
+    pub(in crate::runtime) fn new(state: CompletionGroupInfoV3, mut pi: u32, alignment: u32,
+        batches: Vec<(Vec<u32>,u32)>, expected: u32) -> Result<Self> {
+        let mut credits = Credits::new(state)?;
+        let mut count = 0u32;
+        for (words,n) in &batches {
+            let bytes = std::mem::size_of_val(words.as_slice());
+            pi = ring_parts(pi,bytes,alignment)?.2;
+            credits.required(bytes,*n)?;
+            count = count.checked_add(*n).ok_or("exchange batch count overflow")?;
+        }
+        // u64::MAX is the unknown-target sentinel on terminal teardown.
+        if count==0 || count!=expected || state.current_value.saturating_add(count.into())==u64::MAX {
+            return Err("invalid exchange publication count or final target".into());
+        }
+        credits.ring.try_reserve(batches.len())?;
+        Ok(Self {batches,credits,next:0,empty_refills:0})
+    }
+
+    pub(in crate::runtime) fn pending(&self) -> bool { self.next < self.batches.len() }
+
+    pub(in crate::runtime) fn stats(&self) -> (u32,u32,u32,usize) {
+        let s = &self.credits.stats;
+        (s.submissions,self.empty_refills,s.peak_credits,s.peak_ring_bytes)
+    }
+
+    pub(in crate::runtime) fn published(&self) -> u64 { self.credits.published() }
+
+    fn observe(&mut self, now: CompletionGroupInfoV3) -> Result<()> {
+        self.credits.observe(now,self.credits.observed())
+    }
+
+    fn ready(&self) -> Result<Option<(u64,usize)>> {
+        let Some((words,n)) = self.batches.get(self.next) else { return Ok(None) };
+        let bytes = std::mem::size_of_val(words.as_slice());
+        let (need,target) = self.credits.required(bytes,*n)?;
+        Ok((need<=self.credits.observed()).then_some((target,bytes)))
+    }
+
+    // Call the same publication path in the packet model. Install the
+    // unknown sentinel before entering the driver, including on refills.
+    pub(in crate::runtime) fn issue_ready(&mut self, active: &mut Option<u64>,
+        publish: impl FnOnce(&[u32]) -> Result<()>) -> Result<bool> {
+        let Some((target,bytes)) = self.ready()? else { return Ok(false) };
+        *active = Some(u64::MAX);
+        publish(&self.batches[self.next].0)?;
+        if self.next!=0 && self.credits.observed()==self.published() { self.empty_refills+=1; }
+        self.credits.record(target,bytes);
+        self.next+=1;
+        *active = Some(target);
+        Ok(true)
+    }
+
+    pub(in crate::runtime) fn try_publish(&mut self, port: &mut Port, dev: &Device,
+        active: &mut Option<u64>) -> Result<bool> {
+        if self.pending() && self.ready()?.is_none() {
+            let mut now = CompletionGroupInfoV3::default();
+            // SAFETY: the joined session owns this CG. Read one bounded
+            // snapshot. A blocking wait could deadlock another card.
+            check("exchange CG info", unsafe { (dev.api.scal_completion_group_get_infoV3)(port.cg,&mut now) })?;
+            self.observe(now)?;
+            // Do not recycle command storage before the completion
+            // observation is ordered against the next host ring write.
+            fence(Ordering::SeqCst);
+        }
+        self.issue_ready(active,|words| port.publish(dev,words).map(|_| ()))
+    }
+
+    pub(in crate::runtime) fn model_progress(&mut self, completed: u64) -> Result<()> {
+        let mut state = self.credits.initial;
+        state.current_value = completed;
+        self.observe(state)
+    }
+}
+
 impl Session {
     pub(in crate::runtime) fn stream_compute(
         &mut self,
@@ -251,6 +336,53 @@ mod tests {
             force_order_inc_value: 1,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn exchange_prefix_uses_both_budgets_and_preserves_uncertain_target() -> Result<()> {
+        let batches = vec![(vec![0;8192],42),(vec![0;8192],42),(vec![0;16],20)];
+        let start = state(128,800);
+        let mut q = ExchangeQueue::new(start,u32::MAX-63,64,batches.clone(),104)?;
+        let mut active=None;
+        assert!(q.issue_ready(&mut active,|_| Ok(()))?);
+        assert_eq!(active,Some(842));
+        // 32 KiB + 32 KiB would leave no spare fetch. Partial CG
+        // progress cannot free the first batch's ring reservation.
+        q.observe(state(128,841))?;
+        assert!(!q.issue_ready(&mut active,|_| panic!("overwritten CCB"))?);
+        assert!(q.observe(state(128,840)).is_err());
+        assert!(q.observe(state(128,843)).is_err());
+        assert!(q.observe(state(127,842)).is_err());
+        q.observe(state(128,842))?;
+        assert!(q.issue_ready(&mut active,|_| Ok(()))?);
+        assert_eq!(q.stats(),(2,1,42,32768));
+        assert_eq!(active,Some(884));
+        assert!(q.issue_ready(&mut active,|_| Err("doorbell returned after submission".into())).is_err());
+        assert_eq!(active,Some(u64::MAX));
+        assert_eq!(q.published(),884);
+        assert!(ExchangeQueue::new(state(128,u64::MAX-104),0,64,batches.clone(),104).is_err());
+        assert!(ExchangeQueue::new(start,0,64,batches.clone(),103).is_err());
+        assert!(ExchangeQueue::new(start,1,64,batches,104).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_blocked_exchange_queue_does_not_block_a_peer_refill() -> Result<()> {
+        let make = || ExchangeQueue::new(state(128,10),0,64,vec![(vec![0;16],42);5],210);
+        let mut queues = [make()?,make()?];
+        let mut active = [None;2];
+        for _ in 0..4 {
+            for (q,t) in queues.iter_mut().zip(&mut active) {
+                q.issue_ready(t,|_| Ok(()))?;
+            }
+        }
+        assert_eq!(active,[Some(136);2]);
+        queues[1].model_progress(51)?;
+        assert!(!queues[0].issue_ready(&mut active[0],|_| panic!("no credits"))?);
+        assert!(queues[1].issue_ready(&mut active[1],|_| Ok(()))?);
+        assert_eq!(active,[Some(136),Some(178)]);
+        assert_eq!(queues[1].stats(),(4,0,127,256));
+        Ok(())
     }
 
     #[test]

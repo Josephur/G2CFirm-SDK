@@ -1,13 +1,27 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! One owner for all participating cards. The owner verifies each card's plan
-//! and prepares one compute submission per card. No host action releases a step.
+//! and prepares one compute graph per card. No host action releases a step.
+//!
+//! # Long programs
+//!
+//! One NIC registration spans the entire graph, including stock and Compact
+//! lists. At the standard CG depth a graph under 128 completions fits one
+//! submission. Larger graphs use batches of up to 42 complete barriers.
+//! [ExchangeSession::submit] fills each queue in turn while previous work
+//! runs. It keeps one credit and 256 bytes of the 64 KiB command ring free.
+//! Keep the submitting thread available. A delayed refill may stall the
+//! card. [ExchangeSession::queue_stats] reports observed empty refills.
+//! Inspect [Dag::exchange_window_increments] before opening a session.
+//! Cuts neither reset thresholds nor shorten any buffer lifetime. Final
+//! drain checks the whole graph. A fault or timeout cancels unpublished
+//! work and ends the group. No outputs can be used after an abort.
 //!
 //! # Publishing a shard and consuming the gather
 //!
 //! Build an [ExchangePlan] with each card's send span and each peer's receive
 //! span. Add `Operation::ExternalSignal(plan.signal_op(card, k)?)` after the
 //! producer, then `Operation::ExternalWait(plan.wait_op(card, k)?)` after the
-//! signal. Make every MME and TPC reader depend on that wait. The MME0 command
+//! signal. Make every eDMA, MME and TPC reader depend on that wait. The MME0 command
 //! processor waits for the whole gather and wakes MME1. A dependent TPC list
 //! consumes all 24 relay fences. Place independent work between the signal and
 //! wait, since the wait holds both MME queues and any later TPC relay. There
@@ -25,16 +39,44 @@
 //! work before [ExchangeSession::submit], or use [ExchangeSession::run].
 //!
 //! Compute owns SM2 SOBs 512..519 and monitors 640..663. Rows 640/641 are
-//! rearmed in order. Network monitors 768..791 track their port. Each trigger
+//! rearmed in order. Five eDMA ranks use 642..646 to wait independently.
+//! Each copy adds five to SOB 514, including idle ranks (maximum 32765).
+//! The compiler checks the whole program, including any extra local copies.
+//! Network monitors 768..791 track their port. Each trigger
 //! 792..800 peaks at one and is cleared by the following wait, or at drain.
-//! The wait subtracts at most nine arrivals from 801/802. Port ACKs 768..791
+//! The wait subtracts up to nine arrivals from 801/802 on two to four
+//! cards by default. Five through eight cards need explicit
+//! [ExchangeScale::QualifyFiveToEight] at open and use up to 21 arrivals.
+//! These group sizes remain unqualified on hardware. [ExchangeGraph::replay]
+//! and [ExchangeMemory::offline_for_cards] need no opt-in for offline use.
+//! Port ACKs 768..791
 //! peak at 32. Compute SOBs peak at 32766 (MME) and 32760 (TPC). Exact completion,
 //! marker, ACK and counter checks precede host clearing and slot reuse.
 //!
 //! Use [ExchangeSession::prepare_exchange] for plain lists or
-//! [ExchangeSession::prepare_tiled_exchange] for stock tiled mixed lists.
+//! [ExchangeSession::prepare_tiled_exchange] for tiled mixed lists.
 //! Both accept GEMM, FP32 stores, dense FP32 batches and paired reductions.
-//! [ExchangeSession::register_tiled] takes explicit scratch reuse spans.
+//! With the pinned `mme-sram-net.json` configuration they also accept
+//! [CompactMme](crate::packets::dag::Operation::CompactMme). Allocate words
+//! with [ExchangeSession::alloc_compact_routes]. Count one per physical MME
+//! descriptor pair, including a zero for each stock WD. Signals and waits
+//! consume none. Split a train into two nodes at an exchange, with the next
+//! route slice immediately following the first. Use
+//! [ExchangeSession::prepare_exchange_reusing] for explicit scratch spans.
+//!
+//! An independent TPC node immediately before an external wait can share
+//! its dispatch when both have just the same signal as predecessor. Place
+//! unrelated MME work after the wait to keep it off the arrival queue.
+//! An MME product before the wait delays the timestamp on that queue.
+//!
+//! # Five to eight cards (unqualified)
+//!
+//! Use [ExchangeSession::open_for_scale] with [ExchangeScale::QualifyFiveToEight],
+//! or [DagSession::open_exchange_for_scale] on every card before joining.
+//! This reserves 16 MiB for 24 table slots and 24 MiB for command pages.
+//! Leave room for old and new pages when replacing a program. A 32-bit NIC
+//! lease includes the 1 MiB prefix, one source and all destination buffers.
+//! Regular open calls preserve the two- to four-card layout.
 //!
 //! # Joining normal stock sessions
 //!
@@ -110,19 +152,38 @@ use super::*;
 use crate::{
     arena::{Arena, Span, SRAM_BYTES, SCAL_BARRIER_BYTES},
     packets::{Ccb, SyncPool, dag::{
-        Dag, ExchangeError, ExchangePlan, MAX_RESIDENT_PROGRAMS, Node, PlanPort,
+        CompactOwner, Dag, ExchangeError, ExchangePlan, Fusion, GraphNodes, KernelBinding,
+        MAX_RESIDENT_PROGRAMS, Node, OwnerPlan, PlanPort, Signaling,
         ProgramBoundarySpans, validate_cross_step_receive_reuse, verify_matching_schedule_digests,
     }},
     runtime::dag::{DagBinder, DagConfig, DagSession, PreparedDag, ResidentBuffer, RunReport, StagedKernel},
     tpc::Authenticated,
 };
 use g2cf_proto::network::sm2::SM2_BASE_64;
+use crate::runtime::submit::ExchangeQueue;
 
 pub(in crate::runtime) const PREFIX: u64 = 1 << 20;
-const COMMAND_BASE: u64 = 8 << 20;
+pub(in crate::runtime) const COMMAND_BASE: u64 = ExchangeScale::Standard.table_bytes();
+#[cfg(test)]
 const COMMAND_STRIDE: u64 = 1 << 20;
-pub(in crate::runtime) const SHARED: u64 = COMMAND_BASE + COMMAND_STRIDE * MAX_RESIDENT_PROGRAMS as u64;
+pub(in crate::runtime) const COMMAND_POOL: u64 = 24 << 20;
+#[cfg(test)]
+pub(in crate::runtime) const SHARED: u64 = COMMAND_BASE + COMMAND_POOL;
+// The live layout reserves three peers even for a two-card group.
+// Keep that stride and those schedule digests for every qualified size.
 const PORTS: usize = 9;
+const MAX_PORTS_PER_CARD: usize = 3 * (HLS2_MODULES - 1);
+
+fn table_offset(cards: usize, slot: usize, port: usize) -> Result<u64> {
+    if !(2..=HLS2_MODULES).contains(&cards) || slot >= MAX_RESIDENT_PROGRAMS
+        || port >= 3 * (cards - 1) {
+        return Err(ExchangeError::BadModules.into());
+    }
+    let stride = PORTS.max(3 * (cards - 1));
+    Ok((slot * stride + port) as u64 * SHARED_TABLE_STRIDE)
+}
+const _: () = assert!(SHARED_TABLE_STRIDE * MAX_PORTS_PER_CARD as u64 * MAX_RESIDENT_PROGRAMS as u64
+    <= ExchangeScale::QualifyFiveToEight.table_bytes());
 const _: () = assert!(SHARED_TABLE_STRIDE * PORTS as u64 * MAX_RESIDENT_PROGRAMS as u64 <= COMMAND_BASE);
 
 /// Card-local application arenas and two private empty-shard reservations.
@@ -142,6 +203,17 @@ pub struct ExchangeMemory {
 impl ExchangeMemory {
     /// Mirror the live partition on a synthetic HBM span without device access.
     pub fn offline(allocation: Span) -> Result<Self> {
+        Self::offline_for_cards(allocation, 4)
+    }
+
+    /// Prepare synthetic memory for a two- to eight-card packet replay.
+    /// Above four cards reserve two 64-byte sink lines for each of the
+    /// three links from each peer. Live qualification needs the same
+    /// number of peers on all cards and the explicit larger reservation.
+    pub fn offline_for_cards(allocation: Span, cards: usize) -> Result<Self> {
+        if !(2..=HLS2_MODULES).contains(&cards) {
+            return Err(ExchangeError::BadCardCount { cards }.into());
+        }
         let addr = allocation.address();
         if allocation.bytes() <= PREFIX || !addr.is_multiple_of(4096)
             || !safe_hbm_pool(addr as u32, (addr >> 32) as u32, u32::try_from(allocation.bytes())?)
@@ -152,7 +224,7 @@ impl ExchangeMemory {
             hbm: allocation.subspan(PREFIX, allocation.bytes()-PREFIX)?,
             sram: Arena::sram(SRAM_BYTES - SCAL_BARRIER_BYTES)?.backing(),
             dummy_tx: allocation.subspan(8192, 64)?,
-            dummy_rx: allocation.subspan(12288, ExchangePlan::dummy_sink_bytes(4))?,
+            dummy_rx: allocation.subspan(12288, ExchangePlan::dummy_sink_bytes(cards.max(4)))?,
         })
     }
 
@@ -161,16 +233,39 @@ impl ExchangeMemory {
     }
 }
 
+/// Lowering of the work between external signals and waits. Every policy
+/// retains the same route order and the same validated scratch lifetimes.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ExchangeLayout {
+    /// One publication per work node.
+    Plain,
+    /// Group consecutive work into mixed lists.
+    Mixed,
+    /// Pack eligible products into mixed lists by tile.
+    Tiled,
+}
+
+impl ExchangeLayout {
+    pub(in crate::runtime) fn signaling(self, depth: u32) -> Signaling {
+        match self {
+            Self::Plain => Signaling::PerNode,
+            Self::Mixed | Self::Tiled => Signaling::Fused {table: None, depth,
+                policy: if self == Self::Tiled {Fusion::TiledMixed} else {Fusion::MixedThroughput}},
+        }
+    }
+}
+
 /// One independently bound card graph. Order graphs by the plan's module
 /// list. Registration owns the compiled images and retains no caller borrow.
 pub struct ExchangeGraph<'a> {
     /// Complete schedule as agreed by this card, including peer addresses.
     pub plan: &'a ExchangePlan,
-    /// Stock mixed DAG, including closing nodes for an odd count.
+    /// Mixed DAG, including closing nodes for an odd count.
     pub nodes: Vec<Node>,
     /// Disjoint data ranges, excluding code, command tables and dummy spans.
     pub buffers: Vec<Span>,
-    /// Ordered scratch subranges in the data ranges.
+    /// Ordered scratch subranges, disjoint from receive destinations.
+    /// List a ping-pong receive slot by its exact span for network writes only.
     pub reuse: Vec<Span>,
     /// Offline code windows, or staged kernel attestations for live use.
     /// Live registration always resolves launches against the session's
@@ -189,6 +284,23 @@ impl ExchangeGraph<'_> {
     /// stock tiled MME/TPC lists with the same checked scratch reuse.
     pub fn compile_tiled(&self, card: usize, memory: ExchangeMemory, commands: Span) -> Result<Dag> {
         self.compile_in(card,memory,commands,memory.hbm,memory.hbm,true)
+    }
+
+    /// Compile offline with the table, completion depth and verified
+    /// capabilities of a Compact owner. Only the wire spans require NIC
+    /// leases. As for [Dag::new_tiled_mixed_routed_reusing], the caller
+    /// supplies the other disjoint data and kernel spans.
+    pub fn compile_routed(&self, card: usize, memory: ExchangeMemory, commands: Span,
+        owner: CompactOwner, layout: ExchangeLayout) -> Result<Dag> {
+        self.validate(card,memory)?;
+        let pool = SyncPool::new(SM2_BASE_64,512,8,640,24)?;
+        let input = GraphNodes::plain(&self.nodes).reusing(&self.reuse);
+        let staged: Vec<_> = self.kernels.iter().map(|&(w,k)| KernelBinding::from_authenticated(w,k)).collect();
+        let dag = OwnerPlan::new(&input,&self.buffers,&staged,&pool,Some(owner.table),
+            layout.signaling(owner.depth))?.compile(commands)?;
+        if let Some(plan) = dag.compact_plan() { plan.validate_caps(owner.caps)?; }
+        dag.exchange_window_increments(owner.depth)?;
+        Self::check_limits(dag)
     }
 
     pub(super) fn compile_in(&self, card: usize, memory: ExchangeMemory, commands: Span,
@@ -219,6 +331,9 @@ impl ExchangeGraph<'_> {
                 }
             }
         }
+        if !self.reuse.is_empty() {
+            self.check_receive_slots(card)?;
+        }
         if self.nodes.iter().any(|n| matches!(&n.op, crate::packets::dag::Operation::Tpc(t)
             if t.cache != crate::tpc::Cache::Prefetch)) {
             return Err("exchange programs require TPC instruction prefetch".into());
@@ -226,16 +341,62 @@ impl ExchangeGraph<'_> {
         Ok(())
     }
 
-    pub(in crate::runtime) fn check_limits(dag: Dag) -> Result<Dag> {
-        if dag.external_exchanges() == 0 || dag.increments() >= 128 {
-            return Err("exchange graph needs 1..512 wire steps and fewer than 128 compute credits".into());
+    // A peer can write ahead of our wait. Check the entire declared
+    // scratch extent, even when this tile writes only a subrange.
+    fn check_receive_slots(&self, card: usize) -> Result<()> {
+        let mut slots = vec![];
+        for &range in &self.reuse {
+            let mut count = 0;
+            for &rx in self.plan.steps().iter().flat_map(|s| s.recv_spans[card].iter().flatten()) {
+                if range == rx {
+                    count += 1;
+                } else if range.overlaps(rx) {
+                    return Err(format!("card {card} receive destination overlaps declared scratch reuse").into());
+                }
+            }
+            match count {
+                0 => {}
+                1 => return Err(format!("card {card} receive destination overlaps declared scratch reuse").into()),
+                _ => slots.push(range),
+            }
         }
+        // Repeated exact spans can describe dedicated ping-pong slots.
+        // Only the NIC can write them. The DAG checks intervening signals
+        // and readers. Timestamp writes are local even on an external node.
+        if !slots.is_empty() {
+            for node in &self.nodes {
+                let views = crate::packets::dag::accesses(&node.op,&self.buffers)?;
+                if views.iter().any(|a| a.write && !a.raw_bytes && slots.iter().any(|r| r.overlaps(a.span))) {
+                    return Err(format!("card {card} receive destination overlaps a local scratch write").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn check_limits(dag: Dag) -> Result<Dag> {
+        Self::check_submission(&dag)?;
         Ok(dag)
+    }
+
+    pub(in crate::runtime) fn check_submission(dag: &Dag) -> Result<()> {
+        if !(1..=PROG_MAX_EXCHANGES).contains(&dag.external_exchanges()) {
+            return Err("exchange graph needs 1..512 wire steps".into());
+        }
+        dag.exchange_window_increments(128)?;
+        Ok(())
     }
 }
 
+// Both image sets use the resident allocator. Fixed images are temporary
+// stock trace copies in separate scratch space.
+pub(in crate::runtime) enum ExchangeImage {
+    Fixed(Box<Dag>),
+    Resident(Box<PreparedDag>),
+}
+
 struct CardProgram {
-    dag: Dag,
+    image: ExchangeImage,
     boundary: ProgramBoundarySpans,
     digest: u64,
 }
@@ -266,8 +427,23 @@ fn residual_triggers(plan: &ExchangePlan) -> [u32; 9] {
 
 struct Armed {
     slot: usize,
-    ccbs: Vec<Ccb>,
+    queues: Vec<ExchangeQueue>,
+    baselines: Vec<Option<[g2cf_proto::mme_indirect::G2cfMmeCtrlV1;2]>>,
     deadline: Instant,
+}
+
+/// Host observations for one card during the last successful submission.
+/// An empty queue between observations may go undetected.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ExchangeQueueStats {
+    /// Compute doorbells, including the first.
+    pub submissions: u32,
+    /// Refills following an observation that all submitted work retired.
+    pub empty_refills: u32,
+    /// Peak outstanding completion credits based on observed retirements.
+    pub peak_credits: u32,
+    /// Peak padded command bytes still reserved.
+    pub peak_ring_bytes: usize,
 }
 
 /// Exclusive live owner. Call [Self::close] to see post-close reset checks.
@@ -282,6 +458,7 @@ pub struct ExchangeSession {
     slots: Vec<Option<Program>>,
     armed: Option<Armed>,
     active: Vec<Option<u64>>,
+    queue_stats: Vec<ExchangeQueueStats>,
     failed: Option<DrainState>,
     job_deadline: Option<Instant>,
 }
@@ -291,33 +468,51 @@ impl ExchangeSession {
     /// perform the isolated wiring proof. `hbm_bytes` excludes private storage.
     /// Install the CLI stop handlers separately if desired.
     pub fn open(modules: &[u8], hbm_bytes: u32, timeout_secs: u64) -> Result<Self> {
-        Self::topology(modules, timeout_secs)?;
-        let cards = modules.iter().map(|&m| DagSession::open_exchange(m, DagConfig::default(), hbm_bytes))
+        Self::open_for_scale(modules,hbm_bytes,timeout_secs,ExchangeScale::Standard)
+    }
+
+    /// Explicit larger-group qualification. Five to eight cards are unproven
+    /// on hardware. Every card reserves 16 MiB of tables plus 24 MiB of commands.
+    pub fn open_for_scale(modules: &[u8], hbm_bytes: u32, timeout_secs: u64, scale: ExchangeScale) -> Result<Self> {
+        Self::topology(modules, timeout_secs,scale)?;
+        let cards = modules.iter().map(|&m| DagSession::open_exchange_for_scale(m, DagConfig::default(), hbm_bytes,scale))
             .collect::<Result<Vec<_>>>()?;
         Self::join(cards, timeout_secs)
     }
 
-    fn topology(modules: &[u8], timeout_secs: u64) -> Result<ProgExchangePlan> {
-        let mut plan = ProgExchangePlan::build(&ProgExchangeConfig {
+    fn topology(modules: &[u8], timeout_secs: u64, scale: ExchangeScale) -> Result<ProgExchangePlan> {
+        let mut plan = ProgExchangePlan::build_for_scale(&ProgExchangeConfig {
             modules: modules.to_vec(), mode: ExchangeMode::AllToAll,
             steps: PROG_MAX_EXCHANGES, sizes: vec![4096], timeout_secs,
             ..Default::default()
-        })?;
+        },scale)?;
         // The wiring proof needs only the prefix. Each card supplies its own
         // full lease length, independently checked when building descriptors.
         plan.hbm_layout.total_hbm_bytes = PREFIX as u32;
         Ok(plan)
     }
 
-    /// Consume two to four [DagSession::open_exchange] sessions in plan order.
+    /// Consume sessions in plan order. The two- to four-card layout and
+    /// five- to eight-card qualification layout cannot be mixed. Only
+    /// [DagSession::open_exchange_for_scale] can allocate the latter.
     /// Keep one owner thread and one submitter for the group's whole lifetime.
     /// Join settles pending uploads. Drop any borrowed upload buffers first.
     /// Ordinary prepared DAGs and allocations remain valid across a join.
     pub fn join(mut sessions: Vec<DagSession>, timeout_secs: u64) -> Result<Self> {
         let modules = sessions.iter().map(|d| Ok(d.exchange_info()?.0.module_id))
             .collect::<Result<Vec<_>>>()?;
-        let topology = Self::topology(&modules,timeout_secs)?;
-        verify_prog_environment_for_cards(modules.len(), None)?;
+        let scale = sessions.first().ok_or("no exchange sessions")?.exchange_scale()?;
+        let topology = Self::topology(&modules,timeout_secs,scale)?;
+        for dag in &sessions {
+            if dag.exchange_scale()? != scale { return Err("inconsistent exchange group reservations".into()); }
+            let (_,allocation,tables) = dag.exchange_info()?;
+            ExchangeMemory::offline_for_cards(allocation,modules.len())?;
+            topology.check_shared_layout(tables.address() as u32,tables.bytes(),false)?;
+        }
+        let compact = crate::runtime::collective::nic_card::verify_joined_images(modules.len())?;
+        if sessions.iter().any(|d| d.has_compact_mme() != compact) {
+            return Err("joined MME image changed between open and join".into());
+        }
         let current = discover_cards_sysfs()?;
         for dag in &mut sessions {
             dag.join_ready(Duration::from_secs(timeout_secs))?;
@@ -337,12 +532,13 @@ impl ExchangeSession {
             fabric: Some(fab), health, topology, bindings: Bindings::new(),
             memory: vec![], sequences: BTreeMap::new(),
             slots: (0..MAX_RESIDENT_PROGRAMS).map(|_| None).collect(),
-            armed: None, active: vec![None; modules.len()], failed: None, job_deadline: None,
+            queue_stats: Vec::new(), armed: None, active: vec![None; modules.len()], failed: None, job_deadline: None,
         };
         let setup = (|| -> Result<()> {
             let fab = session.fabric.as_mut().unwrap();
+            check_arenas(&session.topology,fab,false)?;
             for c in 0..fab.card_count() {
-                let memory = ExchangeMemory::offline(fab.cards[c].dag()?.exchange_info()?.1)?;
+                let memory = ExchangeMemory::offline_for_cards(fab.cards[c].dag()?.exchange_info()?.1,modules.len())?;
                 fab.upload(c,memory.dummy_tx.address(), &[0;64])?;
                 session.memory.push(memory);
             }
@@ -421,6 +617,12 @@ impl ExchangeSession {
         self.local(card,|d| d.alloc_sram(bytes))
     }
 
+    /// Allocate the route words in the same private 256 MiB HBM window
+    /// as this card's Compact tables. Include one zero word per stock WD.
+    pub fn alloc_compact_routes(&mut self, card: usize, bytes: u64) -> Result<ResidentBuffer> {
+        self.local(card,|d| d.alloc_compact_routes(bytes))
+    }
+
     /// Stage one authenticated kernel in the session's private code pool.
     pub fn stage_kernel(&mut self, card: usize, kernel: &Authenticated<'_>) -> Result<StagedKernel> {
         self.local(card,|d| d.stage_kernel(kernel))
@@ -467,7 +669,7 @@ impl ExchangeSession {
     /// reuse supply [ExchangeGraph]s directly to [Self::register].
     pub fn prepare_exchange(&mut self, slot: u8, plans: &[&ExchangePlan],
         bind: impl FnMut(usize, &DagBinder<'_>) -> Result<Vec<Node>>) -> Result<()> {
-        self.prepare_bound(slot, plans, bind, false)
+        self.prepare_bound(slot, plans, bind, ExchangeLayout::Plain)
     }
 
     /// Like [Self::prepare_exchange], packing stock TPC and MME lists on
@@ -475,35 +677,57 @@ impl ExchangeSession {
     /// explicit graphs to declare ordered scratch reuse.
     pub fn prepare_tiled_exchange(&mut self, slot: u8, plans: &[&ExchangePlan],
         bind: impl FnMut(usize, &DagBinder<'_>) -> Result<Vec<Node>>) -> Result<()> {
-        self.prepare_bound(slot, plans, bind, true)
+        self.prepare_bound(slot, plans, bind, ExchangeLayout::Tiled)
     }
 
     fn prepare_bound(&mut self, slot: u8, plans: &[&ExchangePlan],
-        mut bind: impl FnMut(usize, &DagBinder<'_>) -> Result<Vec<Node>>, tiled: bool) -> Result<()> {
+        mut bind: impl FnMut(usize, &DagBinder<'_>) -> Result<Vec<Node>>, layout: ExchangeLayout) -> Result<()> {
+        self.prepare_exchange_reusing(slot,plans,layout,|c,binder| Ok((bind(c,binder)?,vec![])))
+    }
+
+    /// Bind each program and its ordered scratch spans together. Select
+    /// [ExchangeLayout::Mixed] or [ExchangeLayout::Tiled] for the corresponding
+    /// resident mixed pipeline with reuse. A train consumes one word per slot,
+    /// an ordinary matrix consumes one zero word per physical descriptor.
+    ///
+    /// Pass the same scratch spans to [DagBinder::with_tiled_reuse]. Supply
+    /// explicit edges from every previous reader to the next writer. In a
+    /// serial program, a rewrite of send source k must also depend on
+    /// `ExternalWait(k + 1)`. Wait k proves only the local gather. Hold the
+    /// final send and both sends of a two-in-flight pair through group drain.
+    /// Keep scratch disjoint from receive destinations, including unused
+    /// portions. See [ExchangeGraph::reuse] for dedicated receive slots.
+    pub fn prepare_exchange_reusing(&mut self, slot: u8, plans: &[&ExchangePlan], layout: ExchangeLayout,
+        mut bind: impl FnMut(usize, &DagBinder<'_>) -> Result<(Vec<Node>,Vec<Span>)>) -> Result<()> {
         self.idle()?;
         if plans.len() != self.memory.len() { return Err(ExchangeError::BadModules.into()); }
         let graphs = plans.iter().enumerate().map(|(c,&plan)| {
             let (binder,data) = self.card(c)?.exchange_binder()?;
-            Ok(ExchangeGraph {plan, nodes: bind(c,&binder)?, buffers:data.to_vec(),
-                reuse:vec![], kernels:vec![]})
+            let (nodes,reuse) = bind(c,&binder)?;
+            Ok(ExchangeGraph {plan, nodes, buffers:data.to_vec(),reuse,kernels:vec![]})
         }).collect::<Result<Vec<_>>>()?;
-        self.register_bound(slot, &graphs, tiled)
+        self.register_bound(slot, &graphs, layout)
     }
 
     /// Compile every card and check all leases, dependencies, schedule digests
     /// and cross-program aliases before uploading or publishing any REGISTER.
     /// Replaces an existing slot only when every card is idle.
     pub fn register(&mut self, slot: u8, graphs: &[ExchangeGraph<'_>]) -> Result<()> {
-        self.register_bound(slot, graphs, false)
+        self.register_bound(slot, graphs, ExchangeLayout::Plain)
     }
 
     /// Like [Self::register], using stock tiled mixed lists. Each exchange
     /// ends the current lists. Dependencies within each list use virtual SOBs.
     pub fn register_tiled(&mut self, slot: u8, graphs: &[ExchangeGraph<'_>]) -> Result<()> {
-        self.register_bound(slot, graphs, true)
+        self.register_bound(slot, graphs, ExchangeLayout::Tiled)
     }
 
-    fn register_bound(&mut self, slot: u8, graphs: &[ExchangeGraph<'_>], tiled: bool) -> Result<()> {
+    /// As [Self::register_tiled], leaving wide products at ordinary tile boundaries.
+    pub fn register_mixed(&mut self, slot: u8, graphs: &[ExchangeGraph<'_>]) -> Result<()> {
+        self.register_bound(slot,graphs,ExchangeLayout::Mixed)
+    }
+
+    fn register_bound(&mut self, slot: u8, graphs: &[ExchangeGraph<'_>], layout: ExchangeLayout) -> Result<()> {
         self.idle()?;
         let deadline = self.operation_deadline();
         let ix = usize::from(slot);
@@ -513,12 +737,10 @@ impl ExchangeSession {
         }
         let plan = graphs[0].plan;
         let fab = self.fabric.as_mut().unwrap();
-        let mut cards = vec![];
+        let mut builds = vec![];
         for (c, graph) in graphs.iter().enumerate() {
-            let base = fab.shared_device_va(c) + COMMAND_BASE + ix as u64 * COMMAND_STRIDE;
             graph.validate(c,self.memory[c])?;
-            let commands = Arena::hbm(base, COMMAND_STRIDE)?.backing();
-            let dag = ExchangeGraph::check_limits(fab.cards[c].dag()?.compile_exchange(graph, commands, tiled)?)?;
+            let build = fab.cards[c].dag()?.plan_exchange(graph,layout)?;
             let boundary = ProgramBoundarySpans::from_dag_nodes(
                 &graph.nodes, &graph.buffers, graph.plan.inter_step_barrier())?;
             let mut boundaries = vec![boundary.clone()];
@@ -528,14 +750,13 @@ impl ExchangeSession {
                 }
             }
             validate_cross_step_receive_reuse(&boundaries)?;
-            cards.push(CardProgram { dag, boundary,
-                digest: graph.plan.schedule_digest() });
+            builds.push((build,boundary,graph.plan.schedule_digest()));
         }
-        verify_matching_schedule_digests(&cards.iter().map(|p| p.digest).collect::<Vec<_>>())?;
+        verify_matching_schedule_digests(&builds.iter().map(|p| p.2).collect::<Vec<_>>())?;
         let mut tables = vec![];
         for (port, link) in plan.ports().iter().zip(&self.topology.active_ports) {
             if (port.src_card,port.dst_card,port.sub_nic,port.link) !=
-                (link.src_card,link.dst_card,link.sub_nic,link.link) || link.src_table_slot >= PORTS {
+                (link.src_card,link.dst_card,link.sub_nic,link.link) {
                 return Err(ExchangeError::BadModules.into());
             }
             if port.active_exchanges == 0 { continue; }
@@ -545,21 +766,33 @@ impl ExchangeSession {
             let (descs, crc) = plan.build_port_descs(c, port.dst_card, port.sub_nic)?;
             let trig = trig_base_for_lane(u32::from(port.sub_nic)).ok_or("bad lane")?;
             validate_desc_table(owner, lease, trig, &descs).map_err(|e| format!("invalid descriptor table {e:?}"))?;
-            let off = (ix * PORTS + link.src_table_slot) as u64 * SHARED_TABLE_STRIDE;
-            let lo = fab.shared_core_addr(c).checked_add(off as u32).ok_or("table overflow")?;
+            let off = table_offset(plan.card_count(),ix,link.src_table_slot)?;
+            if off+SHARED_TABLE_STRIDE>fab.shared_bytes(c) {
+                return Err(format!("card {c} slot {slot} table exceeds reserved shared HBM").into());
+            }
+            let lo = fab.shared_core_addr(c).checked_add(u32::try_from(off)?).ok_or("table overflow")?;
             let seq = next_seq(*self.sequences.get(&(c,hw)).unwrap_or(&0));
             let cmd = ProgCmd::register(seq, u32::from(slot), lo, port.active_exchanges, crc,
                 NET_MON_BASE + u32::from(hw), trig, plan.steps()[0].waiter.pack());
             cmd.validate(owner, lease, *qpn, seq).map_err(|e| format!("invalid REGISTER {e:?}"))?;
             tables.push((*port, cmd, off, serialize_descs(&descs)));
         }
+        let mut cards = vec![];
         let result = (|| -> Result<Vec<PortProgram>> {
-            for (c, card) in cards.iter().enumerate() {
+            for (c,(build,boundary,digest)) in builds.into_iter().enumerate() {
                 fab.check_stop()?;
                 if Instant::now() >= deadline { return Err("exchange job deadline".into()); }
-                let (span, data) = card.dag.image();
-                fab.upload(c, span.address(), data)?;
-                if fab.download(c, span.address(), data.len())? != data { return Err("command readback mismatch".into()); }
+                let image = fab.cards[c].dag_mut()?.stage_exchange(build)?;
+                cards.push(CardProgram { image,boundary,digest });
+            }
+            // The new tables own their references before an old table can
+            // be released, even for an identical slot replacement.
+            if let Some(old) = self.slots[ix].take() {
+                for (c,card) in old.cards.into_iter().enumerate() {
+                    if let ExchangeImage::Resident(p) = card.image {
+                        fab.cards[c].dag_mut()?.release(*p)?;
+                    }
+                }
             }
             let mut ports = vec![];
             for (port, cmd, off, table) in tables {
@@ -602,15 +835,16 @@ impl ExchangeSession {
         if self.slots.get(ix).and_then(Option::as_ref).is_none() {
             return Err(ExchangeError::BadProgramSlot {slot}.into());
         }
-        self.arm_checked(slot,ix).map_err(|e| self.stop_on_error(e))
+        self.arm_checked(slot,ix,None).map_err(|e| self.stop_on_error(e))
     }
 
-    fn arm_checked(&mut self, slot: u8, ix: usize) -> Result<()> {
+    fn arm_checked(&mut self, slot: u8, ix: usize, trace: Option<&[trace::Capture]>) -> Result<()> {
         let deadline = self.operation_deadline();
         let p = self.slots[ix].as_mut().unwrap();
         let fab = self.fabric.as_mut().unwrap();
         verify_matching_schedule_digests(&p.cards.iter().map(|card| card.digest).collect::<Vec<_>>())?;
-        let mut ccbs = vec![];
+        let mut queues = vec![];
+        let mut baselines = vec![];
         for (c, card) in p.cards.iter().enumerate() {
             // A failed pre-arm audit cannot establish that every queue and
             // counter is idle. Keep counters on all cards in that case.
@@ -620,7 +854,10 @@ impl ExchangeSession {
             for i in 0..g2cf_proto::network::sm2::NET_SOB_COUNT {
                 if fab.read_sob(c,i)? != 0 { return Err(format!("card {c} residual network counter {i}").into()); }
             }
-            ccbs.push(fab.cards[c].dag_mut()?.exchange_ccb(&card.dag)?);
+            let image = trace.map_or(&card.image,|marks| &marks[c].image);
+            let (queue,baseline) = fab.cards[c].dag_mut()?.exchange_queue(image)?;
+            queues.push(queue);
+            baselines.push(baseline);
             self.active[c] = None;
         }
         let mut commands = vec![];
@@ -654,9 +891,9 @@ impl ExchangeSession {
                 loop {
                     fab.check_stop()?;
                     fab.check_async_errors(c)?;
-                    let ctrl = fab.read_ctrl(c,hw)?;
-                    if ctrl.fault != 0 || Instant::now() >= deadline {
-                        return Err(format!("card {c} port {hw} first arm failed, fault {}",ctrl.fault).into());
+                    let (_, fault) = fab.read_ctrl_status(c,hw)?;
+                    if fault != 0 || Instant::now() >= deadline {
+                        return Err(format!("card {c} port {hw} first arm failed, fault {fault}").into());
                     }
                     let pc = fab.read_prog_ctrl(c,hw)?;
                     if pc.issued == self.sequences[&(c,hw)] && pc.state == PROG_STATE_RUNNING
@@ -669,14 +906,19 @@ impl ExchangeSession {
             Ok(())
         })();
         launched?;
-        self.armed = Some(Armed {slot: ix, ccbs, deadline});
+        self.armed = Some(Armed {slot: ix, queues, baselines, deadline});
         Ok(())
     }
 
-    /// Submit one compute CCB per card, then wait for exact compute and NIC
-    /// completion. No host polling action is needed to advance an exchange.
+    /// Per-card publication counts in module order. Empty before the first
+    /// successful run. Use these to check how far the host queued ahead.
+    pub fn queue_stats(&self) -> &[ExchangeQueueStats] { &self.queue_stats }
+
+    /// Feed pre-encoded compute windows on all cards, then check the exact
+    /// compute and NIC totals. The host replenishes credits on long graphs.
+    /// It never signals, waits for or clears an individual exchange.
     pub fn submit(&mut self) -> Result<()> {
-        let armed = self.armed.take().ok_or("no armed exchange program")?;
+        let mut armed = self.armed.take().ok_or("no armed exchange program")?;
         let p = self.slots[armed.slot].as_ref().unwrap();
         let fab = self.fabric.as_mut().unwrap();
         let result = (|| -> Result<()> {
@@ -687,39 +929,51 @@ impl ExchangeSession {
                 let c = pp.port.src_card;
                 let hw = pp.port.link.local_port;
                 fab.check_async_errors(c)?;
-                let ctrl = fab.read_ctrl(c,hw)?;
+                let (state, fault) = fab.read_ctrl_status(c,hw)?;
                 let pc = fab.read_prog_ctrl(c,hw)?;
-                if ctrl.fault != 0 || ctrl.state != n::READY || pc.state != PROG_STATE_RUNNING
+                if fault != 0 || state != n::READY || pc.state != PROG_STATE_RUNNING
                     || pc.issued != self.sequences[&(c,hw)] || pc.active_gen != pp.entry.prog_gen
                     || pc.active_prog != armed.slot as u32 {
                     return Err(format!("card {c} port {hw} lost armed program before submit").into());
                 }
             }
-            for (c,ccb) in armed.ccbs.into_iter().enumerate() {
-                fab.check_stop()?;
-                if Instant::now() >= armed.deadline { return Err("armed program expired".into()); }
-                self.active[c] = Some(CG_TARGET_UNKNOWN);
-                self.active[c] = Some(fab.cards[c].dag_mut()?.submit_exchange(ccb,p.cards[c].dag.increments())?);
-            }
-            while self.active.iter().any(Option::is_some) {
+            let mut port_cursor = 0;
+            // Issue one batch per card per round. A slow card must not
+            // prevent a peer from supplying the data it is waiting for.
+            loop {
                 fab.check_stop()?;
                 if Instant::now() >= armed.deadline { return Err("compute exchange deadline".into()); }
-                for (c, target) in self.active.iter_mut().enumerate() {
-                    fab.check_async_errors(c)?;
-                    if let Some(t) = *target && fab.wait_compute_cg(c,t,Duration::ZERO)? {
-                        *target = Some(CG_TARGET_UNKNOWN);
-                        fab.cards[c].dag()?.verify_exchange(t,p.cards[c].dag.counters())?;
-                        *target = None;
+                let mut issued = false;
+                for (c,queue) in armed.queues.iter_mut().enumerate() {
+                    if queue.pending() {
+                        fab.check_stop()?;
+                        fab.check_async_errors(c)?;
+                        if Instant::now() >= armed.deadline { return Err("armed program expired".into()); }
+                        issued |= fab.cards[c].dag_mut()?.submit_exchange(queue,&mut self.active[c])?;
+                    } else if let Some(t) = self.active[c] {
+                        fab.check_async_errors(c)?;
+                        if fab.wait_compute_cg(c,t,Duration::ZERO)? {
+                            self.active[c] = Some(CG_TARGET_UNKNOWN);
+                            fab.cards[c].dag()?.verify_exchange(t,p.cards[c].image.graph(),armed.baselines[c])?;
+                            self.active[c] = None;
+                        }
                     }
                 }
-                for pp in &p.ports {
+                if self.active.iter().all(Option::is_none) { break; }
+                // Sample one NIC per round with a targeted 2-word BAR0 read
+                // (state + fault). Scanning every active port synchronously
+                // over BAR0 MMIO stalls compute CG refills on multi-card runs.
+                if !p.ports.is_empty() {
+                    let pp = &p.ports[port_cursor];
+                    port_cursor = (port_cursor + 1) % p.ports.len();
                     let c = pp.port.src_card;
                     let hw = pp.port.link.local_port;
-                    let ctrl = fab.read_ctrl(c,hw)?;
-                    if ctrl.fault != 0 || ctrl.state != n::READY {
-                        return Err(format!("card {c} port {hw} exchange fault {}",ctrl.fault).into());
+                    let (state, fault) = fab.read_ctrl_status(c, hw)?;
+                    if fault != 0 || state != n::READY {
+                        return Err(format!("card {c} port {hw} exchange fault {fault}").into());
                     }
                 }
+                if !issued { std::hint::spin_loop(); }
             }
             // Every compute queue retired. Retain evidence if the independent
             // marker, ACK, monitor or counter checks disagree on any peer.
@@ -764,9 +1018,13 @@ impl ExchangeSession {
                 for i in 0..NET_ARR_OFFSET {
                     if fab.read_sob(c,i)? != 0 { fab.clear_sob(c,i)?; }
                 }
-                fab.cards[c].dag()?.clear_exchange_compute()?;
+                fab.cards[c].dag()?.clear_exchange_compute(p.cards[c].image.graph())?;
             }
             self.active.fill(None);
+            self.queue_stats = armed.queues.iter().map(|queue| {
+                let (submissions,empty_refills,peak_credits,peak_ring_bytes) = queue.stats();
+                ExchangeQueueStats {submissions,empty_refills,peak_credits,peak_ring_bytes}
+            }).collect();
             Ok(())
         })();
         result.map_err(|e| self.stop_on_error(e))
@@ -776,6 +1034,47 @@ impl ExchangeSession {
     pub fn run(&mut self, slot: u8) -> Result<()> {
         self.arm(slot)?;
         self.submit()
+    }
+
+    // Independent of the per-launch checks. Audit the complete dictionary,
+    // including slots which are no longer selected, while nothing is armed.
+    pub(super) fn endurance_snapshot(&mut self, generation: u32) -> Result<Vec<ProgCtrl>> {
+        self.idle()?;
+        self.active.fill(Some(CG_TARGET_UNKNOWN));
+        let result = (|| {
+            let fab = self.fabric.as_mut().unwrap();
+            for c in 0..fab.card_count() {
+                fab.check_async_errors(c)?;
+                fab.audit_pool_monitors_idle(c)?;
+                fab.cards[c].dag_mut()?.check_exchange_idle()?;
+                for i in 0..g2cf_proto::network::sm2::NET_SOB_COUNT {
+                    if fab.read_sob(c,i)?!=0 { return Err(format!("card {c} residual SOB {}",NET_SOB_BASE+i).into()); }
+                }
+            }
+            let mut out = Vec::new();
+            for link in &self.topology.active_ports {
+                fab.check_stop()?;
+                let (c,hw) = (link.src_card,link.link.local_port);
+                let pc = fab.read_prog_ctrl(c,hw)?;
+                if pc.state!=PROG_STATE_IDLE || pc.complete!=pc.arm || pc.issued!=pc.complete ||
+                    pc.wqe_index>=DEFAULT_WQ_SIZE || fab.read_prog_markers(c,hw)?!=[0;8] {
+                    return Err(format!("card {c} port {hw} not idle").into());
+                }
+                for (id,program) in self.slots.iter().enumerate() {
+                    let entry = fab.read_prog_dir_entry(c,hw,id as u32)?;
+                    let expected = program.as_ref().and_then(|p| p.ports.iter().find(|pp|
+                        pp.port.src_card==c && pp.port.link.local_port==hw));
+                    if entry.prog_gen!=generation || expected.is_none_or(|pp| pp.entry!=entry) {
+                        return Err(format!("card {c} port {hw} slot {id} directory mismatch").into());
+                    }
+                }
+                out.push(pc);
+            }
+            Ok(out)
+        })();
+        let out = result.map_err(|e| self.stop_on_error(e))?;
+        self.active.fill(None);
+        Ok(out)
     }
 
     fn stop_on_error(&mut self, error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
@@ -818,4 +1117,5 @@ impl Drop for ExchangeSession {
     }
 }
 
-mod model;
+pub(super) mod model;
+pub(super) mod trace;
