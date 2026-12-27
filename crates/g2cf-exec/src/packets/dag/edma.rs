@@ -223,23 +223,6 @@ impl Dag {
             return Err(PacketError::Empty);
         }
         let n = EdmaTransfer::list_bytes(packets, deps.len())?;
-        let size = ((n as usize * RANKS).next_multiple_of(256) + LIST_BYTES).next_multiple_of(PAGE);
-        let off = self.image.len();
-        let span = self
-            .storage
-            .subspan(off as u64, size as u64)
-            .map_err(|_| PacketError::CommandSpace)?;
-        let ecb = (n as usize * RANKS).next_multiple_of(256);
-        let job = Job {
-            group: Group::Edma,
-            program: span.address(),
-            program_bytes: n,
-            context: None,
-            ecb: (span.address() + ecb as u64) as u32,
-            per_engine: true,
-            completions: Group::Edma.expected_completions(),
-        };
-        job.validate()?;
         let mut programs: [Vec<u32>; RANKS] = std::array::from_fn(|_| Vec::new());
         for &dep in deps {
             let (sob, target) = signals.targets[dep];
@@ -249,7 +232,6 @@ impl Dag {
                 program.extend(qman_fence3());
             }
         }
-        self.image.resize(off + size, 0);
         for (rank, program) in programs.iter_mut().enumerate() {
             for t in copies {
                 for i in 0..t.packets() {
@@ -273,6 +255,30 @@ impl Dag {
                 }
             }
             program.extend(pool.signal(SOB)?);
+        }
+        self.stage_edma_programs(n, &programs)
+    }
+
+    pub(super) fn stage_edma_programs(&mut self, n: u32, programs: &[Vec<u32>; RANKS]) -> Result<Job> {
+        let size = ((n as usize * RANKS).next_multiple_of(256) + LIST_BYTES).next_multiple_of(PAGE);
+        let off = self.image.len();
+        let span = self
+            .storage
+            .subspan(off as u64, size as u64)
+            .map_err(|_| PacketError::CommandSpace)?;
+        let ecb = (n as usize * RANKS).next_multiple_of(256);
+        let job = Job {
+            group: Group::Edma,
+            program: span.address(),
+            program_bytes: n,
+            context: None,
+            ecb: (span.address() + ecb as u64) as u32,
+            per_engine: true,
+            completions: Group::Edma.expected_completions(),
+        };
+        job.validate()?;
+        self.image.resize(off + size, 0);
+        for (rank, program) in programs.iter().enumerate() {
             if program.len() * 4 != n as usize {
                 return Err(PacketError::Length);
             }

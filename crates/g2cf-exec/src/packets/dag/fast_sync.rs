@@ -244,7 +244,7 @@ impl FastSync {
                     plan.positions[i] = (Group::Tpc, pos + 1);
                     continue;
                 }
-                ScheduleStep::Single(i) if matches!(nodes[i].op, Operation::Edma(_)) => {
+                ScheduleStep::Single(i) if nodes[i].op.uses_compute_edma() => {
                     plan.positions[i] = (Group::Edma, pos + 1);
                     // A copy arms its five monitors against actual signals.
                     for &dep in &nodes[i].after {

@@ -106,17 +106,38 @@ impl Card {
                 context[16] = inc << 16;
                 context[17] = ctx[17];
                 waits(&mut thresholds, (ctx[15]>>16)&3, ctx[17])?;
-                if t.digest != digest || expected != prog || ctx.as_slice() != context
-                    || t.views.len() != 2 || t.views[0].span.bytes() != t.views[1].span.bytes()
-                    || t.views.iter().any(|v| v.tensor.size[1] > 1 && v.tensor.stride[1] != 128) {
-                    return Err("model requires a dense native BF16 copy, unroll 1".into());
+                let supported_tpc = if t.digest == digest {
+                    t.views.len() == 2
+                        && t.views[0].span.bytes() == t.views[1].span.bytes()
+                        && t.views
+                            .iter()
+                            .all(|v| v.tensor.size[1] <= 1 || v.tensor.stride[1] == 128)
+                } else if let Some(reduce) =
+                    crate::tpc::native::reduce::FixedOrderReduce::identify(&t.digest)
+                {
+                    let lanes = reduce.dtype.lanes_per_row();
+                    let elem = reduce.dtype.element();
+                    t.views.len() == reduce.inputs + 1
+                        && t.views
+                            .iter()
+                            .all(|v| {
+                                v.span.bytes() == t.views[0].span.bytes()
+                                    && v.operand.element() == elem
+                                    && v.tensor.size[0] == lanes
+                                    && (v.tensor.size[1] <= 1 || v.tensor.stride[1] == lanes)
+                            })
+                } else {
+                    false
+                };
+                if !supported_tpc || expected != prog || ctx.as_slice() != context {
+                    return Err("model requires a dense native BF16 copy or pinned fixed-order reduction, unroll 1".into());
                 }
                 q.push_back(Action::Work(Work {dispatch,node,part:0,last:true,
                     waits:thresholds,increment:inc}));
                 wd += 1;
                 continue;
             }
-            if list.group != Group::Mme { continue; }
+            if list.group != Group::Mme || op.is_edma_wait() { continue; }
             let count = match op {
                 Operation::Gemm(g) => g.tile_count(),
                 Operation::Fp32(g) => g.tile_count(),
@@ -166,6 +187,18 @@ pub(super) fn execute(graph: &ExchangeGraph<'_>, id: usize, memory: ExchangeMemo
     buf: &mut [u8], resident: &mut [(Span,Vec<u8>)]) -> Result<()> {
     let op = &graph.nodes[id].op;
     if let Operation::Tpc(t) = op {
+        if let Some(reduce) = crate::tpc::native::reduce::FixedOrderReduce::identify(&t.digest) {
+            let len = t.views[0].span.bytes() as usize;
+            let mut inputs = Vec::with_capacity(reduce.inputs);
+            for view in &t.views[..reduce.inputs] {
+                inputs.push(mapped(memory, buf, resident, view.span, len)?.to_vec());
+            }
+            let refs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+            let sum = reduce.eval_shards(&refs)?;
+            let dst = t.views[reduce.inputs].span;
+            mapped(memory, buf, resident, dst, len)?.copy_from_slice(&sum);
+            return Ok(());
+        }
         let [src,dst] = [t.views[0].span,t.views[1].span];
         let len = src.bytes() as usize;
         let payload = mapped(memory,buf,resident,src,len)?.to_vec();

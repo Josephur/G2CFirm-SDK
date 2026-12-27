@@ -74,8 +74,20 @@ an exchange into two nodes with consecutive route slices.
 * The exchange buffer is one range below 4 GiB per card, including a private
   1 MiB. Other memory keeps its 64-bit addresses. `shared_bytes` is at most
   96 MiB minus 8 KiB.
-* A send has at most 8 MiB per peer, 16-byte alignment and a length in
+* A send has at most 16 MiB per peer, 16-byte alignment and a length in
   multiples of 16 bytes. TPC views need 128-byte alignment.
+* `ExchangeStepSpec` supports `all_gather`, `all_gather_uneven`,
+  `all_reduce_gather`, `broadcast`, `send_recv` / `send_recv_matrix`,
+  `reduce_scatter`, and opt-in 2-card `all_reduce_hw_add_2card`
+  (`HwReduction::{Fp32Add, Bf16Add}`, HBM-only, refused on `> 2` cards). Use
+  `FixedOrderReduce::{fp32,bf16}(2..=8)` for bit-exact fixed-order compute
+  reductions.
+* Call `submit_report()`, `run_report()`, or `last_report()` for per-phase host
+  timings (`ExchangeRunReport`) and opt-in `set_device_span_timestamps(true)`
+  for 50 MHz MME CP0 entry/exit device spans.
+* `ExchangeWaiter::ComputeEdma(0)` moves `ExternalWait` off `MME CP0` so
+  independent MME products can overlap with arrival waits (`Mme0` stays the
+  default).
 * Keep a send buffer unchanged until the next wait, and the last one until
   the program has drained. Every reader needs an edge from its wait.
 * One exchange is in flight at a time. `with_two_in_flight()` accepts

@@ -1305,7 +1305,31 @@ pub trait ProgExchangeFabric {
         Ok((ctrl.state, ctrl.fault))
     }
     fn read_prog_ctrl(&self, card: usize, hw_port: u8) -> Result<ProgCtrl>;
+    fn read_prog_idle_snapshot(&self, card: usize, hw_port: u8) -> Result<(u32, u32, u32, u64)> {
+        let pc = self.read_prog_ctrl(card, hw_port)?;
+        Ok((pc.arm, pc.complete, pc.state, pc.pulses()))
+    }
+    fn read_prog_run_status(&self, card: usize, hw_port: u8) -> Result<(u32, u32)> {
+        let pc = self.read_prog_ctrl(card, hw_port)?;
+        Ok((pc.issued, pc.state))
+    }
+    fn read_prog_armed_status(&self, card: usize, hw_port: u8) -> Result<(u32, u32, u32, u32)> {
+        let pc = self.read_prog_ctrl(card, hw_port)?;
+        Ok((pc.issued, pc.active_prog, pc.active_gen, pc.state))
+    }
+    fn read_prog_done_status(&self, card: usize, hw_port: u8) -> Result<(u32, u32)> {
+        let pc = self.read_prog_ctrl(card, hw_port)?;
+        Ok((pc.complete, pc.state))
+    }
+    fn read_prog_completion_counts(&self, card: usize, hw_port: u8) -> Result<(u32, u64)> {
+        let pc = self.read_prog_ctrl(card, hw_port)?;
+        Ok((pc.completed_exchanges, pc.pulses()))
+    }
     fn read_prog_dir_entry(&self, card: usize, hw_port: u8, prog_id: u32) -> Result<ProgDirEntry>;
+    fn read_prog_dir_header(&self, card: usize, hw_port: u8, prog_id: u32) -> Result<(u32, u32)> {
+        let entry = self.read_prog_dir_entry(card, hw_port, prog_id)?;
+        Ok((entry.prog_gen, entry.valid))
+    }
     fn read_prog_markers(&self, card: usize, hw_port: u8) -> Result<[u32; 8]>;
     fn write_owner(&mut self, card: usize, hw_port: u8, owner: n::Owner) -> Result<()>;
     fn write_wtd_lease(&mut self, card: usize, hw_port: u8, lease: WtdLease) -> Result<()>;
@@ -4069,4 +4093,8 @@ pub fn verify_reader_images(card_count: usize, compact: bool) -> Result<()> {
     Ok(())
 }
 
-pub use stock::{run_arrival_trace,run_endurance,run_dag_edma_exchange,run_tpc_exchange,run_tpc_load_trace,run_mme_exchange,run_compact_exchange};
+pub use stock::{
+    COLLECTIVES_DEFAULT_SIZES, COLLECTIVES_DEFAULT_STEPS, CollectivePattern, JoinedReportOptions,
+    run_arrival_trace, run_collectives, run_compact_exchange, run_dag_edma_exchange, run_endurance,
+    run_mme_exchange, run_tpc_exchange, run_tpc_load_trace,
+};

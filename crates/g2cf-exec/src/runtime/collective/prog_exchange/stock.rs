@@ -4,11 +4,14 @@ use super::*;
 use super::session::{ExchangeGraph, ExchangeLayout, ExchangeMemory, ExchangeSession};
 use crate::{arena::{Arena, Span}, kernel::Kernel,
     runtime::dag::{DagConfig, DagSession, PreparedDag, ResidentBuffer, StagedKernel},
-    packets::dag::{CompactOwner, ExchangePlan, ExchangeStepSpec, MAX_EXCHANGE_BYTES, Node, Operation},
+    packets::dag::{CompactOwner, ExchangePlan, ExchangeStepSpec, ExchangeWaiter, MAX_EXCHANGE_BYTES, Node, Operation},
     tpc::{Authenticated, Cache, IndexSpace, KERNEL_BYTES, Tensor, native::{Plan, Pointwise}}};
 
+mod collectives;
 mod mme;
+mod waiter;
 mod endurance;
+pub use collectives::{COLLECTIVES_DEFAULT_SIZES, COLLECTIVES_DEFAULT_STEPS, CollectivePattern, run_collectives};
 pub use endurance::run_endurance;
 
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -38,12 +41,40 @@ impl Reader {
     }
 }
 
+/// Opt-in host phase reporting and 50 MHz MME CP0 entry/exit span capture for
+/// joined `g2cf-net prog-exchange` reader runs (`--report`, `--device-span`,
+/// `--steady-runs`). Defaults leave all existing CLI output and device commands unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JoinedReportOptions {
+    /// Print `REPORT ...` host phase durations from [`ExchangeSession::run_report`].
+    pub print_report: bool,
+    /// Enable opt-in 50 MHz MME CP0 entry/exit timestamps via
+    /// [`ExchangeSession::set_device_span_timestamps`] and print `DEVICE_SPAN ...`.
+    pub device_span: bool,
+    /// Number of consecutive verified launches per case (`1..=16`, default `1`).
+    /// Run `0` executes the full audit; runs `1..steady_runs` exercise the steady-state
+    /// clean audit without an intervening `run_local()` (with PDMA re-poisoning and
+    /// full byte verification on every run).
+    pub steady_runs: u32,
+}
+
+impl Default for JoinedReportOptions {
+    fn default() -> Self {
+        Self {
+            print_report: false,
+            device_span: false,
+            steady_runs: 1,
+        }
+    }
+}
+
 #[derive(Clone,Copy)]
 struct Trial {
     reader: Reader,
     paired: bool,
     load: bool,
     trace: CopyTrace,
+    report: JoinedReportOptions,
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -181,6 +212,11 @@ impl Layout {
 
 fn schedule(modules: &[u8], memory: &[ExchangeMemory], layouts: &[Layout],
     bytes: u32, steps: u32, paired: bool) -> Result<ExchangePlan> {
+    schedule_on(modules,memory,layouts,bytes,steps,paired,ExchangeWaiter::Mme0)
+}
+
+fn schedule_on(modules: &[u8], memory: &[ExchangeMemory], layouts: &[Layout],
+    bytes: u32, steps: u32, paired: bool, queue: ExchangeWaiter) -> Result<ExchangePlan> {
     let n = modules.len();
     let mut specs = vec![];
     for k in 0..steps as usize {
@@ -192,7 +228,7 @@ fn schedule(modules: &[u8], memory: &[ExchangeMemory], layouts: &[Layout],
                 rx[c][src] = Some(at(l.rx,k*(n-1)+i,u64::from(bytes))?);
             }
         }
-        specs.push(ExchangeStepSpec::all_gather(tx,rx).with_active_lanes(7));
+        specs.push(ExchangeStepSpec::all_gather(tx,rx).with_active_lanes(7).with_waiter(queue));
     }
     let tx: Vec<_> = memory.iter().map(|m| m.dummy_tx).collect();
     let rx: Vec<_> = memory.iter().map(|m| m.dummy_rx).collect();
@@ -252,8 +288,8 @@ fn graph<'a>(plan: &'a ExchangePlan, card: usize, l: &Layout, kernel: &'a Authen
             }
         }
         if loaded {
-            // An MME product occupies the same queues as the arrival. Issue
-            // it first, then dispatch the TPC copy alongside the actual wait.
+            // Keep identical sibling order for both waiters. Only the eDMA
+            // arrival can share the barrier with the independent product.
             let (src,dst) = l.load.ok_or("missing load buffers")?;
             if let Some(out) = l.mme_load {
                 let bank = l.identity.ok_or("missing identity")?;
@@ -332,9 +368,45 @@ fn prepare(s: &mut ExchangeSession, layouts: &[Layout], bytes: usize, steps: usi
     Ok(())
 }
 
+fn repoison_outputs(
+    s: &mut ExchangeSession,
+    layouts: &[Layout],
+    steps: usize,
+    loaded: bool,
+    deadline: Instant,
+) -> Result<()> {
+    for (c, l) in layouts.iter().enumerate() {
+        for buf in [l.tx, l.rx, l.output] {
+            let mut off = 0;
+            while off < buf.bytes() {
+                check_time(deadline)?;
+                let len = (buf.bytes() - off).min(8 << 20);
+                s.upload(c, buf.subspan(off, len)?, &vec![0xa5; len as usize])?;
+                off += len;
+            }
+        }
+        s.upload(c, l.ticks, &vec![0xa5; l.ticks.bytes() as usize])?;
+        if loaded {
+            let (src, dst) = l.load.ok_or("missing load arena")?;
+            if let Some(mme) = l.mme_load {
+                s.upload(c, mme, &vec![0xd3; mme.bytes() as usize])?;
+            }
+            let load_bytes = src.bytes();
+            for k in 0..steps {
+                check_time(deadline)?;
+                s.upload(c, at(dst, k, load_bytes)?, &vec![0xd3; load_bytes as usize])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+type MeasuredSteps = (Vec<CardClockStats>, Vec<(u32, u32)>);
+
 fn measure(s: &mut ExchangeSession, layouts: &[Layout], cfg: &ProgExchangeConfig,
-    bytes: usize, paired: bool, loaded: bool, deadline: Instant) -> Result<Vec<CardClockStats>> {
+    bytes: usize, paired: bool, loaded: bool, deadline: Instant) -> Result<MeasuredSteps> {
     let mut stats = vec![];
+    let mut sig_wait = vec![];
     let count = cfg.steps as usize;
     for (c,l) in layouts.iter().enumerate() {
         for k in 0..count {
@@ -373,14 +445,15 @@ fn measure(s: &mut ExchangeSession, layouts: &[Layout], cfg: &ProgExchangeConfig
         println!("{}",summary.format_lines(&label));
         println!("CASE {label} steps={count} per_peer_GB_s={rate:.3} chain_ticks={span} mismatches=0");
         stats.push(summary);
+        sig_wait.push((start, end));
     }
-    Ok(stats)
+    Ok((stats, sig_wait))
 }
 
-fn case(cfg: &ProgExchangeConfig, bytes: u32, trial: Trial,
+fn case(cfg: &ProgExchangeConfig, bytes: u32, trial: Trial, queue: ExchangeWaiter,
     placement: &[Placement], mut session: Option<&mut ExchangeSession>, deadline: Instant) -> Result<Vec<(usize,usize)>> {
     let mut reservations = vec![];
-    let Trial { reader,paired,load,trace } = trial;
+    let Trial { reader,paired,load,trace,report: report_opts } = trial;
     let load_bytes = trace.bytes();
     let trace_copy = trace!=CopyTrace::Off;
     let name = reader.name();
@@ -396,7 +469,7 @@ fn case(cfg: &ProgExchangeConfig, bytes: u32, trial: Trial,
             });
         }
     }
-    let plan = schedule(&cfg.modules,&memory,&layouts,bytes,cfg.steps,paired)?;
+    let plan = schedule_on(&cfg.modules,&memory,&layouts,bytes,cfg.steps,paired,queue)?;
     let text = COPY.emit()?;
     let kernel = COPY.authenticate(Kernel::binary(&text)?)?;
     let mut idle = vec![];
@@ -418,12 +491,30 @@ fn case(cfg: &ProgExchangeConfig, bytes: u32, trial: Trial,
                     let extra = if trace.gates() {2 * cfg.steps as usize} else {0};
                     needed.1 = needed.1.max(dag.worker_pages()+extra);
                 }
+                if report_opts.device_span {
+                    let scratch = Arena::hbm(
+                        0x1001_6000_57f0_0000,
+                        crate::packets::dag::Dag::EXCHANGE_SPAN_PAGES as u64 * 4096,
+                    )?
+                    .backing();
+                    let marked = dag.exchange_span_markers(scratch)?;
+                    marked.exchange_window_increments(128)?;
+                    needed.1 = needed.1.max(crate::packets::dag::Dag::EXCHANGE_SPAN_PAGES);
+                }
                 if cfg.dry_run {
                     let windows = dag.exchange_window_increments(128)?.len();
                     let pages = dag.command_pages();
                     println!("DRY_RUN waiter={name} card={} bytes={bytes} steps={} paired={paired} loaded={loaded} credits={} digest={:016x} tiled={tiled} windows={windows} pages={pages}",
                         cfg.modules[c],cfg.steps,dag.increments(),plan.schedule_digest());
                 }
+            }
+            if cfg.dry_run
+                && (report_opts.print_report || report_opts.device_span || report_opts.steady_runs > 1)
+            {
+                println!(
+                    "DRY_RUN report={} device_span={} steady_runs={}",
+                    report_opts.print_report, report_opts.device_span, report_opts.steady_runs
+                );
             }
             reservations.push(needed);
             continue;
@@ -439,18 +530,59 @@ fn case(cfg: &ProgExchangeConfig, bytes: u32, trial: Trial,
         }
         if tiled { s.register_tiled(0,&graphs)?; } else { s.register(0,&graphs)?; }
         check_time(deadline)?;
-        if trace_copy && loaded {
-            s.run_copy_trace(0,&layouts.iter().map(|l| l.ticks).collect::<Vec<_>>(),trace.gates())?;
-        } else {
-            s.run(0)?;
+        if report_opts.device_span {
+            s.set_device_span_timestamps(true)?;
         }
-        for (module,stats) in cfg.modules.iter().zip(s.queue_stats()) {
-            println!("QUEUE mod={module} windows={} empty_refills={} peak_credits={} peak_bytes={}",
-                stats.submissions,stats.empty_refills,stats.peak_credits,stats.peak_ring_bytes);
+        let mut last_results = vec![];
+        for iter in 0..report_opts.steady_runs {
+            if iter > 0 {
+                repoison_outputs(s, &layouts, cfg.steps as usize, loaded, deadline)?;
+                check_time(deadline)?;
+            }
+            let maybe_report = if trace_copy && loaded {
+                s.run_copy_trace(0,&layouts.iter().map(|l| l.ticks).collect::<Vec<_>>(),trace.gates())?;
+                None
+            } else if report_opts.print_report || report_opts.device_span {
+                Some(s.run_report(0)?)
+            } else {
+                s.run(0)?;
+                None
+            };
+            for (module,stats) in cfg.modules.iter().zip(s.queue_stats()) {
+                println!("QUEUE mod={module} windows={} empty_refills={} peak_credits={} peak_bytes={}",
+                    stats.submissions,stats.empty_refills,stats.peak_credits,stats.peak_ring_bytes);
+            }
+            if let Some(ref rep) = maybe_report {
+                let audit = if iter == 0 { "full" } else { "steady" };
+                println!("REPORT iter={iter} audit={audit} {}", rep.format_host_line());
+            }
+            let (results, sig_wait) = measure(s,&layouts,cfg,bytes as usize,paired,loaded,deadline)?;
+            if let Some(ref rep) = maybe_report
+                && let (Some(spans), Some(pairs)) =
+                    (&rep.device_span_ticks, &rep.device_entry_exit_ticks)
+            {
+                for (((&module, &span_ticks), &(entry_tick, exit_tick)), &(sig0, wait_last)) in cfg
+                    .modules
+                    .iter()
+                    .zip(spans)
+                    .zip(pairs)
+                    .zip(&sig_wait)
+                {
+                    let entry_to_sig0_us = f64::from(sig0.wrapping_sub(entry_tick)) / 50.0;
+                    let wait_last_to_exit_us = f64::from(exit_tick.wrapping_sub(wait_last)) / 50.0;
+                    println!(
+                        "DEVICE_SPAN iter={iter} mod={module} entry_tick={entry_tick} exit_tick={exit_tick} span_ticks={span_ticks} span_us={:.2} entry_to_sig0_us={entry_to_sig0_us:.2} wait_last_to_exit_us={wait_last_to_exit_us:.2}",
+                        span_ticks as f64 / 50.0
+                    );
+                }
+            }
+            last_results = results;
         }
-        let results = measure(s,&layouts,cfg,bytes as usize,paired,loaded,deadline)?;
-        if !loaded { idle = results; continue; }
-        for ((a,b),module) in idle.iter().zip(results).zip(&cfg.modules) {
+        if report_opts.device_span {
+            s.set_device_span_timestamps(false)?;
+        }
+        if !loaded { idle = last_results; continue; }
+        for ((a,b),module) in idle.iter().zip(last_results).zip(&cfg.modules) {
             let mme_bytes = if trace_copy {0} else {mme::TILE};
             println!("LOAD mod={module} bytes={bytes} idle_p50_p99_max_us={:.2}/{:.2}/{:.2} loaded_p50_p99_max_us={:.2}/{:.2}/{:.2} load_copy_B={load_bytes} mme_output_B={mme_bytes}",
                 a.p50_us(),a.p99_us(),a.max_us(),b.p50_us(),b.p99_us(),b.max_us());
@@ -500,45 +632,62 @@ impl ExchangeScale {
     /// Joined compute eDMA writes the send buffers, then reads each arrival
     /// into a separate output. The legacy standalone wire test is unchanged.
     pub fn run_dag_edma_exchange(self, cfg: ProgExchangeConfig, load: bool) -> Result<u8> {
-        run(self,cfg,Trial {reader:Reader::Edma,paired:false,load,trace:CopyTrace::Off})
+        run(self,cfg,Trial {reader:Reader::Edma,paired:false,load,trace:CopyTrace::Off,report:JoinedReportOptions::default()})
     }
 
     /// TPC qualification. Symmetric traffic, no fault injection. Dry mode lowers
     /// each graph on synthetic allocations before returning without device access.
     pub fn run_tpc_exchange(self, cfg: ProgExchangeConfig, paired: bool, load: bool) -> Result<u8> {
-        run(self,cfg,Trial {reader:Reader::Tpc,paired,load,trace:CopyTrace::Off})
+        run(self,cfg,Trial {reader:Reader::Tpc,paired,load,trace:CopyTrace::Off,report:JoinedReportOptions::default()})
     }
 
     /// Compare idle with only an 8 MiB TPC copy per wait. Record all
     /// 24 rank intervals on the same clock as the trigger and arrival.
     pub fn run_tpc_load_trace(self, cfg: ProgExchangeConfig) -> Result<u8> {
-        run(self,cfg,Trial {reader:Reader::Tpc,paired:false,load:true,trace:CopyTrace::Workers})
+        run(self,cfg,Trial {reader:Reader::Tpc,paired:false,load:true,trace:CopyTrace::Workers,report:JoinedReportOptions::default()})
     }
 
     /// Add CP0 queue timestamps bracketing the TPC relay and the already-ready
     /// dependency gate just before the arrival arm. Compare 2 and 8 MiB copies.
     pub fn run_arrival_trace(self, cfg: ProgExchangeConfig, mib: u32) -> Result<u8> {
         if !matches!(mib,2|8) {return Err("arrival trace copy must be 2 or 8 MiB".into());}
-        run(self,cfg,Trial {reader:Reader::Tpc,paired:false,load:true,trace:CopyTrace::Gates(u64::from(mib)<<20)})
+        run(self,cfg,Trial {reader:Reader::Tpc,paired:false,load:true,trace:CopyTrace::Gates(u64::from(mib)<<20),report:JoinedReportOptions::default()})
     }
 
     /// Stock MME qualification. Each step uses paired BF16 identity products
     /// for all send and receive tiles. Select either ordinary or tiled lists.
     /// Loaded runs include an independent MME product and TPC HBM traffic.
     pub fn run_mme_exchange(self, cfg: ProgExchangeConfig, tiled: bool, load: bool) -> Result<u8> {
-        run(self,cfg,Trial { reader:if tiled {Reader::MmeTiled} else {Reader::MmePlain},paired:false,load,trace:CopyTrace::Off })
+        run(self,cfg,Trial { reader:if tiled {Reader::MmeTiled} else {Reader::MmePlain},paired:false,load,trace:CopyTrace::Off,report:JoinedReportOptions::default() })
     }
 
     /// Routed BF16 producer and reader trains. Requires the verified Compact
     /// and network images together. The loaded case includes stock passthrough.
     pub fn run_compact_exchange(self, cfg: ProgExchangeConfig, tiled: bool, load: bool) -> Result<u8> {
-        run(self,cfg,Trial {reader:if tiled {Reader::CompactTiled} else {Reader::CompactPlain},paired:false,load,trace:CopyTrace::Off})
+        run(self,cfg,Trial {reader:if tiled {Reader::CompactTiled} else {Reader::CompactPlain},paired:false,load,trace:CopyTrace::Off,report:JoinedReportOptions::default()})
     }
 
+    /// Opt-in joined reader entry point with [`JoinedReportOptions`] (`--report`,
+    /// `--device-span`, `--steady-runs`).
+    pub fn run_joined_exchange_reported(
+        self,
+        cfg: ProgExchangeConfig,
+        waiter: &str,
+        mme_plain: bool,
+        paired: bool,
+        load: bool,
+        report: JoinedReportOptions,
+    ) -> Result<u8> {
+        run(self,cfg,waiter::trial(waiter,mme_plain,paired,load,report)?)
+    }
 }
 
 fn run(scale: ExchangeScale, cfg: ProgExchangeConfig, trial: Trial) -> Result<u8> {
-    let Trial { reader,paired,load,trace } = trial;
+    run_on(scale,cfg,trial,ExchangeWaiter::Mme0)
+}
+
+fn run_on(scale: ExchangeScale, cfg: ProgExchangeConfig, trial: Trial, queue: ExchangeWaiter) -> Result<u8> {
+    let Trial { reader,paired,load,trace,report: _ } = trial;
     let load_bytes = trace.bytes();
     let trace_copy = trace!=CopyTrace::Off;
     let name = reader.name();
@@ -579,7 +728,7 @@ fn run(scale: ExchangeScale, cfg: ProgExchangeConfig, trial: Trial) -> Result<u8
         };
         let mut pages = vec![];
         for &bytes in &cfg.sizes {
-            pages.extend(case(&cfg,bytes,trial,&vec![p;cfg.modules.len()],None,deadline)?);
+            pages.extend(case(&cfg,bytes,trial,queue,&vec![p;cfg.modules.len()],None,deadline)?);
         }
         DagSession::check_qualification_pages(config,&pages)?;
         if cfg.dry_run {
@@ -597,7 +746,7 @@ fn run(scale: ExchangeScale, cfg: ProgExchangeConfig, trial: Trial) -> Result<u8
         // Switch between ordinary and exchange programs around every case.
         for &bytes in &cfg.sizes {
             for (c,work) in local.iter_mut().enumerate() { work.run_joined(session,c)?; }
-            case(&cfg,bytes,trial,&placement,Some(session),deadline)?;
+            case(&cfg,bytes,trial,queue,&placement,Some(session),deadline)?;
             check_time(deadline)?;
         }
         for (c,work) in local.iter_mut().enumerate() { work.run_joined(session,c)?; }
@@ -661,7 +810,7 @@ mod tests {
 
     #[test]
     fn qualified_layout_preserves_small_group_schedule_digests() -> Result<()> {
-        let trial = Trial {reader:Reader::Tpc,paired:false,load:false,trace:CopyTrace::Off};
+        let trial = Trial {reader:Reader::Tpc,paired:false,load:false,trace:CopyTrace::Off,report:JoinedReportOptions::default()};
         for (n,digests) in [(2,[0xc3c3fa631353e3cc,0x4f419d1e283b4b8a]),
             (3,[0xefbcb36e7dcc67bf,0x34d559385cf3c207]),(4,[0x293c6b75af17613b,0x5ad5f6ee2d4b537a])] {
             let modules = (0..n as u8).collect::<Vec<_>>();
@@ -705,7 +854,7 @@ mod tests {
             code:Arena::hbm(0x1001_6000_5400_0000,KERNEL_BYTES)?.backing()};
         for reader in [Reader::Tpc,Reader::MmePlain,Reader::MmeTiled] {
             for bytes in [14336,57344] {
-                let trial = Trial { reader, paired:false,load:true,trace:CopyTrace::Off };
+                let trial = Trial { reader, paired:false,load:true,trace:CopyTrace::Off,report:JoinedReportOptions::default() };
                 let layouts = (0..4).map(|_| Layout::new(placement,bytes,2,3,trial)).collect::<Result<Vec<_>>>()?;
                 let plan = schedule(&[0,1,2,3],&[wire;4],&layouts,bytes,2,false)?;
                 let (mut g,_) = graph(&plan,0,&layouts[0],&kernel,true)?;
@@ -752,10 +901,8 @@ mod tests {
 
     #[test]
     fn stock_qualification_replays_the_live_graphs() -> Result<()> {
-        let text = COPY.emit()?;
-        let kernel = COPY.authenticate(Kernel::binary(&text)?)?;
         use Reader::*;
-        for (reader,n,steps,bytes,paired,loaded) in [
+        replay_readers(&[
             (Edma,5,3,256,false,false), (Tpc,6,2,256,false,false), (MmeTiled,7,2,256,false,false),
             (Edma,8,512,256,false,false), (Tpc,8,2,256,true,false), (MmeTiled,8,3,256,false,false),
             (Edma,2,512,256,false,false), (MmeTiled,2,145,256,false,false),
@@ -768,7 +915,14 @@ mod tests {
             (CompactPlain,2,3,14336,false,false), (CompactPlain,2,2,4096,false,true),
             (CompactTiled,4,3,57344,false,false), (CompactTiled,2,2,14336,false,true),
             (MmeTiled,4,3,57344,false,false), (MmeTiled,2,2,14336,false,true),
-        ] {
+        ], ExchangeWaiter::Mme0)
+    }
+
+    pub(super) fn replay_readers(cases: &[(Reader,usize,u32,u32,bool,bool)], queue: ExchangeWaiter) -> Result<()> {
+        use Reader::*;
+        let text = COPY.emit()?;
+        let kernel = COPY.authenticate(Kernel::binary(&text)?)?;
+        for &(reader,n,steps,bytes,paired,loaded) in cases {
             let modules: Vec<_> = (0..n as u8).collect();
             let size = if loaded {32 << 20} else if n>4 {5 << 20} else {4 << 20};
             let m = ExchangeMemory::offline_for_cards(Arena::hbm(0x1001_6001_8000_0000,size)?.backing(),n)?;
@@ -781,11 +935,11 @@ mod tests {
             };
             let trace_copy = reader==Tpc && loaded && bytes>=14336;
             let trace = if trace_copy {CopyTrace::Gates(if bytes==14336 {8<<20} else {2<<20})} else {CopyTrace::Off};
-            let mut layouts = (0..n).map(|_| Layout::new(p,bytes,steps,n-1,Trial {reader,paired,load:loaded,trace}))
+            let mut layouts = (0..n).map(|_| Layout::new(p,bytes,steps,n-1,Trial {reader,paired,load:loaded,trace,report:JoinedReportOptions::default()}))
                 .collect::<Result<Vec<_>>>()?;
             let routes = m.hbm.subspan((2<<20)-ROUTE_BYTES,ROUTE_BYTES)?;
             if reader.compact() { for l in &mut layouts { l.routes=Some(routes); } }
-            let plan = schedule(&modules,&memory,&layouts,bytes,steps,paired)?;
+            let plan = schedule_on(&modules,&memory,&layouts,bytes,steps,paired,queue)?;
             let (graphs,words): (Vec<_>,Vec<_>) = layouts.iter().enumerate().map(|(c,l)| graph(&plan,c,l,&kernel,loaded))
                 .collect::<Result<Vec<_>>>()?.into_iter().unzip();
             let mut data = vec![vec![0xa5;m.hbm.bytes() as usize];n];
@@ -812,6 +966,14 @@ mod tests {
                     graphs[0].compile_in(0,m,cmd,m.hbm,m.hbm,reader.tiled())?
                 };
                 assert!(dag.command_pages()>256);
+                if queue == ExchangeWaiter::ComputeEdma(0) {
+                    assert_eq!(dag.edma_counters()[1], steps);
+                    assert!(dag.exchange_window_increments(128)?.len()>1);
+                    let budget = plan.sob_budget(reader==Edma);
+                    assert_eq!(budget.compute_monitors_used,7);
+                    assert_eq!(budget.max_compute_edma_sob_value, dag.edma_counter());
+                    assert!(budget.is_valid());
+                }
                 if reader==CompactTiled { assert!(dag.windows.len()>1); }
                 session::model::stop_in_window(&dag,&graphs[0],m,data[0].clone(),kernel.digest())?;
             }
@@ -878,5 +1040,62 @@ mod tests {
         assert!(run_tpc_exchange(ProgExchangeConfig {steps: 13,..cfg.clone()},false,true).is_err());
         assert!(run_tpc_exchange(ProgExchangeConfig {sizes: vec![257],..cfg.clone()},false,false).is_err());
         assert!(run_tpc_exchange(ProgExchangeConfig {mode: ExchangeMode::OneWay,..cfg},false,false).is_err());
+    }
+
+    #[test]
+    fn joined_exchange_reported_dry_run_validates_all_readers_and_rejects_bad_options() -> Result<()> {
+        let cfg = ProgExchangeConfig {
+            mode: ExchangeMode::AllToAll,
+            modules: vec![0, 1],
+            sizes: vec![4096],
+            dry_run: true,
+            steps: 4,
+            ..Default::default()
+        };
+        let opts = JoinedReportOptions {
+            print_report: true,
+            device_span: true,
+            steady_runs: 3,
+        };
+        for (waiter, plain) in [
+            ("tpc", false),
+            ("dag-edma", false),
+            ("mme", false),
+            ("mme", true),
+            ("compact", false),
+            ("compact", true),
+        ] {
+            assert_eq!(
+                ExchangeScale::Standard.run_joined_exchange_reported(
+                    cfg.clone(),
+                    waiter,
+                    plain,
+                    false,
+                    false,
+                    opts,
+                )?,
+                EXIT_PASS
+            );
+        }
+        // Invalid steady_runs (0 or >16) and unknown waiter names are rejected.
+        for bad_runs in [0, 17] {
+            assert!(ExchangeScale::Standard
+                .run_joined_exchange_reported(
+                    cfg.clone(),
+                    "tpc",
+                    false,
+                    false,
+                    false,
+                    JoinedReportOptions {
+                        steady_runs: bad_runs,
+                        ..opts
+                    },
+                )
+                .is_err());
+        }
+        assert!(ExchangeScale::Standard
+            .run_joined_exchange_reported(cfg, "edma", false, false, false, opts)
+            .is_err());
+        Ok(())
     }
 }

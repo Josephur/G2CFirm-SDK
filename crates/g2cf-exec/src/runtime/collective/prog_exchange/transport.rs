@@ -354,12 +354,54 @@ impl ProgExchangeFabric for LiveProgExchangeFabric {
             .ok_or("missing NIC DCCM")?
             .read_prog_ctrl())
     }
+    fn read_prog_idle_snapshot(&self, card: usize, hw_port: u8) -> Result<(u32, u32, u32, u64)> {
+        Ok(self.cards[card]
+            .dccms()
+            .get(&hw_port)
+            .ok_or("missing NIC DCCM")?
+            .read_prog_idle_snapshot())
+    }
+    fn read_prog_run_status(&self, card: usize, hw_port: u8) -> Result<(u32, u32)> {
+        Ok(self.cards[card]
+            .dccms()
+            .get(&hw_port)
+            .ok_or("missing NIC DCCM")?
+            .read_prog_run_status())
+    }
+    fn read_prog_armed_status(&self, card: usize, hw_port: u8) -> Result<(u32, u32, u32, u32)> {
+        Ok(self.cards[card]
+            .dccms()
+            .get(&hw_port)
+            .ok_or("missing NIC DCCM")?
+            .read_prog_armed_status())
+    }
+    fn read_prog_done_status(&self, card: usize, hw_port: u8) -> Result<(u32, u32)> {
+        Ok(self.cards[card]
+            .dccms()
+            .get(&hw_port)
+            .ok_or("missing NIC DCCM")?
+            .read_prog_done_status())
+    }
+    fn read_prog_completion_counts(&self, card: usize, hw_port: u8) -> Result<(u32, u64)> {
+        Ok(self.cards[card]
+            .dccms()
+            .get(&hw_port)
+            .ok_or("missing NIC DCCM")?
+            .read_prog_completion_counts())
+    }
     fn read_prog_dir_entry(&self, card: usize, hw_port: u8, prog_id: u32) -> Result<ProgDirEntry> {
         Ok(self.cards[card]
             .dccms()
             .get(&hw_port)
             .ok_or("missing NIC DCCM")?
             .read_prog_dir_entry(prog_id))
+    }
+    fn read_prog_dir_header(&self, card: usize, hw_port: u8, prog_id: u32) -> Result<(u32, u32)> {
+        Ok(self.cards[card]
+            .dccms()
+            .get(&hw_port)
+            .ok_or("missing NIC DCCM")?
+            .read_prog_dir_header(prog_id))
     }
     fn read_prog_markers(&self, card: usize, hw_port: u8) -> Result<[u32; 8]> {
         Ok(self.cards[card]
@@ -580,32 +622,33 @@ impl ProgExchangeFabric for LiveProgExchangeFabric {
     }
 }
 
-pub(super) fn wait_port_prog_idle(
+fn poll_port_prog_until_idle(
     fab: &mut impl ProgExchangeFabric,
     card: usize,
     hw_port: u8,
     seq: u32,
     deadline: Instant,
     label: &str,
-) -> Result<ProgCtrl> {
+) -> Result<()> {
     loop {
         fab.check_stop()?;
         fab.poll_progress()?;
         fab.check_async_errors(card)?;
-        let ctrl = fab.read_ctrl(card, hw_port)?;
-        if ctrl.state == n::FAULT || ctrl.fault != 0 {
+        let (state, fault) = fab.read_ctrl_status(card, hw_port)?;
+        if state == n::FAULT || fault != 0 {
             let pc = fab.read_prog_ctrl(card, hw_port)?;
             return Err(format!(
-                "{label}: card {card} hw {hw_port} NIC ARC faulted state={} fault={} prog_state={} completed={} wait_polls={}",
-                ctrl.state, ctrl.fault, pc.state, pc.completed_exchanges, pc.wait_polls
+                "{label}: card {card} hw {hw_port} NIC ARC faulted state={state} fault={fault} prog_state={} completed={} wait_polls={}",
+                pc.state, pc.completed_exchanges, pc.wait_polls
             )
             .into());
         }
-        let pc = fab.read_prog_ctrl(card, hw_port)?;
-        if pc.complete == seq && pc.state == PROG_STATE_IDLE {
-            return Ok(pc);
+        let (complete, prog_state) = fab.read_prog_done_status(card, hw_port)?;
+        if complete == seq && prog_state == PROG_STATE_IDLE {
+            return Ok(());
         }
         if Instant::now() >= deadline {
+            let pc = fab.read_prog_ctrl(card, hw_port)?;
             return Err(format!(
                 "{label}: timeout waiting card {card} hw {hw_port} prog seq={seq} (issued={} complete={} state={} completed={})",
                 pc.issued, pc.complete, pc.state, pc.completed_exchanges
@@ -614,6 +657,34 @@ pub(super) fn wait_port_prog_idle(
         }
         std::hint::spin_loop();
     }
+}
+
+pub(super) fn wait_port_prog_idle(
+    fab: &mut impl ProgExchangeFabric,
+    card: usize,
+    hw_port: u8,
+    seq: u32,
+    deadline: Instant,
+    label: &str,
+) -> Result<ProgCtrl> {
+    poll_port_prog_until_idle(fab, card, hw_port, seq, deadline, label)?;
+    fab.read_prog_ctrl(card, hw_port)
+}
+
+/// Wait until `complete == seq && state == PROG_STATE_IDLE` using targeted 2-word
+/// BAR0 reads (`read_ctrl_status` + `read_prog_done_status`), then read only the
+/// 3 completion counter words `(completed_exchanges, pulses)` (7 words total on a
+/// 1-poll hit vs 48 words for full `read_ctrl` + `read_prog_ctrl`).
+pub(super) fn wait_port_prog_done(
+    fab: &mut impl ProgExchangeFabric,
+    card: usize,
+    hw_port: u8,
+    seq: u32,
+    deadline: Instant,
+    label: &str,
+) -> Result<(u32, u64)> {
+    poll_port_prog_until_idle(fab, card, hw_port, seq, deadline, label)?;
+    fab.read_prog_completion_counts(card, hw_port)
 }
 
 /// uncoordinated fault/error teardown across ALL cards (NO ring reuse):

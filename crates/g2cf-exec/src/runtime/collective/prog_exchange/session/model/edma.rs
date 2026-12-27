@@ -7,7 +7,41 @@ use g2cf_proto::network::sm2::SOB_ADD_ONE;
 impl Card {
     pub(super) fn edma(&mut self, dag: &Dag, graph: &ExchangeGraph<'_>, dispatch: usize,
         list: ExchangeList) -> Result<()> {
-        let Some(&[id]) = dag.dispatch_nodes(dispatch) else { return Err("eDMA dispatch".into()) };
+        let ids = dag.dispatch_nodes(dispatch).ok_or("missing eDMA nodes")?;
+        if let Some(&id) = ids.iter().find(|&&i| graph.nodes[i].op.is_edma_wait()) {
+            let node = &graph.nodes[id];
+            let Operation::ExternalWait(wait) = &node.op else { return Err("missing arrival".into()) };
+            if list.programs.len()!=5 || !list.contexts.is_empty() { return Err("eDMA wait lists".into()); }
+            for (rank,lane) in list.programs.iter().enumerate() {
+                let [w] = lane.as_slice() else { return Err("eDMA wait list count".into()) };
+                // Check the actual MON_CONFIG and payload, including MSB_SID.
+                let row = 642+rank;
+                let fence = Dag::exchange_fence(Group::Edma,rank as u32);
+                let off = 8+4*rank;
+                if dag.configuration().get(off..off+4) != Some(&[
+                    (0x10000/4+row,0),(0x8000/4+row,fence as u32),
+                    (0xa000/4+row,(fence>>32) as u32),(0xc000/4+row,1)]) {
+                    return Err("eDMA waiter monitor routing".into());
+                }
+                let q = &mut self.queues[3+rank];
+                let start = q.len();
+                Self::control(q,2+rank,w)?;
+                if !matches!(q.back(), Some(Action::Signal(514,SOB_ADD_ONE,1))) {
+                    return Err("missing eDMA wait retirement".into());
+                }
+                if rank == 0 {
+                    if !matches!(q.get(start+node.after.len()), Some(Action::Wait(bank,n))
+                        if *bank==801+usize::from(wait.arr_bank) && *n==wait.expected_arrivals)
+                        || !matches!(q.iter().rev().nth(1),Some(Action::Signal(515,SOB_ADD_ONE,1))) {
+                        return Err("eDMA arrival or release".into());
+                    }
+                } else if q.len()!=start+2 || !matches!(q[start],Action::Wait(515,_)) {
+                    return Err("eDMA release gate".into());
+                }
+            }
+            return Ok(());
+        }
+        let &[id] = ids else { return Err("eDMA dispatch".into()) };
         let node = &graph.nodes[id];
         let Operation::Edma(t) = node.op else { return Err("missing copy".into()) };
         let [(src,..),(dst,..)] = t.views();

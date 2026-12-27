@@ -30,7 +30,7 @@ struct Slot {
 impl Slot {
     fn new(modules: &[u8], placement: &[Placement], generation: usize, slot: usize) -> Result<Self> {
         let ix = generation*SLOTS+slot;
-        let trial = Trial {reader:Reader::Edma,paired:false,load:false,trace:CopyTrace::Off};
+        let trial = Trial {reader:Reader::Edma,paired:false,load:false,trace:CopyTrace::Off,report:JoinedReportOptions::default()};
         let mut layouts = vec![];
         let mut memory = vec![];
         for mut p in placement.iter().copied() {

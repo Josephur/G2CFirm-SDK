@@ -53,7 +53,7 @@ impl ExchangeSession {
         slot: u8, ticks: &[Span], arrivals: bool) -> Result<()> {
         self.idle()?;
         let ix = usize::from(slot);
-        let program = self.slots.get(ix).and_then(Option::as_ref).ok_or("missing trace slot")?;
+        let program = self.core.slots.get(ix).and_then(Option::as_ref).ok_or("missing trace slot")?;
         if program.cards.len()!=ticks.len() { return Err("missing trace timestamps".into()); }
         let mut captures = vec![];
         for (c,card) in program.cards.iter().enumerate() {
@@ -72,7 +72,8 @@ impl ExchangeSession {
             })?;
         }
         let before = (0..captures.len()).map(|c| self.card(c)?.exchange_clock()).collect::<Result<Vec<_>>>()?;
-        self.arm_checked(slot,ix,Some(&captures)).map_err(|e| self.stop_on_error(e))?;
+        let images: Vec<&ExchangeImage> = captures.iter().map(|c| &c.image).collect();
+        self.core.arm_checked(slot, ix, Some(&images)).map_err(|e| self.stop_on_error(e))?;
         self.submit()?;
         for (c,capture) in captures.iter().enumerate() {
             let clock = Bracket::new(&before[c],&self.card(c)?.exchange_clock()?)?;
@@ -98,10 +99,10 @@ impl ExchangeSession {
                     }
                     let [a,b,c0,arm,done] = times.map(|t| t as f64/50.);
                     println!("GATE mod={} step={k} relay_start_us={a:.2} relay_end_us={b:.2} list_start_us={c0:.2} before_arm_us={arm:.2} release_us={done:.2} ready_gate_us={:.2} arrival_gate_us={:.2} excess_us={:.2}",
-                        self.topology.modules[c],arm-c0,done-arm,(done-arm)-(arm-c0));
+                        self.core.topology.modules[c],arm-c0,done-arm,(done-arm)-(arm-c0));
                 }
                 println!("COPY mod={} step={k} entry_us={:.2} end_us={:.2} arrival_us={:.2} ranks=24",
-                    self.topology.modules[c],first as f64/50.0,last as f64/50.0,release as f64/50.0);
+                    self.core.topology.modules[c],first as f64/50.0,last as f64/50.0,release as f64/50.0);
             }
         }
         Ok(())

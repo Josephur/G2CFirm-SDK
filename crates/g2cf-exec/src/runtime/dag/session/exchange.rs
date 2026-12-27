@@ -29,6 +29,7 @@ pub(super) struct ExchangeStorage {
     allocation: Span,
     tables: Span,
     scale: ExchangeScale,
+    saved_monitors: Vec<(usize,u32)>,
 }
 
 impl ExchangeStorage {
@@ -186,7 +187,7 @@ impl DagSession {
             // transfer path only. The binder sees just the application buffer.
             dag.session.hbm_segments.extend([allocation, tables]);
             dag.exchange = Some(ExchangeStorage {
-                sysfs, ports, health: Some(health.clone()), allocation, tables, scale,
+                sysfs, ports, health: Some(health.clone()), allocation, tables, scale, saved_monitors: Vec::new(),
             });
             Ok(dag)
         };
@@ -322,7 +323,7 @@ impl DagSession {
     pub(in crate::runtime) fn plan_exchange(&self, graph: &ExchangeGraph<'_>, layout: ExchangeLayout)
         -> Result<PlannedDag> {
         self.exchange_info()?;
-        if graph.nodes.iter().any(|n| matches!(n.op,Operation::Edma(_))) {
+        if graph.nodes.iter().any(|n| n.op.uses_compute_edma()) {
             crate::runtime::edma::verify_cluster(&self.session.dev)?;
         }
         self.state.validate_exchange_bindings(graph)?;
@@ -373,8 +374,11 @@ impl DagSession {
         Ok(())
     }
 
-    pub(in crate::runtime) fn exchange_queue(&mut self, image: &ExchangeImage)
-        -> Result<(ExchangeQueue, Option<[G2cfMmeCtrlV1;2]>)> {
+    pub(in crate::runtime) fn exchange_queue(
+        &mut self,
+        image: &ExchangeImage,
+        override_dag: Option<&Dag>,
+    ) -> Result<(ExchangeQueue, Option<[G2cfMmeCtrlV1;2]>)> {
         self.check_exchange_idle()?;
         let before = match image {
             ExchangeImage::Resident(p) => {
@@ -386,14 +390,42 @@ impl DagSession {
             ExchangeImage::Fixed(_) if self.mme.is_none() => None,
             _ => return Err("inconsistent exchange MME owner".into()),
         };
-        let dag = image.graph();
+        let dag = override_dag.unwrap_or_else(|| image.graph());
         let port = &self.session.compute;
         let batches = dag.exchange_batches(port.builder()?,port.info.index,port.completion(),
             [self.session.mme.num_completions,self.session.tpc.num_completions],port.state.sos_num)?;
         let queue = ExchangeQueue::new(port.state,port.info.current_pi,port.info.submission_alignment,
             batches,dag.increments())?;
+        if dag.edma_counters()[1] != 0 {
+            let storage = self.exchange.as_mut().ok_or("missing exchange storage")?;
+            storage.saved_monitors = self.sync.save_exchange_monitors()?;
+        }
         self.sync.configure(&self.session.dev.api, dag.configuration())?;
         Ok((queue,before))
+    }
+
+    pub(in crate::runtime) fn stage_exchange_span_markers(&mut self, base: &Dag) -> Result<(Dag, crate::scal::TimeSync)> {
+        let scratch = self.exchange_trace_scratch(Dag::EXCHANGE_SPAN_PAGES)?;
+        let marked = base.exchange_span_markers(scratch)?;
+        let (span, image) = marked.image();
+        self.exchange_upload(span, image)?;
+        if self.exchange_download(span)? != image {
+            return Err("exchange span marker staging mismatch".into());
+        }
+        let before = self.exchange_clock()?;
+        Ok((marked, before))
+    }
+
+    pub(in crate::runtime) fn read_exchange_span_markers(
+        &mut self,
+        marked: &Dag,
+        before: &crate::scal::TimeSync,
+    ) -> Result<(u64, (u32, u32))> {
+        let after = self.exchange_clock()?;
+        let clock = crate::runtime::clock::Bracket::new(before, &after)?;
+        let (span, expected) = marked.image();
+        let raw = self.exchange_download(span)?;
+        parse_exchange_span(clock, &raw, expected)
     }
 
     pub(in crate::runtime) fn submit_exchange(&mut self, queue: &mut ExchangeQueue,
@@ -412,6 +444,9 @@ impl DagSession {
             return Err("unexpected compute CG after exchange".into());
         }
         check_sobs(self.sync.all_counters(),dag.exchange_counters())?;
+        if dag.edma_counters()[1] != 0 {
+            self.sync.check_exchange_monitors()?;
+        }
         match (&self.mme,before) {
             (Some(mme),Some(start)) => {
                 pair::check_dag_counters(start,mme.read()?,dag.compact_plan(),dag.stock_mme_wds())?;
@@ -428,8 +463,47 @@ impl DagSession {
         } else {
             self.sync.clear_pair(&self.session.dev.api)?;
         }
-        self.sync.configure(&self.session.dev.api, &self.state.monitor_config)
+        let restore = if dag.edma_counters()[1] != 0 {
+            &self.exchange.as_ref().ok_or("missing exchange storage")?.saved_monitors
+        } else {
+            &self.state.monitor_config
+        };
+        self.sync.configure(&self.session.dev.api, restore)
     }
+}
+
+/// Decode and strictly verify the 2-page MME CP0 entry/exit scratch buffer.
+///
+/// Requires exact 2-page length, zero modification to every guard byte outside
+/// the two 4-byte timestamp slots (`EXCHANGE_SPAN_ENTRY_OFFSET` and
+/// `EXCHANGE_SPAN_EXIT_OFFSET`), non-zero lifted 50 MHz ticks inside `clock`,
+/// and strictly positive forward elapsed span (`exit > entry`).
+pub(in crate::runtime) fn parse_exchange_span(
+    clock: crate::runtime::clock::Bracket,
+    raw: &[u8],
+    expected: &[u8],
+) -> Result<(u64, (u32, u32))> {
+    let want_len = Dag::EXCHANGE_SPAN_PAGES * PAGE as usize;
+    if raw.len() != want_len || expected.len() != want_len {
+        return Err("exchange span marker size mismatch".into());
+    }
+    let entry_off = Dag::EXCHANGE_SPAN_ENTRY_OFFSET;
+    let exit_off = Dag::EXCHANGE_SPAN_EXIT_OFFSET;
+    if raw[..entry_off] != expected[..entry_off]
+        || raw[entry_off + 4..exit_off] != expected[entry_off + 4..exit_off]
+        || raw[exit_off + 4..] != expected[exit_off + 4..]
+    {
+        return Err("exchange span marker guard or command bytes changed".into());
+    }
+    let entry_raw = u32::from_le_bytes(raw[entry_off..entry_off + 4].try_into()?);
+    let exit_raw = u32::from_le_bytes(raw[exit_off..exit_off + 4].try_into()?);
+    let entry = clock.lift(entry_raw)?;
+    let exit = clock.lift(exit_raw)?;
+    let span = exit.wrapping_sub(entry);
+    if entry == 0 || exit == 0 || span == 0 || span >= 1 << 63 {
+        return Err("missing or non-monotonic exchange entry/exit timestamps".into());
+    }
+    Ok((span, (entry_raw, exit_raw)))
 }
 
 #[cfg(test)]
@@ -728,6 +802,197 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_exchange_span_verifies_wrap_order_and_guard_bytes() -> Result<()> {
+        use crate::runtime::clock::Bracket;
+        let len = Dag::EXCHANGE_SPAN_PAGES * PAGE as usize;
+        let expected = vec![0x00u8; len];
+        let mut raw = expected.clone();
+        // Zero timestamps rejected.
+        assert!(parse_exchange_span(Bracket::wrap_fixture(), &raw, &expected).is_err());
+
+        // Wrap across u32::MAX with exact positive span.
+        let entry_raw = u32::MAX - 3;
+        let exit_raw = 5u32;
+        raw[Dag::EXCHANGE_SPAN_ENTRY_OFFSET..][..4].copy_from_slice(&entry_raw.to_le_bytes());
+        raw[Dag::EXCHANGE_SPAN_EXIT_OFFSET..][..4].copy_from_slice(&exit_raw.to_le_bytes());
+        let (span, pair) = parse_exchange_span(Bracket::wrap_fixture(), &raw, &expected)?;
+        assert_eq!(span, 9);
+        assert_eq!(pair, (entry_raw, exit_raw));
+
+        // Equal or reversed timestamps rejected.
+        let mut bad = expected.clone();
+        bad[Dag::EXCHANGE_SPAN_ENTRY_OFFSET..][..4].copy_from_slice(&100u32.to_le_bytes());
+        bad[Dag::EXCHANGE_SPAN_EXIT_OFFSET..][..4].copy_from_slice(&100u32.to_le_bytes());
+        assert!(parse_exchange_span(Bracket::wrap_fixture(), &bad, &expected).is_err());
+        bad[Dag::EXCHANGE_SPAN_EXIT_OFFSET..][..4].copy_from_slice(&99u32.to_le_bytes());
+        assert!(parse_exchange_span(Bracket::wrap_fixture(), &bad, &expected).is_err());
+
+        // Any guard or command byte mutation across both pages is rejected.
+        for pos in [
+            0usize,
+            Dag::EXCHANGE_SPAN_ENTRY_OFFSET - 1,
+            Dag::EXCHANGE_SPAN_ENTRY_OFFSET + 4,
+            Dag::EXCHANGE_SPAN_EXIT_OFFSET - 1,
+            Dag::EXCHANGE_SPAN_EXIT_OFFSET + 4,
+            PAGE as usize - 1,
+            PAGE as usize,
+            len - 1,
+        ] {
+            raw[pos] ^= 1;
+            assert!(
+                parse_exchange_span(Bracket::wrap_fixture(), &raw, &expected).is_err(),
+                "guard mutation at byte {pos} must fail"
+            );
+            raw[pos] ^= 1;
+        }
+        // Wrong buffer size rejected.
+        assert!(parse_exchange_span(Bracket::wrap_fixture(), &raw[..PAGE as usize], &expected).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exchange_span_markers_cover_tpc_edma_compact_and_multi_window_dags() -> Result<()> {
+        use crate::{
+            packets::{Ccb, Completion, Group, dag::{CompactTrain, EdmaTransfer}},
+            tpc::Element,
+        };
+        use g2cf_mme_desc::Input;
+        let pool = SyncPool::new(SM2_BASE_64, 512, 8, 640, 24)?;
+        let allocation = span(0x4000_0000, 2 << 20);
+        let m = ExchangeMemory::offline(allocation)?;
+        let tables = span(0x5000_0000, COMMAND_BASE);
+        let scratch = span(0x57f0_0000, Dag::EXCHANGE_SPAN_PAGES as u64 * PAGE);
+        let cg = Completion { index: 1, tdr: true, force_order_inc: 1 };
+
+        // 1. Multi-window joined eDMA (135 steps > 128 credits) and Compact MME tiled.
+        let mut specs = vec![];
+        for k in 0..135 {
+            let tx = m.hbm.subspan(k * 4096, 2048)?;
+            let rx = m.hbm.subspan(k * 4096 + 2048, 2048)?;
+            specs.push(ExchangeStepSpec::all_gather(
+                vec![tx; 2],
+                vec![vec![None, Some(rx)], vec![Some(rx), None]],
+            ));
+        }
+        let plan = ExchangePlan::build(&[0, 1], &specs, &[m.dummy_tx; 2], &[m.dummy_rx; 2], 0)?;
+        for routed in [false, true] {
+            let shared = span(0x5100_0000, (24 << 20) + if routed { 3 * PAGE } else { 2 * PAGE });
+            let private = span(0x7000_0000, H6_BYTES + if routed { COMPACT_RESERVE_BYTES } else { 0 });
+            let mut st = ResidentState::from_pools(
+                private,
+                &[span(2 << 30, 1 << 30)],
+                crate::arena::SRAM_BYTES,
+                shared,
+                &pool,
+                routed,
+            )?;
+            st.add_exchange_storage(allocation, tables, shared, ExchangeScale::Standard)?;
+            let input = st.alloc_data(Memory::Hbm, 2048, 128)?.span();
+            let b = st.alloc_data(Memory::Hbm, 8192, 128)?.span();
+            let out = st.alloc_data(Memory::Hbm, 135 * 2048, 128)?.span();
+            let routes = routed.then(|| st.alloc_compact_routes(1024)).transpose()?;
+            let mut nodes = vec![];
+            for k in 0..135 {
+                let offset = k as u64 * 4096;
+                let tx = m.hbm.subspan(offset, 2048)?;
+                let rx = m.hbm.subspan(offset + 2048, 2048)?;
+                let dst = out.subspan(offset / 2, 2048)?;
+                let reader = if let Some(routes) = &routes {
+                    Operation::CompactMme(CompactTrain::packed(
+                        64, 64, 16, 1, &[(1, Input::Bf16)], rx, b, 1, dst,
+                        routes.span().subspan(k as u64 * 4, 4)?,
+                    )?)
+                } else {
+                    Operation::Edma(EdmaTransfer::linear(rx, dst, 2048, Element::Bf16)?)
+                };
+                let i = nodes.len();
+                nodes.push(Node {
+                    op: Operation::Edma(EdmaTransfer::linear(input, tx, 2048, Element::Bf16)?),
+                    after: i.checked_sub(1).into_iter().collect(),
+                });
+                nodes.push(Node { op: Operation::ExternalSignal(plan.signal_op(0, k)?), after: vec![i] });
+                nodes.push(Node { op: Operation::ExternalWait(plan.wait_op(0, k)?), after: vec![i + 1] });
+                nodes.push(Node { op: reader, after: vec![i + 2] });
+            }
+            let last = nodes.len() - 1;
+            plan.append_closing_nodes(0, &mut nodes, vec![last])?;
+            let (_, _, dag, _) = st.plan_dag_with_sharing(
+                &GraphNodes::plain(&nodes),
+                &pool,
+                ExchangeLayout::Tiled.signaling(128),
+                true,
+                EarlyEnd::WhereFaster,
+            )?;
+
+            // Refusals: wrong size, misaligned, overlapping, wrong ARC region.
+            assert!(dag.exchange_span_markers(span(0x57f0_0000, PAGE)).is_err());
+            assert!(dag.exchange_span_markers(span(0x57f0_0100, 2 * PAGE)).is_err());
+            assert!(dag.exchange_span_markers(dag.image().0.subspan(0, 2 * PAGE)?).is_err());
+            assert!(dag.exchange_span_markers(span(0x6000_0000, 2 * PAGE)).is_err());
+
+            let marked = dag.exchange_span_markers(scratch)?;
+            assert_eq!(marked.image().1.len(), Dag::EXCHANGE_SPAN_PAGES * PAGE as usize);
+            assert_eq!(marked.increments(), dag.increments() + 2);
+            assert_eq!(marked.exchange_counters(), dag.exchange_counters());
+            assert_eq!(marked.external_exchanges(), dag.external_exchanges());
+            assert_eq!(marked.stock_mme_wds(), dag.stock_mme_wds());
+            assert_eq!(
+                marked.compact_plan().map(|p| (p.compact_wds, p.total_mme_wds, p.resets_wd_seq)),
+                dag.compact_plan().map(|p| (p.compact_wds, p.total_mme_wds, p.resets_wd_seq))
+            );
+            // Multi-window CCB encoding and full scheduler packet verification succeed.
+            let batches = marked.exchange_batches(Ccb::new(0, 256, 64)?, 1, cg, [4, 24], 128)?;
+            assert!(batches.len() > 1);
+            marked.check_exchange_batches(&batches, 0, 1, cg)?;
+
+            // Decode exact entry and exit MME CP0 lists.
+            let (entry, exit) = marked.exchange_span_boundary_lists()?;
+            assert_eq!(entry.group, Group::Mme);
+            assert!(entry.contexts.is_empty() && entry.programs.len() == 2);
+            let entry_addr = scratch.address() + Dag::EXCHANGE_SPAN_ENTRY_OFFSET as u64;
+            assert_eq!(
+                entry.programs[0][0],
+                vec![0, 0x8310_0000, entry_addr as u32, (entry_addr >> 32) as u32]
+            );
+            let nop = crate::packets::qman_nop();
+            assert_eq!(entry.programs[1][0], [nop, nop].concat());
+
+            assert_eq!(exit.group, Group::Mme);
+            assert!(exit.contexts.is_empty() && exit.programs.len() == 2);
+            let exit_addr = scratch.address() + Dag::EXCHANGE_SPAN_EXIT_OFFSET as u64;
+            let expected_gates = dag.exchange_counters().iter().filter(|&&c| c > 0).count();
+            assert_eq!(exit.programs[0][0].len(), expected_gates * 6 + 4);
+            assert_eq!(exit.programs[1][0].len(), exit.programs[0][0].len());
+            assert_eq!(
+                &exit.programs[0][0][expected_gates * 6..],
+                &[0, 0xa310_0000, exit_addr as u32, (exit_addr >> 32) as u32]
+            );
+        }
+
+        // 2. Non-exchange ordinary DAG is refused by exchange_span_markers.
+        let (mut st, _pool, shared, tables) = state()?;
+        st.add_exchange_storage(allocation, tables, shared, ExchangeScale::Standard)?;
+        let copy = Plan { kernel: Pointwise::Bf16Copy, unroll: 1 };
+        let text = copy.emit()?;
+        let kernel = copy.authenticate(Kernel::binary(&text)?)?;
+        let (window, limit) = st.shared.peek_code()?;
+        let staged = st.commit_staged_kernel(window, limit, &kernel)?;
+        let src = st.alloc_data(Memory::Hbm, 256, 128)?.span();
+        let dst = st.alloc_data(Memory::Hbm, 256, 128)?.span();
+        let op = Operation::Tpc(DagBinder { state: &st }.tpc_launch(
+            staged,
+            &kernel,
+            &[Tensor::dense(src, &[128, 1])?, Tensor::dense(dst, &[128, 1])?],
+            &[],
+            IndexSpace { base: [0; 5], grid: [1; 5], box_size: [1; 5], first_tpc: 0 },
+            Cache::Prefetch,
+        )?);
+        let ordinary = super::super::tests::prepare_offline(&mut st, &[Node { op, after: vec![] }])?;
+        assert!(ordinary.graph.exchange_span_markers(scratch).is_err());
         Ok(())
     }
 }

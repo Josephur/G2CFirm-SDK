@@ -71,7 +71,7 @@ fn exchange_order_and_buffer_mutations() {
     assert!(matches!(ExchangePlan::build(&[0,1], &[ExchangeStepSpec::all_gather(
         vec![matrix(2);2], vec![vec![None,Some(matrix(3))],vec![]])],
         &[matrix(0);2], &[matrix(1);2], 0), Err(ExchangeError::NonAllToAllUnsupported)));
-    for waiter in [ExchangeWaiter::Tpc(0), ExchangeWaiter::ComputeEdma(0)] {
+    for waiter in [ExchangeWaiter::Tpc(0), ExchangeWaiter::ComputeEdma(1)] {
         let (_, mut nodes) = exchange_nodes(2);
         let Operation::ExternalWait(w) = &mut nodes[1].op else { unreachable!() };
         w.waiter = waiter;
@@ -108,4 +108,170 @@ fn exchange_reuse_requires_a_matching_wait_and_explicit_boundary() {
     let Operation::ExternalSignal(sig) = &mut nodes[0].op else { unreachable!() };
     sig.timestamp = Some(matrix(2));
     assert!(compile(&nodes).is_err());
+}
+
+#[test]
+fn broadcast_send_recv_reduce_scatter_and_nine_mib_bounds() {
+    use crate::packets::dag::{
+        DEFAULT_STRIPE_CUTOFF_BYTES, DirectedTransfer, MAX_EXCHANGE_BYTES,
+        SIGNAL_ONLY_DUMMY_BYTES,
+    };
+
+    // Broadcast: root 1 -> peers 0, 2, 3 on 4 cards, verifying dummies and schedule_digest.
+    let n = 4usize;
+    let dummy_tx = vec![matrix(0); n];
+    let dummy_rx = vec![matrix(1); n];
+    let bcast_rx = vec![Some(matrix(4)), None, Some(matrix(4)), Some(matrix(4))];
+    let bcast = ExchangeStepSpec::broadcast(n, 1, matrix(2), bcast_rx.clone()).unwrap();
+    let plan = ExchangePlan::build(&[0, 1, 2, 3], &[bcast], &dummy_tx, &dummy_rx, 0).unwrap();
+    assert_eq!(plan.total_exchange_count(), 2); // auto closing exchange appended
+    assert_eq!(plan.signal_op(1, 0).unwrap().reads, vec![matrix(2)]);
+    assert!(plan.signal_op(0, 0).unwrap().reads.is_empty());
+    assert!(plan.wait_op(1, 0).unwrap().writes.is_empty());
+    assert_eq!(plan.wait_op(0, 0).unwrap().writes, vec![matrix(4)]);
+    // Non-root sender emits 64-byte signal-only dummy write.
+    let (descs_nonroot, _) = plan.build_port_descs(0, 1, 0).unwrap();
+    assert_eq!(descs_nonroot[0].bytes, SIGNAL_ONLY_DUMMY_BYTES);
+    // Root sender emits real striped payload.
+    let (descs_root, _) = plan.build_port_descs(1, 0, 0).unwrap();
+    assert!(descs_root[0].bytes > SIGNAL_ONLY_DUMMY_BYTES);
+    // Changing root changes schedule_digest.
+    let bcast_r0 = ExchangeStepSpec::broadcast(
+        n,
+        0,
+        matrix(2),
+        vec![None, Some(matrix(4)), Some(matrix(4)), Some(matrix(4))],
+    )
+    .unwrap();
+    let plan_r0 = ExchangePlan::build(&[0, 1, 2, 3], &[bcast_r0], &dummy_tx, &dummy_rx, 0).unwrap();
+    assert_ne!(plan.schedule_digest(), plan_r0.schedule_digest());
+    // Fail-closed broadcast checks: bad root, root recv Some, missing peer recv, length mismatch.
+    assert!(ExchangeStepSpec::broadcast(n, 4, matrix(2), bcast_rx.clone()).is_err());
+    assert!(ExchangeStepSpec::broadcast(
+        n,
+        1,
+        matrix(2),
+        vec![Some(matrix(4)), Some(matrix(4)), Some(matrix(4)), Some(matrix(4))]
+    )
+    .is_err());
+    assert!(ExchangeStepSpec::broadcast(n, 1, matrix(2), vec![None, None, Some(matrix(4)), Some(matrix(4))]).is_err());
+
+    // send_recv: single pair + ring + fail-closed self-send / duplicate / overlap.
+    let ring: Vec<DirectedTransfer> = (0..n)
+        .map(|c| DirectedTransfer {
+            src_card: c,
+            dst_card: (c + 1) % n,
+            send_span: matrix(2),
+            recv_span: matrix(4),
+        })
+        .collect();
+    let sr = ExchangeStepSpec::send_recv(n, &ring).unwrap();
+    let sr_plan = ExchangePlan::build(&[0, 1, 2, 3], &[sr], &dummy_tx, &dummy_rx, 0).unwrap();
+    for c in 0..n {
+        assert_eq!(sr_plan.signal_op(c, 0).unwrap().reads, vec![matrix(2)]);
+        assert_eq!(sr_plan.wait_op(c, 0).unwrap().writes, vec![matrix(4)]);
+    }
+    let (active_ring, _) = sr_plan.build_port_descs(0, 1, 0).unwrap();
+    let (inactive_ring, _) = sr_plan.build_port_descs(0, 2, 0).unwrap();
+    assert!(active_ring[0].bytes > SIGNAL_ONLY_DUMMY_BYTES);
+    assert_eq!(inactive_ring[0].bytes, SIGNAL_ONLY_DUMMY_BYTES);
+    // Self-send, out-of-range, duplicate edge, overlapping send/recv must fail closed.
+    assert!(ExchangeStepSpec::send_recv(
+        n,
+        &[DirectedTransfer {
+            src_card: 1,
+            dst_card: 1,
+            send_span: matrix(2),
+            recv_span: matrix(4),
+        }]
+    )
+    .is_err());
+    assert!(ExchangeStepSpec::send_recv(
+        n,
+        &[DirectedTransfer {
+            src_card: 0,
+            dst_card: 4,
+            send_span: matrix(2),
+            recv_span: matrix(4),
+        }]
+    )
+    .is_err());
+    assert!(ExchangeStepSpec::send_recv(
+        n,
+        &[
+            DirectedTransfer { src_card: 0, dst_card: 1, send_span: matrix(2), recv_span: matrix(4) },
+            DirectedTransfer { src_card: 0, dst_card: 1, send_span: matrix(3), recv_span: matrix(5) },
+        ]
+    )
+    .is_err());
+    let overlap_sr = ExchangeStepSpec::send_recv(
+        2,
+        &[
+            DirectedTransfer { src_card: 0, dst_card: 1, send_span: matrix(2), recv_span: matrix(2) },
+            DirectedTransfer { src_card: 1, dst_card: 0, send_span: matrix(2), recv_span: matrix(2) },
+        ],
+    )
+    .unwrap();
+    assert!(ExchangePlan::build(&[0, 1], &[overlap_sr], &dummy_tx[..2], &dummy_rx[..2], 0).is_err());
+
+    // reduce_scatter: distinct per-destination shards, A4 multi-span send safety, fail-closed checks.
+    let mut rs_tx = vec![vec![None; n]; n];
+    let mut rs_rx = vec![vec![None; n]; n];
+    for src in 0..n {
+        for (i, dst) in (0..n).filter(|&d| d != src).enumerate() {
+            rs_tx[src][dst] = Some(matrix(2 + i));
+        }
+        for (i, peer) in (0..n).filter(|&p| p != src).enumerate() {
+            rs_rx[src][peer] = Some(matrix(6 + i));
+        }
+    }
+    let rs = ExchangeStepSpec::reduce_scatter(rs_tx.clone(), rs_rx.clone()).unwrap();
+    let rs_plan = ExchangePlan::build(&[0, 1, 2, 3], &[rs], &dummy_tx, &dummy_rx, 0).unwrap();
+    assert_eq!(rs_plan.signal_op(0, 0).unwrap().reads.len(), 3);
+    assert_eq!(rs_plan.wait_op(0, 0).unwrap().writes.len(), 3);
+    // Changing one directed shard address changes schedule_digest.
+    let mut rs_tx2 = rs_tx.clone();
+    rs_tx2[0][3] = Some(matrix(10));
+    let rs2 = ExchangeStepSpec::reduce_scatter(rs_tx2, rs_rx.clone()).unwrap();
+    let rs_plan2 = ExchangePlan::build(&[0, 1, 2, 3], &[rs2], &dummy_tx, &dummy_rx, 0).unwrap();
+    assert_ne!(rs_plan.schedule_digest(), rs_plan2.schedule_digest());
+    // Duplicate outgoing shard in reduce_scatter refused.
+    let mut dup_tx = rs_tx.clone();
+    dup_tx[0][2] = dup_tx[0][1];
+    assert!(ExchangeStepSpec::reduce_scatter(dup_tx, rs_rx.clone()).is_err());
+    // Diagonal Some refused.
+    let mut diag_tx = rs_tx;
+    diag_tx[0][0] = Some(matrix(10));
+    assert!(ExchangeStepSpec::reduce_scatter(diag_tx, rs_rx).is_err());
+
+    // 9 MiB and 16 MiB (MAX_EXCHANGE_BYTES) succeed; > 16 MiB fails closed.
+    let big_arena = Arena::hbm(0x1001_6000_8000_0000, 128 << 20).unwrap().backing();
+    let dtx = big_arena.subspan(0, 64).unwrap();
+    let drx = big_arena.subspan(4096, ExchangePlan::dummy_sink_bytes(2)).unwrap();
+    for bytes in [9u64 << 20, u64::from(MAX_EXCHANGE_BYTES)] {
+        let tx = big_arena.subspan(1 << 20, bytes).unwrap();
+        let rx = big_arena.subspan(32 << 20, bytes).unwrap();
+        let step = ExchangeStepSpec::all_gather(
+            vec![tx; 2],
+            vec![vec![None, Some(rx)], vec![Some(rx), None]],
+        );
+        let p = ExchangePlan::build(&[0, 1], &[step], &[dtx; 2], &[drx; 2], DEFAULT_STRIPE_CUTOFF_BYTES)
+            .unwrap();
+        assert_eq!(p.steps()[0].active_lanes, 0b111);
+        let total: u32 = (0..3u8)
+            .map(|lane| p.build_port_descs(0, 1, lane).unwrap().0[0].bytes)
+            .sum();
+        assert_eq!(u64::from(total), bytes);
+    }
+    let too_big = u64::from(MAX_EXCHANGE_BYTES) + 256;
+    let tx_bad = big_arena.subspan(1 << 20, too_big).unwrap();
+    let rx_bad = big_arena.subspan(32 << 20, too_big).unwrap();
+    let bad_step = ExchangeStepSpec::all_gather(
+        vec![tx_bad; 2],
+        vec![vec![None, Some(rx_bad)], vec![Some(rx_bad), None]],
+    );
+    assert!(matches!(
+        ExchangePlan::build(&[0, 1], &[bad_step], &[dtx; 2], &[drx; 2], 0),
+        Err(ExchangeError::BadBufferSpan)
+    ));
 }

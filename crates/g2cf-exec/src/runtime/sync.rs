@@ -153,6 +153,33 @@ impl Resources {
         self.configure_rows(api, configuration, MON)
     }
 
+    // The joined compute eDMA waiter reuses exactly the first seven
+    // private rows. Tier B sob_objs_regs.h, Tier A queue status in
+    // collective::sm2. Never reconfigure a pending monitor.
+    pub(super) fn check_exchange_monitors(&self) -> Result<()> {
+        for row in MON..MON + 7 {
+            // SAFETY: discovery verified all 24 rows in this SM2 mapping.
+            let status = unsafe { self.objects.add(0x12000 / 4 + row as usize).read_volatile() };
+            if !g2cf_proto::network::sm2::is_mon_status_idle(status) {
+                return Err(format!("compute exchange monitor {row} still active: {status:#x}").into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_exchange_monitors(&self) -> Result<Vec<(usize,u32)>> {
+        self.check_exchange_monitors()?;
+        let mut saved = Vec::with_capacity(28);
+        for row in MON..MON + 7 {
+            for base in [0x10000, 0x8000, 0xa000, 0xc000] {
+                let offset = base / 4 + row as usize;
+                // SAFETY: same private configuration words as configure_rows.
+                saved.push((offset, unsafe { self.objects.add(offset).read_volatile() }));
+            }
+        }
+        Ok(saved)
+    }
+
     // Resources::discover has checked the whole 8-SOB, 24-monitor pool.
     // Keep the two flight slots disjoint even when the host clears the first
     // bank while the other is incrementing.
@@ -414,6 +441,36 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exchange_waiter_refuses_residual_monitors_and_saves_only_owned_rows() {
+        let first = 0x12000 / 4 + MON as usize;
+        let mut objects = vec![0; first + 24];
+        let sync = Resources {
+            pool: SyncPool::new(BASE, SOB, 8, MON, 24).unwrap(),
+            objects: objects.as_mut_ptr(),
+        };
+        for (i, word) in objects[..first].iter_mut().enumerate() {
+            *word = i as u32;
+        }
+        objects[first..first + 7].fill(0x200);
+        objects[first + 7] = 1;
+        let saved = sync.save_exchange_monitors().unwrap();
+        assert_eq!(saved.len(), 28);
+        for (i, (offset, value)) in saved.into_iter().enumerate() {
+            assert_eq!(offset, [0x10000, 0x8000, 0xa000, 0xc000][i % 4] / 4 + MON as usize + i / 4);
+            assert_eq!(value, offset as u32);
+        }
+        for row in MON..MON + 7 {
+            let i = 0x12000 / 4 + row as usize;
+            for status in [1, 0x200 | 2, 0x400] {
+                objects[i] = status;
+                assert!(sync.save_exchange_monitors().is_err());
+            }
+            objects[i] = 0;
+        }
+        assert!(sync.check_exchange_monitors().is_ok());
+    }
 
     #[test]
     fn clear_only_nonzero_verified_words_of_the_retired_bank() {

@@ -74,6 +74,44 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Collectives, ExchangeRunReport, BAR0 audit trim, eDMA arrival waits, and opt-in 2-card NIC ADD
+
+Existing signatures, descriptors, default command streams, and firmware image
+pins (`03bfe56d` and `dca3b856`) are unchanged. All additions below are opt-in
+or backward-compatible on the same pinned firmware images:
+
+- **Additional collective patterns & 16 MiB transfers:** `ExchangeStepSpec`
+  adds `broadcast`, `send_recv` / `send_recv_matrix`, and `reduce_scatter`
+  (preserving `all_gather`, `all_gather_uneven`, and `all_reduce_gather`).
+  `MAX_EXCHANGE_BYTES` increases from 8 MiB to 16 MiB (covering 9 MiB/peer
+  transfers). `FixedOrderReduce::{fp32,bf16}(2..=8)` provides 14 pinned native
+  Gaudi 2 TPC fixed-order reduction kernels for bit-exact `reduce_scatter` and
+  `all_reduce` in left-to-right card order `0..C-1`.
+- **`ExchangeRunReport`, 50 MHz CP0 entry/exit span, and BAR0 audit reduction:**
+  `ExchangeSession` keeps `submit()` and `run()` unchanged and adds
+  `submit_report()`, `run_report()`, `last_report()`, and opt-in
+  `set_device_span_timestamps(true)` (2-page static-only MME CP0 entry/exit
+  timestamps, zero overhead when disabled). Targeted 2- to 5-word BAR0 readers
+  and steady-state clean audits cut host BAR0 read words per `arm + submit` by
+  43–61% (full audit) and 67% (steady-state clean audit) in offline verification
+  while preserving every fail-closed check.
+- **MME-overlapping exchange waits:** `ExchangeWaiter::ComputeEdma(0)` executes
+  `ExternalWait` on compute eDMA rank 0's private monitor so independent MME
+  products can overlap with arrival waits (`ExchangeWaiter::Mme0` remains the
+  default with identical command streams; `ExchangeWaiter::Tpc` stays refused).
+- **Opt-in 2-card NIC hardware sum on arrival:** `ExchangeStepSpec::all_reduce_hw_add_2card`
+  with `HwReduction::{Fp32Add, Bf16Add}` emits a peer-readiness barrier followed
+  by a 2-card NIC `ADD` write (`> 2` cards and SRAM remain refused; plain writes
+  remain the default).
+
+**Qualification status:** All four additions passed offline workspace tests,
+packet-model replays, clippy, rustdoc, and image-checked dry runs. Live HL-225
+qualification for these four additions is pending (all prior `fc65d51` paths
+remain unchanged and verified on HL-225 modules 0–3).
+
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/fc65d51eae2e4c1de07c9ed6f9d1aa88db393fd3)
+corresponds to upstream revision `634b350c`.
+
 ### Compact MME, joined eDMA, and multi-window card exchanges
 
 Existing signatures, descriptors, command images and image pins are unchanged.
@@ -1205,6 +1243,12 @@ Exchanges between two to four cards come from upstream revision
 
 Compact MME, joined eDMA, SRAM scratch reuse and multi-window card exchanges
 come from upstream revision `634b350c932b91cb303742036354088e8f29a6d0`.
+
+Collectives (`broadcast`, `send_recv`, `reduce_scatter`, fixed-order FP32/BF16
+`all_reduce`, 16 MiB cap), `ExchangeRunReport` with 50 MHz CP0 entry/exit
+timestamps and BAR0 audit reduction, `ExchangeWaiter::ComputeEdma(0)`, and
+opt-in 2-card NIC `ADD` come from upstream revision
+`587f2de5b1e5f1c5d838ba0d002ac10e53d2170b`.
 
 ## License
 

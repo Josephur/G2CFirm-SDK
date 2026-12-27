@@ -18,6 +18,7 @@ impl Dag {
 
     fn exchange_jobs(&self, i: usize) -> Result<Vec<(Job,u32,u32)>> {
         match *self.dispatches.get(i).ok_or(PacketError::Job)? {
+            Dispatch::Three(jobs) => Ok(jobs.to_vec()),
             Dispatch::Single(job, d, s) => Ok(vec![(job,d,s)]),
             Dispatch::ExternalSignal(job) | Dispatch::ExternalWait(job) => Ok(vec![(job,1,1)]),
             Dispatch::Pipeline(pair) | Dispatch::Fused(pair) | Dispatch::Independent(pair) => Ok(pair.to_vec()),
@@ -221,5 +222,132 @@ impl Dag {
             }
         }
         Ok((marked,slots))
+    }
+
+    /// Trailing scratch pages required by [`Self::exchange_span_markers`].
+    pub(crate) const EXCHANGE_SPAN_PAGES: usize = 2;
+    /// Byte offset of the 32-bit 50 MHz PSOC entry timestamp inside scratch page 0.
+    pub(crate) const EXCHANGE_SPAN_ENTRY_OFFSET: usize = CONTEXT;
+    /// Byte offset of the 32-bit 50 MHz PSOC exit timestamp inside scratch page 0.
+    pub(crate) const EXCHANGE_SPAN_EXIT_OFFSET: usize = CONTEXT + 128;
+
+    /// Build a 2-page scratch-backed wrapper around a joined exchange [`Dag`]
+    /// recording 50 MHz PSOC timestamps on MME CP0 at program entry (immediately
+    /// ahead of dispatch 0) and program exit (after monitor 640 gates on every
+    /// non-zero final compute SOB `512..=515` with `EB=1`, proving all MME, TPC,
+    /// eDMA, and external-wait work retired).
+    ///
+    /// Leaves all original command pages, ECBs, Compact tables, WDs, route cursors,
+    /// SOB totals, and wire exchanges untouched. Adds two static-only MME dispatches
+    /// (`+2` compute CG credits) in `scratch`.
+    pub(crate) fn exchange_span_markers(&self, scratch: Span) -> Result<Self> {
+        use g2cf_proto::network::sm2::{
+            COMPUTE_MON_BASE, COMPUTE_SOB_BASE, SM2_MON_ARM_BASE_64, SOB_MAX_VAL,
+        };
+        let bytes = Self::EXCHANGE_SPAN_PAGES * PAGE;
+        if self.external_exchanges == 0 || self.updates_outputs || self.dispatches.is_empty() {
+            return Err(PacketError::Job);
+        }
+        if scratch.bytes() != bytes as u64
+            || !scratch.address().is_multiple_of(PAGE as u64)
+            || !core_span(scratch.address() as u32, bytes as u32)
+            || (scratch.address() as u32) >> 28 != 5
+            || scratch.overlaps(self.image().0)
+        {
+            return Err(PacketError::Address);
+        }
+        // Monitor 640 (`COMPUTE_MON_BASE`) must be configured with `MSB_SID == 0`
+        // targeting MME CP0 `CP_FENCE3_RDATA_4` (always true for checked compute DAGs).
+        const MON_CONFIG_WORD_BASE: usize = 0x10000 / 4;
+        if self.configuration.len() < 4
+            || self.configuration[0] != (MON_CONFIG_WORD_BASE + COMPUTE_MON_BASE as usize, 0)
+        {
+            return Err(PacketError::Sync);
+        }
+        let mut wrapper = Self {
+            storage: scratch,
+            image: Vec::with_capacity(bytes),
+            dispatches: Vec::with_capacity(self.dispatches.len() + 2),
+            windows: self.windows.clone(),
+            configuration: self.configuration.clone(),
+            counters: self.counters,
+            edma_counter: self.edma_counter,
+            edma_bank_counter: self.edma_bank_counter,
+            edma_retired: self.edma_retired,
+            copy_order: self.copy_order.clone(),
+            needs_h6: self.needs_h6,
+            compact: self.compact.clone(),
+            stock_mme_wds: self.stock_mme_wds,
+            short_mme_programs: self.short_mme_programs,
+            parallel: Default::default(),
+            issued_mme_wds: self.issued_mme_wds,
+            report: None,
+            dispatch_map: Box::default(),
+            linear: Default::default(),
+            tpc_train_lengths: self.tpc_train_lengths.clone(),
+            updates_outputs: self.updates_outputs,
+            external_exchanges: self.external_exchanges,
+            widest: self.widest,
+        };
+        let entry_addr = scratch.address() + Self::EXCHANGE_SPAN_ENTRY_OFFSET as u64;
+        let exit_addr = scratch.address() + Self::EXCHANGE_SPAN_EXIT_OFFSET as u64;
+
+        // Page 0: static-only MME CP0 entry timestamp (MB=1, EB=0), CP1 NOPs.
+        let mut entry_words = engine::qman_timestamp(entry_addr, false)?.to_vec();
+        entry_words.extend(qman_nop());
+        entry_words.extend(qman_nop());
+        let entry_job = wrapper.stage_page(Group::Mme, &entry_words, true, None)?;
+
+        // Page 1: static-only MME CP0 exit gates on all non-zero compute SOBs
+        // (`512` MME, `513` TPC, `514`/`515` eDMA) via monitor 640 + `CP_FENCE3`,
+        // followed by exit timestamp (`EB=1, MB=1`), CP1 padded with NOPs.
+        let arm_addr = SM2_MON_ARM_BASE_64 + 4 * u64::from(COMPUTE_MON_BASE);
+        let mut exit_cp0 = Vec::new();
+        for (idx, &target) in self.exchange_counters().iter().enumerate() {
+            if target == 0 {
+                continue;
+            }
+            if target > SOB_MAX_VAL {
+                return Err(PacketError::Sync);
+            }
+            let sob_id = COMPUTE_SOB_BASE + idx as u32;
+            let mask = 0xffu32 ^ (1u32 << (sob_id & 7));
+            let arm_val = ((sob_id >> 3) & 0xff) | (mask << 8) | (target << 17);
+            exit_cp0.extend(sync::message(arm_addr, arm_val));
+            exit_cp0.extend(qman_fence3());
+        }
+        exit_cp0.extend(engine::qman_timestamp(exit_addr, true)?);
+        if exit_cp0.len() % 2 != 0 {
+            return Err(PacketError::Length);
+        }
+        let mut exit_words = exit_cp0.clone();
+        for _ in 0..(exit_cp0.len() / 2) {
+            exit_words.extend(qman_nop());
+        }
+        let exit_job = wrapper.stage_page(Group::Mme, &exit_words, true, None)?;
+        if wrapper.image.len() != bytes {
+            return Err(PacketError::Length);
+        }
+
+        wrapper.dispatches.push(Dispatch::Single(entry_job, 1, 1));
+        wrapper.dispatches.extend_from_slice(&self.dispatches);
+        wrapper.dispatches.push(Dispatch::Single(exit_job, 1, 1));
+        Ok(wrapper)
+    }
+
+    /// Decode the prepended entry and appended exit MME static lists from a
+    /// [`Self::exchange_span_markers`] wrapper for offline verification.
+    #[cfg(test)]
+    pub(crate) fn exchange_span_boundary_lists(&self) -> Result<(ExchangeList, ExchangeList)> {
+        let last = self.dispatches.len().checked_sub(1).ok_or(PacketError::Empty)?;
+        if last < 2 {
+            return Err(PacketError::Job);
+        }
+        let mut entry = self.exchange_lists(0)?;
+        let mut exit = self.exchange_lists(last)?;
+        if entry.len() != 1 || exit.len() != 1 {
+            return Err(PacketError::Job);
+        }
+        Ok((entry.pop().unwrap(), exit.pop().unwrap()))
     }
 }

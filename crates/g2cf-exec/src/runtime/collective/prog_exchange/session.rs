@@ -40,7 +40,8 @@
 //!
 //! Compute owns SM2 SOBs 512..519 and monitors 640..663. Rows 640/641 are
 //! rearmed in order. Five eDMA ranks use 642..646 to wait independently.
-//! Each copy adds five to SOB 514, including idle ranks (maximum 32765).
+//! Each copy or compute eDMA wait adds five to SOB 514, including idle
+//! ranks (maximum 32765). Only the eDMA waiter uses SOB 515 for fan-out.
 //! The compiler checks the whole program, including any extra local copies.
 //! Network monitors 768..791 track their port. Each trigger
 //! 792..800 peaks at one and is cleared by the following wait, or at drain.
@@ -162,6 +163,10 @@ use crate::{
 use g2cf_proto::network::sm2::SM2_BASE_64;
 use crate::runtime::submit::ExchangeQueue;
 
+// Tier B prog.h REGISTER requires packed zero on 03bfe56d. The NIC
+// increments 801/802 independently of which compute queue consumes them.
+const NIC_REGISTER_WAITER: u32 = g2cf_proto::network::prog::WAITER_MME0;
+
 pub(in crate::runtime) const PREFIX: u64 = 1 << 20;
 pub(in crate::runtime) const COMMAND_BASE: u64 = ExchangeScale::Standard.table_bytes();
 #[cfg(test)]
@@ -266,6 +271,8 @@ pub struct ExchangeGraph<'a> {
     pub buffers: Vec<Span>,
     /// Ordered scratch subranges, disjoint from receive destinations.
     /// List a ping-pong receive slot by its exact span for network writes only.
+    /// For two-card ADD, list each exact output once to permit its seed copy
+    /// followed by the NIC write. Keep send spans outside all reuse ranges.
     pub reuse: Vec<Span>,
     /// Offline code windows, or staged kernel attestations for live use.
     /// Live registration always resolves launches against the session's
@@ -325,13 +332,13 @@ impl ExchangeGraph<'_> {
             return Err(ExchangeError::BadBufferSpan.into());
         }
         for step in self.plan.steps() {
-            for &span in step.send_spans[card].iter().chain(step.recv_spans[card].iter().flatten()) {
+            for span in step.card_send_spans(card).into_iter().chain(step.card_recv_spans(card)) {
                 if !memory.owns(span) || !self.buffers.iter().any(|b| b.contains(span)) {
                     return Err(ExchangeError::BadBufferSpan.into());
                 }
             }
         }
-        if !self.reuse.is_empty() {
+        if !self.reuse.is_empty() || self.plan.steps().iter().any(|s| s.reduction != 0) {
             self.check_receive_slots(card)?;
         }
         if self.nodes.iter().any(|n| matches!(&n.op, crate::packets::dag::Operation::Tpc(t)
@@ -345,6 +352,16 @@ impl ExchangeGraph<'_> {
     // scratch extent, even when this tile writes only a subrange.
     fn check_receive_slots(&self, card: usize) -> Result<()> {
         let mut slots = vec![];
+        let mut sums = vec![];
+        for step in self.plan.steps().iter().filter(|s| s.reduction != 0) {
+            let tx = step.send_spans[card].ok_or(ExchangeError::BadBufferSpan)?;
+            let rx = step.recv_spans[card][1 - card].ok_or(ExchangeError::BadBufferSpan)?;
+            // Single assignment for tx keeps the seed identical to what we send.
+            if !self.reuse.contains(&rx) || self.reuse.iter().any(|r| r.overlaps(tx)) {
+                return Err(ExchangeError::BadBufferSpan.into());
+            }
+            sums.push(rx);
+        }
         for &range in &self.reuse {
             let mut count = 0;
             for &rx in self.plan.steps().iter().flat_map(|s| s.recv_spans[card].iter().flatten()) {
@@ -353,6 +370,12 @@ impl ExchangeGraph<'_> {
                 } else if range.overlaps(rx) {
                     return Err(format!("card {card} receive destination overlaps declared scratch reuse").into());
                 }
+            }
+            if sums.contains(&range) {
+                if count != 1 {
+                    return Err(ExchangeError::BadBufferSpan.into());
+                }
+                continue;
             }
             match count {
                 0 => {}
@@ -363,10 +386,15 @@ impl ExchangeGraph<'_> {
         // Repeated exact spans can describe dedicated ping-pong slots.
         // Only the NIC can write them. The DAG checks intervening signals
         // and readers. Timestamp writes are local even on an external node.
-        if !slots.is_empty() {
+        if !slots.is_empty() || !sums.is_empty() {
             for node in &self.nodes {
                 let views = crate::packets::dag::accesses(&node.op,&self.buffers)?;
-                if views.iter().any(|a| a.write && !a.raw_bytes && slots.iter().any(|r| r.overlaps(a.span))) {
+                // validate_dag already proved exactly one dense eDMA seed
+                // per sum. Reject any additional local store, including stamps.
+                let edma = matches!(node.op, crate::packets::dag::Operation::Edma(_));
+                if views.iter().any(|a| a.write && !a.raw_bytes
+                    && (slots.iter().any(|r| r.overlaps(a.span))
+                        || !edma && sums.iter().any(|r| r.overlaps(a.span)))) {
                     return Err(format!("card {card} receive destination overlaps a local scratch write").into());
                 }
             }
@@ -411,6 +439,9 @@ struct Program {
     cards: Vec<CardProgram>,
     ports: Vec<PortProgram>,
     expected_triggers: [u32; 9],
+    /// True once all 8 words of `ProgDirEntry` have been re-verified on every
+    /// active port since this slot was registered (and no `run_local()` has run).
+    dir_verified: bool,
 }
 
 fn residual_triggers(plan: &ExchangePlan) -> [u32; 9] {
@@ -425,11 +456,14 @@ fn residual_triggers(plan: &ExchangePlan) -> [u32; 9] {
     expected_triggers
 }
 
-struct Armed {
+struct Armed<Q, B, S> {
     slot: usize,
-    queues: Vec<ExchangeQueue>,
-    baselines: Vec<Option<[g2cf_proto::mme_indirect::G2cfMmeCtrlV1;2]>>,
+    queues: Vec<Q>,
+    baselines: Vec<B>,
+    span_states: Option<Vec<S>>,
     deadline: Instant,
+    arm_duration: Duration,
+    full_audit: bool,
 }
 
 /// Host observations for one card during the last successful submission.
@@ -446,21 +480,674 @@ pub struct ExchangeQueueStats {
     pub peak_ring_bytes: usize,
 }
 
+/// Structured host phase timings, per-card compute queue statistics, and optional
+/// 50 MHz PSOC device entry/exit spans for one drained exchange run.
+///
+/// Returned by [`ExchangeSession::submit_report`] and [`ExchangeSession::run_report`],
+/// and retained for inspection via [`ExchangeSession::last_report`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExchangeRunReport {
+    /// Wall time spent inside the preceding [`ExchangeSession::arm`] call
+    /// (pre-arm audit, optional device-span scratch staging, compute queue
+    /// preparation, NIC `LAUNCH`, and first-arm wait).
+    pub arm_duration: Duration,
+    /// Host time in `submit` verifying all armed NIC ports before the first
+    /// compute doorbell.
+    pub pre_submit_check: Duration,
+    /// Host time from the first compute submission until all cards' compute
+    /// completion groups retired and passed counter/MME verification.
+    pub submit_to_drain: Duration,
+    /// Host time after compute retirement verifying NIC port idle, completion
+    /// counts, scrubbed ring markers, local ACK counters, idle monitors, and
+    /// network SOBs.
+    pub post_audit: Duration,
+    /// Host time clearing verified non-zero local network and compute SOBs.
+    pub clear_counters: Duration,
+    /// Total wall time of the `submit` call (including optional device-span
+    /// scratch readback when [`ExchangeSession::set_device_span_timestamps`]
+    /// is enabled).
+    pub total: Duration,
+    /// Per-card compute queue publication counts in module order (identical to
+    /// [`ExchangeSession::queue_stats`]).
+    pub queue_stats: Vec<ExchangeQueueStats>,
+    /// Optional per-card 50 MHz PSOC device spans (`exit - entry` ticks,
+    /// 20 ns/tick) in module order when
+    /// [`ExchangeSession::set_device_span_timestamps`] was enabled before
+    /// `arm()`. `None` when disabled (default, zero extra device commands).
+    pub device_span_ticks: Option<Vec<u64>>,
+    /// Optional per-card raw 32-bit `(entry, exit)` 50 MHz PSOC ticks in
+    /// module order corresponding to `device_span_ticks`. Use
+    /// `sig0.wrapping_sub(entry)` and `exit.wrapping_sub(wait_last)` to bracket
+    /// `program_entry -> sig0` and `wait_last -> program_exit` against
+    /// `ExternalSignal`/`ExternalWait` timestamps on the same card clock.
+    pub device_entry_exit_ticks: Option<Vec<(u32, u32)>>,
+}
+
+impl ExchangeRunReport {
+    /// Format host phase durations in microseconds for structured CLI reporting.
+    pub fn format_host_line(&self) -> String {
+        format!(
+            "arm_us={:.1} pre_us={:.1} drain_us={:.1} post_us={:.1} clear_us={:.1} total_us={:.1}",
+            self.arm_duration.as_secs_f64() * 1e6,
+            self.pre_submit_check.as_secs_f64() * 1e6,
+            self.submit_to_drain.as_secs_f64() * 1e6,
+            self.post_audit.as_secs_f64() * 1e6,
+            self.clear_counters.as_secs_f64() * 1e6,
+            self.total.as_secs_f64() * 1e6,
+        )
+    }
+}
+
+struct PreparedCompute<Q, B, S> {
+    queue: Q,
+    baseline: B,
+    span: Option<S>,
+}
+
+trait SessionFabric: ProgExchangeFabric {
+    type Queue;
+    type Baseline;
+    type SpanState;
+
+    fn prepare_compute(
+        &mut self,
+        card: usize,
+        image: &ExchangeImage,
+        span_timestamps: bool,
+    ) -> Result<PreparedCompute<Self::Queue, Self::Baseline, Self::SpanState>>;
+    fn queue_pending(queue: &Self::Queue) -> bool;
+    fn submit_compute(
+        &mut self,
+        card: usize,
+        queue: &mut Self::Queue,
+        active: &mut Option<u64>,
+    ) -> Result<bool>;
+    fn verify_compute(
+        &self,
+        card: usize,
+        target: u64,
+        image: &ExchangeImage,
+        baseline: &Self::Baseline,
+    ) -> Result<()>;
+    fn clear_compute(&self, card: usize, image: &ExchangeImage) -> Result<()>;
+    fn queue_stats(queue: &Self::Queue) -> ExchangeQueueStats;
+    fn read_device_span(
+        &mut self,
+        card: usize,
+        state: Self::SpanState,
+    ) -> Result<(u64, (u32, u32))>;
+    fn card_healthy(&self, card: usize) -> bool;
+}
+
+impl SessionFabric for LiveProgExchangeFabric {
+    type Queue = ExchangeQueue;
+    type Baseline = Option<[g2cf_proto::mme_indirect::G2cfMmeCtrlV1; 2]>;
+    type SpanState = (Dag, crate::scal::TimeSync);
+
+    fn prepare_compute(
+        &mut self,
+        card: usize,
+        image: &ExchangeImage,
+        span_timestamps: bool,
+    ) -> Result<PreparedCompute<Self::Queue, Self::Baseline, Self::SpanState>> {
+        let dag = self.cards[card].dag_mut()?;
+        if span_timestamps {
+            let (marked, before) = dag.stage_exchange_span_markers(image.graph())?;
+            let (queue, baseline) = dag.exchange_queue(image, Some(&marked))?;
+            Ok(PreparedCompute { queue, baseline, span: Some((marked, before)) })
+        } else {
+            let (queue, baseline) = dag.exchange_queue(image, None)?;
+            Ok(PreparedCompute { queue, baseline, span: None })
+        }
+    }
+
+    fn queue_pending(queue: &Self::Queue) -> bool {
+        queue.pending()
+    }
+
+    fn submit_compute(
+        &mut self,
+        card: usize,
+        queue: &mut Self::Queue,
+        active: &mut Option<u64>,
+    ) -> Result<bool> {
+        self.cards[card].dag_mut()?.submit_exchange(queue, active)
+    }
+
+    fn verify_compute(
+        &self,
+        card: usize,
+        target: u64,
+        image: &ExchangeImage,
+        baseline: &Self::Baseline,
+    ) -> Result<()> {
+        self.cards[card]
+            .dag()?
+            .verify_exchange(target, image.graph(), *baseline)
+    }
+
+    fn clear_compute(&self, card: usize, image: &ExchangeImage) -> Result<()> {
+        self.cards[card].dag()?.clear_exchange_compute(image.graph())
+    }
+
+    fn queue_stats(queue: &Self::Queue) -> ExchangeQueueStats {
+        let (submissions, empty_refills, peak_credits, peak_ring_bytes) = queue.stats();
+        ExchangeQueueStats {
+            submissions,
+            empty_refills,
+            peak_credits,
+            peak_ring_bytes,
+        }
+    }
+
+    fn read_device_span(
+        &mut self,
+        card: usize,
+        (marked, before): Self::SpanState,
+    ) -> Result<(u64, (u32, u32))> {
+        self.cards[card]
+            .dag_mut()?
+            .read_exchange_span_markers(&marked, &before)
+    }
+
+    fn card_healthy(&self, card: usize) -> bool {
+        self.cards[card].dag().and_then(|d| d.exchange_info()).is_ok()
+    }
+}
+
+struct SessionCore<F: SessionFabric> {
+    fabric: Option<F>,
+    topology: ProgExchangePlan,
+    bindings: Bindings,
+    bound_ports: Vec<Vec<u8>>,
+    sequences: BTreeMap<(usize, u8), u32>,
+    slots: Vec<Option<Program>>,
+    armed: Option<Armed<F::Queue, F::Baseline, F::SpanState>>,
+    active: Vec<Option<u64>>,
+    queue_stats: Vec<ExchangeQueueStats>,
+    last_report: Option<ExchangeRunReport>,
+    /// True only after a completely verified, drained `submit` with no intervening
+    /// `register()`, `run_local()`, or fault. When false, `arm()` and `submit()`
+    /// scan all 48 pool monitors, all 64 network SOBs, and full 8-word directory
+    /// entries. When true, steady-state audits verify every bound port monitor,
+    /// every bound local ACK, all 9 trigger SOBs, and all upper/arrival SOBs
+    /// (`NET_ARR_OFFSET..NET_SOB_COUNT`), skipping only unbound ports and unconfigured
+    /// auxiliary monitors proven idle at open and first launch.
+    steady_clean: bool,
+    device_span_timestamps: bool,
+    failed: Option<DrainState>,
+    job_deadline: Option<Instant>,
+}
+
+impl<F: SessionFabric> SessionCore<F> {
+    fn new(fabric: F, topology: ProgExchangePlan, bindings: Bindings) -> Self {
+        let n_cards = topology.modules.len();
+        let bound_ports = (0..n_cards)
+            .map(|c| {
+                let mut ports: Vec<u8> = topology
+                    .active_ports_from(c)
+                    .into_iter()
+                    .map(|p| p.link.local_port)
+                    .collect();
+                ports.sort_unstable();
+                ports.dedup();
+                ports
+            })
+            .collect();
+        Self {
+            fabric: Some(fabric),
+            topology,
+            bindings,
+            bound_ports,
+            sequences: BTreeMap::new(),
+            slots: (0..MAX_RESIDENT_PROGRAMS).map(|_| None).collect(),
+            armed: None,
+            active: vec![None; n_cards],
+            queue_stats: Vec::new(),
+            last_report: None,
+            steady_clean: false,
+            device_span_timestamps: false,
+            failed: None,
+            job_deadline: None,
+        }
+    }
+
+    fn invalidate_steady_audit(&mut self) {
+        self.steady_clean = false;
+        for slot in self.slots.iter_mut().flatten() {
+            slot.dir_verified = false;
+        }
+    }
+
+    fn operation_deadline(&self) -> Instant {
+        let end = Instant::now() + Duration::from_secs(self.topology.timeout_secs);
+        self.job_deadline.map_or(end, |deadline| end.min(deadline))
+    }
+
+    fn idle(&self) -> Result<()> {
+        if self.failed.is_some() || self.armed.is_some() {
+            return Err(ExchangeError::BusyWhileRunning.into());
+        }
+        if self.job_deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err("exchange job deadline".into());
+        }
+        self.fabric.as_ref().unwrap().check_stop()
+    }
+
+    fn arm(&mut self, slot: u8) -> Result<()> {
+        self.idle()?;
+        let ix = usize::from(slot);
+        if self.slots.get(ix).and_then(Option::as_ref).is_none() {
+            return Err(ExchangeError::BadProgramSlot { slot }.into());
+        }
+        self.arm_checked(slot, ix, None)
+            .map_err(|e| self.stop_on_error(e))
+    }
+
+    fn arm_checked(
+        &mut self,
+        slot: u8,
+        ix: usize,
+        trace_images: Option<&[&ExchangeImage]>,
+    ) -> Result<()> {
+        let arm_start = Instant::now();
+        let deadline = self.operation_deadline();
+        let full_audit = !self.steady_clean;
+        let full_dir = full_audit || !self.slots[ix].as_ref().unwrap().dir_verified;
+        let span_timestamps = self.device_span_timestamps && trace_images.is_none();
+        let p = self.slots[ix].as_mut().unwrap();
+        let fab = self.fabric.as_mut().unwrap();
+        verify_matching_schedule_digests(
+            &p.cards.iter().map(|card| card.digest).collect::<Vec<_>>(),
+        )?;
+        let mut queues = Vec::with_capacity(p.cards.len());
+        let mut baselines = Vec::with_capacity(p.cards.len());
+        let mut span_states = span_timestamps.then(|| Vec::with_capacity(p.cards.len()));
+        for (c, card) in p.cards.iter().enumerate() {
+            // A failed pre-arm audit cannot establish that every queue and
+            // counter is idle. Keep counters on all cards in that case.
+            self.active[c] = Some(CG_TARGET_UNKNOWN);
+            fab.check_async_errors(c)?;
+            if full_audit {
+                fab.audit_pool_monitors_idle(c)?;
+                for i in 0..g2cf_proto::network::sm2::NET_SOB_COUNT {
+                    if fab.read_sob(c, i)? != 0 {
+                        return Err(format!("card {c} residual network counter {i}").into());
+                    }
+                }
+            } else {
+                // Steady-state clean audit: verify every bound port's monitor,
+                // every bound port's local ACK, all 9 trigger SOBs, and every
+                // arrival/upper SOB (`NET_ARR_OFFSET..NET_SOB_COUNT`). Unbound
+                // ports and unconfigured aux monitors were audited idle at open
+                // and first launch and cannot be touched without `run_local()`
+                // or `register()`, both of which clear `steady_clean`.
+                for &hw in &self.bound_ports[c] {
+                    let st = fab.read_mon_status(c, u32::from(hw))?;
+                    if !g2cf_proto::network::sm2::is_mon_status_idle(st) {
+                        return Err(format!("card {c} port {hw} monitor not idle: {st:#x}").into());
+                    }
+                }
+                for &hw in &self.bound_ports[c] {
+                    let i = u32::from(hw);
+                    if fab.read_sob(c, i)? != 0 {
+                        return Err(format!("card {c} residual network counter {i}").into());
+                    }
+                }
+                for i in NET_TRIG_OFFSET..g2cf_proto::network::sm2::NET_SOB_COUNT {
+                    if fab.read_sob(c, i)? != 0 {
+                        return Err(format!("card {c} residual network counter {i}").into());
+                    }
+                }
+            }
+            let image = trace_images.map_or(&card.image, |imgs| imgs[c]);
+            let PreparedCompute { queue, baseline, span } =
+                fab.prepare_compute(c, image, span_timestamps)?;
+            queues.push(queue);
+            baselines.push(baseline);
+            if let Some(states) = &mut span_states {
+                states.push(span.ok_or("missing device span marker state")?);
+            }
+            self.active[c] = None;
+        }
+        let mut commands = Vec::with_capacity(p.ports.len());
+        for port in &mut p.ports {
+            let c = port.port.src_card;
+            let hw = port.port.link.local_port;
+            let (arm_w, complete_w, prog_state, pulses) = fab.read_prog_idle_snapshot(c, hw)?;
+            let dir_ok = if full_dir {
+                fab.read_prog_dir_entry(c, hw, u32::from(slot))? == port.entry
+            } else {
+                let (prog_gen, valid) = fab.read_prog_dir_header(c, hw, u32::from(slot))?;
+                prog_gen == port.entry.prog_gen && valid == 1
+            };
+            if !dir_ok || prog_state != PROG_STATE_IDLE || complete_w != arm_w {
+                return Err(format!("card {c} port {hw} busy or stale directory").into());
+            }
+            let seq = next_seq(self.sequences[&(c, hw)]);
+            let cmd = ProgCmd::launch(seq, u32::from(slot), port.entry.prog_gen);
+            let (owner, lease, qpn) = &self.bindings[&(c, hw)];
+            cmd.validate(owner, lease, *qpn, seq)
+                .map_err(|e| format!("invalid LAUNCH {e:?}"))?;
+            commands.push((c, hw, cmd));
+            port.before = pulses;
+        }
+        let launched = (|| -> Result<()> {
+            for (c, hw, cmd) in commands {
+                fab.check_stop()?;
+                if Instant::now() >= deadline {
+                    return Err("exchange job deadline".into());
+                }
+                self.sequences.insert((c, hw), cmd.seq);
+                fab.write_prog_cmd(c, hw, cmd)?;
+                fab.publish_prog_arm(c, hw, cmd.seq)?;
+            }
+            for port in &p.ports {
+                let c = port.port.src_card;
+                let hw = port.port.link.local_port;
+                let id = NET_SOB_BASE + NET_TRIG_OFFSET + 3 * u32::from(port.port.sub_nic);
+                loop {
+                    fab.check_stop()?;
+                    fab.poll_progress()?;
+                    fab.check_async_errors(c)?;
+                    let (state, fault) = fab.read_ctrl_status(c, hw)?;
+                    if fault != 0 || state != n::READY || Instant::now() >= deadline {
+                        return Err(format!(
+                            "card {c} port {hw} first arm failed, state {state} fault {fault}"
+                        )
+                        .into());
+                    }
+                    let (issued, prog_state) = fab.read_prog_run_status(c, hw)?;
+                    if issued == self.sequences[&(c, hw)]
+                        && prog_state == PROG_STATE_RUNNING
+                        && is_mon_status_armed_for_id(fab.read_mon_status(c, u32::from(hw))?, id)
+                    {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+            Ok(())
+        })();
+        launched?;
+        if full_dir {
+            p.dir_verified = true;
+        }
+        self.armed = Some(Armed {
+            slot: ix,
+            queues,
+            baselines,
+            span_states,
+            deadline,
+            arm_duration: arm_start.elapsed(),
+            full_audit,
+        });
+        Ok(())
+    }
+
+    fn submit_report(&mut self) -> Result<ExchangeRunReport> {
+        let total_start = Instant::now();
+        let mut armed = self.armed.take().ok_or("no armed exchange program")?;
+        let full_audit = armed.full_audit || !self.steady_clean;
+        let p = self.slots[armed.slot].as_ref().unwrap();
+        let fab = self.fabric.as_mut().unwrap();
+        let result = (|| -> Result<ExchangeRunReport> {
+            // Phase 1: An early arm may have been held while independent work ran.
+            // Recheck all ports before the first compute submission using targeted
+            // 2-word Ctrl + 4-word ProgCtrl BAR0 reads.
+            let t_pre = Instant::now();
+            for pp in &p.ports {
+                fab.check_stop()?;
+                let c = pp.port.src_card;
+                let hw = pp.port.link.local_port;
+                fab.check_async_errors(c)?;
+                let (state, fault) = fab.read_ctrl_status(c, hw)?;
+                let (issued, active_prog, active_gen, prog_state) =
+                    fab.read_prog_armed_status(c, hw)?;
+                if fault != 0
+                    || state != n::READY
+                    || prog_state != PROG_STATE_RUNNING
+                    || issued != self.sequences[&(c, hw)]
+                    || active_gen != pp.entry.prog_gen
+                    || active_prog != armed.slot as u32
+                {
+                    return Err(format!("card {c} port {hw} lost armed program before submit").into());
+                }
+            }
+            let pre_submit_check = t_pre.elapsed();
+
+            // Phase 2: Issue one batch per card per round until all compute CGs
+            // retire and pass exact counter / MME verification.
+            let t_drain = Instant::now();
+            let mut port_cursor = 0;
+            loop {
+                fab.check_stop()?;
+                fab.poll_progress()?;
+                if Instant::now() >= armed.deadline {
+                    return Err("compute exchange deadline".into());
+                }
+                let mut issued = false;
+                for (c, queue) in armed.queues.iter_mut().enumerate() {
+                    if F::queue_pending(queue) {
+                        fab.check_stop()?;
+                        fab.check_async_errors(c)?;
+                        if Instant::now() >= armed.deadline {
+                            return Err("armed program expired".into());
+                        }
+                        issued |= fab.submit_compute(c, queue, &mut self.active[c])?;
+                    } else if let Some(t) = self.active[c] {
+                        fab.check_async_errors(c)?;
+                        if fab.wait_compute_cg(c, t, Duration::ZERO)? {
+                            self.active[c] = Some(CG_TARGET_UNKNOWN);
+                            fab.verify_compute(c, t, &p.cards[c].image, &armed.baselines[c])?;
+                            self.active[c] = None;
+                        }
+                    }
+                }
+                if self.active.iter().all(Option::is_none) {
+                    break;
+                }
+                // Sample one NIC per round with a targeted 2-word BAR0 read
+                // (state + fault). Scanning every active port synchronously
+                // over BAR0 MMIO stalls compute CG refills on multi-card runs.
+                if !p.ports.is_empty() {
+                    let pp = &p.ports[port_cursor];
+                    port_cursor = (port_cursor + 1) % p.ports.len();
+                    let c = pp.port.src_card;
+                    let hw = pp.port.link.local_port;
+                    let (state, fault) = fab.read_ctrl_status(c, hw)?;
+                    if fault != 0 || state != n::READY {
+                        return Err(format!("card {c} port {hw} exchange fault {fault}").into());
+                    }
+                }
+                if !issued {
+                    std::hint::spin_loop();
+                }
+            }
+            let submit_to_drain = t_drain.elapsed();
+
+            // Phase 3: Every compute queue retired. Retain evidence if the independent
+            // completion, marker, ACK, monitor or counter checks disagree on any peer.
+            let t_post = Instant::now();
+            self.active.fill(Some(CG_TARGET_UNKNOWN));
+            for pp in &p.ports {
+                let c = pp.port.src_card;
+                let hw = pp.port.link.local_port;
+                let seq = self.sequences[&(c, hw)];
+                let (completed_exchanges, pulses) =
+                    wait_port_prog_done(fab, c, hw, seq, armed.deadline, "exchange")?;
+                if completed_exchanges != pp.entry.count
+                    || pulses.wrapping_sub(pp.before) != u64::from(pp.entry.count)
+                    || fab.read_prog_markers(c, hw)? != [0; 8]
+                {
+                    return Err(format!("card {c} port {hw} completion mismatch").into());
+                }
+                loop {
+                    fab.check_stop()?;
+                    fab.poll_progress()?;
+                    fab.check_async_errors(c)?;
+                    let got = fab.read_sob(c, u32::from(hw))?;
+                    if got == pp.port.expected_local_acks {
+                        break;
+                    }
+                    if got > pp.port.expected_local_acks || Instant::now() >= armed.deadline {
+                        return Err(format!("card {c} port {hw} ACK mismatch {got}").into());
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+            let expected_sob = |c: usize, i: u32| -> u32 {
+                if i < NET_TRIG_OFFSET {
+                    p.ports
+                        .iter()
+                        .find(|pp| {
+                            pp.port.src_card == c && u32::from(pp.port.link.local_port) == i
+                        })
+                        .map_or(0, |pp| pp.port.expected_local_acks)
+                } else if i < NET_ARR_OFFSET {
+                    p.expected_triggers[(i - NET_TRIG_OFFSET) as usize]
+                } else {
+                    0
+                }
+            };
+            for (c, ports) in self.bound_ports.iter().enumerate() {
+                if full_audit {
+                    fab.audit_pool_monitors_idle(c)?;
+                } else {
+                    for &hw in ports {
+                        let st = fab.read_mon_status(c, u32::from(hw))?;
+                        if !g2cf_proto::network::sm2::is_mon_status_idle(st) {
+                            return Err(format!(
+                                "card {c} port {hw} monitor not idle after drain: {st:#x}"
+                            )
+                            .into());
+                        }
+                    }
+                }
+                fab.check_async_errors(c)?;
+                if full_audit {
+                    for i in 0..g2cf_proto::network::sm2::NET_SOB_COUNT {
+                        let expected = expected_sob(c, i);
+                        if fab.read_sob(c, i)? != expected {
+                            return Err(
+                                format!("card {c} SOB {} expected {expected}", NET_SOB_BASE + i)
+                                    .into(),
+                            );
+                        }
+                    }
+                } else {
+                    for &hw in ports {
+                        let i = u32::from(hw);
+                        let expected = expected_sob(c, i);
+                        if fab.read_sob(c, i)? != expected {
+                            return Err(
+                                format!("card {c} SOB {} expected {expected}", NET_SOB_BASE + i)
+                                    .into(),
+                            );
+                        }
+                    }
+                    for i in NET_TRIG_OFFSET..g2cf_proto::network::sm2::NET_SOB_COUNT {
+                        let expected = expected_sob(c, i);
+                        if fab.read_sob(c, i)? != expected {
+                            return Err(
+                                format!("card {c} SOB {} expected {expected}", NET_SOB_BASE + i)
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+            let post_audit = t_post.elapsed();
+
+            // Phase 4: All cards are drained and every audited SOB matched `expected`.
+            // Clear only the exact non-zero local ACK and trigger SOBs directly
+            // without re-reading `0..NET_ARR_OFFSET`. Leave the arrival banks
+            // untouched so an unexpected late increment is visible at the next launch.
+            let t_clear = Instant::now();
+            for c in 0..fab.card_count() {
+                for pp in &p.ports {
+                    if pp.port.src_card == c && pp.port.expected_local_acks != 0 {
+                        fab.clear_sob(c, u32::from(pp.port.link.local_port))?;
+                    }
+                }
+                for (t, &exp) in p.expected_triggers.iter().enumerate() {
+                    if exp != 0 {
+                        fab.clear_sob(c, NET_TRIG_OFFSET + t as u32)?;
+                    }
+                }
+                fab.clear_compute(c, &p.cards[c].image)?;
+            }
+            let clear_counters = t_clear.elapsed();
+
+            self.active.fill(None);
+            self.steady_clean = true;
+            let (device_span_ticks, device_entry_exit_ticks) =
+                if let Some(states) = armed.span_states {
+                    let mut spans = Vec::with_capacity(states.len());
+                    let mut pairs = Vec::with_capacity(states.len());
+                    for (c, state) in states.into_iter().enumerate() {
+                        let (span, pair) = fab.read_device_span(c, state)?;
+                        spans.push(span);
+                        pairs.push(pair);
+                    }
+                    (Some(spans), Some(pairs))
+                } else {
+                    (None, None)
+                };
+            let queue_stats: Vec<ExchangeQueueStats> =
+                armed.queues.iter().map(F::queue_stats).collect();
+            let report = ExchangeRunReport {
+                arm_duration: armed.arm_duration,
+                pre_submit_check,
+                submit_to_drain,
+                post_audit,
+                clear_counters,
+                total: total_start.elapsed(),
+                queue_stats: queue_stats.clone(),
+                device_span_ticks,
+                device_entry_exit_ticks,
+            };
+            self.queue_stats = queue_stats;
+            self.last_report = Some(report.clone());
+            Ok(report)
+        })();
+        result.map_err(|e| self.stop_on_error(e))
+    }
+
+    fn stop_on_error(&mut self, error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+        let drain = self.abort();
+        format!("{error} ({})", drain.as_str()).into()
+    }
+
+    fn abort(&mut self) -> DrainState {
+        if let Some(state) = self.failed {
+            return state;
+        }
+        self.armed = None;
+        self.steady_clean = false;
+        let fab = self.fabric.as_mut().unwrap();
+        for (c, active_slot) in self.active.iter_mut().enumerate() {
+            if !fab.card_healthy(c) {
+                *active_slot = Some(CG_TARGET_UNKNOWN);
+            }
+        }
+        let state = teardown_uncoordinated_all_cards(
+            &self.topology,
+            fab,
+            &mut self.sequences,
+            &self.active,
+        );
+        self.failed = Some(state);
+        state
+    }
+}
+
 /// Exclusive live owner. Call [Self::close] to see post-close reset checks.
 /// A failed launch, submit or drain ends the session. No QP or slot is reused.
 pub struct ExchangeSession {
-    fabric: Option<LiveProgExchangeFabric>,
+    core: SessionCore<LiveProgExchangeFabric>,
     health: Vec<CardHealthSnapshot>,
-    topology: ProgExchangePlan,
-    bindings: Bindings,
     memory: Vec<ExchangeMemory>,
-    sequences: BTreeMap<(usize, u8), u32>,
-    slots: Vec<Option<Program>>,
-    armed: Option<Armed>,
-    active: Vec<Option<u64>>,
-    queue_stats: Vec<ExchangeQueueStats>,
-    failed: Option<DrainState>,
-    job_deadline: Option<Instant>,
 }
 
 impl ExchangeSession {
@@ -529,28 +1216,35 @@ impl ExchangeSession {
             Err(e) => { check_closed(&health)?; return Err(e); }
         };
         let mut session = Self {
-            fabric: Some(fab), health, topology, bindings: Bindings::new(),
-            memory: vec![], sequences: BTreeMap::new(),
-            slots: (0..MAX_RESIDENT_PROGRAMS).map(|_| None).collect(),
-            queue_stats: Vec::new(), armed: None, active: vec![None; modules.len()], failed: None, job_deadline: None,
+            core: SessionCore::new(fab, topology, Bindings::new()),
+            health,
+            memory: vec![],
         };
         let setup = (|| -> Result<()> {
-            let fab = session.fabric.as_mut().unwrap();
-            check_arenas(&session.topology,fab,false)?;
+            let fab = session.core.fabric.as_mut().unwrap();
+            check_arenas(&session.core.topology, fab, false)?;
             for c in 0..fab.card_count() {
-                let memory = ExchangeMemory::offline_for_cards(fab.cards[c].dag()?.exchange_info()?.1,modules.len())?;
-                fab.upload(c,memory.dummy_tx.address(), &[0;64])?;
+                let memory = ExchangeMemory::offline_for_cards(
+                    fab.cards[c].dag()?.exchange_info()?.1,
+                    modules.len(),
+                )?;
+                fab.upload(c, memory.dummy_tx.address(), &[0; 64])?;
                 session.memory.push(memory);
             }
-            session.bindings = bind_and_probe(&session.topology, fab, deadline, &mut 0, false)
-                .map_err(|(_, err)| err)?;
+            session.core.bindings =
+                bind_and_probe(&session.core.topology, fab, deadline, &mut 0, false)
+                    .map_err(|(_, err)| err)?;
             Ok(())
         })();
         if let Err(e) = setup {
             // An incomplete wiring proof may still have a WTD write in flight.
-            session.active.fill(Some(CG_TARGET_UNKNOWN));
+            session.core.active.fill(Some(CG_TARGET_UNKNOWN));
             session.abort();
-            let close = session.close().err().map(|v| v.to_string()).unwrap_or_default();
+            let close = session
+                .close()
+                .err()
+                .map(|v| v.to_string())
+                .unwrap_or_default();
             return Err(format!("exchange setup failed: {e} {close}").into());
         }
         Ok(session)
@@ -559,44 +1253,73 @@ impl ExchangeSession {
     /// Memory indexed by position in the module list.
     pub fn memory(&self) -> &[ExchangeMemory] { &self.memory }
 
+    /// Enable or disable opt-in 50 MHz PSOC entry/exit timestamp markers on MME CP0
+    /// for subsequent [`Self::arm`] / [`Self::submit_report`] / [`Self::run_report`]
+    /// calls. Disabled (`false`) by default for zero extra pages or device commands.
+    ///
+    /// When enabled, `arm()` stages 2 trailing scratch command pages (8 KiB) per card:
+    /// an entry timestamp immediately ahead of dispatch 0 and an exit timestamp after
+    /// monitor 640 gates on every non-zero final compute SOB (`512..=515`) with `EB=1`.
+    /// No wire exchange is added and all compute SOB totals, WDs, and Compact route
+    /// cursors remain unchanged.
+    pub fn set_device_span_timestamps(&mut self, enabled: bool) -> Result<()> {
+        self.idle()?;
+        self.core.device_span_timestamps = enabled;
+        Ok(())
+    }
+
+    /// Whether opt-in MME CP0 entry/exit device span timestamps are enabled.
+    pub fn device_span_timestamps(&self) -> bool {
+        self.core.device_span_timestamps
+    }
+
     // A multi-case qualification has one budget across all program launches.
     pub(super) fn limit_deadline(&mut self, deadline: Instant) {
-        self.job_deadline = Some(deadline);
+        self.core.job_deadline = Some(deadline);
     }
 
     fn operation_deadline(&self) -> Instant {
-        let end = Instant::now() + Duration::from_secs(self.topology.timeout_secs);
-        self.job_deadline.map_or(end, |deadline| end.min(deadline))
+        self.core.operation_deadline()
     }
 
     fn idle(&self) -> Result<()> {
-        if self.failed.is_some() || self.armed.is_some() {
-            return Err(ExchangeError::BusyWhileRunning.into());
-        }
-        if self.job_deadline.is_some_and(|end| Instant::now() >= end) {
-            return Err("exchange job deadline".into());
-        }
-        check_not_stopped()
+        self.core.idle()
     }
 
     fn card(&self, index: usize) -> Result<&DagSession> {
-        self.fabric.as_ref().unwrap().cards.get(index).ok_or("card index out of range")?.dag()
+        self.core
+            .fabric
+            .as_ref()
+            .unwrap()
+            .cards
+            .get(index)
+            .ok_or("card index out of range")?
+            .dag()
     }
 
     // Never lend out a replaceable DagSession. Its descriptor also owns the
     // verbs mappings, private sync pools and immutable program directory.
     fn local<T>(&mut self, index: usize, f: impl FnOnce(&mut DagSession) -> Result<T>) -> Result<T> {
         self.idle()?;
-        let fab = self.fabric.as_mut().unwrap();
-        let card = fab.cards.get_mut(index).ok_or("card index out of range")?.dag_mut()?;
+        let fab = self.core.fabric.as_mut().unwrap();
+        let card = fab
+            .cards
+            .get_mut(index)
+            .ok_or("card index out of range")?
+            .dag_mut()?;
         let result = f(card);
         if card.exchange_info().is_err() {
             // An uncertain local submission cannot be released with a
             // network arrival. Suppress clearing on *all* peers.
-            self.active[index] = Some(CG_TARGET_UNKNOWN);
+            self.core.active[index] = Some(CG_TARGET_UNKNOWN);
             self.abort();
-            return Err(format!("card {index} failed: {} (NOT_DRAINED)",
-                result.err().map_or_else(|| "tainted session".into(), |e| e.to_string())).into());
+            return Err(format!(
+                "card {index} failed: {} (NOT_DRAINED)",
+                result
+                    .err()
+                    .map_or_else(|| "tainted session".into(), |e| e.to_string())
+            )
+            .into());
         }
         result
     }
@@ -635,8 +1358,11 @@ impl ExchangeSession {
     }
 
     /// Run an ordinary program prepared before or after joining.
+    /// Invalidates steady-state exchange audit state so the next exchange run
+    /// performs a full network monitor, SOB, and directory check.
     pub fn run_local(&mut self, card: usize, program: &PreparedDag) -> Result<RunReport> {
-        self.local(card,|d| d.run(program))
+        self.core.invalidate_steady_audit();
+        self.local(card, |d| d.run(program))
     }
 
     /// Release the command pages of a drained ordinary program.
@@ -731,12 +1457,12 @@ impl ExchangeSession {
         self.idle()?;
         let deadline = self.operation_deadline();
         let ix = usize::from(slot);
-        if ix >= self.slots.len() { return Err(ExchangeError::BadProgramSlot {slot}.into()); }
-        if graphs.len() != self.memory.len() || graphs.iter().any(|g| g.plan.modules() != self.topology.modules) {
+        if ix >= self.core.slots.len() { return Err(ExchangeError::BadProgramSlot {slot}.into()); }
+        if graphs.len() != self.memory.len() || graphs.iter().any(|g| g.plan.modules() != self.core.topology.modules) {
             return Err(ExchangeError::BadModules.into());
         }
         let plan = graphs[0].plan;
-        let fab = self.fabric.as_mut().unwrap();
+        let fab = self.core.fabric.as_mut().unwrap();
         let mut builds = vec![];
         for (c, graph) in graphs.iter().enumerate() {
             graph.validate(c,self.memory[c])?;
@@ -744,7 +1470,7 @@ impl ExchangeSession {
             let boundary = ProgramBoundarySpans::from_dag_nodes(
                 &graph.nodes, &graph.buffers, graph.plan.inter_step_barrier())?;
             let mut boundaries = vec![boundary.clone()];
-            for (i, old) in self.slots.iter().enumerate() {
+            for (i, old) in self.core.slots.iter().enumerate() {
                 if let Some(old) = old.as_ref().filter(|_| i != ix) {
                     boundaries.push(old.cards[c].boundary.clone());
                 }
@@ -754,7 +1480,7 @@ impl ExchangeSession {
         }
         verify_matching_schedule_digests(&builds.iter().map(|p| p.2).collect::<Vec<_>>())?;
         let mut tables = vec![];
-        for (port, link) in plan.ports().iter().zip(&self.topology.active_ports) {
+        for (port, link) in plan.ports().iter().zip(&self.core.topology.active_ports) {
             if (port.src_card,port.dst_card,port.sub_nic,port.link) !=
                 (link.src_card,link.dst_card,link.sub_nic,link.link) {
                 return Err(ExchangeError::BadModules.into());
@@ -762,7 +1488,7 @@ impl ExchangeSession {
             if port.active_exchanges == 0 { continue; }
             let c = port.src_card;
             let hw = port.link.local_port;
-            let (owner, lease, qpn) = &self.bindings[&(c,hw)];
+            let (owner, lease, qpn) = &self.core.bindings[&(c,hw)];
             let (descs, crc) = plan.build_port_descs(c, port.dst_card, port.sub_nic)?;
             let trig = trig_base_for_lane(u32::from(port.sub_nic)).ok_or("bad lane")?;
             validate_desc_table(owner, lease, trig, &descs).map_err(|e| format!("invalid descriptor table {e:?}"))?;
@@ -771,9 +1497,9 @@ impl ExchangeSession {
                 return Err(format!("card {c} slot {slot} table exceeds reserved shared HBM").into());
             }
             let lo = fab.shared_core_addr(c).checked_add(u32::try_from(off)?).ok_or("table overflow")?;
-            let seq = next_seq(*self.sequences.get(&(c,hw)).unwrap_or(&0));
+            let seq = next_seq(*self.core.sequences.get(&(c,hw)).unwrap_or(&0));
             let cmd = ProgCmd::register(seq, u32::from(slot), lo, port.active_exchanges, crc,
-                NET_MON_BASE + u32::from(hw), trig, plan.steps()[0].waiter.pack());
+                NET_MON_BASE + u32::from(hw), trig, NIC_REGISTER_WAITER);
             cmd.validate(owner, lease, *qpn, seq).map_err(|e| format!("invalid REGISTER {e:?}"))?;
             tables.push((*port, cmd, off, serialize_descs(&descs)));
         }
@@ -787,7 +1513,7 @@ impl ExchangeSession {
             }
             // The new tables own their references before an old table can
             // be released, even for an identical slot replacement.
-            if let Some(old) = self.slots[ix].take() {
+            if let Some(old) = self.core.slots[ix].take() {
                 for (c,card) in old.cards.into_iter().enumerate() {
                     if let ExchangeImage::Resident(p) = card.image {
                         fab.cards[c].dag_mut()?.release(*p)?;
@@ -801,9 +1527,9 @@ impl ExchangeSession {
                 let c = port.src_card;
                 let hw = port.link.local_port;
                 fab.upload(c, fab.shared_device_va(c) + off, &table)?;
-                let pc = fab.read_prog_ctrl(c,hw)?;
-                if pc.state != PROG_STATE_IDLE || pc.arm != pc.complete { return Err("REGISTER while busy".into()); }
-                self.sequences.insert((c,hw),cmd.seq);
+                let (arm_w, complete_w, prog_state, _) = fab.read_prog_idle_snapshot(c, hw)?;
+                if prog_state != PROG_STATE_IDLE || arm_w != complete_w { return Err("REGISTER while busy".into()); }
+                self.core.sequences.insert((c,hw),cmd.seq);
                 fab.write_prog_cmd(c,hw,cmd)?;
                 fab.publish_prog_arm(c,hw,cmd.seq)?;
                 let pc = wait_port_prog_idle(fab,c,hw,cmd.seq,deadline,"REGISTER")?;
@@ -822,7 +1548,8 @@ impl ExchangeSession {
             Err(e) => return Err(self.stop_on_error(e)),
         };
         let expected_triggers = residual_triggers(plan);
-        self.slots[ix] = Some(Program {cards, ports, expected_triggers});
+        self.core.steady_clean = false;
+        self.core.slots[ix] = Some(Program {cards, ports, expected_triggers, dir_verified: false});
         Ok(())
     }
 
@@ -830,219 +1557,53 @@ impl ExchangeSession {
     /// deadline includes any host delay before [Self::submit]. Only independent
     /// work outside these allocations is safe while armed.
     pub fn arm(&mut self, slot: u8) -> Result<()> {
-        self.idle()?;
-        let ix = usize::from(slot);
-        if self.slots.get(ix).and_then(Option::as_ref).is_none() {
-            return Err(ExchangeError::BadProgramSlot {slot}.into());
-        }
-        self.arm_checked(slot,ix,None).map_err(|e| self.stop_on_error(e))
-    }
-
-    fn arm_checked(&mut self, slot: u8, ix: usize, trace: Option<&[trace::Capture]>) -> Result<()> {
-        let deadline = self.operation_deadline();
-        let p = self.slots[ix].as_mut().unwrap();
-        let fab = self.fabric.as_mut().unwrap();
-        verify_matching_schedule_digests(&p.cards.iter().map(|card| card.digest).collect::<Vec<_>>())?;
-        let mut queues = vec![];
-        let mut baselines = vec![];
-        for (c, card) in p.cards.iter().enumerate() {
-            // A failed pre-arm audit cannot establish that every queue and
-            // counter is idle. Keep counters on all cards in that case.
-            self.active[c] = Some(CG_TARGET_UNKNOWN);
-            fab.check_async_errors(c)?;
-            fab.audit_pool_monitors_idle(c)?;
-            for i in 0..g2cf_proto::network::sm2::NET_SOB_COUNT {
-                if fab.read_sob(c,i)? != 0 { return Err(format!("card {c} residual network counter {i}").into()); }
-            }
-            let image = trace.map_or(&card.image,|marks| &marks[c].image);
-            let (queue,baseline) = fab.cards[c].dag_mut()?.exchange_queue(image)?;
-            queues.push(queue);
-            baselines.push(baseline);
-            self.active[c] = None;
-        }
-        let mut commands = vec![];
-        for port in &mut p.ports {
-            let c = port.port.src_card;
-            let hw = port.port.link.local_port;
-            let pc = fab.read_prog_ctrl(c,hw)?;
-            let entry = fab.read_prog_dir_entry(c,hw,u32::from(slot))?;
-            if entry != port.entry || pc.state != PROG_STATE_IDLE || pc.complete != pc.arm {
-                return Err(format!("card {c} port {hw} busy or stale directory").into());
-            }
-            let seq = next_seq(self.sequences[&(c,hw)]);
-            let cmd = ProgCmd::launch(seq, u32::from(slot), entry.prog_gen);
-            let (owner,lease,qpn) = &self.bindings[&(c,hw)];
-            cmd.validate(owner,lease,*qpn,seq).map_err(|e| format!("invalid LAUNCH {e:?}"))?;
-            commands.push((c,hw,cmd));
-            port.before = pc.pulses();
-        }
-        let launched = (|| -> Result<()> {
-            for (c,hw,cmd) in commands {
-                fab.check_stop()?;
-                if Instant::now() >= deadline { return Err("exchange job deadline".into()); }
-                self.sequences.insert((c,hw), cmd.seq);
-                fab.write_prog_cmd(c,hw,cmd)?;
-                fab.publish_prog_arm(c,hw,cmd.seq)?;
-            }
-            for port in &p.ports {
-                let c = port.port.src_card;
-                let hw = port.port.link.local_port;
-                let id = NET_SOB_BASE + NET_TRIG_OFFSET + 3*u32::from(port.port.sub_nic);
-                loop {
-                    fab.check_stop()?;
-                    fab.check_async_errors(c)?;
-                    let (_, fault) = fab.read_ctrl_status(c,hw)?;
-                    if fault != 0 || Instant::now() >= deadline {
-                        return Err(format!("card {c} port {hw} first arm failed, fault {fault}").into());
-                    }
-                    let pc = fab.read_prog_ctrl(c,hw)?;
-                    if pc.issued == self.sequences[&(c,hw)] && pc.state == PROG_STATE_RUNNING
-                        && is_mon_status_armed_for_id(fab.read_mon_status(c,u32::from(hw))?,id) {
-                        break;
-                    }
-                    std::hint::spin_loop();
-                }
-            }
-            Ok(())
-        })();
-        launched?;
-        self.armed = Some(Armed {slot: ix, queues, baselines, deadline});
-        Ok(())
+        self.core.arm(slot)
     }
 
     /// Per-card publication counts in module order. Empty before the first
     /// successful run. Use these to check how far the host queued ahead.
-    pub fn queue_stats(&self) -> &[ExchangeQueueStats] { &self.queue_stats }
+    pub fn queue_stats(&self) -> &[ExchangeQueueStats] { &self.core.queue_stats }
+
+    /// Structured host phase timings, per-card queue statistics, and optional
+    /// device spans from the last successful [`Self::submit`] / [`Self::submit_report`]
+    /// / [`Self::run`] / [`Self::run_report`]. `None` before the first successful run.
+    pub fn last_report(&self) -> Option<&ExchangeRunReport> {
+        self.core.last_report.as_ref()
+    }
 
     /// Feed pre-encoded compute windows on all cards, then check the exact
     /// compute and NIC totals. The host replenishes credits on long graphs.
     /// It never signals, waits for or clears an individual exchange.
     pub fn submit(&mut self) -> Result<()> {
-        let mut armed = self.armed.take().ok_or("no armed exchange program")?;
-        let p = self.slots[armed.slot].as_ref().unwrap();
-        let fab = self.fabric.as_mut().unwrap();
-        let result = (|| -> Result<()> {
-            // An early arm may have been held while independent work ran.
-            // Recheck all ports before the first compute submission.
-            for pp in &p.ports {
-                fab.check_stop()?;
-                let c = pp.port.src_card;
-                let hw = pp.port.link.local_port;
-                fab.check_async_errors(c)?;
-                let (state, fault) = fab.read_ctrl_status(c,hw)?;
-                let pc = fab.read_prog_ctrl(c,hw)?;
-                if fault != 0 || state != n::READY || pc.state != PROG_STATE_RUNNING
-                    || pc.issued != self.sequences[&(c,hw)] || pc.active_gen != pp.entry.prog_gen
-                    || pc.active_prog != armed.slot as u32 {
-                    return Err(format!("card {c} port {hw} lost armed program before submit").into());
-                }
-            }
-            let mut port_cursor = 0;
-            // Issue one batch per card per round. A slow card must not
-            // prevent a peer from supplying the data it is waiting for.
-            loop {
-                fab.check_stop()?;
-                if Instant::now() >= armed.deadline { return Err("compute exchange deadline".into()); }
-                let mut issued = false;
-                for (c,queue) in armed.queues.iter_mut().enumerate() {
-                    if queue.pending() {
-                        fab.check_stop()?;
-                        fab.check_async_errors(c)?;
-                        if Instant::now() >= armed.deadline { return Err("armed program expired".into()); }
-                        issued |= fab.cards[c].dag_mut()?.submit_exchange(queue,&mut self.active[c])?;
-                    } else if let Some(t) = self.active[c] {
-                        fab.check_async_errors(c)?;
-                        if fab.wait_compute_cg(c,t,Duration::ZERO)? {
-                            self.active[c] = Some(CG_TARGET_UNKNOWN);
-                            fab.cards[c].dag()?.verify_exchange(t,p.cards[c].image.graph(),armed.baselines[c])?;
-                            self.active[c] = None;
-                        }
-                    }
-                }
-                if self.active.iter().all(Option::is_none) { break; }
-                // Sample one NIC per round with a targeted 2-word BAR0 read
-                // (state + fault). Scanning every active port synchronously
-                // over BAR0 MMIO stalls compute CG refills on multi-card runs.
-                if !p.ports.is_empty() {
-                    let pp = &p.ports[port_cursor];
-                    port_cursor = (port_cursor + 1) % p.ports.len();
-                    let c = pp.port.src_card;
-                    let hw = pp.port.link.local_port;
-                    let (state, fault) = fab.read_ctrl_status(c, hw)?;
-                    if fault != 0 || state != n::READY {
-                        return Err(format!("card {c} port {hw} exchange fault {fault}").into());
-                    }
-                }
-                if !issued { std::hint::spin_loop(); }
-            }
-            // Every compute queue retired. Retain evidence if the independent
-            // marker, ACK, monitor or counter checks disagree on any peer.
-            self.active.fill(Some(CG_TARGET_UNKNOWN));
-            for pp in &p.ports {
-                let c = pp.port.src_card;
-                let hw = pp.port.link.local_port;
-                let seq = self.sequences[&(c,hw)];
-                let pc = wait_port_prog_idle(fab,c,hw,seq,armed.deadline,"exchange")?;
-                if pc.completed_exchanges != pp.entry.count
-                    || pc.pulses().wrapping_sub(pp.before) != u64::from(pp.entry.count)
-                    || fab.read_prog_markers(c,hw)? != [0;8] {
-                    return Err(format!("card {c} port {hw} completion mismatch").into());
-                }
-                loop {
-                    fab.check_stop()?;
-                    fab.check_async_errors(c)?;
-                    let got = fab.read_sob(c,u32::from(hw))?;
-                    if got == pp.port.expected_local_acks { break; }
-                    if got > pp.port.expected_local_acks || Instant::now() >= armed.deadline {
-                        return Err(format!("card {c} port {hw} ACK mismatch {got}").into());
-                    }
-                    std::hint::spin_loop();
-                }
-            }
-            for c in 0..fab.card_count() {
-                fab.audit_pool_monitors_idle(c)?;
-                fab.check_async_errors(c)?;
-                for i in 0..g2cf_proto::network::sm2::NET_SOB_COUNT {
-                    let expected = if i < NET_TRIG_OFFSET {
-                        p.ports.iter().find(|pp| pp.port.src_card == c && u32::from(pp.port.link.local_port) == i)
-                            .map_or(0, |pp| pp.port.expected_local_acks)
-                    } else if i < NET_ARR_OFFSET { p.expected_triggers[(i-NET_TRIG_OFFSET) as usize] } else { 0 };
-                    if fab.read_sob(c,i)? != expected {
-                        return Err(format!("card {c} SOB {} expected {expected}", NET_SOB_BASE+i).into());
-                    }
-                }
-            }
-            // All cards are drained. Leave the arrival banks untouched so
-            // an unexpected late increment is visible at the next launch.
-            for c in 0..fab.card_count() {
-                for i in 0..NET_ARR_OFFSET {
-                    if fab.read_sob(c,i)? != 0 { fab.clear_sob(c,i)?; }
-                }
-                fab.cards[c].dag()?.clear_exchange_compute(p.cards[c].image.graph())?;
-            }
-            self.active.fill(None);
-            self.queue_stats = armed.queues.iter().map(|queue| {
-                let (submissions,empty_refills,peak_credits,peak_ring_bytes) = queue.stats();
-                ExchangeQueueStats {submissions,empty_refills,peak_credits,peak_ring_bytes}
-            }).collect();
-            Ok(())
-        })();
-        result.map_err(|e| self.stop_on_error(e))
+        self.submit_report().map(|_| ())
+    }
+
+    /// Like [`Self::submit`], returning the structured [`ExchangeRunReport`]
+    /// with per-phase host timings, per-card [`ExchangeQueueStats`], and
+    /// optional 50 MHz PSOC entry/exit device spans.
+    pub fn submit_report(&mut self) -> Result<ExchangeRunReport> {
+        self.core.submit_report()
     }
 
     /// Equivalent to [Self::arm] immediately followed by [Self::submit].
     pub fn run(&mut self, slot: u8) -> Result<()> {
+        self.run_report(slot).map(|_| ())
+    }
+
+    /// Equivalent to [`Self::arm`] immediately followed by [`Self::submit_report`],
+    /// returning the combined [`ExchangeRunReport`] (including `arm_duration`).
+    pub fn run_report(&mut self, slot: u8) -> Result<ExchangeRunReport> {
         self.arm(slot)?;
-        self.submit()
+        self.submit_report()
     }
 
     // Independent of the per-launch checks. Audit the complete dictionary,
     // including slots which are no longer selected, while nothing is armed.
     pub(super) fn endurance_snapshot(&mut self, generation: u32) -> Result<Vec<ProgCtrl>> {
         self.idle()?;
-        self.active.fill(Some(CG_TARGET_UNKNOWN));
+        self.core.active.fill(Some(CG_TARGET_UNKNOWN));
         let result = (|| {
-            let fab = self.fabric.as_mut().unwrap();
+            let fab = self.core.fabric.as_mut().unwrap();
             for c in 0..fab.card_count() {
                 fab.check_async_errors(c)?;
                 fab.audit_pool_monitors_idle(c)?;
@@ -1052,7 +1613,7 @@ impl ExchangeSession {
                 }
             }
             let mut out = Vec::new();
-            for link in &self.topology.active_ports {
+            for link in &self.core.topology.active_ports {
                 fab.check_stop()?;
                 let (c,hw) = (link.src_card,link.link.local_port);
                 let pc = fab.read_prog_ctrl(c,hw)?;
@@ -1060,7 +1621,7 @@ impl ExchangeSession {
                     pc.wqe_index>=DEFAULT_WQ_SIZE || fab.read_prog_markers(c,hw)?!=[0;8] {
                     return Err(format!("card {c} port {hw} not idle").into());
                 }
-                for (id,program) in self.slots.iter().enumerate() {
+                for (id,program) in self.core.slots.iter().enumerate() {
                     let entry = fab.read_prog_dir_entry(c,hw,id as u32)?;
                     let expected = program.as_ref().and_then(|p| p.ports.iter().find(|pp|
                         pp.port.src_card==c && pp.port.link.local_port==hw));
@@ -1073,45 +1634,41 @@ impl ExchangeSession {
             Ok(out)
         })();
         let out = result.map_err(|e| self.stop_on_error(e))?;
-        self.active.fill(None);
+        self.core.active.fill(None);
         Ok(out)
     }
 
     fn stop_on_error(&mut self, error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
-        let drain = self.abort();
-        format!("{error} ({})", drain.as_str()).into()
+        self.core.stop_on_error(error)
     }
 
     /// Terminal abort on all cards. Never reuse a ring or expose outputs after
     /// abort. An uncertain submission or failed disarm preserves all counters.
     pub fn abort(&mut self) -> DrainState {
-        if let Some(state) = self.failed { return state; }
-        self.armed = None;
-        for (c,card) in self.fabric.as_ref().unwrap().cards.iter().enumerate() {
-            if card.dag().and_then(|d| d.exchange_info()).is_err() {
-                self.active[c] = Some(CG_TARGET_UNKNOWN);
-            }
-        }
-        let state = teardown_uncoordinated_all_cards(&self.topology,
-            self.fabric.as_mut().unwrap(), &mut self.sequences, &self.active);
-        self.failed = Some(state);
-        state
+        self.core.abort()
     }
 
     /// Release QPs, SCAL and device descriptors, then compare health snapshots.
     pub fn close(mut self) -> Result<()> {
-        if self.armed.is_some() { self.abort(); }
-        disconnect(self.fabric.take().unwrap(), &self.health, self.failed == Some(DrainState::NotDrained))
+        if self.core.armed.is_some() { self.abort(); }
+        disconnect(
+            self.core.fabric.take().unwrap(),
+            &self.health,
+            self.core.failed == Some(DrainState::NotDrained),
+        )
     }
 }
 
 impl Drop for ExchangeSession {
     fn drop(&mut self) {
-        if self.fabric.is_some() && (self.armed.is_some() || self.active.iter().any(Option::is_some)) {
+        if self.core.fabric.is_some()
+            && (self.core.armed.is_some() || self.core.active.iter().any(Option::is_some))
+        {
             self.abort();
         }
-        if let Some(fab) = self.fabric.take()
-            && let Err(e) = disconnect(fab, &self.health, self.failed == Some(DrainState::NotDrained)) {
+        if let Some(fab) = self.core.fabric.take()
+            && let Err(e) = disconnect(fab, &self.health, self.core.failed == Some(DrainState::NotDrained))
+        {
             eprintln!("exchange close failed: {e}");
         }
     }
@@ -1119,3 +1676,5 @@ impl Drop for ExchangeSession {
 
 pub(super) mod model;
 pub(super) mod trace;
+#[cfg(test)]
+mod audit_tests;

@@ -564,11 +564,114 @@ impl NicDccmMap {
         unsafe { std::mem::transmute::<[u32; 16], prog::ProgCtrl>(w) }
     }
 
+    /// Targeted 5-word BAR0 UC read of `(arm, complete, state, pulses)` for pre-launch
+    /// idle verification (avoids 11 unnecessary UC reads per port vs `read_prog_ctrl`).
+    pub fn read_prog_idle_snapshot(&self) -> (u32, u32, u32, u64) {
+        const ARM_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, arm) as u32;
+        const COMPLETE_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, complete) as u32;
+        const PULSES_LO_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, pulses_lo) as u32;
+        const PULSES_HI_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, pulses_hi) as u32;
+        const STATE_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, state) as u32;
+        const {
+            assert!(ARM_OFF == 0);
+            assert!(COMPLETE_OFF == 8);
+            assert!(PULSES_HI_OFF == PULSES_LO_OFF + 4);
+            assert!(STATE_OFF == 52);
+        };
+        let arm = self.read_words::<1>(PROG_CTRL + ARM_OFF)[0];
+        let complete = self.read_words::<1>(PROG_CTRL + COMPLETE_OFF)[0];
+        let pulses = self.read_words::<2>(PROG_CTRL + PULSES_LO_OFF);
+        let state = self.read_words::<1>(PROG_CTRL + STATE_OFF)[0];
+        (arm, complete, state, (pulses[0] as u64) | ((pulses[1] as u64) << 32))
+    }
+
+    /// Targeted 2-word BAR0 UC read of `(issued, state)` for `arm()` first-arm polling
+    /// (avoids 14 unnecessary UC reads per port per poll vs `read_prog_ctrl`).
+    /// Reads `issued` before `state` to match firmware publication order (`state = RUNNING`
+    /// precedes `issued = seq`).
+    pub fn read_prog_run_status(&self) -> (u32, u32) {
+        const ISSUED_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, issued) as u32;
+        const STATE_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, state) as u32;
+        const {
+            assert!(ISSUED_OFF == 4);
+            assert!(STATE_OFF == 52);
+        };
+        let issued = self.read_words::<1>(PROG_CTRL + ISSUED_OFF)[0];
+        let state = self.read_words::<1>(PROG_CTRL + STATE_OFF)[0];
+        (issued, state)
+    }
+
+    /// Targeted 4-word BAR0 UC read of `(issued, active_prog, active_gen, state)` for
+    /// pre-submit armed verification (avoids 12 unnecessary UC reads per port vs `read_prog_ctrl`).
+    pub fn read_prog_armed_status(&self) -> (u32, u32, u32, u32) {
+        const ISSUED_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, issued) as u32;
+        const ACTIVE_PROG_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, active_prog) as u32;
+        const ACTIVE_GEN_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, active_gen) as u32;
+        const STATE_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, state) as u32;
+        const {
+            assert!(ISSUED_OFF == 4);
+            assert!(ACTIVE_GEN_OFF == ACTIVE_PROG_OFF + 4);
+            assert!(STATE_OFF == 52);
+        };
+        let issued = self.read_words::<1>(PROG_CTRL + ISSUED_OFF)[0];
+        let active = self.read_words::<2>(PROG_CTRL + ACTIVE_PROG_OFF);
+        let state = self.read_words::<1>(PROG_CTRL + STATE_OFF)[0];
+        (issued, active[0], active[1], state)
+    }
+
+    /// Targeted 2-word BAR0 UC read of `(complete, state)` for post-drain idle polling
+    /// (avoids 14 unnecessary UC reads per port per poll vs `read_prog_ctrl`).
+    /// Reads `complete` before `state` to match firmware completion order (`state = IDLE`
+    /// precedes `complete = seq`).
+    pub fn read_prog_done_status(&self) -> (u32, u32) {
+        const COMPLETE_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, complete) as u32;
+        const STATE_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, state) as u32;
+        const {
+            assert!(COMPLETE_OFF == 8);
+            assert!(STATE_OFF == 52);
+        };
+        let complete = self.read_words::<1>(PROG_CTRL + COMPLETE_OFF)[0];
+        let state = self.read_words::<1>(PROG_CTRL + STATE_OFF)[0];
+        (complete, state)
+    }
+
+    /// Targeted 3-word BAR0 UC read of `(completed_exchanges, pulses)` after `complete == seq`
+    /// and `state == PROG_STATE_IDLE` (avoids 13 unnecessary UC reads per port vs `read_prog_ctrl`).
+    pub fn read_prog_completion_counts(&self) -> (u32, u64) {
+        const COMPLETED_OFF: u32 =
+            core::mem::offset_of!(prog::ProgCtrl, completed_exchanges) as u32;
+        const PULSES_LO_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, pulses_lo) as u32;
+        const PULSES_HI_OFF: u32 = core::mem::offset_of!(prog::ProgCtrl, pulses_hi) as u32;
+        const {
+            assert!(COMPLETED_OFF == 24);
+            assert!(PULSES_HI_OFF == PULSES_LO_OFF + 4);
+        };
+        let completed = self.read_words::<1>(PROG_CTRL + COMPLETED_OFF)[0];
+        let pulses = self.read_words::<2>(PROG_CTRL + PULSES_LO_OFF);
+        (completed, (pulses[0] as u64) | ((pulses[1] as u64) << 32))
+    }
+
     pub fn read_prog_dir_entry(&self, prog_id: u32) -> prog::ProgDirEntry {
         assert!(prog_id < PROG_SLOTS);
         let w = self.read_words::<8>(PROG_DIR + prog_id * 32);
         // SAFETY: `ProgDirEntry` is repr(C) 8 x u32 = 32 B.
         unsafe { std::mem::transmute::<[u32; 8], prog::ProgDirEntry>(w) }
+    }
+
+    /// Targeted 2-word BAR0 UC read of `(prog_gen, valid)` for steady-state directory checks
+    /// on a resident slot whose full 8-word entry was already verified since registration
+    /// (avoids 6 unnecessary UC reads per port vs `read_prog_dir_entry`).
+    pub fn read_prog_dir_header(&self, prog_id: u32) -> (u32, u32) {
+        assert!(prog_id < PROG_SLOTS);
+        const GEN_OFF: u32 = core::mem::offset_of!(prog::ProgDirEntry, prog_gen) as u32;
+        const VALID_OFF: u32 = core::mem::offset_of!(prog::ProgDirEntry, valid) as u32;
+        const {
+            assert!(GEN_OFF == 0);
+            assert!(VALID_OFF == GEN_OFF + 4);
+            assert!(core::mem::size_of::<prog::ProgDirEntry>() == 32);
+        };
+        let w = self.read_words::<2>(PROG_DIR + prog_id * 32 + GEN_OFF);
+        (w[0], w[1])
     }
 
     pub fn read_prog_markers(&self) -> [u32; 8] {
@@ -2501,5 +2604,79 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn nic_dccm_targeted_prog_readers_match_full_structs() {
+        let mut buf = vec![0u32; ENGINE_ARC_DCCM_SIZE as usize / 4];
+        // Populate distinctive non-zero words across Ctrl, ProgCtrl, and ProgDirEntry[7].
+        let ctrl = n::Ctrl {
+            state: n::READY,
+            fault: 0x0000_00a5,
+            ..n::Ctrl::default()
+        };
+        let ctrl_words: [u32; 32] = unsafe { std::mem::transmute(ctrl) };
+        buf[n::CTRL as usize / 4..][..32].copy_from_slice(&ctrl_words);
+
+        let pc = prog::ProgCtrl {
+            arm: 0x1111_0001,
+            issued: 0x2222_0002,
+            complete: 0x3333_0003,
+            active_prog: 7,
+            active_gen: 0x4444_0004,
+            last_reg_gen: 0x5555_0005,
+            completed_exchanges: 256,
+            prog_runs: 19,
+            pulses_lo: 0x89ab_cdef,
+            pulses_hi: 0x0000_0012,
+            wqe_index: 41,
+            active_qpn: 0x0123,
+            abort_ack: 3,
+            state: prog::PROG_STATE_RUNNING,
+            last_marker: 0x0077_0088,
+            wait_polls: 99,
+        };
+        let pc_words: [u32; 16] = unsafe { std::mem::transmute(pc) };
+        buf[PROG_CTRL as usize / 4..][..16].copy_from_slice(&pc_words);
+
+        let dir = prog::ProgDirEntry {
+            prog_gen: 0x6666_0006,
+            valid: 1,
+            count: 512,
+            hbm_lo: 0x5000_8000,
+            crc32: 0xdead_beef,
+            mon_row: 787,
+            trig_sob_base: prog::PROG_TRIG_LANE0_LBW,
+            waiter_packed: 0,
+        };
+        let dir_words: [u32; 8] = unsafe { std::mem::transmute(dir) };
+        buf[(PROG_DIR as usize + 7 * 32) / 4..][..8].copy_from_slice(&dir_words);
+
+        // Wrap in ManuallyDrop so Drop::munmap never runs on our test Vec.
+        let map = std::mem::ManuallyDrop::new(NicDccmMap {
+            base: NonNull::new(buf.as_mut_ptr()).unwrap(),
+            length: buf.len() * 4,
+            hw_port: 19,
+            arc_id: 64,
+        });
+        assert_eq!(map.read_ctrl_status(), (n::READY, 0x0000_00a5));
+        assert_eq!(map.read_ctrl_fault(), 0x0000_00a5);
+        assert_eq!(map.read_prog_ctrl(), pc);
+        assert_eq!(
+            map.read_prog_idle_snapshot(),
+            (pc.arm, pc.complete, pc.state, pc.pulses())
+        );
+        assert_eq!(map.read_prog_run_status(), (pc.issued, pc.state));
+        assert_eq!(
+            map.read_prog_armed_status(),
+            (pc.issued, pc.active_prog, pc.active_gen, pc.state)
+        );
+        assert_eq!(map.read_prog_done_status(), (pc.complete, pc.state));
+        assert_eq!(
+            map.read_prog_completion_counts(),
+            (pc.completed_exchanges, pc.pulses())
+        );
+        assert_eq!(map.read_prog_dir_entry(7), dir);
+        assert_eq!(map.read_prog_dir_header(7), (dir.prog_gen, dir.valid));
     }
 }

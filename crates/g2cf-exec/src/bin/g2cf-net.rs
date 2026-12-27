@@ -26,14 +26,20 @@ fn usage() {
            --mode MODE                 Mode for prog-exchange: one-way, both-ways, fan-in, or all-to-all (default all-to-all)\n\
            --sizes B1,B2,...           Comma-separated byte sizes per peer for prog-exchange (default 4096,14336,57344,65536,65537,262144)\n\
            --waiter edma|dag-edma|tpc|mme|compact       Reader for prog-exchange (default edma). Joined readers use symmetric sends, default 8 steps of 4096,14336,57344 bytes, multiples of 256 only. MME up to 65536 bytes. Loaded trials up to 12 steps.\n\
+           --exchange-waiter mme0|edma0  Joined arrival queue (default mme0, edma0 is unqualified on silicon)\n\
            --check-images              Verify joined SCAL configuration and binary pins too (with --dry-run)\n\
            --mme-plain                 Use plain lists for --waiter mme or compact (default tiled).\n\
            --two-in-flight             Signal both exchanges before either wait (TPC, exactly two steps)\n\
            --arrival-trace-mib 2|8     Trace CP0 relay, arrival checks and TPC copy ranks (--waiter tpc, up to 12 steps).\n\
            --breakdown                 Time direct and NIC-local controls, 64 B, 14 and 56 KiB all-to-all and reversed 14 KiB submission (standalone eDMA).\n\
            --endurance                 Cycle and replace 24 joined eDMA slots, with local TPC work (104400 all-to-all exchanges, default 120 s). Dry mode replays the full run.\n\
+           --collectives               Run joined multi-card collective patterns (broadcast, send-recv, reduce-scatter, fixed-order FP32/BF16 all-reduce) over #175 sizes (default 2048..=9437184 B, 4 steps) with local single-card controls\n\
+           --pattern PATTERN           Pattern filter for --collectives: all (default), broadcast, send-recv, reduce-scatter-fp32, reduce-scatter-bf16, all-reduce-fp32, all-reduce-bf16, hw-reduce-fp32, or hw-reduce-bf16 (hardware ADD requires two cards)\n\
            --load                      Compare idle with independent TPC HBM copies and MME products (TPC/MME, up to 12 steps)\n\
            --load-tpc-only             Compare idle with a timestamped 8 MiB TPC copy (--waiter tpc, up to 12 steps)\n\
+           --report                    Print structured REPORT host phase timings (arm/pre/drain/post/clear/total) on joined prog-exchange readers\n\
+           --device-span               Opt into 50 MHz MME CP0 entry/exit timestamps and print DEVICE_SPAN lines on joined prog-exchange readers\n\
+           --steady-runs N             Run N consecutive verified launches per case (1..=16; iter 0 = full audit, iter 1..N = steady-state audit; requires --report)\n\
            --wait-armed                Wait until every active port arms slot 0 before first trigger (default ON for prog-exchange; opt-in for nic-prog-check)\n\
            --no-wait-armed             Start immediately after LAUNCH without waiting for first slot arm (alias: --start-immediately)\n\
            --pace-us US                On-card inter-exchange pace delay in microseconds via LIN_DMA (0..=180, e.g. 0, 10, 40; default 0)\n\
@@ -115,14 +121,21 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut exch_mode = prog_exchange::ExchangeMode::AllToAll;
     let mut exch_sizes: Option<Vec<u32>> = None;
     let mut waiter = None;
+    let mut exchange_waiter = None;
     let mut mme_plain = false;
     let mut pair = false;
     let mut load = false;
     let mut arrival_mib = None;
     let mut breakdown = false;
     let mut endurance = false;
+    let mut collectives_mode = false;
+    let mut collective_pattern = prog_exchange::CollectivePattern::All;
+    let mut collective_pattern_set = false;
     let mut trace_copy = false;
     let mut check_images = false;
+    let mut print_report = false;
+    let mut device_span = false;
+    let mut steady_runs: u32 = 1;
     let mut wait_armed_opt: Option<bool> = None;
     let mut pace_us: u32 = 0;
     let mut timeout_s: Option<u64> = None;
@@ -178,6 +191,16 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     val.split(',').map(parse_u32_hex_or_dec).collect();
                 exch_sizes = Some(parsed?);
             }
+            "--exchange-waiter" => {
+                if exchange_waiter.is_some() {
+                    return Err("duplicate --exchange-waiter".into());
+                }
+                exchange_waiter = Some(match args.next().as_deref() {
+                    Some("mme0") => "mme0",
+                    Some("edma0") => "edma0",
+                    _ => return Err("--exchange-waiter expects mme0 or edma0".into()),
+                });
+            }
             "--waiter" => {
                 waiter = Some(match args.next().as_deref() {
                     Some("tpc") => "tpc",
@@ -195,8 +218,20 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             "--breakdown" => breakdown = true,
             "--endurance" => endurance = true,
+            "--collectives" => collectives_mode = true,
+            "--pattern" => {
+                let val = args.next().ok_or("--pattern requires all, broadcast, send-recv, reduce-scatter-fp32, reduce-scatter-bf16, all-reduce-fp32, all-reduce-bf16, hw-reduce-fp32, or hw-reduce-bf16 (hardware ADD requires two cards)")?;
+                collective_pattern = prog_exchange::CollectivePattern::parse(&val)?;
+                collective_pattern_set = true;
+            }
             "--load" => load = true,
             "--load-tpc-only" => trace_copy = true,
+            "--report" => print_report = true,
+            "--device-span" => device_span = true,
+            "--steady-runs" => {
+                let val = args.next().ok_or("--steady-runs requires an integer in 1..=16")?;
+                steady_runs = val.parse::<u32>().map_err(|_| format!("invalid --steady-runs '{val}'"))?;
+            }
             "--check-images" => check_images = true,
             "--wait-armed" => {
                 wait_armed_opt = Some(true);
@@ -244,6 +279,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     let cmd = cmd.ok_or("missing command (use --help)")?;
     let sha = wtd_sha.as_deref();
+    if collective_pattern.hardware_add() && modules.as_ref().is_some_and(|m| m.len() != 2) {
+        return Err("hardware ADD requires exactly two cards".into());
+    }
     if scale == prog_exchange::ExchangeScale::QualifyFiveToEight {
         if cmd!="prog-exchange" || !modules.as_ref().is_some_and(|m| (5..=8).contains(&m.len()))
             || endurance || breakdown || wtd_sha.is_some() {
@@ -267,8 +305,33 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         waiter = Some("dag-edma");
     }
-    if check_images && (!dry_run || !matches!(waiter,Some("tpc"|"dag-edma"|"mme"|"compact"))) {
-        return Err("--check-images requires --dry-run and --waiter tpc, dag-edma, mme or compact".into());
+    if collective_pattern_set && !collectives_mode {
+        return Err("--pattern requires --collectives".into());
+    }
+    if collectives_mode
+        && (cmd != "prog-exchange"
+            || waiter.is_some()
+            || endurance
+            || breakdown
+            || pair
+            || load
+            || trace_copy
+            || mme_plain
+            || arrival_mib.is_some())
+    {
+        return Err("--collectives requires prog-exchange without --waiter, --endurance, --breakdown, --load, --two-in-flight, or trace flags".into());
+    }
+    if exchange_waiter.is_some() && (cmd != "prog-exchange"
+        || !matches!(waiter, Some("tpc" | "dag-edma" | "mme" | "compact"))
+        || endurance || arrival_mib.is_some() || trace_copy || collectives_mode || breakdown)
+    {
+        return Err("--exchange-waiter requires a joined prog-exchange reader without trace, endurance, breakdown or collectives".into());
+    }
+    if check_images
+        && (!dry_run
+            || (!collectives_mode && !matches!(waiter, Some("tpc" | "dag-edma" | "mme" | "compact"))))
+    {
+        return Err("--check-images requires --dry-run and --collectives or --waiter tpc, dag-edma, mme or compact".into());
     }
     if trace_copy && (waiter!=Some("tpc") || pair || load) {
         return Err("--load-tpc-only requires --waiter tpc without --load or --two-in-flight".into());
@@ -284,6 +347,22 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
     if load && !matches!(waiter,Some("tpc"|"dag-edma"|"mme"|"compact")) {
         return Err("--load requires --waiter tpc, dag-edma, mme or compact".into());
+    }
+    if print_report || device_span || steady_runs != 1 {
+        if cmd != "prog-exchange"
+            || !matches!(waiter, Some("tpc" | "dag-edma" | "mme" | "compact"))
+            || endurance
+            || arrival_mib.is_some()
+            || trace_copy
+        {
+            return Err("--report, --device-span and --steady-runs require prog-exchange with --waiter tpc, dag-edma, mme or compact (without --endurance, --arrival-trace-mib or --load-tpc-only)".into());
+        }
+        if steady_runs != 1 && !print_report {
+            return Err("--steady-runs requires --report".into());
+        }
+        if !(1..=16).contains(&steady_runs) {
+            return Err("--steady-runs must be in 1..=16".into());
+        }
     }
     if cmd == "preflight" {
         nic_wtd::run_preflight(sha)?;
@@ -342,6 +421,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     if cmd == "prog-exchange" {
         let mods = match modules {
             Some(m) => m,
+            None if dry_run && collective_pattern.hardware_add() => vec![0, 1],
             None if dry_run => match exch_mode {
                 prog_exchange::ExchangeMode::OneWay | prog_exchange::ExchangeMode::BothWays => {
                     vec![0, 1]
@@ -368,6 +448,21 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             dry_run,
             prog_sha: wtd_sha,
         };
+        if collectives_mode {
+            let mut cfg = ecfg;
+            if steps_opt.is_none() {
+                cfg.steps = prog_exchange::COLLECTIVES_DEFAULT_STEPS;
+            }
+            if !sizes_given {
+                cfg.sizes = collective_pattern.default_sizes();
+            }
+            if check_images {
+                prog_exchange::verify_reader_images(cfg.modules.len(), false)?;
+                println!("DRY_RUN images=verified");
+            }
+            let code = scale.run_collectives(cfg, collective_pattern)?;
+            return Ok(ExitCode::from(code));
+        }
         if matches!(waiter,Some("tpc"|"dag-edma"|"mme"|"compact")) {
             let mut cfg = ecfg;
             if steps_opt.is_none() { cfg.steps = if pair {2} else {8}; }
@@ -383,6 +478,17 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 scale.run_arrival_trace(cfg,mib)?
             } else if trace_copy {
                 scale.run_tpc_load_trace(cfg)?
+            } else if exchange_waiter == Some("edma0") || print_report || device_span || steady_runs != 1 {
+                let opts = prog_exchange::JoinedReportOptions {
+                    print_report: print_report || device_span,
+                    device_span,
+                    steady_runs,
+                };
+                if exchange_waiter == Some("edma0") {
+                    scale.run_edma_waiter(cfg,waiter.unwrap(),mme_plain,pair,load,opts)?
+                } else {
+                    scale.run_joined_exchange_reported(cfg,waiter.unwrap(),mme_plain,pair,load,opts)?
+                }
             } else if waiter == Some("dag-edma") {
                 scale.run_dag_edma_exchange(cfg,load)?
             } else if waiter == Some("compact") {

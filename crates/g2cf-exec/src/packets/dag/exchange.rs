@@ -7,6 +7,9 @@
 //! `schedule_digest` values, [`ExternalSignal`] / [`ExternalWait`] DAG nodes,
 //! and static cross-step buffer-reuse checks without opening any accelerator.
 
+mod hw_reduce;
+pub use hw_reduce::HwReduction;
+
 use crate::arena::Span;
 use g2cf_proto::crypto::sha384;
 use g2cf_proto::network::{
@@ -31,9 +34,9 @@ use std::fmt;
 /// [`ExchangePlan`].
 pub const DEFAULT_STRIPE_CUTOFF_BYTES: u32 = 8192;
 
-/// Maximum payload bytes per peer in a single exchange (`8 MiB`), supporting
-/// large contiguous block transfers (e.g. 60 pieces of 2–5 MiB in one program).
-pub const MAX_EXCHANGE_BYTES: u32 = 8 << 20;
+/// Maximum payload bytes per peer in a single exchange (`16 MiB`), supporting
+/// large contiguous block transfers (including 9 MiB / 9 MB per-peer steps).
+pub const MAX_EXCHANGE_BYTES: u32 = 16 << 20;
 
 /// Maximum resident exchange programs per port in the NIC ARC directory.
 pub const MAX_RESIDENT_PROGRAMS: usize = g2cf_proto::network::prog::PROG_SLOTS as usize;
@@ -58,11 +61,8 @@ pub use g2cf_proto::network::sm2::{
 
 /// Designated hardware queue that executes [`ExternalWait`] on the receiving card.
 ///
-/// The field is selectable in the public SDK and in the `nic-up-prog` ABI now so
-/// future versions can unlock MME-overlapping waits without an ABI or API break.
-/// Version 1 supports only [`ExchangeWaiter::Mme0`] and refuses
-/// [`ExchangeWaiter::Tpc`] and [`ExchangeWaiter::ComputeEdma`] with an explicit
-/// error.
+/// This selects a compute list. The pinned NIC only raises the arrival
+/// SOB and still requires the legacy zero in its REGISTER command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExchangeWaiter {
     /// MME pair waiter (`MME CP0`, SM2 monitor row 640; wakes `MME CP1` and
@@ -72,13 +72,12 @@ pub enum ExchangeWaiter {
     /// Dedicated TPC queue waiter (reserved for future MME-overlapping waits;
     /// refused in v1).
     Tpc(u8),
-    /// Dedicated compute eDMA queue waiter (reserved for future MME+TPC
-    /// overlapping waits; refused in v1).
+    /// Opt-in compute eDMA rank 0 on SM2 row 642. Other ranks are refused.
     ComputeEdma(u8),
 }
 
 impl ExchangeWaiter {
-    /// Encode as the `net_prog_cmd.waiter_packed` field (`g2cf-proto`).
+    /// Encode the schedule digest field. NIC v1 REGISTER always uses `WAITER_MME0`.
     pub const fn pack(self) -> u32 {
         match self {
             Self::Mme0 => pack_waiter(WAITER_MME0 as u8, 0),
@@ -89,7 +88,7 @@ impl ExchangeWaiter {
 
     /// True if this waiter kind is supported in version 1.
     pub const fn is_supported_v1(self) -> bool {
-        matches!(self, Self::Mme0)
+        matches!(self, Self::Mme0 | Self::ComputeEdma(0))
     }
 }
 
@@ -106,7 +105,7 @@ pub enum ExchangeError {
     /// Non-all-to-all exchange shape (subset send/broadcast/reduce-scatter is
     /// unsupported in v1).
     NonAllToAllUnsupported,
-    /// Waiter kind is not supported in version 1 (`Tpc` or `ComputeEdma`).
+    /// Waiter kind is not supported by the compute DAG.
     UnsupportedWaiter(ExchangeWaiter),
     /// Exchange IDs out of order, missing signal/wait pair, duplicate ID, or
     /// missing sequential `sig(k) -> wait(k) -> sig(k + 1)` dependency chain.
@@ -144,7 +143,13 @@ pub enum ExchangeError {
     StaleProgramGeneration { slot: u8, expected: u32, got: u32 },
     /// Buffer span violates first-128 MiB HBM guard, alignment, or ownership.
     BadBufferSpan,
-    /// Non-default NIC reduction requested; bit-exact default uses gather + compute.
+    /// NIC ADD requires exactly two cards.
+    ReductionCardCount { cards: usize },
+    /// Each reduction stripe must consist of aligned HBM elements.
+    BadReductionStripe,
+    /// Missing, incorrect or unordered local copy or readiness handshake.
+    MissingReductionSeed { exchange_id: u16 },
+    /// Unsupported opcode, exchange shape or scheduling mode.
     UnexpectedReduction,
 }
 
@@ -166,7 +171,7 @@ impl fmt::Display for ExchangeError {
             ),
             Self::UnsupportedWaiter(w) => write!(
                 f,
-                "unsupported external exchange waiter {w:?} in v1 (only ExchangeWaiter::Mme0 is supported)"
+                "unsupported external exchange waiter {w:?} in v1 (expected Mme0 or ComputeEdma(0))"
             ),
             Self::ExchangeOrder { exchange_id } => write!(
                 f,
@@ -229,8 +234,17 @@ impl fmt::Display for ExchangeError {
             Self::BadBufferSpan => {
                 f.write_str("exchange buffer span fails alignment, ownership, or first-128 MiB HBM guard")
             }
+            Self::ReductionCardCount { cards } => write!(
+                f, "NIC ADD requires exactly two cards, got {cards}"
+            ),
+            Self::BadReductionStripe => f.write_str(
+                "NIC ADD requires aligned HBM addresses and whole elements in every stripe",
+            ),
+            Self::MissingReductionSeed { exchange_id } => write!(
+                f, "exchange {exchange_id} requires a typed send-to-output copy before signaling readiness and peer readiness before ADD"
+            ),
             Self::UnexpectedReduction => f.write_str(
-                "NIC on-the-fly reduction is never enabled by default; gather peer shards and sum in fixed card order on compute engines",
+                "only two-card FP32/BF16 ADD after a sequential readiness exchange is supported",
             ),
         }
     }
@@ -293,6 +307,10 @@ impl ExternalSignal {
 /// fence; downstream TPC consumers hold on a 24-rank `CP_FENCE3` relay;
 /// downstream compute eDMA consumers hold all 5 ranks on their private SM2
 /// monitors (`642..=646`).
+///
+/// With [`ExchangeWaiter::ComputeEdma`] rank zero, row 642 performs the
+/// arrival wait and SOB 515 releases the other four ranks. Readers use
+/// the same five-rank SOB 514 threshold as for a compute copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalWait {
     /// Matching zero-based exchange index (`0..512`).
@@ -302,7 +320,7 @@ pub struct ExternalWait {
     pub arr_bank: u8,
     /// Exact total expected remote SOB increments (`1..=0x7fff`).
     pub expected_arrivals: u16,
-    /// Designated waiter queue (version 1 accepts [`ExchangeWaiter::Mme0`] only).
+    /// Designated waiter queue.
     pub waiter: ExchangeWaiter,
     /// Local receive buffer spans populated by remote peers during this
     /// exchange. Every compute reader must depend on this node via `after`.
@@ -332,7 +350,7 @@ impl ExternalWait {
     }
 
     /// Attach a checked HBM span (inside `buffers`, 128-byte aligned, `>= 8 B`)
-    /// for 50 MHz PSOC release-timestamp capture on `MME CP0`.
+    /// for 50 MHz PSOC release-timestamp capture on the selected compute queue.
     pub fn with_timestamp(mut self, ts: Span) -> Self {
         self.timestamp = Some(ts);
         self
@@ -374,7 +392,7 @@ pub struct SobBudget {
     pub max_compute_mme_sob_value: u32,
     /// Worst-case compute TPC SOB (`513`) value admitted by the compiler (24 per dispatch).
     pub max_compute_tpc_sob_value: u32,
-    /// Worst-case compute eDMA SOB (`514`) value with a producer and reader per exchange (`<= 5,120`).
+    /// Worst-case compute eDMA SOB (`514`) value with a producer, waiter and reader per exchange (`<= 7,680`).
     pub max_compute_edma_sob_value: u32,
 }
 
@@ -415,29 +433,50 @@ impl SobBudget {
     }
 }
 
-/// Caller specification for one all-to-all exchange step inside an [`ExchangePlan`].
+/// One directed point-to-point transfer (`src_card -> dst_card`) inside an
+/// [`ExchangeStepSpec::send_recv`] step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectedTransfer {
+    /// Sending card index in `0..cards`.
+    pub src_card: usize,
+    /// Receiving card index in `0..cards` (must differ from `src_card`).
+    pub dst_card: usize,
+    /// Source span on `src_card`.
+    pub send_span: Span,
+    /// Destination span on `dst_card` (must equal `send_span.bytes()`).
+    pub recv_span: Span,
+}
+
+/// Caller specification for one collective exchange step inside an [`ExchangePlan`].
 ///
-/// Every participating card sends its own shard (`send_spans[card]`, which may
-/// be `None` / `0` bytes for cards contributing nothing in this step) to every
-/// peer `dst != card`, landing at `recv_spans[dst][card]`.
+/// Supports both single-source-per-card patterns (`all_gather`,
+/// `all_gather_uneven`, `all_reduce_gather`, `broadcast` via `send_spans`) and
+/// per-`(src, dst)` directed patterns (`send_recv`, `reduce_scatter` via
+/// `send_matrix`). Any inactive `(src -> dst)` edge emits a 64-byte
+/// signal-only dummy write (`dummy_tx` -> `dummy_rx`) on the step's active
+/// lanes so Theorem 1's lockstep bank rotation and `expected_arrivals` hold
+/// without firmware changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExchangeStepSpec {
-    /// Per-card local send buffer span (`len == cards`). `None` means this card
-    /// sends 0 payload bytes in this step (the plan emits a 64 B signal-only
-    /// dummy write to each peer on the step's active lanes so Theorem 1 & 2
-    /// hold with zero special cases).
+    /// Per-card local send buffer span (`len == cards`) for broadcast /
+    /// all-gather steps (`send_matrix == None`). `None` means this card sends
+    /// 0 payload bytes in this step (emitting 64 B signal-only dummy writes).
     pub send_spans: Vec<Option<Span>>,
+    /// Optional per-`(src, dst)` directed send matrix (`send_matrix[src][dst]`)
+    /// for `send_recv` and `reduce_scatter` steps. When `Some`, `send_spans`
+    /// must be all `None`, diagonals must be `None`, and each `(src, dst)`
+    /// entry must match `recv_spans[dst][src]` in presence and byte length.
+    pub send_matrix: Option<Vec<Vec<Option<Span>>>>,
     /// Per-receiver, per-sender destination span (`recv_spans[dst][src]`).
     /// Must be `Some(span)` with `span.bytes() == send.bytes()` whenever
-    /// `src != dst` and `send_spans[src]` is `Some(send)`; must be `None` for
-    /// `src == dst` or when `send_spans[src]` is `None`.
+    /// `src != dst` and `(src -> dst)` carries payload; must be `None` for
+    /// `src == dst` or inactive edges.
     pub recv_spans: Vec<Vec<Option<Span>>>,
     /// Optional explicit 3-bit active lane mask (`1..=7`). When `None`, derived
     /// automatically from `max_bytes > stripe_cutoff_bytes` (`0b111` for 3-port
     /// striping, or `1 << (step_idx % 3)` for 1-port round-robin).
     pub active_lanes: Option<u8>,
-    /// Designated waiter queue (default [`ExchangeWaiter::Mme0`]; non-`Mme0`
-    /// refused in v1).
+    /// Designated waiter queue (default [`ExchangeWaiter::Mme0`]).
     pub waiter: ExchangeWaiter,
     /// NIC reduction opcode (`0` = plain bit-exact write, the only allowed
     /// default). Any non-zero value is refused unless explicitly constructed
@@ -456,6 +495,7 @@ impl ExchangeStepSpec {
     pub fn all_gather(send_spans: Vec<Span>, recv_spans: Vec<Vec<Option<Span>>>) -> Self {
         Self {
             send_spans: send_spans.into_iter().map(Some).collect(),
+            send_matrix: None,
             recv_spans,
             active_lanes: None,
             waiter: ExchangeWaiter::Mme0,
@@ -471,6 +511,7 @@ impl ExchangeStepSpec {
     ) -> Self {
         Self {
             send_spans,
+            send_matrix: None,
             recv_spans,
             active_lanes: None,
             waiter: ExchangeWaiter::Mme0,
@@ -485,7 +526,168 @@ impl ExchangeStepSpec {
         Self::all_gather(send_spans, recv_spans)
     }
 
-    /// Override the waiter queue (version 1 accepts only [`ExchangeWaiter::Mme0`]).
+    /// Build a broadcast step where `root` sends `send_span` to every peer
+    /// `dst != root`, landing at `recv_spans[dst]` (`recv_spans[root]` must be
+    /// `None`). Every non-root card emits 64-byte signal-only dummy writes on
+    /// active lanes so `expected_arrivals` and bank rotation remain invariant.
+    pub fn broadcast(
+        cards: usize,
+        root: usize,
+        send_span: Span,
+        recv_spans: Vec<Option<Span>>,
+    ) -> Result<Self, ExchangeError> {
+        if !(2..=HLS2_MODULES).contains(&cards) {
+            return Err(ExchangeError::BadCardCount { cards });
+        }
+        if root >= cards {
+            return Err(ExchangeError::BadModules);
+        }
+        if recv_spans.len() != cards || recv_spans[root].is_some() {
+            return Err(ExchangeError::BadBufferSpan);
+        }
+        let mut send_vec = vec![None; cards];
+        send_vec[root] = Some(send_span);
+        let mut recv_matrix = vec![vec![None; cards]; cards];
+        for (dst, slot) in recv_spans.into_iter().enumerate() {
+            if dst == root {
+                continue;
+            }
+            let Some(rx) = slot else {
+                return Err(ExchangeError::BadBufferSpan);
+            };
+            if rx.bytes() != send_span.bytes() {
+                return Err(ExchangeError::BadBufferSpan);
+            }
+            recv_matrix[dst][root] = Some(rx);
+        }
+        Ok(Self {
+            send_spans: send_vec,
+            send_matrix: None,
+            recv_spans: recv_matrix,
+            active_lanes: None,
+            waiter: ExchangeWaiter::Mme0,
+            reduction: 0,
+        })
+    }
+
+    /// Build a directed point-to-point / subset / ring / pairwise step from
+    /// explicit [`DirectedTransfer`] edges `(src -> dst, send_span, recv_span)`.
+    ///
+    /// Refuses out-of-range card indices, self-sends (`src == dst`), duplicate
+    /// directed edges, and mismatched edge lengths. Inactive `(src -> dst)`
+    /// edges emit 64-byte signal-only dummy writes on active lanes.
+    pub fn send_recv(
+        cards: usize,
+        transfers: &[DirectedTransfer],
+    ) -> Result<Self, ExchangeError> {
+        if !(2..=HLS2_MODULES).contains(&cards) {
+            return Err(ExchangeError::BadCardCount { cards });
+        }
+        let mut send_matrix = vec![vec![None; cards]; cards];
+        let mut recv_spans = vec![vec![None; cards]; cards];
+        for &t in transfers {
+            if t.src_card >= cards || t.dst_card >= cards || t.src_card == t.dst_card {
+                return Err(ExchangeError::BadModules);
+            }
+            if send_matrix[t.src_card][t.dst_card].is_some()
+                || t.send_span.bytes() != t.recv_span.bytes()
+            {
+                return Err(ExchangeError::BadBufferSpan);
+            }
+            send_matrix[t.src_card][t.dst_card] = Some(t.send_span);
+            recv_spans[t.dst_card][t.src_card] = Some(t.recv_span);
+        }
+        Ok(Self {
+            send_spans: vec![None; cards],
+            send_matrix: Some(send_matrix),
+            recv_spans,
+            active_lanes: None,
+            waiter: ExchangeWaiter::Mme0,
+            reduction: 0,
+        })
+    }
+
+    /// Build a directed step directly from caller-supplied `send_matrix[src][dst]`
+    /// and `recv_spans[dst][src]` matrices (validated by [`ExchangePlan::build`]).
+    pub fn send_recv_matrix(
+        send_matrix: Vec<Vec<Option<Span>>>,
+        recv_spans: Vec<Vec<Option<Span>>>,
+    ) -> Self {
+        let cards = send_matrix.len();
+        Self {
+            send_spans: vec![None; cards],
+            send_matrix: Some(send_matrix),
+            recv_spans,
+            active_lanes: None,
+            waiter: ExchangeWaiter::Mme0,
+            reduction: 0,
+        }
+    }
+
+    /// Build a reduce-scatter exchange step where each card `src` sends a
+    /// distinct per-destination shard `send_shards[src][dst]` to every peer
+    /// `dst != src`, landing at `recv_shards[dst][src]` (distinct from `dst`'s
+    /// own local shard).
+    ///
+    /// Diagonal entries `(c, c)` must be `None`. All off-diagonal shards must
+    /// be present, equal in byte length, and mutually disjoint on every card.
+    /// Follow [`ExternalWait`] with a fixed-order compute reduction over
+    /// `[recv(0), ..., local(c), ..., recv(C-1)]` in card order `0..C-1` so
+    /// FP32 and BF16 sums match single-card order bit for bit.
+    pub fn reduce_scatter(
+        send_shards: Vec<Vec<Option<Span>>>,
+        recv_shards: Vec<Vec<Option<Span>>>,
+    ) -> Result<Self, ExchangeError> {
+        let cards = send_shards.len();
+        if !(2..=HLS2_MODULES).contains(&cards) {
+            return Err(ExchangeError::BadCardCount { cards });
+        }
+        if recv_shards.len() != cards
+            || send_shards.iter().any(|r| r.len() != cards)
+            || recv_shards.iter().any(|r| r.len() != cards)
+        {
+            return Err(ExchangeError::BadBufferSpan);
+        }
+        let mut expected_bytes: Option<u64> = None;
+        for src in 0..cards {
+            if send_shards[src][src].is_some() || recv_shards[src][src].is_some() {
+                return Err(ExchangeError::BadBufferSpan);
+            }
+            let mut outgoing = Vec::with_capacity(cards - 1);
+            for (dst, dst_recvs) in recv_shards.iter().enumerate().take(cards) {
+                if dst == src {
+                    continue;
+                }
+                let (Some(tx), Some(rx)) = (send_shards[src][dst], dst_recvs[src]) else {
+                    return Err(ExchangeError::BadBufferSpan);
+                };
+                if tx.bytes() != rx.bytes() {
+                    return Err(ExchangeError::BadBufferSpan);
+                }
+                if let Some(prev) = expected_bytes {
+                    if tx.bytes() != prev {
+                        return Err(ExchangeError::BadBufferSpan);
+                    }
+                } else {
+                    expected_bytes = Some(tx.bytes());
+                }
+                outgoing.push(tx);
+            }
+            if !Span::disjoint(&outgoing) {
+                return Err(ExchangeError::BadBufferSpan);
+            }
+        }
+        Ok(Self {
+            send_spans: vec![None; cards],
+            send_matrix: Some(send_shards),
+            recv_spans: recv_shards,
+            active_lanes: None,
+            waiter: ExchangeWaiter::Mme0,
+            reduction: 0,
+        })
+    }
+
+    /// Override the waiter queue.
     pub fn with_waiter(mut self, waiter: ExchangeWaiter) -> Self {
         self.waiter = waiter;
         self
@@ -504,13 +706,67 @@ impl ExchangeStepSpec {
 pub struct PlannedExchange {
     pub exchange_id: u16,
     pub is_closing: bool,
+    /// Zero for ordinary writes and signal-only steps.
+    pub reduction: u32,
     pub active_lanes: u8,
     pub trig_banks: [u8; 3],
     pub arr_bank: u8,
     pub expected_arrivals: u16,
     pub waiter: ExchangeWaiter,
     pub send_spans: Vec<Option<Span>>,
+    pub send_matrix: Option<Vec<Vec<Option<Span>>>>,
     pub recv_spans: Vec<Vec<Option<Span>>>,
+}
+
+impl PlannedExchange {
+    /// Return the source span sent on directed edge `(src_card -> dst_card)`,
+    /// or `None` when that edge sends a 64-byte signal-only dummy write.
+    pub fn send_span_for(&self, src_card: usize, dst_card: usize) -> Option<Span> {
+        if src_card == dst_card {
+            return None;
+        }
+        if let Some(ref matrix) = self.send_matrix {
+            matrix
+                .get(src_card)
+                .and_then(|row| row.get(dst_card))
+                .copied()
+                .flatten()
+        } else {
+            self.send_spans.get(src_card).copied().flatten()
+        }
+    }
+
+    /// Return all distinct source spans read by `card` during this step in
+    /// deterministic order.
+    pub fn card_send_spans(&self, card: usize) -> Vec<Span> {
+        if let Some(ref matrix) = self.send_matrix {
+            let mut out = Vec::new();
+            if let Some(row) = matrix.get(card) {
+                for sp in row.iter().flatten() {
+                    if !out.contains(sp) {
+                        out.push(*sp);
+                    }
+                }
+            }
+            out
+        } else {
+            self.send_spans
+                .get(card)
+                .copied()
+                .flatten()
+                .into_iter()
+                .collect()
+        }
+    }
+
+    /// Return all destination spans written on `card` during this step in
+    /// sender card order.
+    pub fn card_recv_spans(&self, card: usize) -> Vec<Span> {
+        self.recv_spans
+            .get(card)
+            .map(|row| row.iter().filter_map(|o| *o).collect())
+            .unwrap_or_default()
+    }
 }
 
 /// One directed scale-up port in an [`ExchangePlan`].
@@ -621,6 +877,9 @@ impl ExchangePlan {
         if !(2..=HLS2_MODULES).contains(&n_cards) {
             return Err(ExchangeError::BadCardCount { cards: n_cards });
         }
+        if n_cards != 2 && user_steps.iter().any(|s| s.reduction != 0) {
+            return Err(ExchangeError::ReductionCardCount { cards: n_cards });
+        }
         let mut uniq = BTreeSet::new();
         for &m in modules {
             if usize::from(m) >= HLS2_MODULES || !uniq.insert(m) {
@@ -655,63 +914,139 @@ impl ExchangePlan {
             if !spec.waiter.is_supported_v1() {
                 return Err(ExchangeError::UnsupportedWaiter(spec.waiter));
             }
-            if spec.reduction != 0 {
+            if spec.reduction != 0
+                && (!matches!(spec.reduction, g2cf_proto::network::wtd::RED_FP32_ADD
+                    | g2cf_proto::network::wtd::RED_BF16_ADD)
+                    || k == 0
+                    || user_steps[k - 1].send_matrix.is_some()
+                    || user_steps[k - 1].send_spans.iter().any(Option::is_some))
+            {
                 return Err(ExchangeError::UnexpectedReduction);
             }
-            if spec.send_spans.len() != n_cards || spec.recv_spans.len() != n_cards
-                || spec.recv_spans.iter().any(|row| row.len() != n_cards)
-            {
-                return Err(ExchangeError::NonAllToAllUnsupported);
-            }
             let mut max_bytes = 0u32;
-            for src in 0..n_cards {
-                if spec.recv_spans[src][src].is_some() {
-                    return Err(ExchangeError::NonAllToAllUnsupported);
+            let mut active_tx_lengths: Vec<u32> = Vec::new();
+            if let Some(ref send_matrix) = spec.send_matrix {
+                if spec.send_spans.len() != n_cards
+                    || spec.send_spans.iter().any(Option::is_some)
+                    || send_matrix.len() != n_cards
+                    || send_matrix.iter().any(|row| row.len() != n_cards)
+                    || spec.recv_spans.len() != n_cards
+                    || spec.recv_spans.iter().any(|row| row.len() != n_cards)
+                {
+                    return Err(ExchangeError::BadBufferSpan);
                 }
-                match spec.send_spans[src] {
-                    Some(s) => {
-                        check_card_span(s)?;
-                        let len = u32::try_from(s.bytes())
-                            .map_err(|_| ExchangeError::BadBufferSpan)?;
-                        if len > MAX_EXCHANGE_BYTES {
+                for src in 0..n_cards {
+                    if send_matrix[src][src].is_some() || spec.recv_spans[src][src].is_some() {
+                        return Err(ExchangeError::BadBufferSpan);
+                    }
+                    for (dst, dst_recvs) in spec.recv_spans.iter().enumerate().take(n_cards) {
+                        if dst == src {
+                            continue;
+                        }
+                        match (send_matrix[src][dst], dst_recvs[src]) {
+                            (Some(s), Some(r)) => {
+                                check_card_span(s)?;
+                                check_card_span(r)?;
+                                let len = u32::try_from(s.bytes())
+                                    .map_err(|_| ExchangeError::BadBufferSpan)?;
+                                if len > MAX_EXCHANGE_BYTES || r.bytes() != s.bytes() {
+                                    return Err(ExchangeError::BadBufferSpan);
+                                }
+                                max_bytes = max_bytes.max(len);
+                                active_tx_lengths.push(len);
+                            }
+                            (None, None) => {}
+                            (Some(_), None) | (None, Some(_)) => {
+                                return Err(ExchangeError::BadBufferSpan);
+                            }
+                        }
+                    }
+                }
+                // Per-card disjointness: concurrent receives and dummies must be pairwise
+                // disjoint, no send may overlap any receive or dummy, and distinct sends
+                // from one card may not partially overlap.
+                for card in 0..n_cards {
+                    let mut rx_and_dummies: Vec<Span> = spec.recv_spans[card]
+                        .iter()
+                        .filter_map(|o| *o)
+                        .collect();
+                    rx_and_dummies.push(dummy_tx[card]);
+                    rx_and_dummies.push(dummy_rx[card]);
+                    if !Span::disjoint(&rx_and_dummies) {
+                        return Err(ExchangeError::BadBufferSpan);
+                    }
+                    let tx_list: Vec<Span> = send_matrix[card]
+                        .iter()
+                        .filter_map(|o| *o)
+                        .collect();
+                    for (i, &tx) in tx_list.iter().enumerate() {
+                        if rx_and_dummies.iter().any(|rx| tx.overlaps(*rx)) {
                             return Err(ExchangeError::BadBufferSpan);
                         }
-                        max_bytes = max_bytes.max(len);
-                        for (dst, dst_recvs) in spec.recv_spans.iter().enumerate().take(n_cards) {
-                            if dst == src {
-                                continue;
-                            }
-                            let Some(r) = dst_recvs[src] else {
-                                // Every peer must receive from every active sender (all-to-all).
-                                return Err(ExchangeError::NonAllToAllUnsupported);
-                            };
-                            check_card_span(r)?;
-                            if r.bytes() != s.bytes() {
-                                return Err(ExchangeError::BadBufferSpan);
-                            }
-                        }
-                    }
-                    None => {
-                        // 0-byte shard from `src`: every peer must have None for `recv[dst][src]`.
-                        for dst_recvs in spec.recv_spans.iter().take(n_cards) {
-                            if dst_recvs[src].is_some() {
+                        for &other in &tx_list[i + 1..] {
+                            if tx != other && tx.overlaps(other) {
                                 return Err(ExchangeError::BadBufferSpan);
                             }
                         }
                     }
                 }
-            }
-            // Disjoint receive spans per receiver card so concurrent peers never overlap.
-            for dst in 0..n_cards {
-                let mut rx_list: Vec<Span> = spec.recv_spans[dst]
-                    .iter()
-                    .filter_map(|o| *o)
-                    .collect();
-                rx_list.extend(spec.send_spans[dst]);
-                rx_list.push(dummy_tx[dst]);
-                rx_list.push(dummy_rx[dst]);
-                if !Span::disjoint(&rx_list) {
-                    return Err(ExchangeError::BadBufferSpan);
+            } else {
+                if spec.send_spans.len() != n_cards
+                    || spec.recv_spans.len() != n_cards
+                    || spec.recv_spans.iter().any(|row| row.len() != n_cards)
+                {
+                    return Err(ExchangeError::NonAllToAllUnsupported);
+                }
+                for src in 0..n_cards {
+                    if spec.recv_spans[src][src].is_some() {
+                        return Err(ExchangeError::NonAllToAllUnsupported);
+                    }
+                    match spec.send_spans[src] {
+                        Some(s) => {
+                            check_card_span(s)?;
+                            let len = u32::try_from(s.bytes())
+                                .map_err(|_| ExchangeError::BadBufferSpan)?;
+                            if len > MAX_EXCHANGE_BYTES {
+                                return Err(ExchangeError::BadBufferSpan);
+                            }
+                            max_bytes = max_bytes.max(len);
+                            active_tx_lengths.push(len);
+                            for (dst, dst_recvs) in spec.recv_spans.iter().enumerate().take(n_cards) {
+                                if dst == src {
+                                    continue;
+                                }
+                                let Some(r) = dst_recvs[src] else {
+                                    // Every peer must receive from every active sender (all-to-all).
+                                    return Err(ExchangeError::NonAllToAllUnsupported);
+                                };
+                                check_card_span(r)?;
+                                if r.bytes() != s.bytes() {
+                                    return Err(ExchangeError::BadBufferSpan);
+                                }
+                            }
+                        }
+                        None => {
+                            // 0-byte shard from `src`: every peer must have None for `recv[dst][src]`.
+                            for dst_recvs in spec.recv_spans.iter().take(n_cards) {
+                                if dst_recvs[src].is_some() {
+                                    return Err(ExchangeError::BadBufferSpan);
+                                }
+                            }
+                        }
+                    }
+                }
+                // Disjoint receive spans per receiver card so concurrent peers never overlap.
+                for dst in 0..n_cards {
+                    let mut rx_list: Vec<Span> = spec.recv_spans[dst]
+                        .iter()
+                        .filter_map(|o| *o)
+                        .collect();
+                    rx_list.extend(spec.send_spans[dst]);
+                    rx_list.push(dummy_tx[dst]);
+                    rx_list.push(dummy_rx[dst]);
+                    if !Span::disjoint(&rx_list) {
+                        return Err(ExchangeError::BadBufferSpan);
+                    }
                 }
             }
 
@@ -734,13 +1069,13 @@ impl ExchangePlan {
             };
             // Ensure any non-zero send has enough bytes to split across active lanes.
             let n_lanes = active_lanes.count_ones();
-            for s in spec.send_spans.iter().flatten() {
-                let len = u32::try_from(s.bytes()).map_err(|_| ExchangeError::BadBufferSpan)?;
-                if len < n_lanes {
-                    return Err(ExchangeError::BadBufferSpan);
-                }
+            if active_tx_lengths.iter().any(|&len| len < n_lanes) {
+                return Err(ExchangeError::BadBufferSpan);
             }
 
+            if spec.reduction != 0 {
+                spec.check_add(n_lanes)?;
+            }
             let mut trig_banks = [0u8; 3];
             for (lane, bank_slot) in trig_banks.iter_mut().enumerate() {
                 if (active_lanes & (1u8 << lane)) != 0 {
@@ -758,12 +1093,14 @@ impl ExchangePlan {
             planned.push(PlannedExchange {
                 exchange_id: exch_id,
                 is_closing: false,
+                reduction: spec.reduction,
                 active_lanes,
                 trig_banks,
                 arr_bank: (k & 1) as u8,
                 expected_arrivals,
                 waiter: spec.waiter,
                 send_spans: spec.send_spans.clone(),
+                send_matrix: spec.send_matrix.clone(),
                 recv_spans: spec.recv_spans.clone(),
             });
         }
@@ -779,12 +1116,14 @@ impl ExchangePlan {
             planned.push(PlannedExchange {
                 exchange_id: exch_id,
                 is_closing: true,
+                reduction: 0,
                 active_lanes,
                 trig_banks,
                 arr_bank: (k & 1) as u8,
                 expected_arrivals,
                 waiter: ExchangeWaiter::Mme0,
                 send_spans: vec![None; n_cards],
+                send_matrix: None,
                 recv_spans: vec![vec![None; n_cards]; n_cards],
             });
         }
@@ -868,6 +1207,9 @@ impl ExchangePlan {
     /// any subsequent program. Larger counts (`M > 2`) are refused with
     /// [`ExchangeError::BadExchangeCount`].
     pub fn with_two_in_flight(mut self) -> Result<Self, ExchangeError> {
+        if self.steps.iter().any(|step| step.reduction != 0) {
+            return Err(ExchangeError::UnexpectedReduction);
+        }
         if self.user_steps != 2 {
             return Err(ExchangeError::BadExchangeCount {
                 count: self.user_steps,
@@ -882,8 +1224,13 @@ impl ExchangePlan {
                     spans.push(*r);
                 }
             }
-            if !Span::disjoint(&spans) || self.steps.iter().filter_map(|s| s.send_spans[c])
-                .any(|tx| spans.iter().any(|rx| tx.overlaps(*rx))) {
+            if !Span::disjoint(&spans)
+                || self
+                    .steps
+                    .iter()
+                    .flat_map(|s| s.card_send_spans(c))
+                    .any(|tx| spans.iter().any(|rx| tx.overlaps(*rx)))
+            {
                 return Err(ExchangeError::ReceiveBufferReuseBeforeReaders { exchange_id: 1 });
             }
         }
@@ -956,7 +1303,9 @@ impl ExchangePlan {
 
     /// Compute the static SM2 SOB and monitor budget for this plan (valid for
     /// 2..=8 cards and up to 512 exchanges). The eDMA allowance assumes one
-    /// producer and one reader per step. Compilation checks the actual count.
+    /// producer and one reader per step when requested. Each compute eDMA
+    /// waiter adds five receipts on 514 and one release on 515 (at most 512).
+    /// Compilation checks the actual count.
     pub fn sob_budget(&self, has_edma: bool) -> SobBudget {
         let total = self.steps.len() as u32;
         let max_arr = self
@@ -976,6 +1325,8 @@ impl ExchangePlan {
             .iter()
             .filter(|p| p.src_card == 0 && p.active_exchanges > 0)
             .count() as u32;
+        let edma_waits = self.steps.iter()
+            .filter(|s| s.waiter == ExchangeWaiter::ComputeEdma(0)).count() as u32;
         let budget = SobBudget {
             cards: self.modules.len(),
             total_exchanges: total,
@@ -983,14 +1334,14 @@ impl ExchangePlan {
             compute_mon_range: (COMPUTE_MON_BASE, COMPUTE_MON_BASE + COMPUTE_MON_COUNT - 1),
             net_sob_range: (NET_SOB_BASE, NET_SOB_BASE + NET_SOB_COUNT - 1),
             net_mon_range: (NET_MON_BASE, NET_MON_BASE + NET_MON_COUNT - 1),
-            compute_monitors_used: if has_edma { 7 } else { 2 },
+            compute_monitors_used: if has_edma || edma_waits != 0 { 7 } else { 2 },
             net_monitors_per_card: active_ports_per_card,
             max_arr_sob_value: max_arr,
             max_trig_sob_value: u32::from(total > 0),
             max_local_ack_sob_value: max_local_ack,
             max_compute_mme_sob_value: (SOB_MAX_VAL / 2) * 2,
             max_compute_tpc_sob_value: (SOB_MAX_VAL / 24) * 24,
-            max_compute_edma_sob_value: if has_edma { total * 10 } else { 0 },
+            max_compute_edma_sob_value: edma_waits * 5 + if has_edma { total * 10 } else { 0 },
         };
         debug_assert!(budget.is_valid());
         budget
@@ -1006,7 +1357,7 @@ impl ExchangePlan {
             .steps
             .get(k)
             .ok_or(ExchangeError::ExchangeOrder { exchange_id: k as u16 })?;
-        let reads = step.send_spans[card].into_iter().collect();
+        let reads = step.card_send_spans(card);
         Ok(ExternalSignal::new(
             step.exchange_id,
             step.active_lanes,
@@ -1025,7 +1376,7 @@ impl ExchangePlan {
             .steps
             .get(k)
             .ok_or(ExchangeError::ExchangeOrder { exchange_id: k as u16 })?;
-        let writes = step.recv_spans[card].iter().filter_map(|o| *o).collect();
+        let writes = step.card_recv_spans(card);
         Ok(ExternalWait::new(
             step.exchange_id,
             step.arr_bank,
@@ -1098,7 +1449,7 @@ impl ExchangePlan {
             let step = &self.steps[step_idx];
             let a_u32 = a_idx as u32;
             let (local_addr, remote_addr, bytes) = match (
-                step.send_spans[src_card],
+                step.send_span_for(src_card, dst_card),
                 step.recv_spans[dst_card][src_card],
             ) {
                 (Some(tx), Some(rx)) => {
@@ -1150,7 +1501,7 @@ impl ExchangePlan {
                 SOB_ADD_ONE,
                 trig_bank,
                 1,
-                0,
+                step.reduction,
             ));
         }
         let crc = crc32c_descs(&descs);
@@ -1183,27 +1534,18 @@ impl ExchangePlan {
             });
         }
         if self.steps.len() == 2 {
-            let reaches = |start: usize, goal: usize| {
-                let mut seen = vec![false; nodes.len()];
-                let mut stack = vec![start];
-                while let Some(i) = stack.pop() {
-                    if i == goal { return true; }
-                    if i < nodes.len() && !seen[i] {
-                        seen[i] = true;
-                        stack.extend_from_slice(&nodes[i].after);
-                    }
-                }
-                false
-            };
             let s1 = nodes.iter().position(|n| matches!(&n.op, super::Operation::ExternalSignal(s) if s.exchange_id == 1));
             let w0 = nodes.iter().position(|n| matches!(&n.op, super::Operation::ExternalWait(w) if w.exchange_id == 0));
             let valid = s1.zip(w0).is_some_and(|(s, w)| if self.two_in_flight {
-                reaches(w, s)
-            } else { reaches(s, w) });
+                reaches(nodes, w, s)
+            } else { reaches(nodes, s, w) });
             if !valid { return Err(ExchangeError::DagPlanMismatch { exchange_id: 1 }); }
         }
         for step in &self.steps {
             let k = step.exchange_id;
+            if step.reduction != 0 {
+                step.check_seed(card, nodes)?;
+            }
             let expected_sig = self.signal_op(card, usize::from(k))?;
             let expected_wait = self.wait_op(card, usize::from(k))?;
             let Some(sig) = sigs.iter().find(|s| s.exchange_id == k) else {
@@ -1369,6 +1711,19 @@ pub fn verify_matching_schedule_digests(digests: &[u64]) -> Result<u64, Exchange
     Ok(first)
 }
 
+fn reaches(nodes: &[super::Node], start: usize, goal: usize) -> bool {
+    let mut seen = vec![false; nodes.len()];
+    let mut stack = vec![start];
+    while let Some(i) = stack.pop() {
+        if i == goal { return true; }
+        if i < nodes.len() && !seen[i] {
+            seen[i] = true;
+            stack.extend_from_slice(&nodes[i].after);
+        }
+    }
+    false
+}
+
 fn compute_schedule_digest(
     modules: &[u8], steps: &[PlannedExchange], dummy_tx: &[Span], dummy_rx: &[Span],
 ) -> u64 {
@@ -1391,10 +1746,23 @@ fn compute_schedule_digest(
         buf.push(s.arr_bank);
         buf.extend_from_slice(&s.expected_arrivals.to_le_bytes());
         buf.extend_from_slice(&s.waiter.pack().to_le_bytes());
-        for sp in &s.send_spans {
-            buf.extend_from_slice(&sp.map_or(0, Span::address).to_le_bytes());
-            let bytes = sp.map_or(0u64, |x| x.bytes());
-            buf.extend_from_slice(&bytes.to_le_bytes());
+        if s.reduction != 0 {
+            buf.extend_from_slice(b"NIC_ADD");
+            buf.extend_from_slice(&s.reduction.to_le_bytes());
+        }
+        if let Some(ref matrix) = s.send_matrix {
+            buf.extend_from_slice(b"DIRECTED_TX");
+            for sp in matrix.iter().flatten() {
+                buf.extend_from_slice(&sp.map_or(0, Span::address).to_le_bytes());
+                let bytes = sp.map_or(0u64, |x| x.bytes());
+                buf.extend_from_slice(&bytes.to_le_bytes());
+            }
+        } else {
+            for sp in &s.send_spans {
+                buf.extend_from_slice(&sp.map_or(0, Span::address).to_le_bytes());
+                let bytes = sp.map_or(0u64, |x| x.bytes());
+                buf.extend_from_slice(&bytes.to_le_bytes());
+            }
         }
         for sp in s.recv_spans.iter().flatten() {
             buf.extend_from_slice(&sp.map_or(0, Span::address).to_le_bytes());

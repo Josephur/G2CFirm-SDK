@@ -22,14 +22,15 @@ mod edma_pipeline;
 pub use edma::EdmaTransfer;
 pub use edma_issues::EdmaIssue;
 mod exchange;
+mod exchange_waiter;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod exchange_lists;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use exchange_lists::ExchangeList;
 pub use exchange::{
     COMPUTE_MON_BASE, COMPUTE_MON_COUNT, COMPUTE_SOB_BASE, COMPUTE_SOB_COUNT,
-    DEFAULT_ACKREQ_STRIDE, DEFAULT_STRIPE_CUTOFF_BYTES, EXTERNAL_CALLER_SOBS, ExchangeError,
-    ExchangePlan, ExchangeStepSpec, ExchangeWaiter, ExternalSignal, ExternalWait,
+    DEFAULT_ACKREQ_STRIDE, DEFAULT_STRIPE_CUTOFF_BYTES, DirectedTransfer, EXTERNAL_CALLER_SOBS,
+    ExchangeError, ExchangePlan, ExchangeStepSpec, ExchangeWaiter, ExternalSignal, ExternalWait, HwReduction,
     MAX_EXCHANGE_BYTES, MAX_RESIDENT_PROGRAMS, PlanPort, PlannedExchange, ProgramBoundarySpans,
     SIGNAL_ONLY_DUMMY_BYTES, SobBudget, validate_cross_step_receive_reuse,
     verify_matching_schedule_digests,
@@ -519,6 +520,9 @@ impl Dag {
                         .checked_add(1)
                         .ok_or(PacketError::Length)?
                 }
+                Operation::ExternalWait(w) if w.waiter == ExchangeWaiter::ComputeEdma(0) => {
+                    exchange_waiter::pages(node.after.len())?
+                }
                 Operation::ExternalSignal(_) | Operation::ExternalWait(_) => 1,
             };
             pages = pages.checked_add(add).ok_or(PacketError::Length)?;
@@ -543,7 +547,7 @@ impl Dag {
             )
         });
         if has_exchange {
-            // External pages use the two fixed MME CP rows. Keep the stock
+            // Signals use the fixed MME rows. Waiters also require SM2. Keep the stock
             // and routed partitions in topological order across each cut.
             if pool.sm_base() != g2cf_proto::network::sm2::SM2_BASE_64
                 || pool.first_sob() != COMPUTE_SOB_BASE || pool.first_monitor() != COMPUTE_MON_BASE
@@ -666,7 +670,7 @@ impl Dag {
             Signaling::CompactWindowed(..) => return Err(PacketError::Sync),
             _ => None,
         };
-        let has_edma = nodes.iter().any(|n| matches!(n.op, Operation::Edma(_)));
+        let has_edma = nodes.iter().any(|n| n.op.uses_compute_edma());
         if !graph.parallel.is_empty()
             && (has_edma
                 || !matches!(
@@ -792,6 +796,9 @@ impl Dag {
             }
             dag.copy_order = order.into_boxed_slice();
             dag.configure_edma(pool)?;
+            if has_exchange && nodes.iter().any(|n| n.op.is_edma_wait()) {
+                dag.verify_edma_secondary_sob(pool)?;
+            }
         }
         if edma_pipeline {
             let mut signals = Signals::new(nodes, &validated.schedule, signal_policy);
@@ -945,6 +952,16 @@ impl Dag {
         }
         while let Some((&step, rest)) = schedule.split_first() {
             if has_exchange {
+                let used = dag.stage_edma_wait(nodes, schedule, &validated, pool, &mut signals)?;
+                if used != 0 {
+                    dag.linear.push(planning::ids(&schedule[..used]));
+                    for id in planning::ids(&schedule[..used]) {
+                        partition.stock(&nodes[id].op);
+                    }
+                    partition.boundary(&mut dag, 0)?;
+                    schedule = &schedule[used..];
+                    continue;
+                }
                 // A TPC sibling of a wait has no edge to the arrival. Keep
                 // both lists in one scheduler barrier, including on paths
                 // where the TPC normally emits a separate trailing signal.
@@ -1601,7 +1618,7 @@ impl Dag {
     }
 
     /// Private SM2 compute eDMA counters at pool offsets `[2, 3]`.
-    /// Offset 3 stays zero except in two-bank single-barrier eDMA pipelines.
+    /// Offset 3 counts secondary pipeline receipts or compute eDMA arrival releases.
     pub fn edma_counters(&self) -> [u32; 2] {
         if self.edma_retired {
             [0, 0]
@@ -1888,7 +1905,7 @@ impl Dag {
         let [signal] = *nodes[tpc].after.as_slice() else { return None; };
         (matches!(nodes[tpc].op,Operation::Tpc(_))
             && matches!(nodes[signal].op,Operation::ExternalSignal(_))
-            && matches!(nodes[wait].op,Operation::ExternalWait(_))
+            && matches!(&nodes[wait].op,Operation::ExternalWait(w) if w.waiter == ExchangeWaiter::Mme0)
             && nodes[wait].after == [signal]).then_some((tpc,signal))
     }
 
@@ -1939,7 +1956,7 @@ impl Dag {
             let gates = || build_gates(pool, &node.after, &signals.targets, None);
             let words = match &node.op {
                 Operation::ExternalSignal(sig) => Self::external_signal(sig, gates()?)?,
-                Operation::ExternalWait(wait) => {
+                Operation::ExternalWait(wait) if wait.waiter == ExchangeWaiter::Mme0 => {
                     let previous = wait.exchange_id.checked_sub(1)
                         .filter(|_| !validated.two_in_flight)
                         .map(|k| validated.exchange_sigs[usize::from(k)]);
@@ -2002,49 +2019,7 @@ impl Dag {
         mut gates: [Vec<u32>; 2],
         pool: &SyncPool,
     ) -> Result<[Vec<u32>; 2]> {
-        use g2cf_proto::network::sm2::{
-            NET_ARR_OFFSET, NET_SOB_BASE, NET_TRIG_OFFSET, SM2_BASE_64, sob_set, sob_sub,
-        };
-        if !wait.waiter.is_supported_v1() {
-            return Err(PacketError::Exchange(ExchangeError::UnsupportedWaiter(
-                wait.waiter,
-            )));
-        }
-        let arr_sob_id = NET_SOB_BASE + NET_ARR_OFFSET + u32::from(wait.arr_bank);
-        // Monitor row `pool.first_monitor()` (row 640 on SM2) is already configured
-        // for MME CP0 CP_FENCE3_RDATA_4 with MSB_SID == (pool.first_sob() >> 11).
-        // Verify SM2 and matching MSB_SID before arming on arr[k & 1].
-        if pool.sm_base() != SM2_BASE_64 || (pool.first_sob() >> 11) != (arr_sob_id >> 11) {
-            return Err(PacketError::Sync);
-        }
-        let mon_row = pool.first_monitor();
-        let arm_addr = SM2_BASE_64 + 0xe000 + 4 * u64::from(mon_row);
-        let mask = 0xffu32 ^ (1u32 << (arr_sob_id & 7));
-        let arm_val =
-            ((arr_sob_id >> 3) & 0xff) | (mask << 8) | (u32::from(wait.expected_arrivals) << 17);
-        let arr_addr = SM2_BASE_64 + 4 * u64::from(arr_sob_id);
-        let sub_word = sob_sub(wait.expected_arrivals).map_err(|_| PacketError::Sync)?;
-
-        // MME CP0: arm row 640 on arr[k & 1] >= T_k, stall on CP_FENCE3, optional
-        // timestamp, signed subtraction arr -= T_k (preserves surplus counts!),
-        // clear previous exchange's active trigger banks (Theorem 2), wake MME CP1.
-        gates[0].extend(sync::message(arm_addr, arm_val));
-        gates[0].extend(qman_fence3());
-        if let Some(ts) = wait.timestamp {
-            gates[0].extend(engine::qman_timestamp(ts.address(), false)?);
-        }
-        gates[0].extend(sync::message_nowait(arr_addr, sub_word));
-        if let Some((prev_lanes, prev_banks)) = prev_sig {
-            for lane in 0..3u32 {
-                if (prev_lanes & (1u8 << lane)) != 0 {
-                    let bank = u32::from(prev_banks[lane as usize]);
-                    let prev_trig_addr = SM2_BASE_64
-                        + 4 * u64::from(NET_SOB_BASE + NET_TRIG_OFFSET + lane * 3 + bank);
-                    let clear = sob_set(0).map_err(|_| PacketError::Sync)?;
-                    gates[0].extend(sync::message_nowait(prev_trig_addr, clear));
-                }
-            }
-        }
+        Self::arrival(&mut gates[0], wait, prev_sig, pool, pool.first_monitor())?;
         gates[0].extend(sync::message_nowait(sync::fence_address(Group::Mme, 1), 1));
 
         // MME CP1: stall on CP_FENCE3 until MME CP0 releases it, padded to equal length.
@@ -2056,6 +2031,50 @@ impl Dag {
             return Err(PacketError::Length);
         }
         Ok(gates)
+    }
+
+    // Both waiter queues own an already configured private row. Consume
+    // exactly one fence credit before subtracting the expected arrivals.
+    fn arrival(
+        program: &mut Vec<u32>,
+        wait: &ExternalWait,
+        prev_sig: Option<(u8, [u8; 3])>,
+        pool: &SyncPool,
+        mon_row: u32,
+    ) -> Result<()> {
+        use g2cf_proto::network::sm2::{
+            NET_ARR_OFFSET, NET_SOB_BASE, NET_TRIG_OFFSET, SM2_BASE_64, sob_set, sob_sub,
+        };
+        let arr_sob_id = NET_SOB_BASE + NET_ARR_OFFSET + u32::from(wait.arr_bank);
+        // Verify SM2 and matching MSB_SID before arming on arr[k & 1].
+        if pool.sm_base() != SM2_BASE_64 || (pool.first_sob() >> 11) != (arr_sob_id >> 11) {
+            return Err(PacketError::Sync);
+        }
+        let arm_addr = SM2_BASE_64 + 0xe000 + 4 * u64::from(mon_row);
+        let mask = 0xffu32 ^ (1u32 << (arr_sob_id & 7));
+        let arm_val =
+            ((arr_sob_id >> 3) & 0xff) | (mask << 8) | (u32::from(wait.expected_arrivals) << 17);
+        let arr_addr = SM2_BASE_64 + 4 * u64::from(arr_sob_id);
+        let sub_word = sob_sub(wait.expected_arrivals).map_err(|_| PacketError::Sync)?;
+
+        program.extend(sync::message(arm_addr, arm_val));
+        program.extend(qman_fence3());
+        if let Some(ts) = wait.timestamp {
+            program.extend(engine::qman_timestamp(ts.address(), false)?);
+        }
+        program.extend(sync::message_nowait(arr_addr, sub_word));
+        if let Some((prev_lanes, prev_banks)) = prev_sig {
+            for lane in 0..3u32 {
+                if (prev_lanes & (1u8 << lane)) != 0 {
+                    let bank = u32::from(prev_banks[lane as usize]);
+                    let prev_trig_addr = SM2_BASE_64
+                        + 4 * u64::from(NET_SOB_BASE + NET_TRIG_OFFSET + lane * 3 + bank);
+                    let clear = sob_set(0).map_err(|_| PacketError::Sync)?;
+                    program.extend(sync::message_nowait(prev_trig_addr, clear));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn page(

@@ -238,7 +238,7 @@ fn index<'a>(
                 for &i in ids {
                     let group = match nodes[i].op {
                         Operation::Tpc(_) => Group::Tpc,
-                        Operation::Edma(_) => Group::Edma,
+                        ref op if op.uses_compute_edma() => Group::Edma,
                         _ => Group::Mme,
                     };
                     engines[group as usize] = true;

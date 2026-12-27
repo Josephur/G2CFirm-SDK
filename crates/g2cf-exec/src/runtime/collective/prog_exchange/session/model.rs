@@ -17,7 +17,12 @@ mod queue;
 #[cfg(test)]
 pub(in crate::runtime::collective::prog_exchange) use queue::stop_in_window;
 mod edma;
+mod hw_reduce;
+#[cfg(test)]
+mod waiter;
 mod routed;
+#[cfg(test)]
+mod collectives;
 
 // Synthetic shared window. Reserve 24 full tables per physical port
 // before placing compute commands. An eight-card layout needs 15.75 MiB.
@@ -155,7 +160,7 @@ impl Card {
     fn control(q: &mut VecDeque<Action>, cp: usize, mut rest: &[u32]) -> Result<()> {
         while !rest.is_empty() {
             if rest.starts_with(&qman_nop()) { rest = &rest[2..]; continue; }
-            if rest.starts_with(&qman_fence3()) {
+            if cp < 2 && rest.starts_with(&qman_fence3()) {
                 q.push_back(Action::Fence(cp));
                 rest = &rest[2..];
                 continue;
@@ -179,6 +184,7 @@ impl Card {
             } else if let Ok(id) = sob_id(addr) {
                 q.push_back(Action::Signal(id,msg[0],1));
             } else {
+                if cp >= 2 { return Err("unexpected eDMA fence post".into()); }
                 let rank = (0..26).find(|&r| {
                     let (group,index) = if r < 2 { (Group::Mme,r) } else { (Group::Tpc,r-2) };
                     addr == Dag::exchange_fence(group,index)
@@ -423,7 +429,7 @@ fn encode(plan: &ExchangePlan, memory: &[ExchangeMemory], port: PlanPort, cursor
     let off = table_offset(plan.card_count(),slot,3*peer + usize::from(port.sub_nic))?;
     let lo = PROG_HBM_SHARED_BASE.checked_add(u32::try_from(off)?).ok_or("model table overflow")?;
     let cmd = ProgCmd::register(1,slot as u32,lo,port.active_exchanges,crc,NET_MON_BASE+hw,
-        trig,plan.steps()[0].waiter.pack());
+        trig,NIC_REGISTER_WAITER);
     cmd.validate(&owner,&lease,100,1).map_err(|e| format!("model REGISTER: {e:?}"))?;
     let mut slots = VecDeque::new();
     let mut token = cursor.marker;
@@ -545,13 +551,15 @@ impl ExchangeGraph<'_> {
                 let len = w[20] as usize;
                 let from = pair(&w[12..]);
                 let to = pair(&w[14..]);
+                let reduction = (w[11] >> 16) & 0x7fff; // exclude ACKREQ
                 if from == memory[src].dummy_tx.address() {
+                    if reduction != 0 { return Err("reduction on dummy slot".into()); }
                     let _ = self::data(memory[dst].dummy_rx,to,len)?;
                 } else {
                     let r = self::data(memory[src].hbm,from,len)?;
                     let out = self::data(memory[dst].hbm,to,len)?;
                     let payload = data[src][r].to_vec();
-                    data[dst][out].copy_from_slice(&payload);
+                    hw_reduce::deliver(reduction, &payload, &mut data[dst][out])?;
                 }
                 cards[dst].write(encoded_sob(w[17])?,w[16])?;
                 if w[8] >> 31 != 0 { cards[src].write(encoded_sob(w[9])?, SOB_ADD_ONE)?; }
@@ -789,8 +797,109 @@ mod tests {
             if p.sub_nic == 2 { assert_eq!(link.slots[0][13],0x1001_6001); }
         }
         let mut bad = steps[0].clone();
-        bad.send_spans[0] = Some(m.hbm.subspan(0,(8<<20)+16)?);
+        bad.send_spans[0] = Some(m.hbm.subspan(0, u64::from(crate::packets::dag::MAX_EXCHANGE_BYTES) + 16)?);
         assert!(ExchangePlan::build(&[0,1],&[bad],&[m.dummy_tx;2],&[m.dummy_rx;2],0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exchange_span_exit_stamp_waits_for_stalled_final_tpc_reader() -> Result<()> {
+        use crate::tpc::{Cache, IndexSpace, Tensor};
+        let copy = Plan { kernel: Pointwise::Bf16Copy, unroll: 1 };
+        let text = copy.emit()?;
+        let kernel = copy.authenticate(Kernel::binary(&text)?)?;
+        let digest = g2cf_proto::crypto::sha384(Kernel::binary(&text)?.text());
+        let m = ExchangeMemory::offline(Arena::hbm(0x1001_6000_8000_0000, 4 << 20)?.backing())?;
+        let code = m.hbm.subspan(0, crate::tpc::KERNEL_BYTES)?;
+        let input = m.hbm.subspan(1 << 20, 256)?;
+        let tx0 = m.hbm.subspan((1 << 20) + 4096, 256)?;
+        let rx0 = m.hbm.subspan((1 << 20) + 8192, 256)?;
+        let tx1 = m.hbm.subspan((1 << 20) + 12288, 256)?;
+        let rx1 = m.hbm.subspan((1 << 20) + 16384, 256)?;
+        let output = m.hbm.subspan((1 << 20) + 20480, 256)?;
+        let ticks = m.hbm.subspan((1 << 20) + 24576, 512)?;
+        let step0 = ExchangeStepSpec::all_gather(
+            vec![tx0; 2],
+            vec![vec![None, Some(rx0)], vec![Some(rx0), None]],
+        );
+        let step1 = ExchangeStepSpec::all_gather(
+            vec![tx1; 2],
+            vec![vec![None, Some(rx1)], vec![Some(rx1), None]],
+        );
+        let plan = ExchangePlan::build(&[0, 1], &[step0, step1], &[m.dummy_tx; 2], &[m.dummy_rx; 2], 0)?;
+        let tile = |a: Span, b: Span| -> Result<Operation> {
+            Ok(Operation::Tpc(kernel.launch(
+                &[a, b, code],
+                code,
+                &[Tensor::dense(a, &[128, 1])?, Tensor::dense(b, &[128, 1])?],
+                &[],
+                IndexSpace { base: [0; 5], grid: [1; 5], box_size: [1; 5], first_tpc: 0 },
+                Cache::Prefetch,
+            )?))
+        };
+        // Producer -> sig0 -> wait0 -> sig1 -> wait1 -> final TPC reader (node 5).
+        let sig0_addr = ticks.address();
+        let wait0_addr = ticks.address() + 128;
+        let nodes = vec![
+            Node { op: tile(input, tx0)?, after: vec![] },
+            Node { op: Operation::ExternalSignal(plan.signal_op(0, 0)?.with_timestamp(ticks.subspan(0, 128)?)), after: vec![0] },
+            Node { op: Operation::ExternalWait(plan.wait_op(0, 0)?.with_timestamp(ticks.subspan(128, 128)?)), after: vec![1] },
+            Node { op: Operation::ExternalSignal(plan.signal_op(0, 1)?), after: vec![2] },
+            Node { op: Operation::ExternalWait(plan.wait_op(0, 1)?), after: vec![3] },
+            Node { op: tile(rx1, output)?, after: vec![4] },
+        ];
+        let g = ExchangeGraph {
+            plan: &plan,
+            nodes,
+            buffers: vec![input, tx0, rx0, tx1, rx1, output, ticks],
+            reuse: vec![],
+            kernels: vec![(code, &kernel)],
+        };
+        let cmd = Arena::hbm(0x1001_6000_5000_0000, COMMAND_STRIDE)?.backing();
+        let dag = g.compile(0, m, cmd)?;
+        let scratch = Arena::hbm(0x1001_6000_5300_0000, Dag::EXCHANGE_SPAN_PAGES as u64 * 4096)?.backing();
+        let marked = dag.exchange_span_markers(scratch)?;
+        let (entry_list, exit_list) = marked.exchange_span_boundary_lists()?;
+        let entry_addr = scratch.address() + Dag::EXCHANGE_SPAN_ENTRY_OFFSET as u64;
+        let exit_addr = scratch.address() + Dag::EXCHANGE_SPAN_EXIT_OFFSET as u64;
+
+        // Decode entry + original DAG + exit onto one modeled Card so MME CP0
+        // runs Entry -> DAG -> Exit in exact FIFO hardware order.
+        let mut card = Card::decode(&dag, &g, digest)?;
+        let mut entry_q = VecDeque::new();
+        Card::control(&mut entry_q, 0, &entry_list.programs[0][0])?;
+        while let Some(act) = entry_q.pop_back() {
+            card.queues[0].push_front(act);
+        }
+        Card::control(&mut card.queues[0], 0, &exit_list.programs[0][0])?;
+
+        // Stall the final TPC reader (node 5) after wait1!
+        card.stalled = Some(5);
+        let mut buf = vec![0u8; m.hbm.bytes() as usize];
+        assert!(card.progress(&g, m, &mut buf, &mut [])?);
+        // Entry and sig0 stamped; wait0 is blocked on arr0 (801).
+        assert_eq!(card.stamps, [entry_addr, sig0_addr]);
+        for _ in 0..3 {
+            card.write(801, SOB_ADD_ONE)?;
+        }
+        assert!(card.progress(&g, m, &mut buf, &mut [])?);
+        assert_eq!(card.stamps, [entry_addr, sig0_addr, wait0_addr]);
+        // Deliver arr1 (802) so wait1 retires too — final TPC reader (node 5) is STILL stalled!
+        for _ in 0..3 {
+            card.write(802, SOB_ADD_ONE)?;
+        }
+        assert!(card.progress(&g, m, &mut buf, &mut [])?);
+        // Exit stamp MUST NOT fire while final TPC reader (node 5) has not signaled SOB 513!
+        assert_eq!(card.stamps, [entry_addr, sig0_addr, wait0_addr]);
+        assert!(matches!(card.queues[0].front(), Some(Action::Wait(513, t)) if u32::from(*t) == dag.counters()[1]));
+
+        // Unstall node 5 -> TPC reader retires, signals SOB 513, and MME CP0 emits exit_addr!
+        card.stalled = None;
+        assert!(card.progress(&g, m, &mut buf, &mut [])?);
+        assert_eq!(card.stamps, [entry_addr, sig0_addr, wait0_addr, exit_addr]);
+        assert!(card.queues.iter().all(VecDeque::is_empty));
+        assert_eq!(card.sob[512], dag.counters()[0] as u16);
+        assert_eq!(card.sob[513], dag.counters()[1] as u16);
         Ok(())
     }
 }
