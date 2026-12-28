@@ -230,6 +230,25 @@ fn check_stock_override(
     Ok(())
 }
 
+/// Exact SCAL override bytes for a plain DAG session with the selected MME image.
+///
+/// Write the bytes unchanged to the file named by `SCAL_CFG_OVERRIDE_PATH`
+/// before opening the session. Set `wide` to enlarge the shared command pool.
+/// For example, use `MmeImage::Reports` with `DagSession::open_compact_mme_reports`.
+/// This does not stage firmware, change the environment or open a device.
+pub fn dag_override(image: crate::firmware::MmeImage, wide: bool) -> &'static [u8] {
+    use crate::firmware::MmeImage;
+    match image {
+        MmeImage::Compact | MmeImage::Reports | MmeImage::SramB => {
+            if wide {
+                MME_SRAM_WIDE_CONFIG
+            } else {
+                include_bytes!("../mme-sram.json")
+            }
+        }
+    }
+}
+
 /// The variant of a DAG override with the larger `hbm_shared` pool.
 fn wide_override(images: Images) -> Option<&'static [u8]> {
     match images {
@@ -1641,6 +1660,10 @@ mod tests {
             ),
         ] {
             assert_eq!(default_shared_limit(images), limit);
+            if let Some(image) = images.dag_mme() {
+                assert_eq!(dag_override(image, false), base);
+                assert_eq!(dag_override(image, true), wide);
+            }
             for cfg in std::iter::once(None).chain(configs.map(Some)) {
                 let selected = cfg == Some(wide);
                 assert_eq!(

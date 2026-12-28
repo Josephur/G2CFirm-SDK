@@ -74,6 +74,18 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Plain DAG overrides
+
+Write `g2cf_exec::runtime::dag_override(image, wide)` unchanged to the file
+named by `SCAL_CFG_OVERRIDE_PATH` before opening a plain MME DAG session.
+For `firmware::MmeImage::Reports`, use
+`runtime::dag::DagSession::open_compact_mme_reports` with either size.
+The wide pool takes 96 MiB from global HBM per card. Firmware pins and
+open checks are unchanged.
+
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/52f10b8844c71f9adf9b94407d96aac0e4b5371b)
+covers upstream `587f2de`.
+
 ### Collectives, ExchangeRunReport, BAR0 audit trim, eDMA arrival waits, and opt-in 2-card NIC ADD
 
 Existing signatures, descriptors, default command streams, and firmware image
@@ -1249,6 +1261,9 @@ Collectives (`broadcast`, `send_recv`, `reduce_scatter`, fixed-order FP32/BF16
 timestamps and BAR0 audit reduction, `ExchangeWaiter::ComputeEdma(0)`, and
 opt-in 2-card NIC `ADD` come from upstream revision
 `587f2de5b1e5f1c5d838ba0d002ac10e53d2170b`.
+
+The plain DAG override accessor comes from upstream revision
+`1e94774170b2b0a669a412ea7f2cc8537edbc149`.
 
 ## License
 
