@@ -269,10 +269,7 @@ pub unsafe fn open_dag(
         confirm: &confirm,
     };
     let images = Images::CustomDag(&trusted);
-    match max_segment_bytes {
-        Some(limit) => DagSession::open_segmented_inner(config, limit, images),
-        None => DagSession::open_inner(config, None, images),
-    }
+    DagSession::open_inner(config, max_segment_bytes, images)
 }
 
 /// Like [open_dag], sized by the first candidate that fits the measured free

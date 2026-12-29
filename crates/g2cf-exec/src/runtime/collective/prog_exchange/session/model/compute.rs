@@ -106,12 +106,16 @@ impl Card {
                 context[16] = inc << 16;
                 context[17] = ctx[17];
                 waits(&mut thresholds, (ctx[15]>>16)&3, ctx[17])?;
-                let supported_tpc = if t.digest == digest {
+                let copy = t.digest == digest && t.scalars().is_empty();
+                let words = t.digest == Plan {kernel:Pointwise::U32XorAdd,unroll:1}.pin()?
+                    && t.scalars().len() == 2;
+                let lanes = if words {64} else {128};
+                let supported_tpc = if copy || words {
                     t.views.len() == 2
                         && t.views[0].span.bytes() == t.views[1].span.bytes()
                         && t.views
                             .iter()
-                            .all(|v| v.tensor.size[1] <= 1 || v.tensor.stride[1] == 128)
+                            .all(|v| v.tensor.size[0] == lanes && (v.tensor.size[1] <= 1 || v.tensor.stride[1] == lanes))
                 } else if let Some(reduce) =
                     crate::tpc::native::reduce::FixedOrderReduce::identify(&t.digest)
                 {
@@ -130,7 +134,7 @@ impl Card {
                     false
                 };
                 if !supported_tpc || expected != prog || ctx.as_slice() != context {
-                    return Err("model requires a dense native BF16 copy or pinned fixed-order reduction, unroll 1".into());
+                    return Err("model requires a dense native BF16 copy, U32 XOR-add or pinned fixed-order reduction, unroll 1".into());
                 }
                 q.push_back(Action::Work(Work {dispatch,node,part:0,last:true,
                     waits:thresholds,increment:inc}));
@@ -180,8 +184,8 @@ impl Card {
     }
 }
 
-// Exact arithmetic fixture. B is a rectangular identity, so no rounding
-// or summation convention is assumed. Wider reductions also check the
+// Exact arithmetic fixture. Every column of B selects one input, as in a
+// rectangular identity, so no rounding or summation convention is assumed. Wider reductions also check the
 // partial and final descriptor pair above. Refuse all other arithmetic.
 pub(super) fn execute(graph: &ExchangeGraph<'_>, id: usize, memory: ExchangeMemory,
     buf: &mut [u8], resident: &mut [(Span,Vec<u8>)]) -> Result<()> {
@@ -201,7 +205,13 @@ pub(super) fn execute(graph: &ExchangeGraph<'_>, id: usize, memory: ExchangeMemo
         }
         let [src,dst] = [t.views[0].span,t.views[1].span];
         let len = src.bytes() as usize;
-        let payload = mapped(memory,buf,resident,src,len)?.to_vec();
+        let mut payload = mapped(memory,buf,resident,src,len)?.to_vec();
+        if let [mask,bias] = *t.scalars() {
+            for w in payload.chunks_exact_mut(4) {
+                let x = u32::from_le_bytes(w.try_into().unwrap());
+                w.copy_from_slice(&(x^mask).wrapping_add(bias).to_le_bytes());
+            }
+        }
         mapped(memory,buf,resident,dst,len)?.copy_from_slice(&payload);
         return Ok(());
     }
@@ -220,19 +230,21 @@ pub(super) fn execute(graph: &ExchangeGraph<'_>, id: usize, memory: ExchangeMemo
     let [a,b,c] = views.as_slice() else { return Err("expected three dense matrices".into()); };
     if !a.dense || !b.dense || !c.dense || n>k { return Err("non-dense identity product".into()); }
     let input = mapped(memory,buf,resident,a.span,count*m*k*width)?.to_vec();
-    let identity = mapped(memory,buf,resident,b.span,count*k*n*width)?;
-    for (i,v) in identity.chunks_exact(width).enumerate() {
-        let one = (i/n)%k == i%n;
-        let expected = if one {1f32} else {0f32}.to_le_bytes();
-        if v != &expected[4-width..] { return Err("model requires identity B".into()); }
+    let selector = mapped(memory,buf,resident,b.span,count*k*n*width)?;
+    let one = &1f32.to_le_bytes()[4-width..];
+    let mut columns = vec![None;count*n];
+    for (i,v) in selector.chunks_exact(width).enumerate() {
+        if v.iter().all(|&x| x==0) { continue; }
+        let column = &mut columns[i/(k*n)*n + i%n];
+        if v != one || column.replace((i/n)%k).is_some() { return Err("model requires one unit per column of B".into()); }
     }
+    let columns = columns.into_iter().collect::<Option<Vec<usize>>>().ok_or("model requires one unit per column of B")?;
     let out = mapped(memory,buf,resident,c.span,count*m*n*store)?;
-    for (src,dst) in input.chunks_exact(k*width).zip(out.chunks_exact_mut(n*store)) {
-        if width == store { dst.copy_from_slice(&src[..dst.len()]); }
-        else {
-            for (x,y) in src.chunks_exact(2).zip(dst.chunks_exact_mut(4)) {
-                y.copy_from_slice(&[0,0,x[0],x[1]]);
-            }
+    for (row,(src,dst)) in input.chunks_exact(k*width).zip(out.chunks_exact_mut(n*store)).enumerate() {
+        for (&from,y) in columns[row/m*n..].iter().zip(dst.chunks_exact_mut(store)) {
+            // A wider FP32 store keeps the BF16 value in its upper half.
+            y.fill(0);
+            y[store-width..].copy_from_slice(&src[from*width..][..width]);
         }
     }
     Ok(())

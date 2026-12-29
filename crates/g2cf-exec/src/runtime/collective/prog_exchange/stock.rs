@@ -7,10 +7,12 @@ use crate::{arena::{Arena, Span}, kernel::Kernel,
     packets::dag::{CompactOwner, ExchangePlan, ExchangeStepSpec, ExchangeWaiter, MAX_EXCHANGE_BYTES, Node, Operation},
     tpc::{Authenticated, Cache, IndexSpace, KERNEL_BYTES, Tensor, native::{Plan, Pointwise}}};
 
+mod chain;
 mod collectives;
 mod mme;
 mod waiter;
 mod endurance;
+pub use chain::{CHAIN_DEFAULT_SIZES, CHAIN_DEFAULT_STEPS, ChainOptions, run_chain};
 pub use collectives::{COLLECTIVES_DEFAULT_SIZES, COLLECTIVES_DEFAULT_STEPS, CollectivePattern, run_collectives};
 pub use endurance::run_endurance;
 
@@ -762,6 +764,8 @@ fn joined(cfg: &ProgExchangeConfig, name: &str, budget: u32, (config,scale): (Da
     let kernel = COPY.authenticate(Kernel::binary(&text)?)?;
     verify_reader_images(cfg.modules.len(),compact)?;
     let opened = (|| -> Result<_> {
+        // A long job must not extend the time allowed for opening the cards.
+        let deadline = deadline.min(Instant::now()+Duration::from_secs(cfg.timeout_secs));
         let mut cards = vec![];
         let mut local = vec![];
         for &module in &cfg.modules {
@@ -797,6 +801,11 @@ fn joined(cfg: &ProgExchangeConfig, name: &str, budget: u32, (config,scale): (Da
         return Ok(if e.to_string().contains("NOT_DRAINED") {EXIT_NOT_DRAINED} else {EXIT_HW_ERROR});
     }
     if let Err(e) = result {
+        // A spent time budget ends between launches, with nothing armed.
+        if e.to_string().starts_with("INCOMPLETE") {
+            println!("DRAIN status=DRAINED\nVERDICT status=INCOMPLETE waiter={name}");
+            return Ok(EXIT_INCOMPLETE);
+        }
         return Ok(if e.to_string().contains("NOT_DRAINED") {EXIT_NOT_DRAINED}
             else if e.to_string().contains("mismatch") {EXIT_FAIL} else {EXIT_HW_ERROR});
     }

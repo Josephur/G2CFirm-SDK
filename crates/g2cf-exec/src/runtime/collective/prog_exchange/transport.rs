@@ -110,12 +110,17 @@ impl LiveCard {
 
     fn close(self, retain: bool) -> Result<()> {
         drop(self.uverbs);
-        if let Compute::Resident { ports, mut dag } = self.compute {
-            drop(ports);
-            if retain { dag.retain_exchange_device(); }
-            return dag.close();
+        match self.compute {
+            Compute::Resident { ports, mut dag } => {
+                drop(ports);
+                if retain { dag.retain_exchange_device(); }
+                dag.close()
+            }
+            Compute::Probe(mut card) => {
+                if retain { card.hold(); }
+                Ok(())
+            }
         }
-        Ok(())
     }
 }
 

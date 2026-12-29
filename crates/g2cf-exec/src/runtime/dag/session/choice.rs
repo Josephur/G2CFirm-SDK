@@ -46,9 +46,17 @@ pub(in crate::runtime) struct Request {
     padding: u64,
 }
 
+impl Request {
+    /// Address alignment of the private storage.
+    pub fn private_align(&self) -> u64 {
+        self.padding + PAGE
+    }
+}
+
 impl DagCandidate {
-    fn request(self, images: Images) -> Result<Request> {
-        let (budget, segments) = self.budget(images)?;
+    /// What an open of this candidate allocates. Every request starts here.
+    pub(super) fn request(self, storage: Storage, shared_limit: u64) -> Result<Request> {
+        let (budget, segments) = self.budget(storage, shared_limit)?;
         Ok(Request {
             private_bytes: budget.coefficients + budget.compact,
             hbm_bytes: budget.data,
@@ -56,47 +64,6 @@ impl DagCandidate {
             need: budget.need,
             padding: budget.alignment,
         })
-    }
-
-    pub(super) fn budget(self, images: Images) -> Result<(DagReservation, Option<SegmentPlan>)> {
-        let compact = images.dag_mme().is_some();
-        let config = self.config;
-        let (total_hbm, hbm_shared) = if compact {
-            (
-                config.total_hbm_bytes_compact()?,
-                config.total_shared_bytes_compact()?,
-            )
-        } else {
-            let shared = config.total_shared_bytes()?;
-            let total = config.hbm_bytes.checked_add(H6_BYTES);
-            (total.ok_or("HBM capacity overflow")?, shared)
-        };
-        let segments = self
-            .max_segment_bytes
-            .map(|limit| SegmentPlan::new(config.hbm_bytes, limit))
-            .transpose()?;
-        // SCAL reports free bytes without alignment losses. On HL-225 an
-        // exact fit failed for a segmented Compact session, which aligns its
-        // private storage to 4 MiB, so charge the worst page-aligned base.
-        let private_bytes = total_hbm - config.hbm_bytes;
-        let align = Session::dag_private_alignment(images, private_bytes, segments.is_some())?;
-        let padding = align - PAGE;
-        let global_hbm = total_hbm
-            .checked_add(padding)
-            .ok_or("HBM capacity overflow")?;
-        let reservation = DagReservation {
-            data: config.hbm_bytes,
-            coefficients: H6_BYTES,
-            compact: private_bytes - H6_BYTES,
-            alignment: padding,
-            commands: config.shared_bytes,
-            setup: hbm_shared - config.shared_bytes,
-            need: PoolFree {
-                global_hbm,
-                hbm_shared,
-            },
-        };
-        Ok((reservation, segments))
     }
 }
 
@@ -109,13 +76,14 @@ impl PoolFree {
 /// Validate every candidate offline. A candidate that needs more than an
 /// earlier one could never be chosen, so that order is a caller mistake.
 fn requests(candidates: &[DagCandidate], images: Images) -> Result<Vec<Request>> {
+    let storage = images.storage();
     if candidates.is_empty() {
         return Err("no DAG session candidates".into());
     }
     let mut out: Vec<Request> = Vec::with_capacity(candidates.len());
     for (index, candidate) in candidates.iter().enumerate() {
         let request = candidate
-            .request(images)
+            .request(storage, storage.shared_limit(true))
             .map_err(|e| format!("DAG session candidate {index}: {e}"))?;
         if let Some(first) = out
             .iter()
@@ -222,6 +190,7 @@ impl DagSession {
 
 #[cfg(test)]
 mod tests {
+    use super::capacity::{COMPACT_SETUP_PAGES, SETUP_PAGES};
     use super::*;
 
     const GIB: u64 = 1 << 30;
@@ -363,7 +332,11 @@ mod tests {
             max_segment_bytes: Some(4 << 20),
             ..plain
         };
-        let need = |c: DagCandidate, images| c.request(images).unwrap().need.global_hbm;
+        let need = |c: DagCandidate, images: Images| {
+            let storage = images.storage();
+            let request = c.request(storage, storage.shared_limit(true)).unwrap();
+            request.need.global_hbm
+        };
         for images in [Images::Stock, Images::StockSram] {
             assert_eq!(need(capped, images), need(plain, images));
         }

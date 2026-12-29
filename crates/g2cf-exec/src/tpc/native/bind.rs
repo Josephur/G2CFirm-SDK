@@ -37,7 +37,7 @@ impl Pointwise {
 
 impl Plan {
     // Select by plan, never by a caller-supplied filename or digest.
-    pub(super) fn pin(self) -> Result<[u8; 48]> {
+    pub(crate) fn pin(self) -> Result<[u8; 48]> {
         let operation = match self.kernel {
             Pointwise::Bf16Copy => "copy",
             Pointwise::Bf16Add => "add",
