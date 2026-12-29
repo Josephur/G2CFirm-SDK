@@ -1045,6 +1045,30 @@ impl CardCore {
     }
 }
 
+impl CardCore {
+    /// Move everything that [Drop] releases into a new owner. The rest of
+    /// this value then has nothing left to free.
+    fn take_down(&mut self) -> Self {
+        let (fd, scal, buffers) = detach(&mut self.fd, &mut self.scal, &mut self.buffers);
+        Self {
+            api: self.api.clone(),
+            fd,
+            scal,
+            buffers,
+            _firmware: std::mem::take(&mut self._firmware),
+        }
+    }
+}
+
+/// Leave a closed descriptor, no SCAL instance and no buffers behind.
+fn detach(fd: &mut c_int, scal: &mut Handle, buffers: &mut Vec<Handle>) -> (c_int, Handle, Vec<Handle>) {
+    (
+        std::mem::replace(fd, -1),
+        std::mem::replace(scal, ptr::null_mut()),
+        std::mem::take(buffers),
+    )
+}
+
 impl Drop for CardCore {
     fn drop(&mut self) {
         for &h in self.buffers.iter().rev() {
@@ -1119,6 +1143,12 @@ impl DerefMut for NicCard {
 }
 
 impl LocalNicCard {
+    /// Never close. The card can still access memory of this session, so
+    /// SCAL, the descriptor and all buffers stay until the process ends.
+    pub(super) fn hold(&mut self) {
+        std::mem::forget(self.core.take_down());
+    }
+
     pub(super) fn clock_tick(&self) -> Result<u64> {
         Ok(self.core.api.time_sync(self.core.fd)?.device_time)
     }
@@ -2380,6 +2410,16 @@ pub fn build_edma_static_ecb(program_bytes: u32) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_detached_card_leaves_nothing_to_free() {
+        let handle = |n: usize| ptr::without_provenance_mut(n);
+        let (mut fd, mut scal, mut buffers) = (7, handle(8), vec![handle(16), handle(24)]);
+        let taken = detach(&mut fd, &mut scal, &mut buffers);
+        assert_eq!(taken, (7, handle(8), vec![handle(16), handle(24)]));
+        // These are the three conditions under which Drop calls the driver.
+        assert!(fd < 0 && scal.is_null() && buffers.is_empty());
+    }
 
     #[test]
     fn nic_wtd_override_json_replaces_only_scaleup_nic_and_adds_16_sobs() {

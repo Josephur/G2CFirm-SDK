@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 mod engine;
 #[cfg(test)]
 mod exchange_model;
+#[cfg(test)]
+mod missing_sender_model;
 mod group;
 pub use group::ExchangeQueue;
 pub mod collectives;

@@ -137,6 +137,11 @@ impl Images<'_> {
             _ => None,
         }
     }
+
+    /// The private storage a DAG session needs with these images.
+    fn storage(self) -> dag::Storage {
+        dag::Storage::new(self.dag_mme().is_some())
+    }
 }
 
 fn check_image(dir: &Path, name: &str, digests: &[&str]) -> Result<()> {
@@ -276,19 +281,10 @@ fn select_override<'a>(images: Images, cfg: Option<&[u8]>, expected: &'a [u8]) -
         .unwrap_or(expected)
 }
 
-/// Largest arena in the `hbm_shared` pool of the default configuration.
-fn default_shared_limit(images: Images) -> u64 {
-    if images.dag_mme().is_some() {
-        dag::MAX_COMPACT_SHARED_BYTES
-    } else {
-        dag::MAX_STOCK_SHARED_BYTES
-    }
-}
-
 /// Refuse a fixed arena that the selected override can never supply, before
 /// any device open. The live pool is still checked at allocation.
 fn check_fixed_arena(images: Images, shared_bytes: u64, cfg: Option<&[u8]>) -> Result<()> {
-    let limit = default_shared_limit(images);
+    let limit = images.storage().shared_limit(false);
     let (wide, needs) = match images {
         // Device::open compares the active override with this plan.
         Images::CustomDag(policy) => (policy.wide_shared(), "a deployment with set_wide_shared"),
@@ -1035,19 +1031,6 @@ impl Session {
         })
     }
 
-    // Keep the entire private segmented Compact allocation (H6, tables
-    // and routes) in one HBM2 window. Device::allocate checks the actual VA.
-    fn dag_private_alignment(images: Images, bytes: u64, segmented: bool) -> Result<u64> {
-        if segmented && images.dag_mme().is_some() {
-            bytes
-                .checked_next_power_of_two()
-                .filter(|&align| align <= u64::from(g2cf_proto::mme_indirect::G2CF_HBM_WINDOW_SIZE))
-                .ok_or_else(|| "invalid private HBM2 allocation".into())
-        } else {
-            Ok(4096)
-        }
-    }
-
     // As in packets::core_span, ARC recipe addresses must stay in one
     // region. DAG shared storage uses HBM1 (region 5), including setup
     // pages and kernel windows. Device::allocate checked the low-word alias.
@@ -1055,52 +1038,7 @@ impl Session {
         start >> 28 == 5 && bytes != 0 && bytes <= 0x6000_0000 - u64::from(start)
     }
 
-    /// Acquire a SCAL session for [`dag::DagSession`] with an isolated
-    /// private H6 and optional Compact reservation and one or more checked caller HBM data segments.
-    ///
-    /// When `segment_plan` is `None`, tries a single contiguous caller HBM
-    /// allocation first and falls back to checked 4 KiB-aligned segments if
-    /// `global_hbm` is fragmented. When `segment_plan` is `Some(sizes)`,
-    /// allocates each checked segment explicitly.
-    fn acquire_dag(
-        images: Images,
-        private_bytes: u64,
-        hbm_bytes: u64,
-        shared_bytes: u64,
-        segment_plan: Option<&[u64]>,
-        plans: Option<&[dag::StockCommandPlan]>,
-    ) -> Result<(Self, Span, Vec<Span>)> {
-        const PAGE: u64 = 4096;
-        private_bytes
-            .checked_add(hbm_bytes)
-            .ok_or("HBM capacity overflow")?;
-        if let Some(sizes) = segment_plan {
-            let planned_sum = sizes
-                .iter()
-                .try_fold(0u64, |acc, &sz| acc.checked_add(sz))
-                .ok_or("segment plan overflow")?;
-            if sizes.is_empty()
-                || planned_sum != hbm_bytes
-                || sizes
-                    .iter()
-                    .any(|&sz| sz < PAGE || !sz.is_multiple_of(PAGE))
-            {
-                return Err("invalid HBM segment plan".into());
-            }
-        }
-        let dev = Device::open(images)?;
-        Self::acquire_dag_on(
-            dev,
-            images,
-            private_bytes,
-            hbm_bytes,
-            shared_bytes,
-            segment_plan,
-            plans,
-        )
-    }
-
-    /// Like [Self::acquire_dag] for the first of several validated requests
+    /// Like [Self::acquire_dag_on] for the first of several validated requests
     /// that fits. Opens the device once and reads both free sizes before any
     /// session allocation, including stream rings and staging.
     fn acquire_dag_choosing(
@@ -1113,33 +1051,27 @@ impl Session {
             hbm_shared: dev.pool_info(c"hbm_shared")?.1.free_size,
         };
         let index = dag::first_fit(requests, free)?;
-        let chosen = &requests[index];
-        let acquired = Self::acquire_dag_on(
-            dev,
-            images,
-            chosen.private_bytes,
-            chosen.hbm_bytes,
-            chosen.need.hbm_shared,
-            chosen.segments.as_deref(),
-            None,
-        )?;
+        let acquired = Self::acquire_dag_on(dev, images, &requests[index], None)?;
         Ok((acquired, index, free))
     }
 
-    /// Allocate checked sizes on a freshly opened device.
+    /// Allocate a checked [`dag::Request`] on a freshly opened device: the
+    /// commands and setup pages, the private storage by itself and one or more
+    /// caller HBM data segments.
+    ///
+    /// Without a segment plan, tries a single contiguous caller HBM allocation
+    /// first and falls back to checked 4 KiB-aligned segments if `global_hbm`
+    /// is fragmented. With `plans`, the largest that fits the free pool
+    /// replaces the requested shared bytes.
     fn acquire_dag_on(
         mut dev: Device,
         images: Images,
-        private_bytes: u64,
-        hbm_bytes: u64,
-        shared_bytes: u64,
-        segment_plan: Option<&[u64]>,
+        request: &dag::Request,
         plans: Option<&[dag::StockCommandPlan]>,
     ) -> Result<(Self, Span, Vec<Span>)> {
         const PAGE: u64 = 4096;
-        let total_needed = private_bytes
-            .checked_add(hbm_bytes)
-            .ok_or("HBM capacity overflow")?;
+        let (private_bytes, hbm_bytes) = (request.private_bytes, request.hbm_bytes);
+        let total_needed = private_bytes + hbm_bytes;
         // SAFETY: the call returns the available SRAM of this initialized instance.
         let bytes = u64::from(unsafe { (dev.api.scal_get_sram_size)(dev.scal) });
         let sram = Arena::sram(bytes)?.backing();
@@ -1159,7 +1091,7 @@ impl Session {
         let rx = Port::bind(&mut dev, c"pdma_rx0", c"pdma_rx_completion_queue0", 3)?;
         let staging = dev.allocate(c"host_shared", STAGING, PAGE)?;
         let shared_bytes = match plans {
-            None => shared_bytes,
+            None => request.need.hbm_shared,
             Some(plans) => {
                 let (_, pool) = dev.pool_info(c"hbm_shared")?;
                 dag::StockCommandPlan::select(plans, pool.free_size)?.allocation_bytes()
@@ -1182,14 +1114,13 @@ impl Session {
 
         // Reserve private session storage in its own dedicated SCAL buffer so it is
         // structurally separate from all caller data segments.
-        let private_align =
-            Self::dag_private_alignment(images, private_bytes, segment_plan.is_some())?;
-        let private_alloc = dev.allocate(c"global_hbm", private_bytes, private_align)?;
+        let private_alloc =
+            dev.allocate(c"global_hbm", private_bytes, request.private_align())?;
         let private_span =
             Arena::hbm(private_alloc.info.device_address, private_alloc.bytes)?.backing();
 
         let mut user_segments = Vec::new();
-        if let Some(sizes) = segment_plan {
+        if let Some(sizes) = &request.segments {
             for &seg_bytes in sizes {
                 let alloc = dev.allocate(c"global_hbm", seg_bytes, PAGE)?;
                 user_segments.push(Arena::hbm(alloc.info.device_address, alloc.bytes)?.backing());
@@ -1658,7 +1589,7 @@ mod tests {
                 MME_SRAM_WIDE_CONFIG,
             ),
         ] {
-            assert_eq!(default_shared_limit(images), limit);
+            assert_eq!(images.storage().shared_limit(false), limit);
             if let Some(image) = images.dag_mme() {
                 assert_eq!(dag_override(image, false), base);
                 assert_eq!(dag_override(image, true), wide);

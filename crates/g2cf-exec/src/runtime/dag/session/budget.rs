@@ -37,19 +37,41 @@ impl CommandFootprint {
     }
 
     fn bytes(self) -> Result<u64> {
+        Ok(self.parts()?.total.max(MIN_SHARED_BYTES))
+    }
+
+    /// The one place that turns counts into bytes. `total` is the exact sum
+    /// of the other fields, before the smallest legal arena applies.
+    pub(super) fn parts(self) -> Result<ArenaParts> {
         let pages = u64::try_from(self.command_pages)?;
         let kernels = u64::try_from(self.kernel_windows)?;
         // Code grows down from a page-aligned end. Only the first window
         // can lose pages to alignment. Its base then aligns every successor.
-        let padding = if kernels == 0 { 0 } else { KERNEL_BYTES - PAGE };
+        let alignment = if kernels == 0 { 0 } else { KERNEL_BYTES - PAGE };
         let commands = pages.checked_mul(PAGE).ok_or("command size overflow")?;
-        kernels
-            .checked_mul(KERNEL_BYTES)
-            .and_then(|n| n.checked_add(padding))
+        let overflow = "shared command size overflow";
+        let code = kernels.checked_mul(KERNEL_BYTES).ok_or(overflow)?;
+        let total = code
+            .checked_add(alignment)
             .and_then(|n| n.checked_add(commands))
-            .map(|n| n.max(MIN_SHARED_BYTES))
-            .ok_or_else(|| "shared command size overflow".into())
+            .ok_or(overflow)?;
+        Ok(ArenaParts {
+            commands,
+            code,
+            alignment,
+            total,
+        })
     }
+}
+
+/// Bytes of a [CommandFootprint] in the command arena.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ArenaParts {
+    pub commands: u64,
+    pub code: u64,
+    /// Worst-case loss aligning the first code window.
+    pub alignment: u64,
+    pub total: u64,
 }
 
 /// A load-time budget for a **stock MME** session. Start with mandatory
@@ -88,7 +110,7 @@ impl StockCommandPlan {
     /// [MAX_STOCK_SHARED_BYTES] independently caps the usable arena.
     /// The mandatory set must fit even at worst-case code alignment.
     pub fn new(required: CommandFootprint, pool_budget: u64) -> Result<Self> {
-        Self::with_limit(required, pool_budget, MAX_STOCK_SHARED_BYTES)
+        Self::with_limit(required, pool_budget, Storage::Stock.shared_limit(false))
     }
 
     /// Like [Self::new], capped at [MAX_STOCK_WIDE_SHARED_BYTES] for sessions
@@ -109,12 +131,12 @@ impl StockCommandPlan {
     /// # }
     /// ```
     pub fn new_wide(required: CommandFootprint, pool_budget: u64) -> Result<Self> {
-        Self::with_limit(required, pool_budget, MAX_STOCK_WIDE_SHARED_BYTES)
+        Self::with_limit(required, pool_budget, Storage::Stock.shared_limit(true))
     }
 
     fn with_limit(required: CommandFootprint, pool_budget: u64, max: u64) -> Result<Self> {
         let limit = pool_budget
-            .checked_sub(SETUP_PAGES * PAGE)
+            .checked_sub(Storage::Stock.setup_bytes())
             .ok_or("stock budget cannot fit setup pages")?
             .min(max);
         let shared_bytes = required.bytes()?;
@@ -190,12 +212,13 @@ impl StockCommandPlan {
 
     /// Entire SCAL allocation, including the two setup pages.
     pub fn allocation_bytes(&self) -> u64 {
-        self.shared_bytes + SETUP_PAGES * PAGE
+        self.shared_bytes + Storage::Stock.setup_bytes()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::capacity::SETUP_PAGES;
     use super::*;
 
     fn counts(command_pages: usize, kernel_windows: usize) -> CommandFootprint {

@@ -33,6 +33,9 @@ fn usage() {
            --arrival-trace-mib 2|8     Trace CP0 relay, arrival checks and TPC copy ranks (--waiter tpc, up to 12 steps).\n\
            --breakdown                 Time direct and NIC-local controls, 64 B, 14 and 56 KiB all-to-all and reversed 14 KiB submission (standalone eDMA).\n\
            --endurance                 Cycle and replace 24 joined eDMA slots, with local TPC work (104400 all-to-all exchanges, default 120 s). Dry mode replays the full run.\n\
+           --chain                     Chain sends computed from the previous receive on fixed ping-pong buffers, repeated in one session (--waiter tpc or mme, default 200 steps of 2048,8192,35840 bytes, optional --load). Dry mode replays up to 200 launches. Exit 5 = time budget ended early.\n\
+           --launches N                Launches of every --chain size (default 100, max 100000)\n\
+           --soak-s SEC                Time in which --chain may start launches (default 120, 5..=21600). --timeout-s limits each launch.\n\
            --collectives               Run joined multi-card collective patterns (broadcast, send-recv, reduce-scatter, fixed-order FP32/BF16 all-reduce) over #175 sizes (default 2048..=9437184 B, 4 steps) with local single-card controls\n\
            --pattern PATTERN           Pattern filter for --collectives: all (default), broadcast, send-recv, reduce-scatter-fp32, reduce-scatter-bf16, all-reduce-fp32, all-reduce-bf16, hw-reduce-fp32, or hw-reduce-bf16 (hardware ADD requires two cards)\n\
            --load                      Compare idle with independent TPC HBM copies and MME products (TPC/MME, up to 12 steps)\n\
@@ -128,6 +131,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut arrival_mib = None;
     let mut breakdown = false;
     let mut endurance = false;
+    let mut chain = false;
+    let mut launches = None;
+    let mut soak_secs = None;
     let mut collectives_mode = false;
     let mut collective_pattern = prog_exchange::CollectivePattern::All;
     let mut collective_pattern_set = false;
@@ -218,6 +224,15 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             "--breakdown" => breakdown = true,
             "--endurance" => endurance = true,
+            "--chain" => chain = true,
+            "--launches" => {
+                let val = args.next().ok_or("--launches requires a count")?;
+                launches = Some(val.parse::<u32>().map_err(|_| format!("invalid --launches '{val}'"))?);
+            }
+            "--soak-s" => {
+                let val = args.next().ok_or("--soak-s requires seconds")?;
+                soak_secs = Some(val.parse::<u64>().map_err(|_| format!("invalid --soak-s '{val}'"))?);
+            }
             "--collectives" => collectives_mode = true,
             "--pattern" => {
                 let val = args.next().ok_or("--pattern requires all, broadcast, send-recv, reduce-scatter-fp32, reduce-scatter-bf16, all-reduce-fp32, all-reduce-bf16, hw-reduce-fp32, or hw-reduce-bf16 (hardware ADD requires two cards)")?;
@@ -304,6 +319,19 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             return Err("--endurance fixes the joined eDMA reader, sizes, steps and local work".into());
         }
         waiter = Some("dag-edma");
+    }
+    if (launches.is_some() || soak_secs.is_some()) && !chain {
+        return Err("--launches and --soak-s require --chain".into());
+    }
+    if chain {
+        if cmd != "prog-exchange" || !matches!(waiter, None | Some("tpc" | "mme")) || exchange_waiter.is_some()
+            || endurance || breakdown || collectives_mode || pair || trace_copy || mme_plain
+            || arrival_mib.is_some() || print_report || device_span || steady_runs != 1
+            || scale != prog_exchange::ExchangeScale::Standard
+        {
+            return Err("--chain requires prog-exchange on two to four cards with --waiter tpc or mme, and accepts only --steps, --sizes, --load, --launches, --soak-s, --timeout-s, --dry-run and --check-images".into());
+        }
+        waiter = waiter.or(Some("tpc"));
     }
     if collective_pattern_set && !collectives_mode {
         return Err("--pattern requires --collectives".into());
@@ -471,7 +499,17 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 prog_exchange::verify_reader_images(cfg.modules.len(),waiter==Some("compact"))?;
                 println!("DRY_RUN images=verified");
             }
-            let code = if endurance {
+            let code = if chain {
+                let defaults = prog_exchange::ChainOptions::default();
+                if steps_opt.is_none() { cfg.steps = prog_exchange::CHAIN_DEFAULT_STEPS; }
+                if !sizes_given { cfg.sizes = prog_exchange::CHAIN_DEFAULT_SIZES.to_vec(); }
+                prog_exchange::run_chain(cfg, prog_exchange::ChainOptions {
+                    mme: waiter == Some("mme"),
+                    load,
+                    launches: launches.unwrap_or(defaults.launches),
+                    soak_secs: soak_secs.unwrap_or(defaults.soak_secs),
+                })?
+            } else if endurance {
                 cfg.timeout_secs = timeout_s.unwrap_or(120);
                 prog_exchange::run_endurance(cfg)?
             } else if let Some(mib) = arrival_mib {

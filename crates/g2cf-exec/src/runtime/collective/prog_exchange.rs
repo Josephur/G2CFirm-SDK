@@ -43,6 +43,7 @@
 //! - `2`: FAIL (byte mismatch, stale data, early release, wrong count/residual, drained)
 //! - `3`: HW_ERROR (open/auth/link/wiring/ARC/IB fault/timeout/stop/reset, drained)
 //! - `4`: NOT_DRAINED (at least one card's compute queue could not be emptied; SOBs kept uncleared)
+//! - `5`: INCOMPLETE (`--chain` only: time budget spent before the last launch, drained, no mismatch)
 
 use super::collectives::plan_stripes;
 use super::nic_card::{
@@ -90,6 +91,8 @@ pub const EXIT_PASS: u8 = 0;
 pub const EXIT_FAIL: u8 = 2;
 pub const EXIT_HW_ERROR: u8 = 3;
 pub const EXIT_NOT_DRAINED: u8 = 4;
+/// A chain used up its time budget before the last launch. Drained, no mismatch.
+pub const EXIT_INCOMPLETE: u8 = 5;
 
 /// Default payload sizes per peer (bytes):
 /// 4 KiB, 14 KiB (exact 14,336 B), 56 KiB (exact 57,344 B), 64 KiB,
@@ -1262,6 +1265,20 @@ pub struct ProgExchangeOutcome {
 }
 
 impl ProgExchangeOutcome {
+    /// An undrained queue can still access device memory. Its mappings must
+    /// then outlive the run, until the process exits.
+    fn retains_mappings(&self) -> bool {
+        self.drain == DrainState::NotDrained
+    }
+
+    /// Keep the first error in front. It explains the ones that follow.
+    fn add_hw_error(&mut self, error: String) {
+        self.hw_error = Some(match self.hw_error.take() {
+            Some(first) => format!("{first}; {error}"),
+            None => error,
+        });
+    }
+
     pub fn exit_code(&self) -> u8 {
         if self.drain == DrainState::NotDrained {
             return EXIT_NOT_DRAINED;
@@ -2041,8 +2058,8 @@ fn run_standalone(cfg: ProgExchangeConfig, breakdown: bool, scale: ExchangeScale
     let (mut fab, pre_health) = connect(&plan, cfg.prog_sha.as_deref())?;
     let mut out = if breakdown { execute_cases(&plan,&mut fab,Some(timing::sample)) }
         else { execute_prog_exchange(&plan,&mut fab) };
-    if let Err(err) = disconnect(fab, &pre_health, false) {
-        out.hw_error.get_or_insert_with(|| err.to_string());
+    if let Err(err) = disconnect(fab, &pre_health, out.retains_mappings()) {
+        out.add_hw_error(err.to_string());
     }
     print_outcome(&plan, &out);
     Ok(out)
@@ -2092,6 +2109,9 @@ mod tests {
     };
     use std::collections::VecDeque;
 
+    // Offline only. Nothing here is reachable from a live session.
+    mod missing_sender;
+
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum WireDeliveryOrder {
         /// Normal FIFO delivery across cards/ports.
@@ -2124,6 +2144,8 @@ mod tests {
         MidRunStop { after_steps: u32 },
         /// `dispatch_compute_edma_chain` on `card` returns an error after queuing -> NOT_DRAINED + SOBs kept.
         SubmitErrorAfterQueued { card: usize },
+        /// One card keeps its part of one exchange back, for a while or forever.
+        Withhold(missing_sender::Withhold),
     }
 
     #[derive(Clone, Debug)]
@@ -2327,6 +2349,7 @@ mod tests {
         total_wire_steps_seen: u32,
         destroy_qps_calls: u32,
         hb_tick: std::cell::Cell<u32>,
+        hold: missing_sender::Hold,
     }
 
     impl FakeMultiCardFabric {
@@ -2364,6 +2387,7 @@ mod tests {
                 total_wire_steps_seen: 0,
                 destroy_qps_calls: 0,
                 hb_tick: std::cell::Cell::new(1),
+                hold: missing_sender::Hold::default(),
             }
         }
 
@@ -2561,6 +2585,9 @@ mod tests {
 
         fn deliver_one_wire(&mut self, w: WireWrite) -> Result<()> {
             if !self.qps_alive {
+                return Ok(());
+            }
+            if self.hold_wire(&w) {
                 return Ok(());
             }
             if !w.is_wtd_probe {
@@ -2884,9 +2911,11 @@ mod tests {
                             0x03 => {
                                 let lo = self.cards[c].edma_jobs[0][pc + 2];
                                 let hi = self.cards[c].edma_jobs[0][pc + 3];
-                                self.execute_msg_long(c, None, w0, ctl, lo, hi)?;
-                                self.cards[c].edma_pc += 4;
-                                progressed = true;
+                                if !self.hold_signal(c, w0, lo, hi) {
+                                    self.execute_msg_long(c, None, w0, ctl, lo, hi)?;
+                                    self.cards[c].edma_pc += 4;
+                                    progressed = true;
+                                }
                             }
                             0x09 => {
                                 // PACKET_LIN_DMA: copy real bytes in card HBM and advance 50 MHz clock!
@@ -3169,6 +3198,7 @@ mod tests {
                     self.step_all()?;
                 }
                 PROG_OP_ABORT => {
+                    self.observe_hold(true);
                     let a = self.cards[card].arcs.get_mut(&hw_port).unwrap();
                     a.prog_ctrl.issued = seq;
                     a.prog_ctrl.state = PROG_STATE_ABORTING;
@@ -3327,6 +3357,7 @@ mod tests {
         }
         fn destroy_all_qps(&mut self) {
             if self.qps_alive {
+                self.observe_hold(true);
                 self.qps_alive = false;
                 self.destroy_qps_calls += 1;
                 self.wire_queue.clear();
@@ -3351,6 +3382,7 @@ mod tests {
         }
         fn poll_progress(&mut self) -> Result<()> {
             self.step_all()?;
+            self.poll_hold()?;
             // Inject late arrival after all sizes drained if configured (caught by Stage 4!).
             if !self.injected_late
                 && let FabricFaultMode::ArrivalAfterDrain { dst_card } = self.fault
@@ -4094,6 +4126,7 @@ pub fn verify_reader_images(card_count: usize, compact: bool) -> Result<()> {
 }
 
 pub use stock::{
+    CHAIN_DEFAULT_SIZES, CHAIN_DEFAULT_STEPS, ChainOptions, run_chain,
     COLLECTIVES_DEFAULT_SIZES, COLLECTIVES_DEFAULT_STEPS, CollectivePattern, JoinedReportOptions,
     run_arrival_trace, run_collectives, run_compact_exchange, run_dag_edma_exchange, run_endurance,
     run_mme_exchange, run_tpc_exchange, run_tpc_load_trace,

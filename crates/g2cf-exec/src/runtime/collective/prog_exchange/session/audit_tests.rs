@@ -14,6 +14,8 @@ use g2cf_proto::network::{
 };
 use std::cell::RefCell;
 
+mod missing_sender;
+
 /// Exact BAR0 UC MMIO read/write counters matching live `NicDccmMap` + `Sm2Bank` widths.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct MmioCounts {
@@ -136,6 +138,10 @@ struct CountingFakeFabric {
     /// Optional delay in `wait_compute_cg` rounds before retiring compute CGs.
     drain_rounds_before_retire: u32,
     drain_rounds_seen: u32,
+    /// Cards whose compute never retires by itself (a missing contribution).
+    waiting: Vec<usize>,
+    /// Card whose compute does not retire during teardown either.
+    undrainable: Option<usize>,
 }
 
 impl CountingFakeFabric {
@@ -193,6 +199,8 @@ impl CountingFakeFabric {
             fault_applied: false,
             drain_rounds_before_retire: 0,
             drain_rounds_seen: 0,
+            waiting: Vec::new(),
+            undrainable: None,
         }
     }
 
@@ -486,6 +494,9 @@ impl ProgExchangeFabric for CountingFakeFabric {
             self.drain_rounds_seen += 1;
             return Ok(false);
         }
+        if self.waiting.contains(&card) {
+            return Ok(false);
+        }
         if self.cards[card].cg_done < target {
             self.cards[card].cg_done = target;
             if self.cards.iter().all(|c| c.cg_done == c.cg_seq) {
@@ -495,6 +506,9 @@ impl ProgExchangeFabric for CountingFakeFabric {
         Ok(self.cards[card].cg_done == target)
     }
     fn drain_compute_cg(&mut self, card: usize, target: u64, _timeout: Duration) -> Result<bool> {
+        if self.undrainable == Some(card) {
+            return Ok(false);
+        }
         self.cards[card].cg_done = target;
         Ok(true)
     }

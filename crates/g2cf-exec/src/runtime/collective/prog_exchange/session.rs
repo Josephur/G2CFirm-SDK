@@ -1597,9 +1597,10 @@ impl ExchangeSession {
         self.submit_report()
     }
 
-    // Independent of the per-launch checks. Audit the complete dictionary,
+    // Independent of the per-launch checks. Audit the first `slots` entries,
     // including slots which are no longer selected, while nothing is armed.
-    pub(super) fn endurance_snapshot(&mut self, generation: u32) -> Result<Vec<ProgCtrl>> {
+    // No other slot may hold a program.
+    pub(super) fn port_snapshot(&mut self, slots: usize, generation: u32) -> Result<Vec<ProgCtrl>> {
         self.idle()?;
         self.core.active.fill(Some(CG_TARGET_UNKNOWN));
         let result = (|| {
@@ -1621,7 +1622,10 @@ impl ExchangeSession {
                     pc.wqe_index>=DEFAULT_WQ_SIZE || fab.read_prog_markers(c,hw)?!=[0;8] {
                     return Err(format!("card {c} port {hw} not idle").into());
                 }
-                for (id,program) in self.core.slots.iter().enumerate() {
+                if self.core.slots.iter().skip(slots).any(Option::is_some) {
+                    return Err("unexpected resident program".into());
+                }
+                for (id,program) in self.core.slots.iter().take(slots).enumerate() {
                     let entry = fab.read_prog_dir_entry(c,hw,id as u32)?;
                     let expected = program.as_ref().and_then(|p| p.ports.iter().find(|pp|
                         pp.port.src_card==c && pp.port.link.local_port==hw));

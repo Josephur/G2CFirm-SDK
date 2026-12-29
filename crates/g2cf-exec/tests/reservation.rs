@@ -66,6 +66,26 @@ fn reference(profile: DagProfile, case: Case) -> String {
     }
 }
 
+// Commands, kernel windows, their alignment loss and the rest of the arena.
+fn contents(profile: DagProfile, case: Case) -> String {
+    let resident = CommandFootprint {
+        command_pages: case.pages,
+        kernel_windows: case.windows,
+    };
+    let candidate = DagCandidate {
+        config: DagConfig {
+            hbm_bytes: case.data,
+            shared_bytes: resident.shared_bytes().unwrap(),
+        },
+        max_segment_bytes: case.segment,
+    };
+    let b = candidate.breakdown(profile, resident).unwrap();
+    let need = b.reservation.need;
+    assert!(need.hbm_shared <= b.limits.hbm_shared);
+    assert!(need.global_hbm - b.reservation.alignment <= b.limits.global_hbm);
+    format!("{} {} {} {}", b.commands, b.code, b.code_alignment, b.spare)
+}
+
 const MIB: u64 = 1 << 20;
 const MAX: u64 = (1 << 40) - 819_200;
 const SMALL: Case = Case {
@@ -208,11 +228,31 @@ fn offline_reservations_match_independent_byte_fixtures() {
     );
 }
 
+#[cfg_attr(test, test)]
+fn the_command_arena_breaks_down_into_recorded_bytes() {
+    use DagProfile::*;
+    let case = |pages, windows| Case {
+        pages,
+        windows,
+        ..SMALL
+    };
+    for (profile, case, want) in [
+        (Stock, case(0, 0), "0 0 0 262144"),
+        (Stock, case(32, 1), "131072 65536 61440 4096"),
+        (Compact, case(42, 3), "172032 196608 61440 0"),
+        (StockWide, case(57342, 0), "234872832 0 0 0"),
+        (CompactWide, case(55710, 101), "228188160 6619136 61440 0"),
+    ] {
+        assert_eq!(contents(profile, case), want);
+    }
+}
+
 // Run the same independent byte fixtures when built as a native SDK client.
 #[cfg(not(test))]
 fn main() {
     descriptor_budget_includes_every_command_page();
     offline_reservations_match_independent_byte_fixtures();
+    the_command_arena_breaks_down_into_recorded_bytes();
     println!("SDK reservation fixtures passed");
 }
 
@@ -247,9 +287,14 @@ fn checked_program_matches_the_public_sdk() {
                 "{name} {case:?}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            let mut expected = reference(profile, case);
+            // Totals only. A refusal is a single word.
+            if expected.contains(' ') {
+                expected = format!("{expected} {}", contents(profile, case));
+            }
             assert_eq!(
                 String::from_utf8(output.stdout).unwrap(),
-                format!("{}\n", reference(profile, case)),
+                format!("{expected}\n"),
                 "{name} {case:?}"
             );
             count += 1;

@@ -108,6 +108,27 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Session budget breakdown and undrained exchanges
+
+- `DagCandidate::breakdown(profile, resident)` reports the pool requirements
+  of a session, the contents of its command arena and the limits that apply.
+  It opens no card. Ordinary DAG opens take their sizes from the same
+  calculation. Exchange sessions and planned opens differ, as `DagProfile`
+  explains. Allocation sizes, limits and errors are unchanged.
+- The standalone `g2cf-net prog-exchange` keeps its device mappings until the
+  process exits when the cards did not drain (exit code 4). It used to
+  release them. A failed close after a run that passed now fails the command.
+- `g2cf-net prog-exchange --chain` runs exchanges whose sends depend on the
+  previous receive. See `--help`.
+
+Existing signatures, command streams and firmware image pins are unchanged.
+On HL-225 cards, the allocations of stock, planned and segmented Compact
+sessions and of a two-card exchange session were identical before and after
+the change. The undrained path and `--chain` were checked on the host only.
+
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/2c6db6be)
+covers upstream `922cfbe`.
+
 ### Plain DAG overrides
 
 Write `g2cf_exec::runtime::dag_override(image, wide)` unchanged to the file
@@ -1298,6 +1319,10 @@ opt-in 2-card NIC `ADD` come from upstream revision
 
 The plain DAG override accessor comes from upstream revision
 `1e94774170b2b0a669a412ea7f2cc8537edbc149`.
+
+The session budget breakdown, the kept mappings of an undrained standalone
+exchange and the long exchange chains come from upstream revision
+`dc704ccfeecd650e4a237d14858d1cdcec940460`.
 
 ## License
 

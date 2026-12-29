@@ -97,13 +97,13 @@ impl Slot {
     }
 }
 
-fn audit(before: &[ProgCtrl], after: &[ProgCtrl], ports: usize) -> Result<()> {
+pub(super) fn audit(before: &[ProgCtrl], after: &[ProgCtrl], ports: usize, runs: u32, total: u32) -> Result<()> {
     if before.len()!=ports || after.len()!=ports { return Err("missing endurance port".into()); }
     for (i,(a,b)) in before.iter().zip(after).enumerate() {
-        if b.prog_runs.wrapping_sub(a.prog_runs)!=RUNS || b.pulses().wrapping_sub(a.pulses())!=u64::from(TOTAL)
-            || b.last_marker!=(0..TOTAL).fold(a.last_marker,|m,_| next_marker(m))
-            || b.wqe_index!=(a.wqe_index+TOTAL)%DEFAULT_WQ_SIZE {
-            return Err(format!("endurance port {i} run, pulse, marker or WQE mismatch").into());
+        if b.prog_runs.wrapping_sub(a.prog_runs)!=runs || b.pulses().wrapping_sub(a.pulses())!=u64::from(total)
+            || b.last_marker!=(0..total).fold(a.last_marker,|m,_| next_marker(m))
+            || b.wqe_index!=(a.wqe_index+total%DEFAULT_WQ_SIZE)%DEFAULT_WQ_SIZE {
+            return Err(format!("resident port {i} run, pulse, marker or WQE mismatch").into());
         }
     }
     Ok(())
@@ -129,7 +129,7 @@ fn live(s: &mut ExchangeSession, locals: &mut [Local], modules: &[u8], deadline:
                 s.register(id as u8,&slot.graphs(&kernel)?)?;
                 slots.push(slot);
             }
-            let snapshot = s.endurance_snapshot(generation as u32+1)?;
+            let snapshot = s.port_snapshot(SLOTS,generation as u32+1)?;
             if round==0 { before = snapshot; }
         }
         for id in order(round) {
@@ -141,7 +141,7 @@ fn live(s: &mut ExchangeSession, locals: &mut [Local], modules: &[u8], deadline:
         println!("ENDURANCE round={} programs={runs} last_steps={} mismatches=0",round+1,STEPS[usize::from(round>=REPLACE)]);
     }
     let ports = 3*modules.len()*(modules.len()-1);
-    audit(&before,&s.endurance_snapshot(2)?,ports)?;
+    audit(&before,&s.port_snapshot(SLOTS,2)?,ports,RUNS,TOTAL)?;
     check_time(deadline)?;
     println!("AUDIT ports={ports} slots={SLOTS} generations=2 programs={RUNS} exchanges_per_port={TOTAL} local_per_card={} counters=zero markers=zero mismatches=0",locals[0].runs);
     Ok(())
@@ -253,11 +253,11 @@ mod tests {
         let a = ProgCtrl {prog_runs:u32::MAX,pulses_lo:u32::MAX,last_marker:0x7fff_ffff,wqe_index:63,..Default::default()};
         let b = ProgCtrl {prog_runs:RUNS-1,pulses_lo:TOTAL-1,pulses_hi:1,
             last_marker:TOTAL,wqe_index:(63+TOTAL)%64,..Default::default()};
-        audit(&[a],&[b],1).unwrap();
-        assert!(audit(&[a],&[b],2).is_err());
+        audit(&[a],&[b],1,RUNS,TOTAL).unwrap();
+        assert!(audit(&[a],&[b],2,RUNS,TOTAL).is_err());
         for bad in [ProgCtrl {prog_runs:b.prog_runs-1,..b},ProgCtrl {pulses_hi:0,..b},
             ProgCtrl {last_marker:0,..b},ProgCtrl {wqe_index:0,..b}] {
-            assert!(audit(&[a],&[bad],1).is_err());
+            assert!(audit(&[a],&[bad],1,RUNS,TOTAL).is_err());
         }
     }
 

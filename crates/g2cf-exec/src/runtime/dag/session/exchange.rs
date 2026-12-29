@@ -58,15 +58,12 @@ fn lease_size(bytes: u32) -> Result<u32> {
 
 // Pure admission runs for both dry lowering and the real SCAL opener.
 // Setup pages are already deducted from the corresponding shared limit.
-fn exchange_sizes(config: DagConfig, compact: bool, scale: ExchangeScale) -> Result<(u64,u64)> {
-    let limit = if compact { MAX_COMPACT_SHARED_BYTES } else { MAX_STOCK_SHARED_BYTES };
-    let config = config.check_capacity(limit - scale.table_bytes() - COMMAND_POOL)?;
-    let (private,shared) = if compact {
-        (config.total_hbm_bytes_compact()? - config.hbm_bytes,config.total_shared_bytes_compact()?)
-    } else {
-        (H6_BYTES,config.total_shared_bytes()?)
-    };
-    Ok((private,shared+COMMAND_POOL))
+fn exchange_request(config: DagConfig, compact: bool, scale: ExchangeScale) -> Result<Request> {
+    let storage = Storage::new(compact);
+    let limit = storage.shared_limit(false) - scale.table_bytes() - COMMAND_POOL;
+    let mut request = DagCandidate::from(config).request(storage, limit)?;
+    request.need.hbm_shared += COMMAND_POOL;
+    Ok(request)
 }
 
 impl ResidentState {
@@ -147,7 +144,7 @@ impl DagSession {
         let size = lease_size(exchange_bytes)?;
         if module >= 8 { return Err("exchange module outside 0..8".into()); }
         let compact = verify_joined_images(1)?;
-        let (private,shared) = exchange_sizes(config,compact,scale)?;
+        let request = exchange_request(config,compact,scale)?;
         let tables_size = scale.table_bytes();
         let images = if compact {Images::DagCompactReports} else {Images::Stock};
         crate::runtime::lease()?;
@@ -168,8 +165,7 @@ impl DagSession {
             if table.info.core_address != tables.address() as u32 {
                 return Err("exchange table core address mismatch".into());
             }
-            let mut acquired = Session::acquire_dag_on(dev, images, private,
-                config.hbm_bytes, shared, None, None)?;
+            let mut acquired = Session::acquire_dag_on(dev, images, &request, None)?;
             // The Compact opener also stages and reads back the cursor reset page.
             if compact {
                 acquired.0.tx.group_timeout = Some(Duration::from_secs(2));
@@ -218,7 +214,7 @@ impl DagSession {
     pub(in crate::runtime) fn check_exchange_capacity(config: DagConfig, bytes: u32, compact: bool,
         scale: ExchangeScale) -> Result<()> {
         lease_size(bytes)?;
-        exchange_sizes(config,compact,scale)?;
+        exchange_request(config,compact,scale)?;
         Ok(())
     }
 
@@ -539,10 +535,11 @@ mod tests {
             for (compact,setup) in [(false,2*PAGE),(true,3*PAGE)] {
                 let limit = ((128-table_mib-24)<<20)-setup;
                 let config = DagConfig {shared_bytes:limit,..Default::default()};
-                let (private,bytes) = exchange_sizes(config,compact,scale)?;
+                let request = exchange_request(config,compact,scale)?;
+                let (private,bytes) = (request.private_bytes, request.need.hbm_shared);
                 assert_eq!(scale.table_bytes(),table_mib<<20);
                 assert_eq!(scale.table_bytes()+bytes,128<<20);
-                assert!(exchange_sizes(DagConfig {shared_bytes:limit+PAGE,..config},compact,scale).is_err());
+                assert!(exchange_request(DagConfig {shared_bytes:limit+PAGE,..config},compact,scale).is_err());
                 assert!(DagSession::check_exchange_capacity(config,u32::MAX-4095,compact,scale).is_err());
                 let pool = SyncPool::new(SM2_BASE_64,512,8,640,24)?;
                 let allocation = span(0x4000_0000,2<<20);

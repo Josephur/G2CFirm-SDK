@@ -463,6 +463,10 @@ impl Launch {
     pub fn program(&self) -> &[u32] {
         &self.program
     }
+    pub(crate) fn scalars(&self) -> &[u32] {
+        &self.scalars
+    }
+
     pub fn context(&self) -> &[u32; 22] {
         &self.context
     }
