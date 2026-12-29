@@ -1183,11 +1183,25 @@ impl WtdFabric {
 
     /// Explicitly drain, destroy all IB resources, drop all cards, and verify
     /// post-teardown non-interference across ALL 24 ports on every card!
-    pub fn close_and_verify(mut self) -> Result<()> {
-        self.teardown_ib();
+    pub fn close_and_verify(self) -> Result<()> {
+        self.finish(false)
+    }
+
+    /// Like [Self::close_and_verify] for cards with queues that may still run.
+    /// Stop the wire, but leave monitors and SOBs alone and keep SCAL, the
+    /// descriptors and all buffers until the process ends.
+    pub(super) fn hold_and_verify(self) -> Result<()> {
+        self.finish(true)
+    }
+
+    fn finish(mut self, held: bool) -> Result<()> {
+        self.teardown_ib(held);
         let ib_names = std::mem::take(&mut self.ib_names);
         let pre = std::mem::take(&mut self.pre_snapshots);
         let owned = std::mem::take(&mut self.owned_ib_masks);
+        if held {
+            self.cards.iter_mut().for_each(|card| card.hold());
+        }
         // Drop all cards (unmapping DCCMs, closing uverbs BEFORE core_fd).
         self.cards.clear();
         for ((name, before), mask) in ib_names.iter().zip(&pre).zip(&owned) {
@@ -1197,7 +1211,7 @@ impl WtdFabric {
         Ok(())
     }
 
-    fn teardown_ib(&mut self) {
+    fn teardown_ib(&mut self, held: bool) {
         let mut ops = LiveFabricTeardown {
             cards: &mut self.cards,
             links: std::mem::take(&mut self.links),
@@ -1206,7 +1220,7 @@ impl WtdFabric {
         // Safety rule (Stage 5 finding): take ALL QPs out of RTS FIRST (destroy_qp ->
         // destroy_cq -> dealloc_pd) BEFORE retiring any SM2 monitor or clearing SOBs so
         // an error teardown can NEVER release a parked wire packet onto a peer card!
-        run_fabric_teardown_order(&mut ops);
+        run_fabric_teardown_order(&mut ops, held);
     }
 }
 
@@ -1269,18 +1283,21 @@ impl FabricTeardownOps for LiveFabricTeardown<'_> {
 
 /// Canonical fabric teardown order shared by `WtdFabric::teardown_ib()` and host tests:
 /// strictly destroys QPs -> CQs -> PDs BEFORE retiring any SM2 monitor or clearing SOBs
-/// so a failed run can NEVER transmit a parked packet on any live QP.
-fn run_fabric_teardown_order<T: FabricTeardownOps>(ops: &mut T) {
+/// so a failed run can NEVER transmit a parked packet on any live QP. A held
+/// card may still have a queue that waits on them, so they stay as they are.
+fn run_fabric_teardown_order<T: FabricTeardownOps>(ops: &mut T, held: bool) {
     ops.destroy_qps();
     ops.destroy_cqs();
     ops.dealloc_pds();
-    ops.retire_monitors();
-    ops.clear_sobs();
+    if !held {
+        ops.retire_monitors();
+        ops.clear_sobs();
+    }
 }
 
 impl Drop for WtdFabric {
     fn drop(&mut self) {
-        self.teardown_ib();
+        self.teardown_ib(false);
     }
 }
 
@@ -3254,21 +3271,15 @@ mod tests {
                 self.order.push("clear_sobs");
             }
         }
-        let mut mock = MockTeardown {
-            qps_live: true,
-            order: Vec::new(),
+        let order = |held| {
+            let mut mock = MockTeardown { qps_live: true, order: Vec::new() };
+            run_fabric_teardown_order(&mut mock, held);
+            mock.order
         };
-        run_fabric_teardown_order(&mut mock);
-        assert_eq!(
-            mock.order,
-            vec![
-                "destroy_qps",
-                "destroy_cqs",
-                "dealloc_pds",
-                "retire_monitors",
-                "clear_sobs",
-            ]
-        );
+        let wire = ["destroy_qps", "destroy_cqs", "dealloc_pds"];
+        assert_eq!(order(false), [&wire[..], &["retire_monitors", "clear_sobs"]].concat());
+        // A queue that may still run keeps the monitors and SOBs it waits on.
+        assert_eq!(order(true), wire);
     }
 
     #[test]

@@ -439,3 +439,12 @@ fn a_close_error_alone_fails_a_passing_run() {
     out.add_hw_error("close failed".into());
     assert_eq!((out.exit_code(), out.hw_error.as_deref()), (EXIT_HW_ERROR, Some("close failed")));
 }
+
+#[test]
+fn a_held_card_is_left_to_the_runner() {
+    // No such card exists here, so a health check would fail after its wait.
+    let held = CardHealthSnapshot {
+        accel_index: u32::MAX, module_id: 0, status: "Operational".into(), hard_reset_cnt: 0,
+    };
+    check_released(&[held], true).unwrap();
+}

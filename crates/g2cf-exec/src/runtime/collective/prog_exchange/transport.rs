@@ -1153,6 +1153,16 @@ pub(in crate::runtime) fn check_closed(pre_health: &[CardHealthSnapshot]) -> Res
     Ok(())
 }
 
+/// Check the cards of a probe after its teardown. A held device stays open
+/// until the process ends, so only the runner can check the card then.
+pub(in crate::runtime) fn check_released(health: &[CardHealthSnapshot], held: bool) -> Result<()> {
+    if held {
+        println!("{}", format_runner_reset_check(health));
+        return Ok(());
+    }
+    check_closed(health)
+}
+
 pub(super) fn disconnect(mut fab: LiveProgExchangeFabric, health: &[CardHealthSnapshot], retain: bool) -> Result<()> {
     fab.destroy_all_qps();
     let audit = fab.verify_non_interference();

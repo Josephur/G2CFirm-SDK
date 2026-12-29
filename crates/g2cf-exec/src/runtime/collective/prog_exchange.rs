@@ -1397,7 +1397,7 @@ pub trait ProgExchangeFabric {
 mod timing;
 use timing::Path as TimingPath;
 mod transport;
-pub(in crate::runtime) use transport::check_closed;
+pub(in crate::runtime) use transport::{check_closed, check_released};
 use transport::*;
 
 /// Execute the full multi-card `prog-exchange` plan on any [`ProgExchangeFabric`].
