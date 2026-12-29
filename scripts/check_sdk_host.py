@@ -129,6 +129,17 @@ class SourceChecks(unittest.TestCase):
         for name, contents in sdk.RECIPE.items():
             (self.root / "scripts" / name).write_bytes(contents)
 
+    def test_checkout_changed_between_compile_and_execution(self):
+        # Exercise the interval before either module can read its own source.
+        for name, old in sdk.RECIPE.items():
+            with self.subTest(name=name):
+                path = self.root / "scripts" / name
+                loaded = compile(old, str(path), "exec", dont_inherit=True)
+                path.write_bytes(old + b"\nREPLACEMENT = True\n")
+                with self.assertRaisesRegex(SystemExit, "SDK recipe changed during import"):
+                    exec(loaded, {"__file__": str(path), "__name__": path.stem})
+                path.write_bytes(old)
+
     def test_recipe_changed_after_import(self):
         for name, contents in sdk.RECIPE.items():
             with self.subTest(name=name):

@@ -11,15 +11,17 @@ from pathlib import Path
 import platform
 import stat
 import subprocess
+import sys
 import tempfile
 
-# Record both recipe files before loading the pin. A checkout can change
-# between importing the build driver and entering main().
-SCRIPT = Path(__file__).resolve()
-RECIPE = {p.name: p.read_bytes() for p in (SCRIPT, SCRIPT.with_name("openrattle_pin.py"))}
-
 from openrattle_pin import COMPILER_SHA256, LIBRARIES, LIBRARY_SHA256, REVISION
-from openrattle_pin import checkout, digest, standard_library
+from openrattle_pin import PIN_SOURCE, checkout, digest, recipe_source, standard_library
+
+SCRIPT = Path(__file__).resolve()
+RECIPE = {
+    SCRIPT.name: recipe_source(SCRIPT, sys._getframe().f_code),
+    "openrattle_pin.py": PIN_SOURCE,
+}
 
 ROOT = SCRIPT.parents[1]
 CRATES = ROOT / "crates"
