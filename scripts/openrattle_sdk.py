@@ -85,7 +85,9 @@ def build(home, out, programs):
         imports = unit.with_suffix(".imports.o")
         image = unit.with_suffix(".image")
         run(compiler, "imports", "--crate-name", crate, "--output", imports, *objects)
-        run(cc, imports, adapter, "-o", image, "-ldl")
+        # The host contract uses pthread_sigmask. Older glibc releases
+        # provide it in libpthread instead of libc.
+        run(cc, imports, adapter, "-o", image, "-ldl", "-pthread")
         run(compiler, "link", "--unproved", "--library-crates", ",".join(LIBRARIES),
             "--crate-name", crate, "--output", out / name, "--image", image, *objects)
         return out / name
