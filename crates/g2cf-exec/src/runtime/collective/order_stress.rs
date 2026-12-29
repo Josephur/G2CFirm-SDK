@@ -54,10 +54,8 @@ use super::nic_card::{
     check_not_stopped, is_mon_status_armed_for_sob,
 };
 use super::nic_wtd::{WtdFabric, WtdSendDesc};
-use super::uverbs::{
-    CardHealthSnapshot, discover_cards_sysfs, format_runner_reset_check, verify_post_close_health,
-    verify_pre_open_operational,
-};
+use super::prog_exchange::check_released;
+use super::uverbs::{CardHealthSnapshot, discover_cards_sysfs, verify_pre_open_operational};
 use crate::packets::{Job, qman_fence3, qman_nop};
 use g2cf_proto::network::{
     MAX_PULSES as NET_MAX_PULSES,
@@ -2074,36 +2072,22 @@ pub fn run_order_stress(cfg: OrderStressConfig) -> Result<OrderStressOutcome> {
     let mut live = LiveOrderStressFabric { fabric };
     let mut outcome = execute_order_stress(&plan, &mut live);
 
-    // Audit monitors and close cleanly with 24-port non-interference verification.
-    if outcome.drain != DrainState::NotDrained {
+    // Audit monitors and close with 24-port non-interference verification.
+    let held = outcome.drain == DrainState::NotDrained;
+    if !held {
         if let Err(e) = live.fabric.cards[1].audit_monitors_idle() {
             outcome.hw_error.get_or_insert_with(|| format!("post-run monitor audit: {e}"));
         }
     }
-    let close_res = live.fabric.close_and_verify();
+    let close_res = if held { live.fabric.hold_and_verify() } else { live.fabric.close_and_verify() };
     if let Err(e) = close_res {
         outcome
             .hw_error
             .get_or_insert_with(|| format!("close/non-interference audit: {e}"));
     }
-
-    // Post-close card status & hard_reset_cnt check across both cards (waits through ~41 s hard reset).
-    match verify_post_close_health(&pre_health) {
-        Ok(checks) => {
-            for c in &checks {
-                println!("{}", c.format_line());
-            }
-        }
-        Err((checks, err)) => {
-            for c in &checks {
-                println!("{}", c.format_line());
-            }
-            outcome
-                .hw_error
-                .get_or_insert_with(|| format!("post-close card health check FAILED: {err}"));
-        }
+    if let Err(err) = check_released(&pre_health, held) {
+        outcome.hw_error.get_or_insert(err.to_string());
     }
-    println!("{}", format_runner_reset_check(&pre_health));
 
     println!("DRAIN status={}", outcome.drain.as_str());
     let status_label = match outcome.exit_code() {

@@ -108,6 +108,21 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Held cards in the probe tools and earlier rotator refusals
+
+- `g2cf-net` with `nic-prog-check`, `nic-qprobe` or `order-stress` keeps its
+  device mappings until the process exits when a queue did not drain (exit
+  code 4). `order-stress` then also leaves its monitors and SOBs alone.
+- A rotator queue refuses an orientation that its worker image does not
+  implement before it allocates the output. It used to refuse while encoding
+  the first job. The queue keeps its staging buffers when an input is refused.
+
+Existing signatures, command streams and firmware image pins are unchanged.
+These changes were checked on the host only.
+
+The [previous snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/d12a6f04f8ef96d1d6a089a3a9692354bc4be8de)
+corresponds to upstream revision `dc704cc`.
+
 ### Session budget breakdown and undrained exchanges
 
 - `DagCandidate::breakdown(profile, resident)` reports the pool requirements
@@ -1323,6 +1338,9 @@ The plain DAG override accessor comes from upstream revision
 The session budget breakdown, the kept mappings of an undrained standalone
 exchange and the long exchange chains come from upstream revision
 `dc704ccfeecd650e4a237d14858d1cdcec940460`.
+
+The held cards of the probe tools and the earlier rotator refusals come from
+upstream revision `b2feb3d6bc27bca6fd6cece5fc37b1c20d395127`.
 
 ## License
 

@@ -430,8 +430,15 @@ fn reused_expected_and_dense_prepare_match_fresh_lanes_and_preserve_strided_fall
             .map(|k| (k * 53 + idx * 11 + 5) as u8)
             .collect();
 
-        let job =
-            Job::prepare_reusing(&hw, n, planes, Some([&in0, &in1]), lanes, expected).unwrap();
+        let job = Job::prepare_reusing(
+            &hw,
+            n,
+            planes,
+            Some([&in0, &in1]),
+            &mut lanes,
+            &mut expected,
+        )
+        .unwrap();
         assert_eq!(job.before.as_ptr(), lane_ptr);
         assert_eq!(job.expected[0].as_ptr(), exp_ptrs[0]);
         assert_eq!(job.expected[1].as_ptr(), exp_ptrs[1]);
@@ -477,16 +484,58 @@ fn reused_expected_and_dense_prepare_match_fresh_lanes_and_preserve_strided_fall
         expected = job.expected;
     }
 
-    // Malformed short input fails closed cleanly before any state mutation.
-    let bad_planes = [
+    // Even a refusal on the second rank leaves the scratch buffers reusable.
+    let planes = [
         Plane::dense(16, 8, 128, 65_536, Turn::Clockwise),
         Plane::dense(16, 8, 128, 65_536, Turn::CounterClockwise),
     ];
     let short = [0u8; 127];
     let ok = [0u8; 128];
-    assert!(
-        Job::prepare_reusing(&hw, 4, bad_planes, Some([&short, &ok]), lanes, expected).is_err()
-    );
+    let mut bad_planes = planes;
+    bad_planes[1].dst = bad_planes[1].src;
+    for (pair, inputs) in [
+        (planes, [&short[..], &ok[..]]),
+        (planes, [&ok[..], &short[..]]),
+        (bad_planes, [&ok[..], &ok[..]]),
+    ] {
+        assert!(
+            Job::prepare_reusing(&hw, 4, pair, Some(inputs), &mut lanes, &mut expected).is_err()
+        );
+        assert_eq!(lanes.as_ptr(), lane_ptr);
+        assert_eq!(expected.each_ref().map(Vec::as_ptr), exp_ptrs);
+    }
+    let retry =
+        Job::prepare_reusing(&hw, 4, planes, Some([&ok, &ok]), &mut lanes, &mut expected).unwrap();
+    let fresh = Job::build(&hw, 4, planes, Some([&ok, &ok])).unwrap();
+    assert_eq!(retry.before.as_ptr(), lane_ptr);
+    assert_eq!(retry.expected.each_ref().map(Vec::as_ptr), exp_ptrs);
+    assert_eq!(retry.before, fresh.before);
+    assert_eq!(retry.expected, fresh.expected);
+}
+
+#[test]
+fn generated_identity_preserves_the_input_and_still_needs_a_write() {
+    use crate::rot::Orientation::{HalfTurn, Identity};
+    let hw = queue_plan(true);
+    let planes = [
+        OrientedPlane::oriented(16, 8, 512, 65536, Identity),
+        OrientedPlane::oriented(16, 8, 66048, 128, HalfTurn),
+    ];
+    let job = Job::prepare_reusing(
+        &hw,
+        1,
+        planes,
+        None,
+        &mut Vec::new(),
+        &mut [Vec::new(), Vec::new()],
+    )
+    .unwrap();
+    assert_eq!(job.expected[0], job.before[512..640]);
+    let mut after = job.before.clone();
+    after[LANE + 128..LANE + 256].copy_from_slice(&job.expected[1]);
+    assert!(job.verify(&hw, 1, &after).is_err());
+    after[65536..65536 + 128].copy_from_slice(&job.expected[0]);
+    job.verify(&hw, 1, &after).unwrap();
 }
 
 #[test]
@@ -531,7 +580,8 @@ fn oriented_pairs_verify_strided_placement_and_both_guard_rows_on_reuse() {
             assert!(page(&legacy, n, planes).is_err());
             assert!(page(&hw, n, planes).is_ok());
             let job =
-                Job::prepare_reusing(&hw, n, planes, Some([&a, &b]), before, buffers).unwrap();
+                Job::prepare_reusing(&hw, n, planes, Some([&a, &b]), &mut before, &mut buffers)
+                    .unwrap();
             let mut after = job.before.clone();
             for (rank, p) in planes.into_iter().enumerate() {
                 for (y, row) in job.expected[rank]

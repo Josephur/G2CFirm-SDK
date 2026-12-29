@@ -2,7 +2,7 @@
 //! Host tiling over the existing two-worker, one-byte ROT descriptor.
 use super::{Error, Orientation, OrientedPlane, Plan, Result};
 use g2cf_proto::rot::{
-    ALIGNMENT, BLOCK, GUARD, MAX_HEIGHT, MAX_JOBS, MAX_WIDTH, MODE_QUEUE, PROGRAM_BYTES,
+    ALIGNMENT, BLOCK, CAPS_AXES, GUARD, MAX_HEIGHT, MAX_JOBS, MAX_WIDTH, MODE_QUEUE, PROGRAM_BYTES,
     PROGRAM_SLOT,
 };
 
@@ -164,6 +164,17 @@ impl ImagePlan {
         self.jobs
     }
 
+    // The optional second pass repeats the first quarter turn.
+    pub(crate) fn check_worker(&self, plan: &Plan) -> Result<()> {
+        if plan.caps == CAPS_AXES
+            || matches!(self.first.turn, Orientation::Cw90 | Orientation::Ccw90)
+        {
+            Ok(())
+        } else {
+            Err(Error::Request)
+        }
+    }
+
     /// Offline execution through the packet encoder and inverse coordinate
     /// decoder, starting at ordinal one. This never opens a device.
     pub fn model(&self, plan: &Plan, input: &[u8]) -> Result<Vec<u8>> {
@@ -174,6 +185,7 @@ impl ImagePlan {
     /// Queue plans check both static table entries against the launch packets
     /// and the stock profile also selects each completion slot in sequence.
     pub fn model_after(&self, plan: &Plan, completed: u32, input: &[u8]) -> Result<Vec<u8>> {
+        self.check_worker(plan)?;
         let binding = plan.binding(0)?;
         let mut ordinal = completed;
         let mut modeled = [Vec::new(), Vec::new()];

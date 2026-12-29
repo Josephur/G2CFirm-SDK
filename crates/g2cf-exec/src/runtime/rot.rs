@@ -421,9 +421,16 @@ impl Job {
         n: u32,
         planes: [Plane; 2],
         inputs: Option<[&[u8]; 2]>,
-        before: Vec<u8>,
+        mut before: Vec<u8>,
     ) -> Result<Self> {
-        Self::prepare_reusing(plan, n, planes, inputs, before, [Vec::new(), Vec::new()])
+        Self::prepare_reusing(
+            plan,
+            n,
+            planes,
+            inputs,
+            &mut before,
+            &mut [Vec::new(), Vec::new()],
+        )
     }
 
     fn prepare_reusing(
@@ -431,8 +438,8 @@ impl Job {
         n: u32,
         planes: [impl Into<OrientedPlane>; 2],
         inputs: Option<[&[u8]; 2]>,
-        mut before: Vec<u8>,
-        mut reference: [Vec<u8>; 2],
+        before: &mut Vec<u8>,
+        reference: &mut [Vec<u8>; 2],
     ) -> Result<Self> {
         let planes = planes.map(Into::into);
         before.resize(DATA, 0);
@@ -464,7 +471,8 @@ impl Job {
             plan.reference_into(rank, p, input, &mut reference[i])?;
             let expected = reference[i].as_slice();
             if (inputs.is_none()
-                && (expected == input || expected.iter().eq(expected.iter().rev())))
+                && ((p.turn != crate::rot::Orientation::Identity && expected == input)
+                    || expected.iter().eq(expected.iter().rev())))
                 || plan
                     .verify_packet_model(rank, p, input, &packets[i], expected)
                     .is_err()
@@ -504,12 +512,13 @@ impl Job {
             }
             pixels += input.len() as u64;
         }
+        // Keep both allocations with the queue if either rank fails validation.
         Ok(Self {
             planes,
             requests,
             packets,
-            before,
-            expected: reference,
+            before: std::mem::take(before),
+            expected: std::mem::take(reference),
             pixels,
         })
     }

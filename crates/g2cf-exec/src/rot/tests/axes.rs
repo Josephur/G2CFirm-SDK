@@ -70,14 +70,21 @@ fn caps_boot_and_counter_contracts_do_not_cross_profiles() {
         let turn = Orientation::try_from(tag).unwrap();
         assert_eq!(turn as u8, tag);
         let op = OrientedPlane::oriented(256, 120, 512, 32768, turn);
+        let image = ImagePlan::oriented(8, 8, 1, 8, turn).unwrap();
+        assert_eq!(image.check_worker(&eight), Ok(()));
         let req = eight.oriented_request(1, MAX_JOBS, op).unwrap();
         assert_eq!(req.turn, [5, 6, 8, 7, 3, 1, 4, 2][tag as usize - 1]);
         for p in [&stock, &plan(queue()), &plan(Path::Direct)] {
             let quarter = matches!(tag, 6 | 8);
+            assert_eq!(image.check_worker(p).is_ok(), quarter);
+            assert_eq!(image.model(p, &[0; 64]).is_ok(), quarter);
             assert_eq!(p.oriented_request(1, MAX_JOBS, op).is_ok(), quarter);
             assert_eq!(req.valid(&p.binding(1).unwrap(), MAX_JOBS + 1), quarter);
         }
     }
+    let two_pass = ImagePlan::new(8, 8, 1, 8, Angle::HalfTurn).unwrap();
+    assert_eq!(two_pass.check_worker(&stock), Ok(()));
+    assert_eq!(two_pass.model(&stock, &[42; 64]).unwrap(), [42; 64]);
 }
 
 #[test]

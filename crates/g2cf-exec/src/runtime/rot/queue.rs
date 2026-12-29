@@ -315,8 +315,8 @@ impl<'a> Queue<'a> {
             self.completed + 1,
             planes,
             inputs,
-            std::mem::take(&mut self.lanes),
-            std::mem::take(&mut self.expected),
+            &mut self.lanes,
+            &mut self.expected,
         )
     }
 
@@ -375,11 +375,17 @@ impl<'a> Queue<'a> {
     /// guard verification path. The result has dense rows with unchanged
     /// channel order.
     ///
-    /// The complete image must fit the remaining queue budget. A bad input
-    /// length or insufficient budget rejects the call before the first pair.
+    /// For a single-pass half turn use [ImagePlan::oriented] with
+    /// [crate::rot::Orientation::HalfTurn] on [with_axes_queue].
+    /// [ImagePlan::new] with [crate::rot::Angle::HalfTurn] uses two quarter
+    /// turns on either worker profile.
+    ///
+    /// An unsupported orientation, short input or insufficient queue budget
+    /// rejects the call before allocating output or submitting the first pair.
     /// A device error discards the partial image and ends admission.
     pub fn rotate(&mut self, plan: &ImagePlan, input: &[u8]) -> Result<Vec<u8>> {
         self.admit(plan.jobs())?;
+        plan.check_worker(&self.owner.plan)?;
         plan.apply_borrowed(input, self.completed, |planes, inputs, place| {
             self.submit_borrowed(planes, inputs, place)
         })

@@ -30,9 +30,9 @@ use super::nic_card::{
     G2CF_NET_SOB_BASE, LocalNicCard, MonitorArmConfig, NIC_PROG_SHA256, check_not_stopped,
     compute_edma_fence3_addrs, is_mon_status_idle, load_verified_api, verify_prog_environment,
 };
+use super::prog_exchange::check_released;
 use super::uverbs::{
-    CardHealthSnapshot, CardPortSnapshot, discover_cards_sysfs, format_runner_reset_check,
-    verify_post_close_health, verify_pre_open_operational,
+    CardHealthSnapshot, CardPortSnapshot, discover_cards_sysfs, verify_pre_open_operational,
 };
 use crate::packets::{Job, qman_fence3, qman_nop};
 use g2cf_proto::network::{
@@ -1748,24 +1748,16 @@ pub fn run_nic_prog_check(cfg: ProgCheckConfig) -> Result<ProgCheckOutcome> {
         hw_port: plan.hw_port,
     };
     let mut out = execute_prog_check(&plan, &mut dev);
-    // Close card before checking sysfs `status` & `hard_reset_cnt` across ~41 s reset window.
-    drop(dev);
-
-    match verify_post_close_health(&pre_health) {
-        Ok(checks) => {
-            for c in &checks {
-                println!("{}", c.format_line());
-            }
-        }
-        Err((checks, err)) => {
-            for c in &checks {
-                println!("{}", c.format_line());
-            }
-            out.hw_error
-                .get_or_insert_with(|| format!("post-close card health check FAILED: {err}"));
-        }
+    // A queue that may still run can use the memory of this session.
+    let held = out.drain == DrainState::NotDrained;
+    if held {
+        dev.card.hold();
     }
-    println!("{}", format_runner_reset_check(&pre_health));
+    // Close the card before the health check waits for a possible reset.
+    drop(dev);
+    if let Err(err) = check_released(&pre_health, held) {
+        out.hw_error.get_or_insert(err.to_string());
+    }
 
     print_outcome(&plan, &out);
     Ok(out)

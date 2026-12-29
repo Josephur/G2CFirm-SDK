@@ -41,9 +41,9 @@ use super::nic_card::{
     G2CF_MON_BASE, G2CF_SOB_BASE, LocalNicCard, MonitorArmConfig, check_not_stopped,
     expected_armed_mon_status, is_mon_status_idle, load_verified_api, verify_wtd_environment,
 };
+use super::prog_exchange::check_released;
 use super::uverbs::{
-    CardHealthSnapshot, CardPortSnapshot, discover_cards_sysfs, format_runner_reset_check,
-    verify_post_close_health, verify_pre_open_operational,
+    CardHealthSnapshot, CardPortSnapshot, discover_cards_sysfs, verify_pre_open_operational,
 };
 use g2cf_proto::network::{
     self as n,
@@ -2105,27 +2105,17 @@ pub fn run_nic_qprobe(cfg: QprobeConfig) -> Result<QprobeOutcome> {
         hw_port: plan.hw_port,
     };
     let mut outcome = execute_qprobe_on_card(&plan, &mut live);
+    // A queue that may still run can use the memory of this session.
+    let held = outcome.drain.status == DrainStatus::NotDrained;
+    if held {
+        live.card.hold();
+    }
     drop(live);
 
-    // Post-close card status & hard_reset_cnt check (waits through any ~41 s hard reset).
-    match verify_post_close_health(&pre_health) {
-        Ok(checks) => {
-            for c in &checks {
-                println!("{}", c.format_line());
-            }
-        }
-        Err((checks, err)) => {
-            for c in &checks {
-                println!("{}", c.format_line());
-            }
-            if !matches!(outcome.verdict, QprobeVerdict::NotDrained { .. }) {
-                outcome.verdict = QprobeVerdict::Inconclusive {
-                    reason: format!("post-close card health check FAILED: {err}"),
-                };
-            }
-        }
+    // Waits for a possible card reset. Nothing to check while the card is held.
+    if let Err(err) = check_released(&pre_health, held) {
+        outcome.verdict = QprobeVerdict::Inconclusive { reason: err.to_string() };
     }
-    println!("{}", format_runner_reset_check(&pre_health));
 
     // Post-close 24-port sysfs non-interference check.
     if !ib_name.is_empty() {
