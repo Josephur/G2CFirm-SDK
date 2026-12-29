@@ -313,7 +313,7 @@ pub(super) fn check(plan: Plan, text: &[u8]) -> Result<(Code, Report)> {
         }
     }
     let (pc, last) = solo.ok_or(Error::Job)?;
-    let full = |i| words.get(i).copied().flatten().ok_or(Error::Job);
+    let full = |i: usize| words.get(i).copied().flatten().ok_or(Error::Job);
     let delay = full(pc + 1)?;
     let end = full(last)?;
     // The qualified physical form starts with nine packed entry words

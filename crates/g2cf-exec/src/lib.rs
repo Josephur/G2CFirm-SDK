@@ -7,6 +7,7 @@ pub mod dec;
 pub mod dmabuf;
 pub mod firmware;
 pub mod golden;
+mod host;
 pub mod kernel;
 pub mod packets;
 pub mod pdma;

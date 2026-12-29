@@ -405,7 +405,7 @@ fn dispatch(
                     snapshot(&w.map),
                     sync.all_counters()
                 );
-                let _ = std::process::Command::new("hl-smi").status();
+                let _ = crate::host::status("hl-smi");
             }
             if late {
                 std::thread::sleep(Duration::from_millis(100));

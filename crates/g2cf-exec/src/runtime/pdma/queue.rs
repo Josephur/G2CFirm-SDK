@@ -8,7 +8,7 @@ use crate::{
     scal::CompletionGroupInfoV3,
 };
 use p::{PdmaWindow, QueueTransfer, StockLease};
-use std::{env, fs, path::Path};
+use std::{fs, path::Path};
 
 const RX_Q0: super::super::ImagePin = (
     "eng_g2cf_pdma_rx.bin",
@@ -27,7 +27,8 @@ const RX_DEVICE: super::super::ImagePin = (
 pub(super) fn images(device: bool) -> Result<()> {
     let rx = if device { RX_DEVICE } else { RX_Q0 };
     check_images(OVERRIDE_BOTH_JSON.as_bytes(), &[rx, TX_Q0])?;
-    let value = env::var_os("HABANA_SCAL_BIN_PATH").ok_or("missing image directory")?;
+    let value =
+        crate::host::library_env("HABANA_SCAL_BIN_PATH").ok_or("missing image directory")?;
     let dir = Path::new(&value);
     let stock = Path::new("/opt/habanalabs/engines_fw");
     let scheduler = "sched_cmpt_media.bin";

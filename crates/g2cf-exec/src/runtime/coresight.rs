@@ -183,7 +183,6 @@ pub fn etr_written_bytes(
 pub(crate) mod linux {
     use super::*;
     use std::ffi::{c_int, c_ulong};
-    use std::io;
 
     unsafe extern "C" {
         fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
@@ -193,7 +192,7 @@ pub(crate) mod linux {
         // SAFETY: `DRM_IOCTL_HL_DEBUG` takes a pointer to `HlDebugArgs` (40 B).
         let rc = unsafe { ioctl(fd, DRM_IOCTL_HL_DEBUG as c_ulong, args as *mut HlDebugArgs) };
         if rc != 0 {
-            let err = io::Error::last_os_error();
+            let err = crate::host::last_os_error();
             return Err(format!(
                 "DRM_IOCTL_HL_DEBUG op={} reg_idx={} enable={} failed: {err}",
                 args.op, args.reg_idx, args.enable

@@ -59,7 +59,7 @@ pub use session::{
     StockCommandPlan, WeightPlacement, WeightSchedule, WeightStaging, WindowTimeline, WindowTiming,
     WorkerInterval,
 };
-pub use session::{DagCandidate, PoolFree};
+pub use session::{DagCandidate, DagProfile, DagReservation, PoolFree};
 pub(super) use session::{Request, first_fit};
 pub use slices::chain_sweep;
 pub use sram_placement::{SramPlacement, sram_placement_sweep};

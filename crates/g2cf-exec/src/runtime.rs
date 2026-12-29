@@ -147,10 +147,8 @@ fn check_image(dir: &Path, name: &str, digests: &[&str]) -> Result<()> {
     if !fs::symlink_metadata(&image)?.is_file() {
         return Err("expected private image file".into());
     }
-    let out = std::process::Command::new("sha256sum")
-        .arg(&image)
-        .output()?;
-    if !out.status.success()
+    let out = crate::host::output("sha256sum", &[image.as_os_str()])?;
+    if !out.success
         || !digests
             .iter()
             .any(|pin| out.stdout.split(|&b| b == b' ').next() == Some(pin.as_bytes()))
@@ -178,10 +176,13 @@ const ROT_AXES_PIN: ImagePin = (
 );
 
 fn check_images(expected: &[u8], pins: &[ImagePin]) -> Result<()> {
-    let value = env::var_os("HABANA_SCAL_BIN_PATH").ok_or("no private image directory")?;
+    let value =
+        crate::host::library_env("HABANA_SCAL_BIN_PATH").ok_or("no private image directory")?;
     let dir = Path::new(&value);
-    let cfg = env::var_os("SCAL_CFG_OVERRIDE_PATH").ok_or("no SCAL override")?;
-    if env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some() || fs::read(cfg)? != expected {
+    let cfg = crate::host::library_env("SCAL_CFG_OVERRIDE_PATH").ok_or("no SCAL override")?;
+    if crate::host::library_env("HABANA_SCAL_DEBUG_BIN_PATH").is_some()
+        || fs::read(cfg)? != expected
+    {
         return Err("unexpected Stage 5 configuration".into());
     }
     for &(name, digests) in pins {
@@ -262,7 +263,7 @@ fn wide_override(images: Images) -> Option<&'static [u8]> {
 }
 
 fn read_override() -> Result<Option<Vec<u8>>> {
-    match env::var_os("SCAL_CFG_OVERRIDE_PATH") {
+    match crate::host::library_env("SCAL_CFG_OVERRIDE_PATH") {
         Some(path) => Ok(Some(fs::read(path)?)),
         None => Ok(None),
     }
@@ -412,8 +413,8 @@ fn validate_environment(images: Images) -> Result<()> {
         Images::StockSram => (STOCK_SRAM_CONFIG, "stock-sram.json"),
         _ => (CONFIG, "full-sram.json"),
     };
-    let bin_set = env::var_os("HABANA_SCAL_BIN_PATH").is_some();
-    let debug_set = env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some();
+    let bin_set = crate::host::library_env("HABANA_SCAL_BIN_PATH").is_some();
+    let debug_set = crate::host::library_env("HABANA_SCAL_DEBUG_BIN_PATH").is_some();
     let expected = select_override(images, cfg.as_deref(), expected);
     check_stock_override(bin_set, debug_set, cfg.as_deref(), expected, name)
 }
@@ -456,10 +457,8 @@ fn libraries() -> Result<Api> {
         if paths.len() != 1 {
             return Err(format!("unexpected mapping for {name}").into());
         }
-        let digest = std::process::Command::new("sha256sum")
-            .arg(paths.first().unwrap())
-            .output()?;
-        if !digest.status.success() || !library_digest_ok(&digest.stdout, accepted) {
+        let digest = crate::host::output("sha256sum", &[paths.first().unwrap().as_ref()])?;
+        if !digest.success || !library_digest_ok(&digest.stdout, accepted) {
             return Err(
                 format!("unverified {name} build, check ABI and default configuration").into(),
             );
@@ -642,7 +641,7 @@ impl Device {
                     None => (api.hlthunk_open)(scal::HLTHUNK_DEVICE_GAUDI2, ptr::null()),
                 }
             };
-            let open_error = (fd < 0).then(std::io::Error::last_os_error);
+            let open_error = (fd < 0).then(crate::host::last_os_error);
             // Restore before any pause so a stop reaches the application.
             let restored = scal::restore_signals();
             let Some(error) = open_error else {

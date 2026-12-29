@@ -48,6 +48,17 @@ pub(in crate::runtime) struct Request {
 
 impl DagCandidate {
     fn request(self, images: Images) -> Result<Request> {
+        let (budget, segments) = self.budget(images)?;
+        Ok(Request {
+            private_bytes: budget.coefficients + budget.compact,
+            hbm_bytes: budget.data,
+            segments: segments.map(SegmentPlan::sizes),
+            need: budget.need,
+            padding: budget.alignment,
+        })
+    }
+
+    pub(super) fn budget(self, images: Images) -> Result<(DagReservation, Option<SegmentPlan>)> {
         let compact = images.dag_mme().is_some();
         let config = self.config;
         let (total_hbm, hbm_shared) = if compact {
@@ -62,7 +73,7 @@ impl DagCandidate {
         };
         let segments = self
             .max_segment_bytes
-            .map(|limit| plan_hbm_segments(config.hbm_bytes, limit))
+            .map(|limit| SegmentPlan::new(config.hbm_bytes, limit))
             .transpose()?;
         // SCAL reports free bytes without alignment losses. On HL-225 an
         // exact fit failed for a segmented Compact session, which aligns its
@@ -73,16 +84,19 @@ impl DagCandidate {
         let global_hbm = total_hbm
             .checked_add(padding)
             .ok_or("HBM capacity overflow")?;
-        Ok(Request {
-            private_bytes,
-            hbm_bytes: config.hbm_bytes,
-            segments,
+        let reservation = DagReservation {
+            data: config.hbm_bytes,
+            coefficients: H6_BYTES,
+            compact: private_bytes - H6_BYTES,
+            alignment: padding,
+            commands: config.shared_bytes,
+            setup: hbm_shared - config.shared_bytes,
             need: PoolFree {
                 global_hbm,
                 hbm_shared,
             },
-            padding,
-        })
+        };
+        Ok((reservation, segments))
     }
 }
 

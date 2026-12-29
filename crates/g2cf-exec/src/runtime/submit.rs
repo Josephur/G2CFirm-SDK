@@ -294,7 +294,7 @@ impl Port {
                     info.tdr_value,
                     same_binding(&self.state, info)
                 );
-                let _ = std::process::Command::new("hl-smi").status();
+                let _ = crate::host::status("hl-smi");
             },
             || std::thread::sleep(Duration::from_millis(100)),
         );

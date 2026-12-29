@@ -42,54 +42,21 @@ use g2cf_proto::topology::ArcCore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, c_int, c_void};
 use std::fs;
-use std::io;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
-
-static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn handle_stop_signal(_sig: c_int) {
-    STOP_REQUESTED.store(true, Ordering::SeqCst);
-}
-
-fn install_stop_handlers() {
-    const SIGINT: c_int = 2;
-    const SIGTERM: c_int = 15;
-    #[repr(C)]
-    struct SigAction {
-        sa_handler: usize,
-        sa_flags: usize,
-        sa_restorer: usize,
-        sa_mask: [u64; 16],
-    }
-    unsafe extern "C" {
-        fn sigaction(signum: c_int, act: *const SigAction, oldact: *mut SigAction) -> c_int;
-    }
-    let act = SigAction {
-        sa_handler: handle_stop_signal as *const () as usize,
-        sa_flags: 0,
-        sa_restorer: 0,
-        sa_mask: [0; 16],
-    };
-    // SAFETY: valid POSIX sigaction installing an async-signal-safe AtomicBool store.
-    unsafe {
-        let _ = sigaction(SIGINT, &act, ptr::null_mut());
-        let _ = sigaction(SIGTERM, &act, ptr::null_mut());
-    }
-}
 
 /// Register SIGINT/SIGTERM handlers that trigger clean RAII card close, and keep
 /// them restored across `libscal.so` / `libhl-thunk.so` signal clobbers.
 pub fn install_graceful_shutdown() {
-    install_stop_handlers();
-    let _ = scal::install_signal_restore_hook(install_stop_handlers);
+    crate::host::stop::install();
+    let _ = scal::install_signal_restore_hook(crate::host::stop::install);
 }
 
 pub fn check_not_stopped() -> Result<()> {
-    if STOP_REQUESTED.load(Ordering::SeqCst) {
+    if crate::host::stop::requested() {
         return Err("stopped by SIGTERM/SIGINT; closing cards cleanly".into());
     }
     Ok(())
@@ -189,8 +156,8 @@ fn check(action: &str, status: i32) -> Result<()> {
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let out = std::process::Command::new("sha256sum").arg(path).output()?;
-    if !out.status.success() {
+    let out = crate::host::output("sha256sum", &[path.as_os_str()])?;
+    if !out.success {
         return Err(format!("sha256sum failed for {}", path.display()).into());
     }
     let hex = std::str::from_utf8(&out.stdout)?
@@ -221,10 +188,8 @@ pub fn load_verified_api() -> Result<Arc<Api>> {
         if paths.len() != 1 {
             return Err(format!("unexpected mapping count for {name}: {paths:?}").into());
         }
-        let out = std::process::Command::new("sha256sum")
-            .arg(paths.first().unwrap())
-            .output()?;
-        if !out.status.success() || !super::super::library_digest_ok(&out.stdout, accepted) {
+        let out = crate::host::output("sha256sum", &[paths.first().unwrap().as_ref()])?;
+        if !out.success || !super::super::library_digest_ok(&out.stdout, accepted) {
             let shown = std::str::from_utf8(&out.stdout)
                 .ok()
                 .and_then(|s| s.split_whitespace().next())
@@ -240,10 +205,10 @@ pub fn load_verified_api() -> Result<Arc<Api>> {
 /// (`eng_g2cf_nic_scale_up.bin` pinned digest + stock symlinks only) without opening hardware.
 pub fn verify_wtd_environment(override_sha256: Option<&str>) -> Result<()> {
     let expected_sha = override_sha256.unwrap_or(NIC_WTD_SHA256);
-    if std::env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some() {
+    if crate::host::library_env("HABANA_SCAL_DEBUG_BIN_PATH").is_some() {
         return Err("HABANA_SCAL_DEBUG_BIN_PATH must be unset".into());
     }
-    let cfg_path = std::env::var_os("SCAL_CFG_OVERRIDE_PATH")
+    let cfg_path = crate::host::library_env("SCAL_CFG_OVERRIDE_PATH")
         .ok_or("set SCAL_CFG_OVERRIDE_PATH to nic-wtd.json")?;
     let cfg_bytes = fs::read(&cfg_path)?;
     super::ownership::validate_session_ownership(
@@ -257,8 +222,8 @@ pub fn verify_wtd_environment(override_sha256: Option<&str>) -> Result<()> {
         )
         .into());
     }
-    let bin_dir_os =
-        std::env::var_os("HABANA_SCAL_BIN_PATH").ok_or("HABANA_SCAL_BIN_PATH must be set")?;
+    let bin_dir_os = crate::host::library_env("HABANA_SCAL_BIN_PATH")
+        .ok_or("HABANA_SCAL_BIN_PATH must be set")?;
     let bin_dir = Path::new(&bin_dir_os);
     if !bin_dir.is_absolute() || bin_dir.to_string_lossy().contains(';') {
         return Err("HABANA_SCAL_BIN_PATH must be one absolute directory".into());
@@ -302,10 +267,10 @@ pub fn verify_prog_environment_for_cards(
     override_sha256: Option<&str>,
 ) -> Result<()> {
     let expected_sha = override_sha256.unwrap_or(NIC_PROG_SHA256);
-    if std::env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some() {
+    if crate::host::library_env("HABANA_SCAL_DEBUG_BIN_PATH").is_some() {
         return Err("HABANA_SCAL_DEBUG_BIN_PATH must be unset".into());
     }
-    let cfg_path = std::env::var_os("SCAL_CFG_OVERRIDE_PATH")
+    let cfg_path = crate::host::library_env("SCAL_CFG_OVERRIDE_PATH")
         .ok_or("set SCAL_CFG_OVERRIDE_PATH to compute-net.json")?;
     let cfg_bytes = fs::read(&cfg_path)?;
     super::ownership::validate_session_ownership(
@@ -325,8 +290,8 @@ pub fn verify_prog_environment_for_cards(
         )
         .into());
     }
-    let bin_dir_os =
-        std::env::var_os("HABANA_SCAL_BIN_PATH").ok_or("HABANA_SCAL_BIN_PATH must be set")?;
+    let bin_dir_os = crate::host::library_env("HABANA_SCAL_BIN_PATH")
+        .ok_or("HABANA_SCAL_BIN_PATH must be set")?;
     let bin_dir = Path::new(&bin_dir_os);
     if !bin_dir.is_absolute() || bin_dir.to_string_lossy().contains(';') {
         return Err("HABANA_SCAL_BIN_PATH must be one absolute directory".into());
@@ -430,7 +395,7 @@ impl NicDccmMap {
             )
         };
         if addr as usize == usize::MAX {
-            return Err(io::Error::last_os_error().into());
+            return Err(crate::host::last_os_error().into());
         }
         let Some(base) = NonNull::new(addr.cast::<u32>()) else {
             // SAFETY: valid mmap result.
@@ -469,8 +434,8 @@ impl NicDccmMap {
 
     fn publish_word(&self, offset: u32, value: u32) {
         assert!(offset.is_multiple_of(4) && (offset as usize) + 4 <= self.length);
-        // SAFETY: SSE2 sfence + SeqCst orders all prior DCCM writes before doorbell publication.
-        unsafe { std::arch::x86_64::_mm_sfence() };
+        // sfence + SeqCst orders all prior DCCM writes before doorbell publication.
+        crate::host::sfence();
         fence(Ordering::SeqCst);
         unsafe {
             self.base
@@ -967,13 +932,13 @@ impl CardCore {
     fn open_by_module(api: Arc<Api>, module_id: u8) -> Result<Self> {
         // SAFETY: explicit module_id assigned to us.
         let fd = unsafe { (api.hlthunk_open_by_module_id)(u32::from(module_id)) };
+        // The application's restoration hook can itself change errno.
+        let open_error = (fd < 0).then(crate::host::last_os_error);
         let restored = scal::restore_signals();
-        if fd < 0 {
-            return Err(format!(
-                "hlthunk_open_by_module_id({module_id}) failed ({fd}): {}",
-                io::Error::last_os_error()
-            )
-            .into());
+        if let Some(error) = open_error {
+            return Err(
+                format!("hlthunk_open_by_module_id({module_id}) failed ({fd}): {error}").into(),
+            );
         }
         let mut core = Self {
             api,

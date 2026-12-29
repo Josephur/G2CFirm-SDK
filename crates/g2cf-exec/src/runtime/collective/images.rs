@@ -5,7 +5,7 @@ use super::{
     super::{ImagePin, ROT_PIN, check_image, check_images, pdma, worker_images},
     Profile, Result,
 };
-use std::{env, fs, path::Path};
+use std::{fs, path::Path};
 
 const STOCK_NIC: [ImagePin; 2] = [
     (
@@ -167,7 +167,7 @@ impl Profile {
     pub(in crate::runtime) fn check(self) -> Result<()> {
         let (custom, stock) = self.pins();
         check_images(self.config(), &custom)?;
-        let dir = env::var_os("HABANA_SCAL_BIN_PATH").ok_or("missing image path")?;
+        let dir = crate::host::library_env("HABANA_SCAL_BIN_PATH").ok_or("missing image path")?;
         let root = Path::new("/opt/habanalabs/engines_fw");
         for (name, sha) in stock {
             if fs::read_link(Path::new(&dir).join(name))? != root.join(name) {

@@ -9,6 +9,22 @@ and Cargo. It has no external Rust dependencies.
 | [g2cf-mme-desc](crates/g2cf-mme-desc) | `no_std` MME descriptor construction for BF16, FP8 and native FP32 GEMMs |
 | [g2cf-exec](crates/g2cf-exec) | Direct-SCAL memory plans, command encoding and an opt-in Linux x86-64 runtime |
 
+## Build with OpenRattle
+
+The same three library sources support a separate native build on Linux x86-64-v3. Set `RATTLE_HOME` to an OpenRattle checkout with its compiler and standard library built at the [pinned revision](scripts/openrattle_pin.py). The native build needs Python 3, a C11 compiler and a new output directory.
+
+```sh
+work=$(mktemp -d)
+python3 -B scripts/check_sdk_host.py
+python3 -B scripts/openrattle_sdk.py "$work/sdk" --all-tools
+```
+
+Omit `--all-tools` to build just the libraries and the two offline clients. Use `--tool NAME` to include a particular command. The driver checks the compiler and standard library, builds the protocol, descriptor and execution crates, then runs the reservation and host contracts before publishing the directory. It never runs a device command.
+
+Use the library interfaces, bodies, exports and objects from one build. Link the generated imports with `g2cf_exec_host.o`, which implements the Linux signal, child process and store fence boundary. The [driver](scripts/openrattle_sdk.py) shows the order. Verify the source and artifact hashes in `sdk.json` against a trusted build. This host image uses `--unproved`. Offline checks provide no device qualification or firmware change.
+
+Applications can inspect the memory required by a DAG before opening a session. The [reservation contract](crates/g2cf-exec/tests/reservation.rs) exercises the planner and descriptor encoding. Use `Deployment::run` to launch a client with the staged firmware settings on both native and Cargo builds. The parent keeps its own environment.
+
 ## Use from Cargo
 
 Choose a reviewed SDK commit. From your application's directory, pin all

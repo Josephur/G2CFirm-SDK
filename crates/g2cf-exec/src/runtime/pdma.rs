@@ -641,6 +641,7 @@ impl Transfers {
         let Self::Direct(port) = self else {
             return stock_upload(session, src);
         };
+        let port = &mut **port;
         let m = &port.mem;
         m.put_host(src)?;
         let desc = job(
@@ -673,6 +674,7 @@ impl Transfers {
         let Self::Direct(port) = self else {
             return stock_download(session);
         };
+        let port = &mut **port;
         let m = &port.mem;
         let desc = job(
             Direction::Dev2Host,

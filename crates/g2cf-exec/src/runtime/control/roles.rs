@@ -102,9 +102,9 @@ impl RoleMapping {
     }
     pub(in crate::runtime) fn publish(&self, offset: u32, seq: u32) {
         assert!(permitted(self.core, offset, 1, Access::Publish) && seq != 0);
-        // SAFETY: SSE2 is part of x86-64. Order all previous host copies,
-        // including non-temporal stores, before this aligned doorbell.
-        unsafe { std::arch::x86_64::_mm_sfence() };
+        // Order all previous host copies, including non-temporal stores,
+        // before this aligned doorbell.
+        crate::host::sfence();
         fence(Ordering::SeqCst);
         // SAFETY: publication accepts exactly the host-owned word for this role.
         unsafe {

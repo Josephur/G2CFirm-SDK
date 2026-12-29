@@ -2,6 +2,7 @@
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use g2cf_exec::runtime;
+    use std::path::Path;
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [mode] if mode == "--compiler-check" => runtime::native_compiler::check()?,
@@ -13,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let reverse = rest.last().is_some_and(|s| s == "--reverse");
             let files = match &rest[..rest.len() - usize::from(reverse)] {
                 [] => None,
-                [add, fused] => Some((add.as_ref(), fused.as_ref())),
+                [add, fused] => Some((Path::new(add), Path::new(fused))),
                 _ => return Err("expected --native-bench [ADD.bin ADD-MUL.bin] [--reverse]".into()),
             };
             runtime::native_bench(files, reverse)?
