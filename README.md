@@ -37,6 +37,8 @@ python3 -B scripts/openrattle_sdk.py "$work/sdk" --all-tools
 
 Omit `--all-tools` to build just the libraries and the two offline clients. Use `--tool NAME` to include a particular command. The driver checks the compiler and standard library, builds the protocol, descriptor and execution crates, then runs the reservation and host contracts before publishing the directory. It never runs a device command.
 
+Every compile pass uses a private copy of the SDK inputs. A full build requires the complete command list in the driver. Links, special files, unreadable inputs or a changed source inventory fail the build. The compiler and its tools resolve relative paths in `CC` and `PATH` from the checkout root. The manifest identifies the copied inputs, and the checkout remains editable.
+
 Use the library interfaces, bodies, exports and objects from one build. Link the generated imports with `g2cf_exec_host.o`, which implements the Linux signal, child process and store fence boundary. The [driver](scripts/openrattle_sdk.py) shows the order. Verify the source and artifact hashes in `sdk.json` against a trusted build. This host image uses `--unproved`. Offline checks provide no device qualification or firmware change.
 
 Applications can inspect the memory required by a DAG before opening a session. The [reservation contract](crates/g2cf-exec/tests/reservation.rs) exercises the planner and descriptor encoding. Use `Deployment::run` to launch a client with the staged firmware settings on both native and Cargo builds. The parent keeps its own environment.

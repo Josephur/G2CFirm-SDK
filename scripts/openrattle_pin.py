@@ -5,6 +5,19 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import sys
+
+
+def recipe_source(path, code):
+    """Bind the recorded bytes to the module Python is actually executing."""
+    data = Path(path).read_bytes()
+    if compile(data, code.co_filename, "exec", dont_inherit=True) != code:
+        raise SystemExit(f"SDK recipe changed during import: {Path(path).name}")
+    return data
+
+
+# The interpreter may have read an earlier checkout, including a cached module.
+PIN_SOURCE = recipe_source(__file__, sys._getframe().f_code)
 
 REVISION = "3d22193931f0e99a0a9a245365735cbd0e3807e6"
 COMPILER_SHA256 = "56431b9348f10d2917dfc0c80005c7b9ef1e30dbfaa1401a9e655662d837ad07"
