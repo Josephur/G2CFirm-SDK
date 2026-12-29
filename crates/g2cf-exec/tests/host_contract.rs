@@ -12,6 +12,55 @@ use std::os::unix::ffi::OsStrExt;
 unsafe extern "C" {
     fn close(fd: i32) -> i32;
     fn raise(signal: i32) -> i32;
+    fn sigemptyset(set: *mut SigSet) -> i32;
+    fn sigaddset(set: *mut SigSet, signal: i32) -> i32;
+    fn pthread_sigmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
+}
+
+// Linux x86-64 glibc sigset_t. The C functions own its bit layout.
+type SigSet = [u64; 16];
+
+fn blocked(status: &str) -> &str {
+    status
+        .lines()
+        .find(|line| line.starts_with("SigBlk:"))
+        .unwrap()
+}
+
+fn inherited_mask() {
+    const SIG_BLOCK: i32 = 0;
+    const SIG_SETMASK: i32 = 2;
+    const SIGUSR1: i32 = 10;
+    let mut saved = [0; 16];
+    let mut mask = [0; 16];
+    // SAFETY: these are distinct, aligned sigset_t buffers. Change only
+    // the calling thread and restore it before checking the child result.
+    unsafe {
+        assert_eq!(sigemptyset(&mut mask), 0);
+        assert_eq!(sigaddset(&mut mask, SIGUSR1), 0);
+        assert_eq!(pthread_sigmask(SIG_BLOCK, &mask, &mut saved), 0);
+    }
+    let parent = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+    let captured = host::output("cat", &[OsStr::new("/proc/thread-self/status")]);
+    let mut configured = std::process::Command::new("grep");
+    configured.args(["-Fqx", blocked(&parent), "/proc/thread-self/status"]);
+    let inherited = host::run_configured(&mut configured);
+    let after = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+    // SAFETY: saved holds the original signal mask from this same thread.
+    unsafe {
+        assert_eq!(
+            pthread_sigmask(SIG_SETMASK, &saved, std::ptr::null_mut()),
+            0
+        );
+    }
+    let captured = captured.unwrap();
+    assert!(captured.success);
+    assert_eq!(blocked(&parent), blocked(&after));
+    assert_eq!(
+        blocked(&parent),
+        blocked(std::str::from_utf8(&captured.stdout).unwrap())
+    );
+    assert!(inherited.unwrap());
 }
 
 #[cfg_attr(test, test)]
@@ -20,6 +69,7 @@ fn host_contract() {
     assert_eq!(unsafe { close(-1) }, -1);
     assert_eq!(host::last_os_error().raw_os_error(), Some(9));
     host::sfence();
+    inherited_mask();
     let path = host::library_env("PATH").expect("PATH for child tools");
     assert!(!path.is_empty());
     let arg = OsStr::from_bytes(b"with space \xff");

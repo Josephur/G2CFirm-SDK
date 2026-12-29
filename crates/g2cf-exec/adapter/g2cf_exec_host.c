@@ -66,8 +66,8 @@ int g2cf_exec_host_stop_requested(void) {
 
 /*
  * Start argv[0], searched on PATH, with envp or, when it is NULL, the
- * calling process's C environment. The
- * child gets the default action for SIGPIPE and blocks no signal.
+ * calling process's C environment. Like a Cargo child it inherits the
+ * calling thread's signal mask and gets the default action for SIGPIPE.
  *
  * capture != 0: no input, standard error dropped, and standard output in a
  * pipe whose read end is *out_fd. That descriptor is close-on-exec and the
@@ -98,11 +98,9 @@ int g2cf_exec_host_spawn(const char *const argv[], const char *const envp[],
     return -1;
   }
   sigemptyset(&signals);
-  error = posix_spawnattr_setsigmask(&attributes, &signals);
   sigaddset(&signals, SIGPIPE);
-  if (error == 0) error = posix_spawnattr_setsigdefault(&attributes, &signals);
-  if (error == 0)
-    error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+  error = posix_spawnattr_setsigdefault(&attributes, &signals);
+  if (error == 0) error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF);
   if (error == 0 && capture) {
     if (pipe2(ends, O_CLOEXEC) != 0) error = errno;
     if (error == 0) error = posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);

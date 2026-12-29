@@ -11,7 +11,23 @@ and Cargo. It has no external Rust dependencies.
 
 ## Build with OpenRattle
 
-The same three library sources support a separate native build on Linux x86-64-v3. Set `RATTLE_HOME` to an OpenRattle checkout with its compiler and standard library built at the [pinned revision](scripts/openrattle_pin.py). The native build needs Python 3, a C11 compiler and a new output directory.
+The same three library sources build natively on Linux x86-64-v3 with glibc, Python 3 and a C11 compiler. The SDK checks the [source, compiler and standard library pins](scripts/openrattle_pin.py). If you have a matching build, set `RATTLE_HOME` to the `rattle` directory inside the checkout and skip the bootstrap.
+
+For a clean build, install Git, GCC, rustup, Bash, GNU coreutils and Bazelisk as `bazel`. Keep the sibling AnTT and x86 model sources in the checkout. Run these commands from the SDK root. The bootstrap needs network access, about 32 GiB of memory and several hours on a typical workstation. See the [compiler build instructions](https://github.com/openrattleorg/rattle/blob/3d22193931f0e99a0a9a245365735cbd0e3807e6/rattle/README.md#building-from-source).
+
+```sh
+src=$(mktemp -d)
+git clone https://github.com/openrattleorg/rattle.git "$src/openrattle"
+git -C "$src/openrattle" checkout --detach 3d22193931f0e99a0a9a245365735cbd0e3807e6
+export RATTLE_HOME="$src/openrattle/rattle"
+(cd "$RATTLE_HOME/../antt" && rustup target add x86_64-unknown-linux-musl)
+(cd "$RATTLE_HOME" && ./bootstrap.sh)
+(cd "$RATTLE_HOME" && bazel build --//bazel:rattle=//:bootstrapped --output_groups=code \
+    //library/core //library/os //library/access //library/heap \
+    //library/global //library/alloc //library/std)
+```
+
+Build the SDK in a new directory. The offline adapter test also uses stable Rust and GNU objdump.
 
 ```sh
 work=$(mktemp -d)
