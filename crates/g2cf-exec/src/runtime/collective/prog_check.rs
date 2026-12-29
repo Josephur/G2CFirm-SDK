@@ -907,7 +907,7 @@ impl ProgCheckDevice for LiveProgCheckDevice {
 }
 
 fn wait_prog_cmd_complete(
-    dev: &(impl ProgCheckDevice + ?Sized),
+    dev: &dyn ProgCheckDevice,
     seq: u32,
     deadline: Instant,
     label: &str,

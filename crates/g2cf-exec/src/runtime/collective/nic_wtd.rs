@@ -2807,8 +2807,8 @@ impl RawDbEndpoint {
         self.pi = next_pi;
         self.wqe_idx = next_pi & wqe_index_mask(self.qp.wq_size);
         // Flush host SWQ/RWQ stores before ringing UNSECURE_DB_FIRST32 + UNSECURE_DB_SECOND32.
-        // SAFETY: SSE2 sfence + SeqCst orders host DMA-coherent WQE writes ahead of MMIO DB.
-        unsafe { std::arch::x86_64::_mm_sfence() };
+        // sfence + SeqCst orders host DMA-coherent WQE writes ahead of MMIO DB.
+        crate::host::sfence();
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         self.fifo
             .regs_mmap

@@ -9,6 +9,38 @@ and Cargo. It has no external Rust dependencies.
 | [g2cf-mme-desc](crates/g2cf-mme-desc) | `no_std` MME descriptor construction for BF16, FP8 and native FP32 GEMMs |
 | [g2cf-exec](crates/g2cf-exec) | Direct-SCAL memory plans, command encoding and an opt-in Linux x86-64 runtime |
 
+## Build with OpenRattle
+
+The same three library sources build natively on Linux x86-64-v3 with glibc, Python 3 and a C11 compiler. The SDK checks the [source, compiler and standard library pins](scripts/openrattle_pin.py). If you have a matching build, set `RATTLE_HOME` to the `rattle` directory inside the checkout and skip the bootstrap.
+
+For a clean build, install Git, GCC, rustup, Bash, GNU coreutils and Bazelisk as `bazel`. Keep the sibling AnTT and x86 model sources in the checkout. Run these commands from the SDK root. The bootstrap needs network access, about 32 GiB of memory and several hours on a typical workstation. See the [compiler build instructions](https://github.com/openrattleorg/rattle/blob/3d22193931f0e99a0a9a245365735cbd0e3807e6/rattle/README.md#building-from-source).
+
+```sh
+src=$(mktemp -d)
+git clone https://github.com/openrattleorg/rattle.git "$src/openrattle"
+git -C "$src/openrattle" checkout --detach 3d22193931f0e99a0a9a245365735cbd0e3807e6
+export RATTLE_HOME="$src/openrattle/rattle"
+(cd "$RATTLE_HOME/../antt" && rustup target add x86_64-unknown-linux-musl)
+(cd "$RATTLE_HOME" && ./bootstrap.sh)
+(cd "$RATTLE_HOME" && bazel build --//bazel:rattle=//:bootstrapped --output_groups=code \
+    //library/core //library/os //library/access //library/heap \
+    //library/global //library/alloc //library/std)
+```
+
+Build the SDK in a new directory. The offline adapter test also uses stable Rust and GNU objdump.
+
+```sh
+work=$(mktemp -d)
+python3 -B scripts/check_sdk_host.py
+python3 -B scripts/openrattle_sdk.py "$work/sdk" --all-tools
+```
+
+Omit `--all-tools` to build just the libraries and the two offline clients. Use `--tool NAME` to include a particular command. The driver checks the compiler and standard library, builds the protocol, descriptor and execution crates, then runs the reservation and host contracts before publishing the directory. It never runs a device command.
+
+Use the library interfaces, bodies, exports and objects from one build. Link the generated imports with `g2cf_exec_host.o`, which implements the Linux signal, child process and store fence boundary. The [driver](scripts/openrattle_sdk.py) shows the order. Verify the source and artifact hashes in `sdk.json` against a trusted build. This host image uses `--unproved`. Offline checks provide no device qualification or firmware change.
+
+Applications can inspect the memory required by a DAG before opening a session. The [reservation contract](crates/g2cf-exec/tests/reservation.rs) exercises the planner and descriptor encoding. Use `Deployment::run` to launch a client with the staged firmware settings on both native and Cargo builds. The parent keeps its own environment.
+
 ## Use from Cargo
 
 Choose a reviewed SDK commit. From your application's directory, pin all

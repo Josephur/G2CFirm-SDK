@@ -7,7 +7,6 @@ use super::{Device, Result, check};
 use g2cf_proto::arc_engine::{ENGINE_ARC_DCCM_SIZE, SCHED_ARC_DCCM_SIZE};
 use g2cf_proto::tpc_indirect::{CTRL_OFFSET, Ctrl};
 use std::ffi::{c_int, c_void};
-use std::io;
 use std::mem::{offset_of, size_of};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{Ordering, fence};
@@ -188,7 +187,7 @@ impl Mapping {
             )
         };
         if addr as usize == usize::MAX {
-            return Err(io::Error::last_os_error().into());
+            return Err(crate::host::last_os_error().into());
         }
         // Linux returns page-aligned addresses. A successful mapping at
         // address zero must still be released before rejecting it.
@@ -217,8 +216,7 @@ impl Mapping {
         if offset == SEQ {
             // The pinned host CCB is coherent write-back memory. Also order
             // any non-temporal stores chosen by memcpy before the UC doorbell.
-            // SAFETY: SSE2 is part of the x86-64 runtime target.
-            unsafe { std::arch::x86_64::_mm_sfence() };
+            crate::host::sfence();
             fence(Ordering::SeqCst);
         }
         // SAFETY: only aligned host-owned configuration words are permitted.
@@ -235,7 +233,7 @@ impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: this non-cloneable owner releases precisely its own mapping.
         if unsafe { munmap(self.base.as_ptr().cast(), self.length) } != 0 {
-            eprintln!("ARC DCCM munmap failed: {}", io::Error::last_os_error());
+            eprintln!("ARC DCCM munmap failed: {}", crate::host::last_os_error());
         }
     }
 }

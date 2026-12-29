@@ -310,10 +310,7 @@ fn run_probe<T: VcmdTransport>(
     }
     // Publish both host buffers before START, including non-temporal writes.
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: SSE2 is in the x86-64 baseline.
-    unsafe {
-        core::arch::x86_64::_mm_sfence()
-    };
+    crate::host::sfence();
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     transport.write_vcmd(vcmd::REG_CONTROL, vcmd::CTRL_START_TRIGGER)?;
 

@@ -3,7 +3,7 @@
 //! No hardware access, loader calls, parent environment edits or vendor writes.
 use super::{Image, Plan, Source};
 use std::{
-    env, fs,
+    fs,
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink},
     path::{Path, PathBuf},
@@ -204,12 +204,29 @@ impl<'a> Deployment<'a> {
         Ok(())
     }
 
+    /// Verify the selection, run a trusted executable and wait for it.
+    /// Returns true for exit status zero. The child inherits the calling
+    /// environment except for the three private firmware settings. The
+    /// caller is responsible for the lease, loader and ABI protocol.
+    pub fn run(&self, executable: &Path, args: &[&std::ffi::OsStr]) -> io::Result<bool> {
+        if !executable.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected an absolute path to the trusted executable",
+            ));
+        }
+        let mut child = Command::new(executable);
+        child.args(args);
+        self.configure(&mut child)?;
+        crate::host::run_configured(&mut child)
+    }
+
     /// Check that this process was started with this exact selection.
     /// Call before any code has initialized SCAL.
     pub fn check_active(&self) -> io::Result<()> {
-        if env::var_os(DEBUG).is_some()
-            || env::var_os(CONFIG).as_deref() != Some(self.config().as_os_str())
-            || env::var_os(BIN).as_deref() != Some(self.images().as_os_str())
+        if crate::host::library_env(DEBUG).is_some()
+            || crate::host::library_env(CONFIG).as_deref() != Some(self.config().as_os_str())
+            || crate::host::library_env(BIN).as_deref() != Some(self.images().as_os_str())
         {
             return Err(invalid(
                 "active SCAL environment differs from the staged selection",
@@ -224,6 +241,7 @@ mod tests {
     use super::*;
     use crate::firmware::{Abi, Base, Overrides, Role, tests::wrapper};
     use g2cf_proto::crypto::sha256;
+    use std::env;
     use std::os::unix::fs::PermissionsExt;
 
     struct Temp(PathBuf);
@@ -307,6 +325,18 @@ mod tests {
         );
         assert_eq!(vars[std::ffi::OsStr::new(DEBUG)], None);
         assert_eq!(env::var_os(BIN), prev);
+        assert!(loaded.run(Path::new("untrusted"), &[]).is_err());
+        let check = r#"test "$SCAL_CFG_OVERRIDE_PATH" = "$1/config.json" &&
+            test "$HABANA_SCAL_BIN_PATH" = "$1/images" &&
+            test -z "${HABANA_SCAL_DEBUG_BIN_PATH+x}""#;
+        let args = [
+            "-c".as_ref(),
+            check.as_ref(),
+            "check".as_ref(),
+            dest.as_os_str(),
+        ];
+        assert!(loaded.run(Path::new("/bin/sh"), &args).unwrap());
+        assert_eq!(env::var_os(BIN), prev);
         let img = dep.images().join("independent.bin");
         let bytes = plan.replacement(Role::Compute).unwrap();
         let extra = dep.images().join("unexpected.bin");
@@ -325,6 +355,7 @@ mod tests {
         fs::write(&img, changed).unwrap();
         let mut rejected = Command::new("unused");
         assert!(dep.configure(&mut rejected).is_err());
+        assert!(dep.run(Path::new("/bin/true"), &[]).is_err());
         assert_eq!(rejected.get_envs().count(), 0);
         fs::write(&img, bytes).unwrap();
         for name in ["manifest.json", "config.json"] {

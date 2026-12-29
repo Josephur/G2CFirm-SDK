@@ -1239,7 +1239,7 @@ fn write_cmd_raw(fd: RawFd, bytes: &[u8], op: &str, details: &str) -> Result<()>
     // SAFETY: fd is an open `/dev/infiniband/uverbs*` descriptor and `bytes` is a valid slice.
     let rc = unsafe { write(fd, bytes.as_ptr().cast(), bytes.len()) };
     if rc < 0 {
-        return Err(format_uverbs_err(op, details, io::Error::last_os_error()));
+        return Err(format_uverbs_err(op, details, crate::host::last_os_error()));
     }
     if rc as usize != bytes.len() {
         return Err(format!(
@@ -1249,6 +1249,16 @@ fn write_cmd_raw(fd: RawFd, bytes: &[u8], op: &str, details: &str) -> Result<()>
         .into());
     }
     Ok(())
+}
+
+/// One `RDMA_VERBS_IOCTL`. The variadic call stays out of generic code.
+///
+/// # Safety
+/// `hdr` points to a live, writable `struct ib_uverbs_ioctl_hdr` that is
+/// followed by the attributes that its `num_attrs` counts.
+unsafe fn verbs_ioctl(fd: RawFd, hdr: *mut c_void) -> c_int {
+    // SAFETY: the caller's contract is the kernel's.
+    unsafe { ioctl(fd, RDMA_VERBS_IOCTL, hdr) }
 }
 
 fn uverbs_ioctl<const N: usize>(
@@ -1270,9 +1280,9 @@ fn uverbs_ioctl<const N: usize>(
         attrs: *attrs,
     };
     // SAFETY: `hdr` matches `struct ib_uverbs_ioctl_hdr` followed by `N` `ib_uverbs_attr`.
-    let rc = unsafe { ioctl(fd, RDMA_VERBS_IOCTL, &mut hdr) };
+    let rc = unsafe { verbs_ioctl(fd, (&raw mut hdr).cast::<c_void>()) };
     if rc != 0 {
-        return Err(format_uverbs_err(op, details, io::Error::last_os_error()));
+        return Err(format_uverbs_err(op, details, crate::host::last_os_error()));
     }
     *attrs = hdr.attrs;
     Ok(())
@@ -1298,7 +1308,7 @@ impl UverbsMmap {
             return Err(format_uverbs_err(
                 op,
                 &format!("offset={offset:#x} len={len}"),
-                io::Error::last_os_error(),
+                crate::host::last_os_error(),
             ));
         }
         let Some(base) = NonNull::new(addr.cast::<u8>()) else {

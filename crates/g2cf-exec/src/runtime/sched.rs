@@ -196,7 +196,7 @@ pub(super) fn run(dev: &mut Device, boot_only: bool) -> Result<()> {
                     "scheduler pending, retaining mappings {:#x?}",
                     snapshot(&map)
                 );
-                let _ = std::process::Command::new("hl-smi").status();
+                let _ = crate::host::status("hl-smi");
                 late = true;
             }
             if late {

@@ -5,7 +5,7 @@ use super::super::{STAGING, submit::Credits};
 use super::*;
 use crate::rot::{ImagePlan, check_queue_image};
 use crate::scal::{CompletionGroupInfoV3, StreamInfo};
-use std::{env, fs, path};
+use std::{fs, path};
 
 const PAGE: usize = 4096;
 mod dma;
@@ -18,7 +18,8 @@ const SCHEDULER: [u8; 32] = [
 
 fn images(profile: QueueProfile) -> Result<()> {
     validate_environment(Images::RotQueue(profile))?;
-    let dir = env::var_os("HABANA_SCAL_BIN_PATH").ok_or("missing ROT image directory")?;
+    let dir =
+        crate::host::library_env("HABANA_SCAL_BIN_PATH").ok_or("missing ROT image directory")?;
     let dir = path::Path::new(&dir);
     match profile {
         QueueProfile::QuarterTurns => check_queue_image(&fs::read(dir.join("eng_g2cf_rot.bin"))?)?,

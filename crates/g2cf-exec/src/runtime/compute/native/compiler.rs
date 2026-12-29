@@ -31,25 +31,37 @@ enum Example {
 use Example::*;
 impl Example {
     fn spec(self) -> (&'static str, &'static str, &'static [Operand]) {
-        macro_rules! fixture {
-            ($name:literal,$ops:expr) => {
-                (
-                    $name,
-                    include_str!(concat!("../../../../tpc/examples/", $name, ".tpc")),
-                    $ops,
-                )
-            };
-        }
         match self {
-            Copy => fixture!("copy", &[Input(U32), Output(U32)]),
-            Distance => fixture!(
-                "squared-distance",
-                &[Input(F32), Input(F32), Output(F32), Output(F32)]
+            Copy => (
+                "copy",
+                include_str!("../../../../tpc/examples/copy.tpc"),
+                &[Input(U32), Output(U32)],
             ),
-            Words => fixture!("words", &[Input(U32), Input(U32), Output(U32)]),
-            Fused => fixture!("fused", &[Input(F32), Input(F32), Output(F32), Output(U32)]),
-            Pair => fixture!("bf16-pair", &[Input(Bf16), Input(Bf16), Output(Bf16)]),
-            Mean => fixture!("mean", &[Input(Bf16), Input(Bf16), Output(F32)]),
+            Distance => (
+                "squared-distance",
+                include_str!("../../../../tpc/examples/squared-distance.tpc"),
+                &[Input(F32), Input(F32), Output(F32), Output(F32)],
+            ),
+            Words => (
+                "words",
+                include_str!("../../../../tpc/examples/words.tpc"),
+                &[Input(U32), Input(U32), Output(U32)],
+            ),
+            Fused => (
+                "fused",
+                include_str!("../../../../tpc/examples/fused.tpc"),
+                &[Input(F32), Input(F32), Output(F32), Output(U32)],
+            ),
+            Pair => (
+                "bf16-pair",
+                include_str!("../../../../tpc/examples/bf16-pair.tpc"),
+                &[Input(Bf16), Input(Bf16), Output(Bf16)],
+            ),
+            Mean => (
+                "mean",
+                include_str!("../../../../tpc/examples/mean.tpc"),
+                &[Input(Bf16), Input(Bf16), Output(F32)],
+            ),
         }
     }
 

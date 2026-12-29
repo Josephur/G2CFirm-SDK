@@ -44,7 +44,7 @@ impl Memory {
         // SAFETY: hl_mem_args is an in/out union. The largest member is
         // the initialized input. The output overlays its first word.
         if unsafe { ioctl(dev.as_raw_fd(), HL_MEMORY, &mut self) } < 0 {
-            Err(io::Error::last_os_error())
+            Err(crate::host::last_os_error())
         } else {
             Ok(self.args[0])
         }
@@ -210,7 +210,7 @@ pub fn import_prime(peer: BorrowedFd<'_>, buf: BorrowedFd<'_>) -> io::Result<u32
     };
     // SAFETY: both descriptors remain borrowed and the kernel writes one drm_prime_handle.
     if unsafe { ioctl(peer.as_raw_fd(), PRIME_FD_TO_HANDLE, &mut p) } < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(crate::host::last_os_error());
     }
     if p.handle == 0 {
         return Err(io::ErrorKind::InvalidData.into());

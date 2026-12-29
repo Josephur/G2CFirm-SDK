@@ -39,6 +39,8 @@ use std::time::{Duration, Instant};
 
 mod budget;
 pub use budget::{CommandFootprint, StockCommandPlan};
+mod reservation;
+pub use reservation::{DagProfile, DagReservation};
 mod choice;
 pub use choice::{DagCandidate, PoolFree};
 pub(in crate::runtime) use choice::{Request, first_fit};
@@ -481,30 +483,52 @@ impl DagConfig {
 /// Partition `total_bytes` into checked 4 KiB-aligned HBM segment sizes, each
 /// at most `max_segment_bytes`.
 fn plan_hbm_segments(total_bytes: u64, max_segment_bytes: u64) -> Result<Vec<u64>> {
-    if !(MIN_HBM_BYTES..=MAX_HBM_BYTES).contains(&total_bytes) || !total_bytes.is_multiple_of(PAGE)
-    {
-        return Err(format!(
-            "invalid HBM data capacity {total_bytes} (must be 4 KiB aligned in {MIN_HBM_BYTES}..={MAX_HBM_BYTES})"
-        )
-        .into());
+    Ok(SegmentPlan::new(total_bytes, max_segment_bytes)?.sizes())
+}
+
+// Inspecting a candidate only needs the count. Materialize the vector when
+// preparing a real session, even for a million minimum-size segments.
+struct SegmentPlan {
+    bytes: u64,
+    limit: u64,
+    count: usize,
+}
+
+impl SegmentPlan {
+    fn new(total_bytes: u64, max_segment_bytes: u64) -> Result<Self> {
+        if !(MIN_HBM_BYTES..=MAX_HBM_BYTES).contains(&total_bytes) || !total_bytes.is_multiple_of(PAGE)
+        {
+            return Err(format!(
+                "invalid HBM data capacity {total_bytes} (must be 4 KiB aligned in {MIN_HBM_BYTES}..={MAX_HBM_BYTES})"
+            )
+            .into());
+        }
+        if !(MIN_HBM_BYTES..=MAX_HBM_BYTES).contains(&max_segment_bytes)
+            || !max_segment_bytes.is_multiple_of(PAGE)
+        {
+            return Err(format!(
+                "invalid HBM segment size cap {max_segment_bytes} (must be 4 KiB aligned in {MIN_HBM_BYTES}..={MAX_HBM_BYTES})"
+            )
+            .into());
+        }
+        let count = total_bytes.div_ceil(max_segment_bytes);
+        Ok(Self {
+            bytes: total_bytes,
+            limit: max_segment_bytes,
+            count: usize::try_from(count).map_err(|_| "too many segments")?,
+        })
     }
-    if !(MIN_HBM_BYTES..=MAX_HBM_BYTES).contains(&max_segment_bytes)
-        || !max_segment_bytes.is_multiple_of(PAGE)
-    {
-        return Err(format!(
-            "invalid HBM segment size cap {max_segment_bytes} (must be 4 KiB aligned in {MIN_HBM_BYTES}..={MAX_HBM_BYTES})"
-        )
-        .into());
+
+    fn sizes(self) -> Vec<u64> {
+        let mut segments = Vec::with_capacity(self.count);
+        let mut remaining = self.bytes;
+        while remaining > 0 {
+            let seg = remaining.min(self.limit);
+            segments.push(seg);
+            remaining -= seg;
+        }
+        segments
     }
-    let count = total_bytes.div_ceil(max_segment_bytes);
-    let mut segments = Vec::with_capacity(usize::try_from(count).map_err(|_| "too many segments")?);
-    let mut remaining = total_bytes;
-    while remaining > 0 {
-        let seg = remaining.min(max_segment_bytes);
-        segments.push(seg);
-        remaining -= seg;
-    }
-    Ok(segments)
 }
 
 /// A persistent HBM or SRAM allocation owned by one [`DagSession`].
@@ -3888,7 +3912,7 @@ impl DagSession {
                 .collect();
             disjoint_route_writes(writes)?
         } else {
-            Box::default()
+            Vec::new().into_boxed_slice()
         };
         // Each flight has a single target. Windowed preflight would prove
         // only that the pieces fit, while submit_inflight sends one CCB.
