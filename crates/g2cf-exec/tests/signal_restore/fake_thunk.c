@@ -145,6 +145,27 @@ int hlthunk_get_hw_block(
     return 0;
 }
 
+char *hlthunk_get_version(void) {
+    const char *ver = getenv("G2CF_TEST_THUNK_VERSION");
+    if (ver != NULL && strcmp(ver, "null") == 0) {
+        return NULL;
+    }
+    if (ver == NULL) {
+        ver = "1.24.2-";
+    }
+    size_t len = strlen(ver) + 1u;
+    char *copy = (char *)malloc(len);
+    if (copy != NULL) {
+        memcpy(copy, ver, len);
+    }
+    return copy;
+}
+
+void hlthunk_free(void *ptr) {
+    free(ptr);
+}
+
+#ifndef G2CF_TEST_OMIT_TIME_SYNC_INFO
 int hlthunk_get_time_sync_info(int fd, struct g2cf_time_sync_info *info) {
     if (!g_fd_open || fd != FAKE_FD || info == NULL) {
         return -1;
@@ -154,3 +175,4 @@ int hlthunk_get_time_sync_info(int fd, struct g2cf_time_sync_info *info) {
     info->tsc_time = 3000ull;
     return 0;
 }
+#endif

@@ -7,14 +7,20 @@ use crate::tpc::{KernelSpec, Operand};
 use g2cf_mme_desc::{Fp8Matrix, Fp32Gemm};
 
 const A_AT: u64 = BASE + (64 << 20);
-const B_AT: u64 = BASE + (128 << 20);
-const C_AT: u64 = BASE + (256 << 20);
+pub(super) const B_AT: u64 = BASE + (128 << 20);
+pub(super) const C_AT: u64 = BASE + (256 << 20);
 
-fn buffers() -> [Span; 2] {
+pub(super) fn buffers() -> [Span; 2] {
     [data(), span(64 << 20, 1160 << 20)]
 }
 
-fn product([m, k, n]: [u32; 3], layout: BLayout, fp8: bool, fp32: bool, ldb: u32) -> Operation {
+pub(super) fn product(
+    [m, k, n]: [u32; 3],
+    layout: BLayout,
+    fp8: bool,
+    fp32: bool,
+    ldb: u32,
+) -> Operation {
     let rows = if layout == BLayout::Nk { n } else { k };
     let size = |rows: u32, step: u32, bytes: u32| u64::from(rows) * u64::from(step * bytes);
     let c = Fp32Matrix::new(C_AT, size(m, n, 4), n);
@@ -44,7 +50,7 @@ fn product([m, k, n]: [u32; 3], layout: BLayout, fp8: bool, fp32: bool, ldb: u32
     }
 }
 
-fn halves(op: Operation) -> Operation {
+pub(super) fn halves(op: Operation) -> Operation {
     match op {
         Operation::Gemm(g) => Operation::Gemm(g.with_diagonal_halves().unwrap()),
         Operation::Fp32(g) => Operation::Fp32(g.with_diagonal_halves().unwrap()),
@@ -252,7 +258,7 @@ fn routed_trains_refuse_halves() {
 }
 
 /// One launch that reads `src` as `axes` of FP32 elements.
-fn fold(auth: &Authenticated<'_>, src: Span, axes: [(u32, u32); 5], after: Vec<usize>) -> Node {
+pub(super) fn fold(auth: &Authenticated<'_>, src: Span, axes: [(u32, u32); 5], after: Vec<usize>) -> Node {
     let [size, stride] = [axes.map(|a| a.0), axes.map(|a| a.1)];
     let buffer = src;
     let read = Tensor {
@@ -282,7 +288,7 @@ fn fold(auth: &Authenticated<'_>, src: Span, axes: [(u32, u32); 5], after: Vec<u
     }
 }
 
-const FOLD: KernelSpec<'static> = KernelSpec {
+pub(super) const FOLD: KernelSpec<'static> = KernelSpec {
     text_sha384: [0; 48],
     operands: &[Operand::Input(Element::F32), Operand::Output(Element::F32)],
     scalar_words: 0,

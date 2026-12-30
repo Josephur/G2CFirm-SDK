@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Cross-check the independent OpenRattle budget at the public SDK boundary.
 use g2cf_exec::runtime::dag::{CommandFootprint, DagCandidate, DagConfig, DagProfile};
-#[cfg(test)]
-use std::process::Command;
 
 #[derive(Clone, Copy, Debug)]
 struct Case {
@@ -258,54 +256,35 @@ fn main() {
 
 #[cfg(all(test, target_pointer_width = "64"))]
 #[test]
-#[ignore = "requires the checked OpenRattle reserve executable"]
-fn checked_program_matches_the_public_sdk() {
+#[ignore = "writes G2CF_CASES for scripts/check_proofs.py"]
+fn writes_the_cases() {
     use DagProfile::*;
-    let program =
-        std::env::var_os("G2CF_RESERVE").expect("set G2CF_RESERVE to the checked executable");
-    assert!(std::path::Path::new(&program).is_absolute());
-    let mut count = 0;
+    let mut cases = String::new();
     for (name, profile, max_pages) in [
         ("stock", Stock, 32766),
         ("stock-wide", StockWide, 57342),
         ("compact", Compact, 32765),
         ("compact-wide", CompactWide, 57341),
     ] {
-        let mut compare = |case: Case| {
-            let mut process = Command::new(&program);
-            process
-                .arg(name)
-                .arg(case.data.to_string())
-                .arg(case.pages.to_string())
-                .arg(case.windows.to_string());
+        let mut add = |case: Case| {
+            let mut question = format!("{name} {} {} {}", case.data, case.pages, case.windows);
             if let Some(cap) = case.segment {
-                process.arg(cap.to_string());
+                question += &format!(" {cap}");
             }
-            let output = process.output().expect("run reserve");
-            assert!(
-                output.status.success(),
-                "{name} {case:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
             let mut expected = reference(profile, case);
             // Totals only. A refusal is a single word.
             if expected.contains(' ') {
                 expected = format!("{expected} {}", contents(profile, case));
             }
-            assert_eq!(
-                String::from_utf8(output.stdout).unwrap(),
-                format!("{expected}\n"),
-                "{name} {case:?}"
-            );
-            count += 1;
+            cases += &format!("{question}\t{expected}\n");
         };
-        compare(product_plan());
+        add(product_plan());
         for windows in [0, 1, 3, 101] {
             let overhead = if windows == 0 { 0 } else { 16 * windows + 15 };
             let exact = max_pages - overhead;
             for pages in [0, 1, 63, 64, 65, exact - 1, exact, exact + 1] {
                 for segment in [None, Some(4 * MIB)] {
-                    compare(Case {
+                    add(Case {
                         data: 18 * MIB,
                         pages,
                         windows,
@@ -326,7 +305,7 @@ fn checked_program_matches_the_public_sdk() {
             u64::MAX,
         ] {
             for segment in [None, Some(0), Some(MIB + 1), Some(MAX), Some(u64::MAX)] {
-                compare(Case {
+                add(Case {
                     data,
                     segment,
                     ..SMALL
@@ -343,7 +322,7 @@ fn checked_program_matches_the_public_sdk() {
             (1, usize::MAX),
             (max_pages + 1, 1),
         ] {
-            compare(Case {
+            add(Case {
                 data: 0,
                 pages,
                 windows,
@@ -351,15 +330,6 @@ fn checked_program_matches_the_public_sdk() {
             });
         }
     }
-    assert_eq!(count, 472);
-    eprintln!("{count} candidate budgets matched, including the first refusal");
-    for args in [
-        &["unknown", "1048576", "0", "0"][..],
-        &["stock", "1048576", "0"],
-        &["compact", "1048576", "0", "18446744073709551616"],
-        &["stock", "1048576", "0", "1", "1048576", "extra"],
-    ] {
-        let out = Command::new(&program).args(args).output().unwrap();
-        assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}");
-    }
+    let path = std::env::var_os("G2CF_CASES").expect("set G2CF_CASES to a new file");
+    std::fs::write(path, cases).unwrap();
 }

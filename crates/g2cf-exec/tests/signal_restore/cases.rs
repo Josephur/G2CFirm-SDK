@@ -538,9 +538,131 @@ fn runtime_preflight_failures_before_and_after_dlopen() {
             assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 4);
             probe.assert_full_app_policy_intact("after stock_sram_preflight rejection");
             probe.verify_live_delivery(1, "after stock_sram_preflight rejection");
+
+            // Naming both files as builds of the thunk opens no way for SCAL.
+            let digests = ["libscal.so", "libhl-thunk.so"].map(fixture_sha256);
+            runtime::accept_thunk_builds(&[&digests[0], &digests[1]]).unwrap();
+            let err = runtime::stock_sram_preflight()
+                .expect_err("libscal.so stays pinned")
+                .to_string();
+            assert!(
+                err.contains("unverified libscal.so build") && err.contains(&digests[0]),
+                "{err}"
+            );
+            assert!(runtime::accept_thunk_builds(&[]).is_err(), "set twice");
         }
         other => panic!("unknown mode {other}"),
     }
+}
+
+fn fixture_sha256(name: &str) -> String {
+    let dir = std::env::var_os("LD_LIBRARY_PATH").expect("fixture directory");
+    let file = std::env::split_paths(&dir)
+        .map(|dir| dir.join(name))
+        .find(|file| file.is_file())
+        .expect("fixture library");
+    let out = std::process::Command::new("sha256sum").arg(file).output();
+    String::from_utf8(out.unwrap().stdout).unwrap()[..64].to_owned()
+}
+
+#[test]
+fn caller_accepted_thunk_is_checked_live() {
+    if !is_child() {
+        let full = FixtureDir::build("thunk_build_full", FixtureKind::Full);
+        run_isolated_child(
+            "caller_accepted_thunk_is_checked_live",
+            &full,
+            &[("G2CF_THUNK_CASE", "full")],
+        );
+        let missing = FixtureDir::build("thunk_build_no_ts", FixtureKind::MissingTimeSyncSymbol);
+        run_isolated_child(
+            "caller_accepted_thunk_is_checked_live",
+            &missing,
+            &[("G2CF_THUNK_CASE", "missing_time_sync")],
+        );
+        return;
+    }
+
+    let api = simulated_api();
+    let maps = fs::read_to_string("/proc/self/maps").unwrap();
+    let scal_sha = fixture_sha256("libscal.so");
+    let thunk_sha = fixture_sha256("libhl-thunk.so");
+    let listed: [(&str, &[&str]); 2] = [
+        ("libscal.so", &[scal_sha.as_str()]),
+        (super::THUNK, &[]),
+    ];
+
+    match std::env::var("G2CF_THUNK_CASE").unwrap().as_str() {
+        "full" => {
+            let err = super::check_builds_with(&api, &maps, &listed)
+                .expect_err("unaccepted thunk must be refused")
+                .to_string();
+            assert!(
+                err.contains("unverified libhl-thunk.so build")
+                    && err.contains(&thunk_sha)
+                    && err.contains("not accepted by the caller")
+                    && err.contains("\"1.24.2-\"")
+                    && err.contains("all functions exported"),
+                "{err}"
+            );
+
+            runtime::accept_thunk_builds(&[&thunk_sha]).unwrap();
+            super::check_builds_with(&api, &maps, &listed)
+                .expect("accepted 1.24.2- thunk with all exports must pass");
+
+            // SAFETY: single-threaded isolated test child.
+            unsafe { std::env::set_var("G2CF_TEST_THUNK_VERSION", "1.24.3-") };
+            let err = super::check_builds_with(&api, &maps, &listed)
+                .expect_err("wrong thunk version must be refused")
+                .to_string();
+            assert!(
+                err.contains("accepted by the caller")
+                    && err.contains("\"1.24.3-\" (needs \"1.24.2-\")")
+                    && err.contains("all functions exported"),
+                "{err}"
+            );
+
+            // SAFETY: single-threaded isolated test child.
+            unsafe { std::env::set_var("G2CF_TEST_THUNK_VERSION", "null") };
+            let err = super::check_builds_with(&api, &maps, &listed)
+                .expect_err("null thunk version must be refused")
+                .to_string();
+            assert!(
+                err.contains("accepted by the caller")
+                    && err.contains("hlthunk_get_version returned null"),
+                "{err}"
+            );
+        }
+        "missing_time_sync" => {
+            runtime::accept_thunk_builds(&[&thunk_sha]).unwrap();
+            let err = super::check_builds_with(&api, &maps, &listed)
+                .expect_err("thunk missing hlthunk_get_time_sync_info must be refused")
+                .to_string();
+            assert!(
+                err.contains("accepted by the caller")
+                    && err.contains("\"1.24.2-\"")
+                    && err.contains("missing function")
+                    && err.contains("hlthunk_get_time_sync_info"),
+                "{err}"
+            );
+        }
+        other => panic!("unknown thunk case {other}"),
+    }
+}
+
+#[test]
+fn nic_card_load_verified_api_checks_library_builds() {
+    if !is_child() {
+        let fixture = FixtureDir::build("nic_card_verify", FixtureKind::Full);
+        run_isolated_child("nic_card_load_verified_api_checks_library_builds", &fixture, &[]);
+        return;
+    }
+
+    let err = runtime::collective::nic_card::load_verified_api()
+        .map(drop)
+        .expect_err("nic_card::load_verified_api must reject unpinned fixture")
+        .to_string();
+    assert!(err.contains("unverified libscal.so build"), "{err}");
 }
 
 #[test]

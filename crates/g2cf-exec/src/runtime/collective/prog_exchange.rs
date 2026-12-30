@@ -2350,6 +2350,19 @@ mod tests {
         destroy_qps_calls: u32,
         hb_tick: std::cell::Cell<u32>,
         hold: missing_sender::Hold,
+        abort_hook: AbortTestHook,
+    }
+
+    #[derive(Default)]
+    struct AbortTestHook {
+        /// Sleep once on the first `PROG_OP_ABORT` publish (preemption past 50 ms in pass 1).
+        preempt_first_abort: Option<Duration>,
+        /// On the first `poll_progress`, sleep and transition this port from unacknowledged LAUNCH to RUNNING.
+        late_launch_port: Option<((usize, u8), Duration)>,
+        /// Leave this port unacknowledged (`arm != issued`) when `PROG_OP_ABORT` is published.
+        never_ack_abort_port: Option<(usize, u8)>,
+        abort_cmd_writes: usize,
+        abort_arm_writes: usize,
     }
 
     impl FakeMultiCardFabric {
@@ -2388,6 +2401,7 @@ mod tests {
                 destroy_qps_calls: 0,
                 hb_tick: std::cell::Cell::new(1),
                 hold: missing_sender::Hold::default(),
+                abort_hook: AbortTestHook::default(),
             }
         }
 
@@ -3092,6 +3106,9 @@ mod tests {
             Ok(self.cards[card].arcs[&hw_port].wtd_complete)
         }
         fn write_prog_cmd(&mut self, card: usize, hw_port: u8, cmd: ProgCmd) -> Result<()> {
+            if cmd.op == PROG_OP_ABORT {
+                self.abort_hook.abort_cmd_writes += 1;
+            }
             self.cards[card].arcs.get_mut(&hw_port).unwrap().prog_cmd = cmd;
             Ok(())
         }
@@ -3198,7 +3215,14 @@ mod tests {
                     self.step_all()?;
                 }
                 PROG_OP_ABORT => {
+                    self.abort_hook.abort_arm_writes += 1;
+                    if let Some(delay) = self.abort_hook.preempt_first_abort.take() {
+                        std::thread::sleep(delay);
+                    }
                     self.observe_hold(true);
+                    if self.abort_hook.never_ack_abort_port == Some((card, hw_port)) {
+                        return Ok(());
+                    }
                     let a = self.cards[card].arcs.get_mut(&hw_port).unwrap();
                     a.prog_ctrl.issued = seq;
                     a.prog_ctrl.state = PROG_STATE_ABORTING;
@@ -3381,6 +3405,12 @@ mod tests {
             Ok(())
         }
         fn poll_progress(&mut self) -> Result<()> {
+            if let Some(((card, hw_port), delay)) = self.abort_hook.late_launch_port.take() {
+                std::thread::sleep(delay);
+                let a = self.cards[card].arcs.get_mut(&hw_port).unwrap();
+                a.prog_ctrl.issued = a.prog_ctrl.arm;
+                a.prog_ctrl.state = PROG_STATE_RUNNING;
+            }
             self.step_all()?;
             self.poll_hold()?;
             // Inject late arrival after all sizes drained if configured (caught by Stage 4!).
@@ -3905,6 +3935,78 @@ mod tests {
         assert_eq!(seqs[&key], 1);
         assert_eq!(fab.destroy_qps_calls, 1);
         assert!(fab.cards.iter().all(|card| card.clear_all_sobs_calls == 0));
+    }
+
+    #[test]
+    fn teardown_abort_final_read_check_handles_deadline_edge_cases() {
+        let plan = ProgExchangePlan::build(&ProgExchangeConfig {
+            modules: vec![0, 1], sizes: vec![4096], steps: 2, ..Default::default()
+        }).unwrap();
+        let last = plan.active_ports.last().unwrap();
+        let last_key = (last.src_card, last.link.local_port);
+        let setup = |late_last: bool| {
+            let mut fab = FakeMultiCardFabric::new(&plan, WireDeliveryOrder::Fifo, FabricFaultMode::None);
+            let mut verified = 0;
+            bind_and_probe(&plan, &mut fab, Instant::now() + Duration::from_secs(2), &mut verified, false)
+                .unwrap();
+            let mut seqs = BTreeMap::new();
+            for p in &plan.active_ports {
+                let key = (p.src_card, p.link.local_port);
+                let a = fab.cards[key.0].arcs.get_mut(&key.1).unwrap();
+                a.in_flight = 1;
+                a.ring_slot_words[0] = 2;
+                a.ring_slots[0][1] = 0x08 << 24;
+                a.prog_total = 1;
+                a.prog_issued = 1;
+                a.prog_launch_seq = 1;
+                a.prog_ctrl.arm = 1;
+                if late_last && key == last_key {
+                    a.prog_ctrl.issued = 0;
+                    a.prog_ctrl.state = PROG_STATE_IDLE;
+                } else {
+                    a.prog_ctrl.issued = 1;
+                    a.prog_ctrl.state = PROG_STATE_RUNNING;
+                }
+                seqs.insert(key, 1);
+            }
+            for card in &mut fab.cards {
+                card.clear_all_sobs_calls = 0;
+                card.cg_seq = 1;
+                card.cg_done = 1;
+            }
+            (fab, seqs)
+        };
+        let n_ports = plan.active_ports.len();
+        let active = [Some(1), Some(1)];
+
+        // 1. Preemption past the 50 ms deadline during pass 1: all ports already
+        //    acknowledged ABORT, so the final read-only check decides `Drained`
+        //    without any extra write.
+        let (mut fab, mut seqs) = setup(false);
+        fab.abort_hook.preempt_first_abort = Some(Duration::from_millis(65));
+        assert_eq!(teardown_uncoordinated_all_cards(&plan, &mut fab, &mut seqs, &active), DrainState::Drained);
+        assert_eq!((fab.abort_hook.abort_cmd_writes, fab.abort_hook.abort_arm_writes), (n_ports, n_ports));
+        assert!(fab.cards.iter().all(|c| c.clear_all_sobs_calls == 1));
+
+        // 2. Last port completes LAUNCH and acknowledges ABORT on the final pass
+        //    after the deadline has already elapsed: final read-only check sees all
+        //    ports halted with no extra write.
+        let (mut fab, mut seqs) = setup(true);
+        fab.abort_hook.late_launch_port = Some((last_key, Duration::from_millis(65)));
+        assert_eq!(teardown_uncoordinated_all_cards(&plan, &mut fab, &mut seqs, &active), DrainState::Drained);
+        assert_eq!((fab.abort_hook.abort_cmd_writes, fab.abort_hook.abort_arm_writes), (n_ports, n_ports));
+        assert!(fab.cards.iter().all(|c| c.clear_all_sobs_calls == 1));
+
+        // 3. One port never acknowledges ABORT (`arm != issued`): stays `NotDrained`
+        //    after 50 ms, preserves all SOBs, and never rewrites the mailbox.
+        let (mut fab, mut seqs) = setup(false);
+        fab.abort_hook.never_ack_abort_port = Some(last_key);
+        let t0 = Instant::now();
+        assert_eq!(teardown_uncoordinated_all_cards(&plan, &mut fab, &mut seqs, &active), DrainState::NotDrained);
+        assert!(t0.elapsed() < Duration::from_secs(1), "unexpected long wait: {:?}", t0.elapsed());
+        assert_eq!((fab.abort_hook.abort_cmd_writes, fab.abort_hook.abort_arm_writes), (n_ports, n_ports));
+        assert_eq!(fab.destroy_qps_calls, 1);
+        assert!(fab.cards.iter().all(|c| c.clear_all_sobs_calls == 0));
     }
 
     #[test]

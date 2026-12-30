@@ -183,8 +183,9 @@ impl DagSession {
         images: Images,
     ) -> Result<(Self, usize, PoolFree)> {
         let requests = requests(candidates, images)?;
+        let owner = OwnerId::reserve()?;
         let (acquired, index, free) = Session::acquire_dag_choosing(images, &requests)?;
-        Ok((Self::from_acquired(acquired, images)?, index, free))
+        Ok((Self::from_acquired(owner, acquired, images)?, index, free))
     }
 }
 

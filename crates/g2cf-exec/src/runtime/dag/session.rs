@@ -288,10 +288,41 @@ fn leaves_mme_idle(graph: &Dag) -> bool {
 const COMPACT_TABLE_LINES: usize = (COMPACT_TABLE_BYTES / CACHE_LINE) as usize;
 const COMPACT_LINE_RUNS: usize = CACHE_LINE as usize / COMPACT_RUN_BYTES;
 
-static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+/// The process has used all nonzero DAG session identifiers. Opening another
+/// session would allow an old handle to match a new owner. This error can be
+/// downcast from the open result and occurs before device acquisition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DagOwnerIdExhausted;
 
-fn next_owner_id() -> u64 {
-    NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed)
+impl std::fmt::Display for DagOwnerIdExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DAG session owner identifiers exhausted")
+    }
+}
+
+impl std::error::Error for DagOwnerIdExhausted {}
+
+// Consume the reservation once. A failed open burns its ID too. The counter
+// publishes no other state, so only atomic uniqueness needs synchronization.
+#[derive(Debug)]
+struct OwnerId(u64);
+
+impl OwnerId {
+    fn reserve() -> Result<Self> {
+        static LAST_OWNER_ID: AtomicU64 = AtomicU64::new(0);
+        Self::take(&LAST_OWNER_ID)
+    }
+
+    fn take(last: &AtomicU64) -> Result<Self> {
+        let mut previous = last.load(Ordering::Relaxed);
+        loop {
+            let id = previous.checked_add(1).ok_or(DagOwnerIdExhausted)?;
+            match last.compare_exchange_weak(previous, id, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Ok(Self(id)),
+                Err(current) => previous = current,
+            }
+        }
+    }
 }
 
 /// A persistent HBM or SRAM allocation owned by one [`DagSession`].
@@ -870,7 +901,28 @@ impl ResidentState {
         )
     }
 
+    #[cfg(test)]
     fn from_pools(
+        private: Span,
+        hbm_segments: &[Span],
+        sram_bytes: u64,
+        full_shared: Span,
+        pool: &SyncPool,
+        compact_mme: bool,
+    ) -> Result<Self> {
+        Self::from_reserved(
+            OwnerId::reserve()?,
+            private,
+            hbm_segments,
+            sram_bytes,
+            full_shared,
+            pool,
+            compact_mme,
+        )
+    }
+
+    fn from_reserved(
+        owner: OwnerId,
         private: Span,
         hbm_segments: &[Span],
         sram_bytes: u64,
@@ -934,7 +986,7 @@ impl ResidentState {
         }
 
         Ok(Self {
-            owner_id: next_owner_id(),
+            owner_id: owner.0,
             h6_reserved,
             h6_verified: None,
             h6_readback,
@@ -952,6 +1004,10 @@ impl ResidentState {
             carried_idle: None,
             monitor_config: mon0.configuration().to_vec(),
         })
+    }
+
+    fn is_tainted(&self) -> bool {
+        self.tainted
     }
 
     fn check_healthy(&self) -> Result<()> {
@@ -1918,6 +1974,22 @@ impl DagSession {
             .set_report_limit(limit)
     }
 
+    /// Whether this session has recorded a failed transfer, preparation or
+    /// run, or one whose end is unknown.
+    ///
+    /// `true` means that nothing of this session may be released or reused:
+    /// not its programs, its buffers, or host memory that a transfer may
+    /// still use. An engine may still read or write them. Calls that need a
+    /// healthy session are refused, and the answer never goes back to
+    /// `false`. Only [Self::close] or a drop is left.
+    ///
+    /// `false` only says that no such failure is recorded. This reads host
+    /// state and does not ask the card. It does not replace
+    /// [Self::pending_mme_report] before a close.
+    pub fn is_tainted(&self) -> bool {
+        self.state.is_tainted()
+    }
+
     /// Ask the engines whether a report that missed its limit is still
     /// missing. This only reads. `None` means that nothing is missing, so
     /// [Self::close] takes the session down as usual. The session stays
@@ -2120,13 +2192,15 @@ impl DagSession {
         if plans.is_none() && shared_bytes > storage.shared_limit(false) {
             check_fixed_arena(images, shared_bytes, read_override()?.as_deref())?;
         }
+        let owner = OwnerId::reserve()?;
         let dev = Device::open(images)?;
         let acquired = Session::acquire_dag_on(dev, images, &request, plans)?;
-        Self::from_acquired(acquired, images)
+        Self::from_acquired(owner, acquired, images)
     }
 
     /// Finish setup on the storage just acquired for `images`.
     fn from_acquired(
+        owner: OwnerId,
         (mut session, private, user_segments): AcquiredDag,
         images: Images,
     ) -> Result<Self> {
@@ -2172,7 +2246,8 @@ impl DagSession {
         if sync.all_counters() != [0; 8] {
             return Err("private DAG counters already in use".into());
         }
-        let state = ResidentState::from_pools(
+        let state = ResidentState::from_reserved(
+            owner,
             private,
             &user_segments,
             session.sram.bytes(),
@@ -3616,17 +3691,7 @@ impl DagSession {
         &self,
         programs: &[&PreparedDag],
     ) -> Result<()> {
-        if let Some(c) = &self.state.compact {
-            for p in programs {
-                if !p.route_window_writes.is_empty()
-                    && c.table_slots.iter().any(|slot| {
-                        overlaps_reserved(&p.route_window_writes, &slot.passthrough_zero_spans)
-                    })
-                {
-                    return Err("graph writes a reserved Compact passthrough slot".into());
-                }
-            }
-        }
+        self.state.check_replay_writes(programs)?;
         if let Some(pair) = &self.mme {
             if pair.has_profiles() {
                 pair.check_profile_capacity(programs.len())?;
@@ -4155,6 +4220,39 @@ pub(super) mod tests {
 
     fn sync_pool() -> SyncPool {
         SyncPool::new(SM_BASE, 512, 8, 640, 24).unwrap()
+    }
+
+    #[test]
+    fn owner_id_exhaustion_is_typed_and_permanent() {
+        let counter = AtomicU64::new(u64::MAX - 2);
+        assert_eq!(OwnerId::take(&counter).unwrap().0, u64::MAX - 1);
+        assert_eq!(OwnerId::take(&counter).unwrap().0, u64::MAX);
+        for _ in 0..2 {
+            let error = OwnerId::take(&counter).unwrap_err();
+            assert!(error.is::<DagOwnerIdExhausted>());
+            assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+        }
+    }
+
+    #[test]
+    fn owner_id_last_reservation_has_one_winner() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        std::thread::scope(|scope| {
+            let workers = [(); 4].map(|_| {
+                scope.spawn(|| match OwnerId::take(&counter) {
+                    Ok(id) => {
+                        assert_eq!(id.0, u64::MAX);
+                        true
+                    }
+                    Err(error) => {
+                        assert!(error.is::<DagOwnerIdExhausted>());
+                        false
+                    }
+                })
+            });
+            let won = workers.map(|worker| worker.join().unwrap());
+            assert_eq!(won.into_iter().filter(|&ok| ok).count(), 1);
+        });
     }
 
     pub(super) fn make_state(hbm_bytes: u64, shared_bytes: u64) -> ResidentState {
@@ -4909,6 +5007,57 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn only_a_failure_taints_a_session_and_nothing_heals_it() {
+        const REFUSAL: &str = "DAG session tainted by previous hardware or transfer error";
+        let mut other = make_state(4 << 20, 1 << 20);
+        let mut state = make_state(4 << 20, 1 << 20);
+        assert!(!state.is_tainted());
+        let buffers = [0; 2].map(|_| state.alloc_data(Memory::Hbm, 128, CACHE_LINE).unwrap());
+        let foreign = other.alloc_data(Memory::Hbm, 128, CACHE_LINE).unwrap();
+        let [from, to] = buffers.map(ResidentBuffer::span);
+        let copy = packets::dag::EdmaTransfer::linear(from, to, 128, Element::U8).unwrap();
+        let nodes = [Node {
+            op: Operation::Edma(copy),
+            after: vec![],
+        }];
+        let prepare = |state: &mut ResidentState| prepare_offline(state, &nodes).unwrap();
+
+        // Refused handles and ranges reach no engine.
+        assert!(state.check_data_transfer(foreign, 0, 1).is_err());
+        assert!(state.check_data_transfer(buffers[0], 128, 1).is_err());
+        let stale = prepare(&mut state);
+        state.reset_programs().unwrap();
+        assert!(state.release_prepared(stale).is_err());
+        let program = prepare(&mut state);
+        assert!(other.validate_prepared(&program).is_err());
+        assert!(!state.is_tainted() && !other.is_tainted());
+
+        // An ordinary end releases all programs before the close.
+        state.release_prepared(program).unwrap();
+        state.reset_programs().unwrap();
+        assert!(!state.is_tainted());
+
+        // A failure stays, also through every call that could start afresh.
+        let program = prepare(&mut state);
+        state.taint();
+        assert!(state.is_tainted());
+        for refused in [
+            state.check_healthy(),
+            state.validate_prepared(&program).map(drop),
+            state.check_data_transfer(buffers[0], 0, 1).map(drop),
+            state.release_prepared(program).map(drop),
+            state.reset_programs(),
+            state.alloc_data(Memory::Hbm, 128, CACHE_LINE).map(drop),
+        ] {
+            assert_eq!(refused.unwrap_err().to_string(), REFUSAL);
+            assert!(state.is_tainted());
+        }
+        state.clear_carried_idle();
+        assert!(state.take_carried_idle(true).is_none());
+        assert!(state.is_tainted());
+    }
+
+    #[test]
     fn refused_reads_leave_the_session_usable() {
         let mut state = make_state(4 << 20, 1 << 20);
         let a = state.alloc_data(Memory::Hbm, 8192, CACHE_LINE).unwrap();
@@ -5162,7 +5311,7 @@ pub(super) mod tests {
         assert!(state.validate_sequence(&[]).is_err());
         assert!(state.validate_sequence(&[&p1, &prog_c]).is_err());
         let mut other = prepare_offline(&mut state, &make_chain(c1, 1)).unwrap();
-        other.owner_id = next_owner_id();
+        other.owner_id = OwnerId::reserve().unwrap().0;
         assert!(state.validate_sequence(&[&p1, &other]).is_err());
         let mut pi = 0u32;
         let mut cg_total = 0u64;

@@ -143,6 +143,7 @@ impl DagSession {
         -> Result<Self> {
         let size = lease_size(exchange_bytes)?;
         if module >= 8 { return Err("exchange module outside 0..8".into()); }
+        let owner = OwnerId::reserve()?;
         let compact = verify_joined_images(1)?;
         let request = exchange_request(config,compact,scale)?;
         let tables_size = scale.table_bytes();
@@ -171,7 +172,7 @@ impl DagSession {
                 acquired.0.tx.group_timeout = Some(Duration::from_secs(2));
                 acquired.0.rx.group_timeout = Some(Duration::from_secs(2));
             }
-            let mut dag = Self::from_acquired(acquired, images)?;
+            let mut dag = Self::from_acquired(owner, acquired, images)?;
             if compact && dag.mme.as_ref().map(Pair::capabilities) != Some(pair::PROFILE_CAPS | CAP_COMPACT_EARLY_END) {
                 return Err("exchange MME capability mismatch".into());
             }

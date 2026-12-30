@@ -3,11 +3,12 @@
 Three Rust crates for Intel Gaudi 2. The workspace builds offline with Rust
 and Cargo. It has no external Rust dependencies.
 
-| Crate | Purpose |
+| Crate / Dir | Purpose |
 | --- | --- |
 | [g2cf-proto](crates/g2cf-proto) | `no_std` firmware ABI types, control blocks, register definitions and validation |
 | [g2cf-mme-desc](crates/g2cf-mme-desc) | `no_std` MME descriptor construction for BF16, FP8 and native FP32 GEMMs |
 | [g2cf-exec](crates/g2cf-exec) | Direct-SCAL memory plans, command encoding and an opt-in Linux x86-64 runtime |
+| [include](include) | Frozen C11 / assembly-safe MME firmware ABI headers (`g2cf_mme_abi.h`, `g2cf_mme_report_abi.h`, `g2cf_mme_profile_abi.h`) |
 
 ## Build with OpenRattle
 
@@ -107,6 +108,14 @@ use a C11 compiler (`cc` or `CC`) to build temporary test libraries.
 They need no vendor installation or hardware.
 
 ## Snapshots
+
+### Frozen MME C ABI headers, caller-accepted `libhl-thunk.so` digests, and `DagSession::is_tainted()`
+
+- Added the three frozen MIT/Apache-2.0 MME ABI headers under `include/` (`g2cf_mme_abi.h`, `g2cf_mme_report_abi.h`, `g2cf_mme_profile_abi.h`), giving C/C++ and assembly callers the same public wire/DCCM ABI surface as `g2cf-proto`.
+- Added `runtime::accept_thunk_builds` so callers can explicitly allowlist their own verified `libhl-thunk.so` SHA-256 digests alongside the stock library.
+- Added `DagSession::is_tainted()` so callers can tell whether a DAG session is tainted without parsing error strings.
+- Checked active ports once more after the teardown abort deadline in multi-card exchange teardown, checked the last byte and padding of pitched DAG views, and verified clean-snapshot C, Rust, and OpenRattle client builds.
+- Previous snapshot: `e7b6d68` (upstream `b2feb3d6`).
 
 ### Held cards in the probe tools and earlier rotator refusals
 
@@ -1341,6 +1350,11 @@ exchange and the long exchange chains come from upstream revision
 
 The held cards of the probe tools and the earlier rotator refusals come from
 upstream revision `b2feb3d6bc27bca6fd6cece5fc37b1c20d395127`.
+
+The frozen MME C ABI headers in `include/`, caller-accepted `libhl-thunk.so`
+digests, `DagSession::is_tainted()`, pitched DAG view checks, and post-deadline
+teardown port rechecks come from upstream revision
+`1d3a6924849ff47de1f322acccdbe7bb6ade4502`.
 
 ## License
 

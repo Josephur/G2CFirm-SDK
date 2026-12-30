@@ -46,6 +46,30 @@ pub struct SequenceProfile {
 }
 
 impl ResidentState {
+    // A later preparation may have reserved a route word since this
+    // program was bound. Check every replay before checking MME capacity.
+    #[inline]
+    pub(super) fn check_replay_writes(&self, programs: &[&PreparedDag]) -> Result<()> {
+        if let Some(c) = &self.compact {
+            for p in programs {
+                if !p.route_window_writes.is_empty()
+                    && c.table_slots.iter().any(|slot| {
+                        overlaps_reserved(&p.route_window_writes, &slot.passthrough_zero_spans)
+                    })
+                {
+                    return Err("graph writes a reserved Compact passthrough slot".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // A nested run may have already restored passthrough on failure.
+    #[inline]
+    fn needs_trace_restore<T>(&self, result: &Result<T>) -> bool {
+        result.is_err() && !self.tainted
+    }
+
     // While the session is exclusively borrowed, the high free pages below
     // staged code cannot be allocated to another program. The marker's recipe
     // offset must be nonnegative even when command holes have been recycled.
@@ -131,7 +155,7 @@ impl DagSession {
             }
             Ok(profile)
         })();
-        if result.is_err() && !self.state.tainted {
+        if self.state.needs_trace_restore(&result) {
             self.taint_and_restore();
         }
         result

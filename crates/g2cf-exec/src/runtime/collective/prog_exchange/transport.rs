@@ -692,6 +692,19 @@ pub(super) fn wait_port_prog_done(
     fab.read_prog_completion_counts(card, hw_port)
 }
 
+fn port_is_halted(pc: &g2cf_proto::network::prog::ProgCtrl) -> bool {
+    pc.arm == pc.issued
+        && ((pc.state == PROG_STATE_IDLE && pc.complete == pc.arm)
+            || pc.state == g2cf_proto::network::prog::PROG_STATE_ABORTING)
+}
+
+fn all_ports_halted(plan: &ProgExchangePlan, fab: &impl ProgExchangeFabric) -> bool {
+    plan.active_ports.iter().all(|p| {
+        fab.read_prog_ctrl(p.src_card, p.link.local_port)
+            .is_ok_and(|pc| port_is_halted(&pc))
+    })
+}
+
 /// uncoordinated fault/error teardown across ALL cards (NO ring reuse):
 /// 1. Issue `PROG_ABORT` on all live `RUNNING` NIC ARCs across all cards (halts refills).
 ///    and let the slots already in the rings run out ([`TEARDOWN_QUIET`]).
@@ -724,8 +737,7 @@ pub(super) fn teardown_uncoordinated_all_cards(
                 pending = true;
                 continue;
             }
-            if pc.state == PROG_STATE_IDLE && pc.complete == pc.arm
-                || pc.state == g2cf_proto::network::prog::PROG_STATE_ABORTING {
+            if port_is_halted(&pc) {
                 continue;
             }
             pending = true;
@@ -740,7 +752,15 @@ pub(super) fn teardown_uncoordinated_all_cards(
                 }
             }
         }
-        if !pending || Instant::now() >= end { break !pending; }
+        if !pending {
+            break true;
+        }
+        if Instant::now() >= end {
+            // One last read-only look decides `halted` without writing or waiting
+            // again: ports that acknowledged ABORT on the pass that crossed `end`
+            // are already halted.
+            break all_ports_halted(plan, fab);
+        }
         let _ = fab.poll_progress();
         std::hint::spin_loop();
     };

@@ -344,7 +344,28 @@ fn stalled_sender_is_never_drained_or_cleared() {
             // The other three queues are empty. One open queue still keeps the
             // counters of every card.
             for (c, state) in fab.cards.iter().enumerate() {
-                assert_eq!(state.edma_jobs.is_empty(), c != card);
+                assert_eq!(
+                    state.edma_jobs.is_empty(),
+                    c != card,
+                    "stalled card {card}, checked card {c}: edma_jobs={:?}, sobs={:?}, port_states={:?}",
+                    fab.cards.iter().map(|s| s.edma_jobs.len()).collect::<Vec<_>>(),
+                    fab.cards
+                        .iter()
+                        .map(|s| (s.sobs[SOB_ARR0_IDX as usize], s.sobs[SOB_ARR1_IDX as usize]))
+                        .collect::<Vec<_>>(),
+                    fab.cards
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(ci, s)| s.arcs.iter().map(move |(&hw, a)| (
+                            ci,
+                            hw,
+                            a.prog_ctrl.state,
+                            a.prog_ctrl.arm,
+                            a.prog_ctrl.issued,
+                            a.prog_ctrl.complete,
+                        )))
+                        .collect::<Vec<_>>(),
+                );
                 assert_eq!(state.clear_all_sobs_calls, 1);
                 assert!(state.sobs[SOB_ARR0_IDX as usize] > 0 && state.sobs[SOB_ARR1_IDX as usize] > 0);
             }

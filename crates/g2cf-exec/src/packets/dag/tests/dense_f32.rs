@@ -11,7 +11,7 @@ fn slot(i: u64) -> Span {
     span((64 + i * 16) << 20, 16 << 20)
 }
 
-fn batch(count: u32, dims: [u32; 3], layout: BLayout, [a, b, c]: [Span; 3]) -> Node {
+pub(super) fn batch(count: u32, dims: [u32; 3], layout: BLayout, [a, b, c]: [Span; 3]) -> Node {
     let [_, k, n] = dims;
     let ldb = if layout == BLayout::Nk { k } else { n };
     let view = |s: Span, stride| Fp32Matrix::new(s.address(), s.bytes(), stride);

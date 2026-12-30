@@ -38,6 +38,27 @@ fn exchange_credits_and_pools() {
 }
 
 #[test]
+fn raw_dag_rejects_a_513th_exchange() {
+    let (plan, mut nodes) = exchange_nodes(512);
+    assert_eq!(build(&nodes).unwrap().external_exchanges(), 512);
+
+    // Bypass the plan builder's own limit. Exchanges 2 and 512 use the
+    // same trigger and arrival banks (periods three and two).
+    let mut signal = plan.signal_op(0, 2).unwrap();
+    let mut wait = plan.wait_op(0, 2).unwrap();
+    signal.exchange_id = 512;
+    wait.exchange_id = 512;
+    wait.writes = vec![matrix(4 + 512)];
+    let next = nodes.len();
+    nodes.push(Node { op: Operation::ExternalSignal(signal), after: vec![next - 1] });
+    nodes.push(Node { op: Operation::ExternalWait(wait), after: vec![next] });
+    assert!(matches!(
+        build(&nodes),
+        Err(PacketError::Exchange(ExchangeError::ExchangeOrder { exchange_id: 0 }))
+    ));
+}
+
+#[test]
 fn exchange_order_and_buffer_mutations() {
     let (plan, mut nodes) = exchange_nodes(2);
     nodes[2].after = vec![0];

@@ -405,6 +405,41 @@ bindings! {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+impl Api {
+    /// What this build of `libhl-thunk.so` says about itself: its version text,
+    /// and the first function that the runtime calls and it does not export.
+    /// [`Api::load`] has resolved those of the main table already.
+    pub(crate) fn thunk_build(&self) -> (String, Result<(), String>) {
+        let version = self.thunk_version().unwrap_or_else(|error| error);
+        (version, self.check_time_sync_symbol())
+    }
+
+    // Tier B hl-thunk-open include/uapi/hlthunk.h: the text is the caller's
+    // and goes back through hlthunk_free.
+    fn thunk_version(&self) -> Result<String, String> {
+        let version = self._libraries.thunk.symbol(c"hlthunk_get_version")?;
+        let free = self._libraries.thunk.symbol(c"hlthunk_free")?;
+        // SAFETY: both entries belong to the live thunk and have the C
+        // signatures of its header. The text is terminated, copied once and
+        // then released. Neither entry touches a device.
+        unsafe {
+            let version = std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> *mut c_char>(
+                version.as_ptr(),
+            );
+            let free =
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void)>(free.as_ptr());
+            let text = version();
+            if text.is_null() {
+                return Err("hlthunk_get_version returned null".into());
+            }
+            let copy = CStr::from_ptr(text).to_string_lossy().into_owned();
+            free(text.cast());
+            Ok(copy)
+        }
+    }
+}
+
 /// Tier B hl-thunk-open include/uapi/hlthunk.h, hlthunk_time_sync_info.
 #[cfg(any(test, target_arch = "x86_64"))]
 #[derive(Debug, Default)]

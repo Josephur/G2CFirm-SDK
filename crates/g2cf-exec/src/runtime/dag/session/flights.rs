@@ -203,6 +203,60 @@ fn compatible(a: &PreparedFlight, b: &PreparedFlight) -> Result<()> {
     Ok(())
 }
 
+enum Admission {
+    Begin,
+    Join,
+}
+
+// The owner has validated the program. Only the first flight needs setup.
+// A refusal here leaves the existing queue usable.
+#[inline]
+fn admit(pending: &VecDeque<Pending<'_>>, plan: &PreparedFlight, depth: u32) -> Result<Admission> {
+    check_single_ccb(&plan.program.graph, depth)?;
+    if pending.len() >= 2 {
+        return Err("two outstanding flights".into());
+    }
+    if let Some(front) = pending.front() {
+        compatible(front.plan, plan)?;
+        Ok(Admission::Join)
+    } else {
+        Ok(Admission::Begin)
+    }
+}
+
+#[inline]
+fn check_wait(
+    state: &ResidentState,
+    pending: &VecDeque<Pending<'_>>,
+    flight: Flight,
+) -> Result<()> {
+    state.check_healthy()?;
+    if pending.front().map(|p| p.flight) != Some(flight) {
+        return Err("foreign, stale or out-of-order flight".into());
+    }
+    Ok(())
+}
+
+#[inline]
+fn check_transfer(pending: &VecDeque<Pending<'_>>, span: Span, write: bool) -> Result<()> {
+    if pending
+        .iter()
+        .any(|p| conflicts(&p.plan.accesses, span, write))
+    {
+        return Err("host transfer overlaps in-flight access".into());
+    }
+    Ok(())
+}
+
+// Both results are already available. An error from the callback never
+// short-circuits the drain and takes precedence over a later drain error.
+#[inline]
+fn scope_result<T>(callback: Result<T>, drain: Result<()>) -> Result<T> {
+    let value = callback?;
+    drain?;
+    Ok(value)
+}
+
 fn check_banks(
     raw: [u32; 8],
     bank: FlightBank,
@@ -392,9 +446,7 @@ impl DagSession {
             }
             queue.owner.state.check_healthy()
         })();
-        let value = result?;
-        drain?;
-        Ok(value)
+        scope_result(result, drain)
     }
 }
 
@@ -442,18 +494,9 @@ impl<'p> FlightQueue<'_, 'p> {
     /// that is read by either flight.
     pub fn submit_inflight(&mut self, plan: &'p PreparedFlight) -> Result<Flight> {
         self.owner.validate_for_execution(&[&plan.program])?;
-        check_single_ccb(
-            &plan.program.graph,
-            self.owner.session.compute.state.sos_num,
-        )?;
-        if self.pending.len() >= 2 {
-            return Err("two outstanding flights".into());
-        }
-        if let Some(front) = self.pending.front() {
-            compatible(front.plan, plan)?;
-        } else if let Err(e) = self.begin(&plan.program) {
-            self.abort();
-            return Err(e);
+        let depth = self.owner.session.compute.state.sos_num;
+        if let Admission::Begin = admit(&self.pending, plan, depth)? {
+            self.begin(&plan.program).inspect_err(|_| self.abort())?;
         }
         let encode = || -> Result<_> {
             Ok((
@@ -505,10 +548,7 @@ impl<'p> FlightQueue<'_, 'p> {
     }
 
     fn wait_checked<const PROFILE: bool>(&mut self, flight: Flight) -> Result<FlightProfile> {
-        self.owner.state.check_healthy()?;
-        if self.pending.front().map(|p| p.flight) != Some(flight) {
-            return Err("foreign, stale or out-of-order flight".into());
-        }
+        check_wait(&self.owner.state, &self.pending, flight)?;
         self.retire::<PROFILE>(flight).inspect_err(|_| self.abort())
     }
 
@@ -610,13 +650,7 @@ impl<'p> FlightQueue<'_, 'p> {
 
     fn transfer(&self, buf: ResidentBuffer, offset: u64, len: u64, write: bool) -> Result<Span> {
         let span = self.owner.state.check_data_transfer(buf, offset, len)?;
-        if self
-            .pending
-            .iter()
-            .any(|p| conflicts(&p.plan.accesses, span, write))
-        {
-            return Err("host transfer overlaps in-flight access".into());
-        }
+        check_transfer(&self.pending, span, write)?;
         Ok(span)
     }
 
@@ -667,6 +701,71 @@ impl<'p> FlightQueue<'_, 'p> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flight_decisions_preserve_the_queue_and_first_refusal() {
+        use super::super::tests::{make_state, prepare_offline};
+        use crate::packets::dag::EdmaTransfer;
+        use crate::tpc::Element;
+
+        let mut state = make_state(4 << 20, MIN_SHARED_BYTES);
+        let mut plan = |bank| {
+            let mut alloc = || {
+                state
+                    .alloc_data(Memory::Hbm, 128, CACHE_LINE)
+                    .unwrap()
+                    .span()
+            };
+            let (src, dst) = (alloc(), alloc());
+            let copy = EdmaTransfer::linear(src, dst, 128, Element::U8).unwrap();
+            let node = Node {
+                op: Operation::Edma(copy),
+                after: vec![],
+            };
+            PreparedFlight {
+                bank,
+                program: prepare_offline(&mut state, &[node]).unwrap(),
+                accesses: vec![(src, false), (dst, true)],
+            }
+        };
+        let a = plan(FlightBank::A);
+        let b = plan(FlightBank::B);
+        let ticket = |target| Flight {
+            owner: state.owner_id,
+            target,
+        };
+        let entry = |plan, target| Pending {
+            plan,
+            flight: ticket(target),
+            submitted: Instant::now(),
+            doorbell: Duration::ZERO,
+        };
+        let mut pending = VecDeque::new();
+        assert!(matches!(admit(&pending, &a, 128), Ok(Admission::Begin)));
+        pending.push_back(entry(&a, 1));
+        assert!(admit(&pending, &a, 128).is_err());
+        assert!(matches!(admit(&pending, &b, 128), Ok(Admission::Join)));
+        pending.push_back(entry(&b, 2));
+        assert!(
+            matches!(admit(&pending, &a, 128), Err(e) if e.to_string() == "two outstanding flights")
+        );
+        assert!(check_transfer(&pending, a.accesses[0].0, false).is_ok());
+        assert!(check_transfer(&pending, b.accesses[1].0, false).is_err());
+        assert!(check_wait(&state, &pending, ticket(2)).is_err());
+        assert!(check_wait(&state, &pending, ticket(1)).is_ok());
+        let stale = ticket(1);
+        pending.pop_front();
+        assert!(check_wait(&state, &pending, stale).is_err());
+        assert!(check_wait(&state, &pending, ticket(2)).is_ok());
+        state.taint();
+        assert_eq!(
+            check_wait(&state, &pending, stale).unwrap_err().to_string(),
+            state.check_healthy().unwrap_err().to_string()
+        );
+        let both = scope_result::<()>(Err("callback".into()), Err("drain".into()));
+        assert_eq!(both.unwrap_err().to_string(), "callback");
+        assert!(scope_result(Ok(()), Err("drain".into())).is_err());
+    }
 
     #[test]
     fn simultaneous_banks_reject_wrong_or_unowned_counts() {
@@ -769,3 +868,6 @@ mod tests {
         assert!(conflicts(&accesses, pool.subspan(2303, 2).unwrap(), false));
     }
 }
+
+#[cfg(test)]
+mod traces;

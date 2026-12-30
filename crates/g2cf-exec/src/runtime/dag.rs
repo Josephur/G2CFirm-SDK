@@ -60,7 +60,7 @@ pub use session::{
     WorkerInterval,
 };
 pub use session::{
-    DagBreakdown, DagCandidate, DagLimits, DagProfile, DagReservation, PoolFree,
+    DagBreakdown, DagCandidate, DagLimits, DagOwnerIdExhausted, DagProfile, DagReservation, PoolFree,
 };
 pub(super) use session::{Request, Storage, first_fit};
 pub use slices::chain_sweep;

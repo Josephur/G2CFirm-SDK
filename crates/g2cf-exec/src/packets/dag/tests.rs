@@ -2326,6 +2326,11 @@ mod wide;
 mod wide_compact;
 
 mod edma;
+mod effects;
 mod edma_pipeline;
 
 mod exchange_nodes;
+
+mod operations;
+
+mod exchange_order;

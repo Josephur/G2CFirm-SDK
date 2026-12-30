@@ -805,6 +805,12 @@ pub const fn validate_sync_sob_lbu_addr(addr: u32) -> Result<(), u32> {
 /// Returns `Err(FAULT_BAD_ENTRY_ADDR)` on unknown flag bits, invalid `operand_sel`, or
 /// patched addresses outside the Gaudi 2 user HBM VA prefix. `ENTRY_SKIP_NULL_DESC`
 /// entries skip address patching and do not require valid HBM operand pointers.
+///
+/// The firmware ignores unknown flag bits, and each engine checks its own
+/// address only. An engine that refuses its address runs the stock product
+/// without the patch, while the other one runs the patched product. Check
+/// every entry here before it is published. An entry that waits for a counter
+/// also needs one in the control block, which this function does not see.
 pub const fn validate_entry(entry: &G2cfMmeEntryV1) -> Result<(), u32> {
     if (entry.flags & !ENTRY_FLAGS_KNOWN_MASK) != 0 {
         return Err(FAULT_BAD_ENTRY_ADDR);
@@ -831,7 +837,16 @@ pub const fn validate_entry(entry: &G2cfMmeEntryV1) -> Result<(), u32> {
 /// Returns:
 /// - `Ok(None)` in [`MODE_PASSTHROUGH`]
 /// - `Ok(Some(HbmWindowConfig))` in [`MODE_INDEXED`], [`MODE_ROUTED`] or [`MODE_BUCKET_V2`]
-/// - `Err(FAULT_*)` matching the exact firmware refusal code on invalid configuration.
+/// - `Err(FAULT_*)` on an invalid configuration, with the refusal codes of the ABI
+///
+/// This check is the gate. In modes 0 to 2 the firmware accepts settings that
+/// are refused here: unknown flag bits, the early end without Compact, the
+/// virtual TPC wait in modes 0 and 1, a bad synchronization address in mode 0
+/// and an end that does not lie above the start in modes 1 and 2. It also looks
+/// at the mode, the table and the router before the synchronization address.
+/// Never publish a block that this function refuses and expect the firmware to
+/// refuse it too. The early end also needs its bit in `caps`, which is not
+/// part of the configuration and is not checked here.
 pub const fn validate_ctrl_config(ctrl: &G2cfMmeCtrlV1) -> Result<Option<HbmWindowConfig>, u32> {
     if (ctrl.flags & !CTRL_FLAGS_KNOWN_MASK) != 0
         || (ctrl.flags & CTRL_FLAG_COMPACT_BUCKETS != 0 && ctrl.mode != MODE_BUCKET_V2)

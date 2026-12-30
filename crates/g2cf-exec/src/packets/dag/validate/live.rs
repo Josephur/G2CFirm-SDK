@@ -323,3 +323,12 @@ mod tests {
         assert!(!row.mark(64, 63) && row.mark(64, 63) && !row.has(63, 64));
     }
 }
+
+#[cfg(test)]
+mod reach;
+
+#[cfg(test)]
+mod writers;
+
+#[cfg(test)]
+mod reuse;

@@ -25,6 +25,9 @@ pub enum FixtureKind {
     /// Complete libhl-thunk.so + libscal.so that omits scal_get_sm_info so Api::resolve fails
     /// after libfake_hl_logger.so's constructor has already clobbered signals.
     MissingScalSymbol,
+    /// Complete libscal.so + libhl-thunk.so that omits hlthunk_get_time_sync_info so
+    /// Api::check_time_sync_symbol rejects a caller-accepted thunk build.
+    MissingTimeSyncSymbol,
     /// Complete libhl-thunk.so + libscal.so that also links a benign empty libSynapse.so so
     /// runtime::preflight() rejects the mapping after dlopen has clobbered signals.
     WithSynapseMapping,
@@ -81,27 +84,32 @@ impl FixtureDir {
         match kind {
             FixtureKind::Full => {
                 build_logger(&logger_c, &lib_dir, false);
-                build_thunk(&thunk_c, &lib_dir);
+                build_thunk(&thunk_c, &lib_dir, false);
                 build_scal(&scal_c, &lib_dir, false, false);
             }
             FixtureKind::FullNodeleteLogger => {
                 build_logger(&logger_c, &lib_dir, true);
-                build_thunk(&thunk_c, &lib_dir);
+                build_thunk(&thunk_c, &lib_dir, false);
                 build_scal(&scal_c, &lib_dir, false, false);
             }
             FixtureKind::MissingScalSymbol => {
                 build_logger(&logger_c, &lib_dir, false);
-                build_thunk(&thunk_c, &lib_dir);
+                build_thunk(&thunk_c, &lib_dir, false);
                 build_scal(&scal_c, &lib_dir, true, false);
+            }
+            FixtureKind::MissingTimeSyncSymbol => {
+                build_logger(&logger_c, &lib_dir, false);
+                build_thunk(&thunk_c, &lib_dir, true);
+                build_scal(&scal_c, &lib_dir, false, false);
             }
             FixtureKind::WithSynapseMapping => {
                 build_logger(&logger_c, &lib_dir, false);
                 build_synapse(&synapse_c, &lib_dir);
-                build_thunk(&thunk_c, &lib_dir);
+                build_thunk(&thunk_c, &lib_dir, false);
                 build_scal(&scal_c, &lib_dir, false, true);
             }
             FixtureKind::BrokenScalDlopen => {
-                build_thunk(&thunk_c, &lib_dir);
+                build_thunk(&thunk_c, &lib_dir, false);
                 build_broken_so(&src_dir, &lib_dir, "libscal.so");
             }
             FixtureKind::BrokenThunkDlopen => {
@@ -186,9 +194,13 @@ fn build_synapse(src: &Path, lib_dir: &Path) {
     compile_so(src, &out, &["-Wl,-soname,libSynapse.so"]);
 }
 
-fn build_thunk(src: &Path, lib_dir: &Path) {
+fn build_thunk(src: &Path, lib_dir: &Path, omit_time_sync: bool) {
     let out = lib_dir.join("libhl-thunk.so");
-    compile_so(src, &out, &["-Wl,-soname,libhl-thunk.so"]);
+    let mut args = vec!["-Wl,-soname,libhl-thunk.so"];
+    if omit_time_sync {
+        args.push("-DG2CF_TEST_OMIT_TIME_SYNC_INFO=1");
+    }
+    compile_so(src, &out, &args);
 }
 
 fn build_scal(src: &Path, lib_dir: &Path, omit_sm_info: bool, link_synapse: bool) {

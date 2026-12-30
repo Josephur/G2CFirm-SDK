@@ -59,7 +59,15 @@ use crate::arena::{Arena, SRAM_BYTES, Span};
 use crate::scal::{
     self, Api, BufferInfo, ClusterInfo, CompletionGroupInfoV3, Handle, PoolInfo, StreamInfo,
 };
-use std::{cell::Cell, env, ffi::CStr, fs, path::Path, ptr, sync::Arc};
+use std::{
+    cell::Cell,
+    env,
+    ffi::CStr,
+    fs,
+    path::Path,
+    ptr,
+    sync::{Arc, OnceLock},
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CCB: u64 = 64 << 10;
@@ -255,6 +263,19 @@ pub fn dag_override(image: crate::firmware::MmeImage, wide: bool) -> &'static [u
     }
 }
 
+/// Exact SCAL override bytes for a stock-image session that owns the whole SRAM.
+///
+/// Write the bytes unchanged to the file named by `SCAL_CFG_OVERRIDE_PATH`
+/// before [`stock_sram_preflight`] or such a session. Set `wide` to enlarge the
+/// shared command pool. This does not change the environment or open a device.
+pub fn stock_sram_override(wide: bool) -> &'static [u8] {
+    if wide {
+        STOCK_SRAM_WIDE_CONFIG
+    } else {
+        STOCK_SRAM_CONFIG
+    }
+}
+
 /// The variant of a DAG override with the larger `hbm_shared` pool.
 fn wide_override(images: Images) -> Option<&'static [u8]> {
     match images {
@@ -419,23 +440,123 @@ fn validate_environment(images: Images) -> Result<()> {
 // thunk package compiles its bundled source at install time, so one package
 // version has a different digest on each host. Both builds below come from
 // habanalabs-thunk 1.24.2-481 and have run live.
-pub(crate) const LIBRARIES: [(&str, &[&str]); 2] = [
+const LIBRARIES: [(&str, &[&str]); 2] = [
     (
         "libscal.so",
         &["14f8b63e2592569a7b79ddd5215382d9ac959416f759bc34112e348343cccaa0"],
     ),
     (
-        "libhl-thunk.so",
+        THUNK,
         &[
             "2ce07b127bdb39f558a7b8e90b98ea7e86a1e844be48203279dbe9bf51683628",
             "7c5823520b19228013c89d9440a48bab19da9f12f779765bd4c68519468b4bb4",
         ],
     ),
 ];
+const THUNK: &str = "libhl-thunk.so";
+// What `hlthunk_get_version` returns in both builds above (tier C, read from
+// the files). Its source revision, behind the dash, is empty in them.
+const THUNK_VERSION: &str = "1.24.2-";
 
-pub(crate) fn library_digest_ok(sha256sum: &[u8], accepted: &[&str]) -> bool {
-    let digest = sha256sum.split(|&b| b == b' ').next();
-    accepted.iter().any(|a| digest == Some(a.as_bytes()))
+static CALLER_THUNKS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Accept further builds of `libhl-thunk.so` for the rest of this process, each
+/// named by the lowercase hexadecimal SHA-256 of the complete file.
+///
+/// The vendor's package compiles this library when it is installed, so a
+/// machine can have a build that this crate does not list. A refused session
+/// names its digest. Call this once, before the first preflight or session,
+/// and only with a digest that the machine's owner vouches for. Without it,
+/// only the listed builds are accepted. There is no such choice for
+/// `libscal.so`.
+///
+/// **The digest is the trust.** A build named here must also report the version
+/// text of the listed builds and export every function this crate calls. Both
+/// answers come from the library itself, which is loaded by then, so they
+/// protect against a wrong version and not against a modified file.
+pub fn accept_thunk_builds(sha256: &[&str]) -> Result<()> {
+    if let Some(bad) = sha256.iter().find(|digest| !is_sha256(digest)) {
+        return Err(format!("not a lowercase hexadecimal SHA-256: {bad:?}").into());
+    }
+    CALLER_THUNKS
+        .set(sha256.iter().map(|&digest| digest.to_owned()).collect())
+        .map_err(|_| format!("the accepted builds of {THUNK} are already set").into())
+}
+
+fn is_sha256(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+// `None` accepts. `thunk` is what a build of `libhl-thunk.so` says about
+// itself: its version text, and whether it exports every function we call.
+fn refuse_build(
+    name: &str,
+    digest: Option<&str>,
+    listed: &[&str],
+    caller: &[String],
+    thunk: impl FnOnce() -> (String, std::result::Result<(), String>),
+) -> Option<String> {
+    let known = |digest: &str| listed.contains(&digest);
+    if digest.is_some_and(known) {
+        return None;
+    }
+    let mut why = format!(
+        "unverified {name} build, check ABI and default configuration: SHA-256 {}",
+        digest.unwrap_or("unavailable")
+    );
+    if name != THUNK {
+        return Some(why);
+    }
+    let named = digest.is_some_and(|digest| caller.iter().any(|c| c == digest));
+    let (version, exports) = thunk();
+    if named && version == THUNK_VERSION && exports.is_ok() {
+        return None;
+    }
+    why += &format!(
+        ", {}, version text {version:?} (needs {THUNK_VERSION:?}), ",
+        if named {
+            "accepted by the caller"
+        } else {
+            "not accepted by the caller"
+        }
+    );
+    why += &match exports {
+        Ok(()) => "all functions exported".to_owned(),
+        Err(missing) => format!("missing function {missing}"),
+    };
+    Some(why)
+}
+
+// The libraries that are mapped now have to be accepted builds.
+pub(crate) fn check_builds(api: &Api, maps: &str) -> Result<()> {
+    check_builds_with(api, maps, &LIBRARIES)
+}
+
+fn check_builds_with(api: &Api, maps: &str, libraries: &[(&str, &[&str])]) -> Result<()> {
+    for &(name, listed) in libraries {
+        let paths: std::collections::BTreeSet<_> = maps
+            .lines()
+            .filter_map(|l| l.split_whitespace().nth(5))
+            .filter(|p| Path::new(p).file_name().is_some_and(|n| n == name))
+            .collect();
+        if paths.len() != 1 {
+            return Err(format!("unexpected mapping for {name}: {paths:?}").into());
+        }
+        let sum = crate::host::output("sha256sum", &[paths.first().unwrap().as_ref()])?;
+        let digest = std::str::from_utf8(&sum.stdout)
+            .ok()
+            .filter(|_| sum.success)
+            .and_then(|line| line.split(' ').next())
+            .filter(|digest| is_sha256(digest));
+        let caller = CALLER_THUNKS.get().map_or(&[][..], Vec::as_slice);
+        if let Some(why) = refuse_build(name, digest, listed, caller, || api.thunk_build()) {
+            return Err(why.into());
+        }
+    }
+    Ok(())
 }
 
 fn libraries() -> Result<Api> {
@@ -444,22 +565,7 @@ fn libraries() -> Result<Api> {
     if maps.contains("libSynapse.so") {
         return Err("unexpected Synapse mapping".into());
     }
-    for (name, accepted) in LIBRARIES {
-        let paths: std::collections::BTreeSet<_> = maps
-            .lines()
-            .filter_map(|l| l.split_whitespace().nth(5))
-            .filter(|p| Path::new(p).file_name().is_some_and(|n| n == name))
-            .collect();
-        if paths.len() != 1 {
-            return Err(format!("unexpected mapping for {name}").into());
-        }
-        let digest = crate::host::output("sha256sum", &[paths.first().unwrap().as_ref()])?;
-        if !digest.success || !library_digest_ok(&digest.stdout, accepted) {
-            return Err(
-                format!("unverified {name} build, check ABI and default configuration").into(),
-            );
-        }
-    }
+    check_builds(&api, &maps)?;
     Ok(api)
 }
 
@@ -1402,19 +1508,77 @@ mod tests {
     use super::*;
 
     #[test]
-    fn library_digests_accept_only_listed_builds() {
-        for (name, accepted) in LIBRARIES {
-            for a in accepted {
-                assert!(a.len() == 64 && a.bytes().all(|b| b.is_ascii_hexdigit()));
-                let line = format!("{a}  /usr/lib/{name}\n");
-                assert!(library_digest_ok(line.as_bytes(), accepted));
-                assert!(!library_digest_ok(&line.as_bytes()[1..], accepted));
+    fn only_listed_builds_and_a_thunk_the_caller_names_are_accepted() {
+        let own = "0123456789abcdef".repeat(4);
+        let other = "f".repeat(64);
+        let caller = [own.clone()];
+        let good = || (THUNK_VERSION.to_owned(), Ok(()));
+        let unasked = || panic!("a listed build and libscal.so are not asked");
+
+        let [(scal, scal_builds), (thunk, thunk_builds)] = LIBRARIES;
+        assert_eq!((scal, thunk), ("libscal.so", THUNK));
+        for (name, listed) in LIBRARIES {
+            for digest in listed {
+                assert!(is_sha256(digest));
+                assert_eq!(refuse_build(name, Some(digest), listed, &[], unasked), None);
             }
-            assert!(!library_digest_ok(b"", accepted));
-            assert!(!library_digest_ok(format!("{}  x", "0".repeat(64)).as_bytes(), accepted));
         }
-        let [(_, scal), (_, thunk)] = LIBRARIES;
-        assert!(!library_digest_ok(format!("{}  x", thunk[0]).as_bytes(), scal));
+        // A digest that the caller names is no build of the other library.
+        for digest in [&own[..], thunk_builds[0]] {
+            let why = refuse_build(scal, Some(digest), scal_builds, &caller, unasked).unwrap();
+            assert!(why.starts_with("unverified libscal.so build") && why.ends_with(digest));
+        }
+        let thunk = |digest, caller: &[String], says: fn() -> _| {
+            refuse_build(THUNK, digest, thunk_builds, caller, says)
+        };
+        assert_eq!(thunk(Some(&own), &caller, good), None);
+        // Unknown to both, no caller, no digest at all, SCAL's digest.
+        for (digest, caller) in [
+            (Some(&other[..]), &caller[..]),
+            (Some(&own), &[]),
+            (None, &caller),
+            (Some(scal_builds[0]), &caller),
+        ] {
+            let why = thunk(digest, caller, good).unwrap();
+            for part in [
+                "unverified libhl-thunk.so build",
+                digest.unwrap_or("SHA-256 unavailable"),
+                "not accepted by the caller",
+                "version text \"1.24.2-\"",
+                "all functions exported",
+            ] {
+                assert!(why.contains(part), "{part}: {why}");
+            }
+        }
+        // The caller's word does not replace the version or a function.
+        let version = thunk(Some(&own), &caller, || ("1.24.3-".into(), Ok(()))).unwrap();
+        assert!(version.contains(", accepted by the caller, version text \"1.24.3-\""));
+        let missing = || (THUNK_VERSION.to_owned(), Err("hlthunk_x".to_owned()));
+        let missing = thunk(Some(&own), &caller, missing).unwrap();
+        assert!(missing.ends_with("missing function hlthunk_x"), "{missing}");
+    }
+
+    #[test]
+    fn a_caller_names_a_build_by_a_complete_lowercase_digest() {
+        let good = "0123456789abcdef".repeat(4);
+        assert!(is_sha256(&good));
+        let shouted = good.to_uppercase();
+        let named = format!("{good}  file");
+        for bad in ["", "7c58", &good[1..], &shouted, &named] {
+            assert!(accept_thunk_builds(&[&good, bad]).is_err(), "{bad:?}");
+        }
+        // A refused call sets nothing.
+        assert!(CALLER_THUNKS.get().is_none());
+    }
+
+    #[test]
+    fn the_stock_override_is_what_the_preflight_compares_with() {
+        for (wide, bytes) in [(false, STOCK_SRAM_CONFIG), (true, STOCK_SRAM_WIDE_CONFIG)] {
+            let given = stock_sram_override(wide);
+            assert_eq!(given, bytes);
+            let expected = select_override(Images::StockSram, Some(given), STOCK_SRAM_CONFIG);
+            assert!(check_stock_override(false, false, Some(given), expected, "x").is_ok());
+        }
     }
 
     #[test]

@@ -39,7 +39,7 @@ use g2cf_proto::network::{
     wtd::{self, WTD_CMD, WTD_CTRL, WTD_LEASE, WTD_LOCAL_SLOT, WTD_QMAN, safe_hbm_pool, safe_sram_pool},
 };
 use g2cf_proto::topology::ArcCore;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_int, c_void};
 use std::fs;
 use std::path::Path;
@@ -168,8 +168,8 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex)
 }
 
-/// Load `libscal.so` + `libhl-thunk.so`, verify pinned 1.24.2 digests via the
-/// single `crate::runtime::LIBRARIES` table, and prove ZERO `libSynapse.so`,
+/// Load `libscal.so` + `libhl-thunk.so`, verify that both are accepted 1.24.2
+/// builds as every other session does, and prove ZERO `libSynapse.so`,
 /// ZERO `libibverbs.so`, ZERO `libhbl.so`, ZERO `libhccl.so`.
 pub fn load_verified_api() -> Result<Arc<Api>> {
     let api = Api::load()?;
@@ -179,24 +179,7 @@ pub fn load_verified_api() -> Result<Arc<Api>> {
             return Err(format!("forbidden library mapped in process: {forbidden}").into());
         }
     }
-    for (name, accepted) in super::super::LIBRARIES {
-        let paths: BTreeSet<_> = maps
-            .lines()
-            .filter_map(|l| l.split_whitespace().nth(5))
-            .filter(|p| Path::new(p).file_name().is_some_and(|n| n == name))
-            .collect();
-        if paths.len() != 1 {
-            return Err(format!("unexpected mapping count for {name}: {paths:?}").into());
-        }
-        let out = crate::host::output("sha256sum", &[paths.first().unwrap().as_ref()])?;
-        if !out.success || !super::super::library_digest_ok(&out.stdout, accepted) {
-            let shown = std::str::from_utf8(&out.stdout)
-                .ok()
-                .and_then(|s| s.split_whitespace().next())
-                .unwrap_or("<unavailable>");
-            return Err(format!("unverified {name} SHA-256 {shown}").into());
-        }
-    }
+    super::super::check_builds(&api, &maps)?;
     #[allow(clippy::arc_with_non_send_sync)]
     Ok(Arc::new(api))
 }

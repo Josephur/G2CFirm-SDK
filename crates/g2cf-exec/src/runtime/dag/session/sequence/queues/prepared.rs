@@ -344,7 +344,7 @@ impl DagSession {
                 host_ns: [before.host_time, after.host_time],
             })
         })();
-        if result.is_err() && !self.state.tainted {
+        if self.state.needs_trace_restore(&result) {
             self.taint_and_restore();
         }
         result
