@@ -35,7 +35,10 @@ pub use compute::mixed::{
     MixedTrial, scheduler_mixed, scheduler_mixed_audit, scheduler_mixed_preflight,
     scheduler_mixed_steps, typed_tpc, typed_tpc_preflight,
 };
-pub use compute::mme::{MmeLayout, MmeOutput, MmeTrain, mme_check, mme_preflight, mme_train};
+pub use compute::mme::{
+    MmeLayout, MmeOutput, MmeTrain, mme_check, mme_preflight, mme_train, mme_v1_check,
+    mme_v1_offline, mme_v1_preflight,
+};
 pub use compute::mme::{compact_sram_b_check, compact_sram_b_offline};
 pub use compute::native::{
     bf16 as native_bf16, compiler as native_compiler, native_bench, native_check, native_tpc,
@@ -119,6 +122,7 @@ enum Images<'a> {
     PdmaTxReceipt,
     Collective(collective::Profile),
     Mme(MmeLayout),
+    MmeV1,
     DagCompactMme,
     DagCompactReports,
     DagCompactSramB,
@@ -218,7 +222,7 @@ fn check_images(expected: &[u8], pins: &[ImagePin]) -> Result<()> {
 fn expected_sram_bytes(images: Images) -> u64 {
     if matches!(
         images,
-        Images::Mme(_) | Images::StockSram | Images::Rot | Images::RotQueue(_)
+        Images::Mme(_) | Images::MmeV1 | Images::StockSram | Images::Rot | Images::RotQueue(_)
     ) || matches!(images, Images::Collective(profile) if !profile.local())
     {
         SRAM_BYTES - crate::arena::SCAL_BARRIER_BYTES
@@ -354,6 +358,28 @@ fn validate_environment(images: Images) -> Result<()> {
             include_bytes!("../mme.json"),
             "eng_g2cf_mme.bin",
             layout.pins(),
+        )),
+        Images::MmeV1 => Some((
+            include_bytes!("../mme.json"),
+            "eng_g2cf_mme.bin",
+            &[
+                MME_REPORTS_DEFAULT,
+                MME_SRAM_B,
+                MME_SRAM_B_64,
+                "41871b32a9e25e3dc91cbabb142bc327bf2eabbcb027b2291a9e026e52917e78",
+                "abcfd127b63ac2b985c24cb216f023143fa94d4f27f7c113450822e39751ba05",
+                "fdb30fb85985d78f8e42a6d8ee955c420d2b8a70a92256c6c5c5d4b9d8fa3797",
+                worker_images::COMPACT,
+                compute::mme::CURRENT,
+                compute::mme::LEGACY,
+                "94fb77845f2e5a23443d950b8314be0df42c25642f3727c142c85ce34973e506",
+                "ff0373702979000347be001e8e23f8721648cb4aeb4d15c769dac179d762419c",
+                "645661f15496ea5d652f0845f41354b6336c33255eb4c684fb3a76c38275585c",
+                "31d2ed263eed0dcb50c8677b93abf11983bd559a4ffc27a0ddf2a50fdda25a8f",
+                "eb97c311e8fab444fc061b9aa6c33b319b7c62da64b9dc8256a6fd94cd434506",
+                "6607b9e1911ac06528fed9d7e7a7f79ceb7ac72954a9e3ef1698615feaadcbf7",
+                "a4b305f4ca1ef57a73af2c7d13889b5bb3c4496629334d494ff2a6bf68c95d0e",
+            ],
         )),
         Images::DagCompactMme => Some((
             include_bytes!("../mme-sram.json"),
@@ -1074,10 +1100,10 @@ struct Session {
 
 impl Session {
     fn acquire(images: Images) -> Result<Self> {
-        let hbm_bytes = if matches!(images, Images::Mme(_)) {
-            288 << 20
-        } else {
-            32 << 20
+        let hbm_bytes = match images {
+            Images::Mme(_) => 288 << 20,
+            Images::MmeV1 => 64 << 20,
+            _ => 32 << 20,
         };
         Self::acquire_sized(images, hbm_bytes, 1 << 20)
     }
@@ -1773,6 +1799,7 @@ mod tests {
         }
         for images in [
             Images::Mme(MmeLayout::Compact),
+            Images::MmeV1,
             Images::Rot,
             Images::Scheduler,
         ] {

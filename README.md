@@ -109,6 +109,11 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Standalone Direct-SCAL V1 MME (`MODE_INDEXED` and `MODE_ROUTED`) checks
+
+- Added `g2cf-direct --mme-v1`, `--mme-v1-preflight`, and offline `--mme-v1-check` plus `Train::stock` so callers can exercise V1 `MODE_INDEXED` and `MODE_ROUTED` (including `0xFFFF` and `ENTRY_SKIP_NULL_DESC` skips, asymmetric per-engine addresses, and passthrough restore) directly through Direct-SCAL with zero external runtime dependency.
+- Previous snapshot: `0b5d0ef` (upstream `1d3a6924`).
+
 ### Frozen MME C ABI headers, caller-accepted `libhl-thunk.so` digests, and `DagSession::is_tainted()`
 
 - Added the three frozen MIT/Apache-2.0 MME ABI headers under `include/` (`g2cf_mme_abi.h`, `g2cf_mme_report_abi.h`, `g2cf_mme_profile_abi.h`), giving C/C++ and assembly callers the same public wire/DCCM ABI surface as `g2cf-proto`.
@@ -1355,6 +1360,10 @@ The frozen MME C ABI headers in `include/`, caller-accepted `libhl-thunk.so`
 digests, `DagSession::is_tainted()`, pitched DAG view checks, and post-deadline
 teardown port rechecks come from upstream revision
 `1d3a6924849ff47de1f322acccdbe7bb6ade4502`.
+
+The standalone Direct-SCAL V1 MME (`MODE_INDEXED` and `MODE_ROUTED`) checks and
+`Train::stock` come from upstream revision
+`dd30c91e58edb7f6d651ac5e942d814bfd8257fd`.
 
 ## License
 

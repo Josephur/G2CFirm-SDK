@@ -394,7 +394,7 @@ impl Train {
     pub(super) const STOCK_LIMIT: usize = 8;
     pub(super) const RUN_LIMIT: usize = (CHUNK_WORDS - 2) / 2;
 
-    pub(super) fn stock_pages(wds: usize, gate_words: usize) -> Result<usize> {
+    pub(crate) fn stock_pages(wds: usize, gate_words: usize) -> Result<usize> {
         if !(2..=MAX_WDS).contains(&wds) || gate_words > 384 {
             return Err(PacketError::Length);
         }
@@ -415,7 +415,7 @@ impl Train {
         Ok(bytes.div_ceil(4096))
     }
 
-    pub(super) fn stock(
+    pub(crate) fn stock(
         commands: Span,
         wds: usize,
         gates: &[Vec<u32>; 2],

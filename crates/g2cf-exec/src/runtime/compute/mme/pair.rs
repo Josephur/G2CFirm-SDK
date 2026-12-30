@@ -16,6 +16,8 @@ pub use reports::{MME_REPORT_LIMIT, MmeReportPending};
 type Cores = [G2cfMmeCtrlV1; 2];
 
 const REPORT_CAPS: u32 = CAP_ALL | report::CAP_REPORTS;
+pub(in crate::runtime) const CAP_V1: u32 =
+    CAP_PASSTHROUGH | CAP_INDIRECT_V1 | CAP_COND_SKIP | CAP_FP8_BIAS | CAP_ROUTER_IDX;
 pub(in crate::runtime) const PROFILE_CAPS: u32 = REPORT_CAPS | profile::CAP_PROFILES;
 pub(in crate::runtime) const SRAM_B_CAPS: u32 =
     PROFILE_CAPS | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES;
@@ -26,12 +28,40 @@ fn window(c: &G2cfMmeCtrlV1) -> [u32; 3] {
     [c.win_msb, c.win_lsb, c.win_ofs]
 }
 
-fn check_pair(layout: MmeLayout, cores: Cores, cfg: G2cfMmeCtrlV1, boot: Cores) -> Result<()> {
-    let check = match layout {
-        MmeLayout::Original => validate_v2_pair,
-        MmeLayout::Compact => validate_compact_pair,
-    };
-    check(&cores).map_err(|e| format!("MME negotiation fault {e}: {cores:#x?}"))?;
+pub(in crate::runtime) fn validate_v1_pair(
+    cores: &[G2cfMmeCtrlV1; 2],
+) -> std::result::Result<(), u32> {
+    for (engine, ctrl) in cores.iter().enumerate() {
+        if ctrl.magic != G2CF_MME_MAGIC
+            || ctrl.abi_version != G2CF_MME_ABI_VERSION
+            || ctrl.state != STATE_RUN
+            || ctrl.caps & CAP_V1 != CAP_V1
+            || ctrl.cfg_seq != ctrl.ack_seq
+        {
+            return Err(FAULT_BAD_MODE);
+        }
+        if ctrl.fault_code != FAULT_NONE {
+            return Err(ctrl.fault_code);
+        }
+        if ctrl.ack_status != FAULT_NONE {
+            return Err(ctrl.ack_status);
+        }
+        if ctrl.engine_index != engine as u32
+            || mme_engine_index_from_arc_num(ctrl.arc_num) != Some(engine as u32)
+        {
+            return Err(FAULT_BAD_ARC_NUM);
+        }
+    }
+    Ok(())
+}
+
+fn check_pair_with(
+    validate: fn(&[G2cfMmeCtrlV1; 2]) -> std::result::Result<(), u32>,
+    cores: Cores,
+    cfg: G2cfMmeCtrlV1,
+    boot: Cores,
+) -> Result<()> {
+    validate(&cores).map_err(|e| format!("MME negotiation fault {e}: {cores:#x?}"))?;
     let win = validate_ctrl_config(&cfg).map_err(fault)?;
     for (c, initial) in cores.iter().zip(boot) {
         let expected = win
@@ -47,6 +77,18 @@ fn check_pair(layout: MmeLayout, cores: Cores, cfg: G2cfMmeCtrlV1, boot: Cores) 
         }
     }
     Ok(())
+}
+
+fn check_pair(layout: MmeLayout, cores: Cores, cfg: G2cfMmeCtrlV1, boot: Cores) -> Result<()> {
+    let check = match layout {
+        MmeLayout::Original => validate_v2_pair,
+        MmeLayout::Compact => validate_compact_pair,
+    };
+    check_pair_with(check, cores, cfg, boot)
+}
+
+pub(super) fn check_v1_pair(cores: Cores, cfg: G2cfMmeCtrlV1, boot: Cores) -> Result<()> {
+    check_pair_with(validate_v1_pair, cores, cfg, boot)
 }
 
 pub(in crate::runtime) fn check_activation(
@@ -187,12 +229,21 @@ pub(in crate::runtime) struct Pair {
     profiles: profiles::Profiles,
     arcs: [Arc<Mutex<Mme>>; 2],
     layout: MmeLayout,
+    v1_only: bool,
     boot: Cores,
     config: G2cfMmeCtrlV1,
 }
 
 impl Pair {
     pub fn open(dev: &Device, layout: MmeLayout) -> Result<Self> {
+        Self::open_inner(dev, layout, false)
+    }
+
+    pub fn open_v1(dev: &Device) -> Result<Self> {
+        Self::open_inner(dev, MmeLayout::Original, true)
+    }
+
+    fn open_inner(dev: &Device, layout: MmeLayout, v1_only: bool) -> Result<Self> {
         let arcs = [Mme::open(dev, 0)?, Mme::open(dev, 1)?];
         let boot = [arcs[0].snapshot()?, arcs[1].snapshot()?];
         let pair = Self {
@@ -203,10 +254,11 @@ impl Pair {
             profiles: Default::default(),
             arcs: arcs.map(|arc| Arc::new(Mutex::new(arc))),
             layout,
+            v1_only,
             boot,
             config: Default::default(),
         };
-        check_pair(layout, boot, pair.config, boot)?;
+        pair.check(boot)?;
         std::thread::sleep(Duration::from_millis(1));
         for (a, b) in boot.iter().zip(pair.read()?) {
             if a.heartbeat == b.heartbeat {
@@ -218,6 +270,14 @@ impl Pair {
             boot[0].caps
         );
         Ok(pair)
+    }
+
+    fn check(&self, cores: Cores) -> Result<()> {
+        if self.v1_only {
+            check_v1_pair(cores, self.config, self.boot)
+        } else {
+            check_pair(self.layout, cores, self.config, self.boot)
+        }
     }
 
     fn arc(&self, i: usize) -> Result<MutexGuard<'_, Mme>> {
@@ -290,7 +350,7 @@ impl Pair {
 
     pub fn read(&self) -> Result<Cores> {
         let cores = [self.arc(0)?.snapshot()?, self.arc(1)?.snapshot()?];
-        check_pair(self.layout, cores, self.config, self.boot)?;
+        self.check(cores)?;
         Ok(cores)
     }
 
@@ -299,7 +359,7 @@ impl Pair {
     /// active, and serial MMIO otherwise. Always joins before returning.
     pub fn read_setup(&mut self) -> Result<Cores> {
         let cores = Self::decode(self.read_bytes(self.parallel_setup)?)?;
-        check_pair(self.layout, cores, self.config, self.boot)?;
+        self.check(cores)?;
         Ok(cores)
     }
 
@@ -713,6 +773,7 @@ pub(super) mod tests {
             profiles: Default::default(),
             arcs: arcs.map(|arc| Arc::new(Mutex::new(arc))),
             layout: MmeLayout::Compact,
+            v1_only: false,
             boot,
             config: G2cfMmeCtrlV1::default(),
         };
