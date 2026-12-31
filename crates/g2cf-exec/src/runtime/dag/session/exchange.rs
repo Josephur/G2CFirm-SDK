@@ -183,10 +183,23 @@ impl ResidentState {
     fn compile_exchange(&self, graph: &ExchangeGraph<'_>, commands: Span, pool: &SyncPool, layout: ExchangeLayout) -> Result<Dag> {
         self.validate_exchange_bindings(graph)?;
         let kernels: Vec<_> = self.staged_kernels.iter().map(|k| k.binding()).collect();
-        let proof = self.h6_verified.as_ref().map(|p| (p,self.h6_reserved));
+        let h6_table = match self.h6_verified.as_ref() {
+            Some(p) if p.matches(self.h6_reserved) => Some(self.h6_reserved),
+            Some(_) => return Err(packets::PacketError::Sync.into()),
+            None => None,
+        };
         let policy = layout.signaling(0);
-        Ok(Dag::compile(&GraphNodes::plain(&graph.nodes).reusing(&graph.reuse),
-            &graph.buffers, commands, &kernels, pool, proof, policy)?)
+        Ok(Dag::build_with_options(
+            &GraphNodes::plain(&graph.nodes).reusing(&graph.reuse),
+            &graph.buffers,
+            commands,
+            &kernels,
+            pool,
+            h6_table,
+            policy,
+            None,
+            Some(self.sram_backing.bytes()),
+        )?)
     }
 }
 

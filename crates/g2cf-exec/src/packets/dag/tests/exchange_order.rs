@@ -68,7 +68,7 @@ fn label(error: ExchangeError) -> String {
 fn emit(out: &mut impl Write, input: &str, plan: &ExchangePlan, nodes: &[Node]) {
     let grants = [data()];
     let graph = GraphNodes::plain(nodes).reusing(&grants);
-    let ordered = match validate::order(&graph, &[data()], commands(), &[], None, None, false) {
+    let ordered = match validate::order(&graph, &[data()], commands(), &[], None, None, false, None) {
         Ok(_) => "ok".into(),
         Err(PacketError::Exchange(e)) => label(e),
         Err(e) => panic!("unexpected {e:?} for {input}"),

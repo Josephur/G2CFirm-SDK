@@ -9,6 +9,7 @@
 //! command-page reuse after synchronous drain, and selective readback.
 
 use super::*;
+pub use crate::packets::dag::SramFootprint;
 use crate::{
     arena::{Arena, CACHE_LINE, Span},
     packets::{
@@ -509,6 +510,7 @@ pub struct PreparedDag {
     // Sorted, non-overlapping writes in the private table's HBM2 window.
     // Another graph can reserve zero-valued route slots after preparation.
     route_window_writes: Box<[Span]>,
+    sram_footprint: SramFootprint,
     graph: Dag,
 }
 
@@ -674,6 +676,13 @@ impl PreparedDag {
     /// `QMAN_WR64_BASE_ADDR*` updates and immutable ECBs, if dynamic.
     pub fn dynamic_prefix_page(&self) -> Option<Span> {
         self.graph.dynamic_bases().map(|plan| plan.prefix_page())
+    }
+
+    /// Authoritative SRAM footprint of this prepared DAG (merged union of all
+    /// validated SRAM operand accesses against the owning session's SRAM
+    /// capacity).
+    pub const fn sram_footprint(&self) -> SramFootprint {
+        self.sram_footprint
     }
 }
 
@@ -879,6 +888,8 @@ struct ResidentState {
     exchange_hbm: Option<Span>,
     shared: SharedPool,
     staged_kernels: Vec<StagedKernel>,
+    // Live prepared DAG SRAM footprints keyed by monotonically increasing slot_id.
+    prepared_sram: Vec<(u64, SramFootprint)>,
     generation: u64,
     next_slot_id: u64,
     tainted: bool,
@@ -1028,6 +1039,7 @@ impl ResidentState {
             exchange_hbm: None,
             shared,
             staged_kernels: Vec::new(),
+            prepared_sram: Vec::new(),
             generation: 1,
             next_slot_id: 1,
             tainted: false,
@@ -1412,7 +1424,8 @@ impl ResidentState {
             signaling,
         )?
         .with_h6(h6)?
-        .with_dynamic_bases(dynamic_bases);
+        .with_dynamic_bases(dynamic_bases)
+        .with_sram_capacity(self.sram_backing.bytes());
         let mut graph = owner.compile(slot_span)?;
         // The bound picks a run far longer than a windowed image needs.
         // Encode again in the first run that fits the image, so that small
@@ -1538,6 +1551,10 @@ impl ResidentState {
                 TableCommit::Shared(existing_id)
             }
         };
+        let sram_footprint = graph.sram_footprint();
+        if sram_footprint.capacity_bytes() != self.sram_backing.bytes() {
+            return Err("prepared DAG SRAM footprint capacity mismatch".into());
+        }
         self.shared
             .commit_command_slot(first_page, pages, slot_id)?;
         let compact_table_id = match table_commit {
@@ -1567,6 +1584,7 @@ impl ResidentState {
                 Some(existing_id)
             }
         };
+        self.prepared_sram.push((slot_id, sram_footprint));
         self.next_slot_id = next;
         self.carried_idle = None;
         let h6_table = graph.needs_h6().then_some(self.h6_reserved);
@@ -1579,6 +1597,7 @@ impl ResidentState {
             pages,
             h6_table,
             route_window_writes: Box::default(),
+            sram_footprint,
             graph,
         })
     }
@@ -1692,6 +1711,12 @@ impl ResidentState {
         self.carried_idle = None;
         self.shared
             .release_command_slot(program.first_page, program.pages, program.slot_id)?;
+        if let Ok(pos) = self
+            .prepared_sram
+            .binary_search_by_key(&program.slot_id, |&(id, _)| id)
+        {
+            self.prepared_sram.remove(pos);
+        }
         let mut freed_table = None;
         if let (Some(c), Some(slot), Some(table_id)) =
             (&mut self.compact, table, program.compact_table_id)
@@ -1717,10 +1742,33 @@ impl ResidentState {
             .checked_add(1)
             .ok_or("program generation overflow")?;
         self.shared.reset_command_slots();
+        self.prepared_sram.clear();
         if let Some(c) = &mut self.compact {
             c.reset_table_slots();
         }
         Ok(())
+    }
+
+    fn sram_capacity(&self) -> u64 {
+        self.sram_backing.bytes()
+    }
+
+    fn sram_remaining(&self) -> u64 {
+        self.sram.remaining()
+    }
+
+    fn sram_allocated(&self) -> u64 {
+        self.sram_capacity().saturating_sub(self.sram_remaining())
+    }
+
+    fn prepared_sram_peak(&self) -> SramFootprint {
+        let mut peak = SramFootprint::empty(self.sram_backing.bytes());
+        for &(_, footprint) in &self.prepared_sram {
+            peak = peak
+                .peak(footprint)
+                .expect("prepared DAG SRAM footprint matches session SRAM capacity");
+        }
+        peak
     }
 }
 
@@ -2705,12 +2753,42 @@ impl DagSession {
     /// (`SRAM_BYTES` under `full-sram.json`, or `SRAM_BYTES - SCAL_BARRIER_BYTES`
     /// under `stock-sram.json`).
     pub fn sram_capacity(&self) -> u64 {
-        self.state.sram_backing.bytes()
+        self.state.sram_capacity()
     }
 
-    /// Remaining unallocated bytes in the session's SRAM arena.
+    /// Bytes explicitly bump-allocated from this session's SRAM arena via
+    /// [`Self::alloc_sram`] / [`Self::alloc_sram_aligned`].
+    ///
+    /// Reflects arena bump allocations only, not the actual SRAM bytes accessed
+    /// by prepared programs (callers may sub-allocate from a pooled span, reuse
+    /// double-buffered SRAM banks, or leave allocated bytes untouched). For
+    /// authoritative per-program and session peak SRAM usage, use
+    /// [`Dag::sram_footprint`], [`PreparedDag::sram_footprint`], and
+    /// [`Self::prepared_sram_peak`].
+    pub fn sram_allocated(&self) -> u64 {
+        self.state.sram_allocated()
+    }
+
+    /// Remaining unallocated bytes in the session's SRAM bump arena.
+    ///
+    /// Reflects explicit arena bump allocations via [`Self::alloc_sram`] /
+    /// [`Self::alloc_sram_aligned`] only, not the actual SRAM bytes accessed by
+    /// compiled programs. For authoritative planned/accessed SRAM usage, see
+    /// [`Dag::sram_footprint`], [`PreparedDag::sram_footprint`], and
+    /// [`Self::prepared_sram_peak`].
     pub fn sram_remaining(&self) -> u64 {
-        self.state.sram.remaining()
+        self.state.sram_remaining()
+    }
+
+    /// Peak SRAM footprint (`used_bytes` and `high_water_bytes`) across all
+    /// currently live [`PreparedDag`] programs owned by this session.
+    ///
+    /// Returns an empty footprint with `capacity_bytes == self.sram_capacity()`
+    /// when no prepared programs are live. Updated as programs are prepared,
+    /// released via [`Self::release`] (or flight/prefetch release), or bulk
+    /// reclaimed via [`Self::reset_programs`].
+    pub fn prepared_sram_peak(&self) -> SramFootprint {
+        self.state.prepared_sram_peak()
     }
 
     /// Actual size of the command and kernel arena selected at open, in bytes.
@@ -4835,6 +4913,7 @@ pub(super) mod tests {
     mod dynamic_bases;
     mod host_compile;
     mod page_bound;
+    mod sram_footprint;
     mod table_pool;
     mod window_pages;
     use super::*;

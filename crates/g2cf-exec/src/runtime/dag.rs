@@ -25,6 +25,7 @@ mod sram_placement;
 mod tpc_trains;
 pub use crate::packets::dag::{
     DynamicBaseLayout, DynamicBaseRef, DynamicBaseSlot, MAX_DYNAMIC_BASE_SLOTS, MmeContextDmaStats,
+    SramFootprint,
 };
 pub use crate::runtime::compute::mme::pair::{
     MME_REPORT_LIMIT, MmeReportPending, RouteFault, RouteRefusal,

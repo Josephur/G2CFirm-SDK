@@ -50,6 +50,7 @@ pub(super) struct ValidatedGraph {
     pub(super) stock_mme_wds: u32,
     pub(super) exchange_sigs: Vec<(u8, [u8; 3])>,
     pub(super) two_in_flight: bool,
+    pub(super) sram_footprint: SramFootprint,
 }
 
 pub(super) fn axes(dims: impl IntoIterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
@@ -692,6 +693,7 @@ pub(super) fn disjoint(a: &Operation, b: &Operation, buffers: &[Span]) -> Result
         .any(|x| right.iter().any(|y| x.span.overlaps(y.span))))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn order(
     graph: &GraphNodes<'_>,
     buffers: &[Span],
@@ -700,6 +702,7 @@ pub(super) fn order(
     verified_h6_table: Option<Span>,
     compact_table: Option<Span>,
     large_closure: bool,
+    sram_capacity: Option<u64>,
 ) -> Result<ValidatedGraph> {
     let nodes = graph.nodes;
     // Bound the quadratic ancestor matrix before allocating it. Windowed
@@ -879,6 +882,12 @@ pub(super) fn order(
     if order.len() < n {
         return Err(PacketError::Job);
     }
+
+    let sram_cap = sram_capacity.unwrap_or_else(|| sram_footprint::infer_capacity(buffers));
+    let sram_spans = accesses
+        .iter()
+        .flat_map(|res| res.as_deref().unwrap_or_default().iter().map(|a| a.span));
+    let sram_footprint = SramFootprint::from_spans(sram_cap, sram_spans)?;
 
     // Determine fused (TPC route producer, Compact MME consumer) pairs so the
     // MME Engine ARC CPU blocks on VIRTUAL_SOB_INDEX_TPC before reading any
@@ -1180,6 +1189,7 @@ pub(super) fn order(
         stock_mme_wds,
         exchange_sigs: validated_exchanges.sig_lanes,
         two_in_flight: validated_exchanges.two_in_flight,
+        sram_footprint,
     })
 }
 

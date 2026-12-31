@@ -152,6 +152,7 @@ impl Dag {
         alt.short_mme_programs = self.short_mme_programs;
         alt.parallel = parallel.clone();
         alt.compile_bases = self.compile_bases.clone();
+        alt.sram_footprint = self.sram_footprint;
         let mut signals = Signals::new(plan.nodes, order, signaling);
         let mut partition = Partition::new(signaling);
         let mut start = 0;

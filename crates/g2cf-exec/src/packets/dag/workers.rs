@@ -296,6 +296,7 @@ impl Dag {
                 compile_bases: None,
                 dynamic_active_groups: 0,
                 dynamic_bases: None,
+                sram_footprint: self.sram_footprint,
             },
             slots,
         ))

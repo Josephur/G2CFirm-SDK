@@ -2335,3 +2335,4 @@ mod operations;
 
 mod exchange_order;
 mod dynamic_bases;
+mod sram_footprint;

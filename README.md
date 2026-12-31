@@ -110,6 +110,12 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Authoritative per-DAG and session SRAM footprint (`SramFootprint`, `#265`)
+
+- Added `SramFootprint` (`capacity_bytes()`, `used_bytes()`, `high_water_bytes()`, `free_bytes()`, `is_empty()`, and `peak(other)`) in `g2cf_exec::packets::dag` (re-exported in `g2cf_exec::runtime::dag` and `g2cf_exec::runtime::dag::session`), computed authoritatively during `Dag` validation from the merged union of validated MME, TPC, eDMA, `CompactTrain`, and exchange SRAM access intervals (zero firmware changes, zero per-step card access).
+- Added `Dag::sram_footprint()`, `PreparedDag::sram_footprint()`, `DagSession::sram_allocated()`, and `DagSession::prepared_sram_peak()` (tracking per-slot footprints across prepare, release, and `reset_programs()`).
+- Previous snapshot: `61c11cd` (upstream `ec54fdd6`).
+
 ### Bounded `ST_TNSR` partial stores vs `ST_TNSR_SQZ` fail-closed scan (`#263`)
 
 - Replaced the overly broad `.tpc_metadata` `partialStore != 0` rejection with a TPC `.text` VLIW instruction scan (`tpc/scan.rs` + `Kernel::binary` / `Kernel::elf`) that fails closed with `PacketError::SqueezeStore` on `ST_TNSR_SQZ` (Store-slot opcode `0x16`) across both uncompressed 256-bit and compressed 128-bit memory slots while allowing ordinary bounded `v_*_st_tnsr_partial` (`ST_TNSR` opcode `11` + `SW_PARTIAL`) objects with non-zero `.tpc_metadata` `partialStore`.
@@ -1399,6 +1405,11 @@ come from upstream revision `be2d312d677988340c586c130a84da1c720b6102`.
 The `ST_TNSR_SQZ` (store opcode `0x16`) fail-closed scan and bounded
 `ST_TNSR` partial-store fix come from upstream revision
 `ec54fdd6b4b14309319c2a8ed3f61b8d46110b54`.
+
+Authoritative per-DAG and session SRAM footprint accounting (`SramFootprint`,
+`Dag::sram_footprint()`, `PreparedDag::sram_footprint()`,
+`DagSession::sram_allocated()`, and `DagSession::prepared_sram_peak()`) comes
+from upstream revision `e91f0ffe616f1a63d7a3199734d6ebad2041a1ac`.
 
 ## License
 

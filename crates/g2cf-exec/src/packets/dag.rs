@@ -66,6 +66,8 @@ pub(crate) use workers::WorkerSlot;
 mod split_workers;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use split_workers::{SPLIT_CANARY, SplitWorkerSlot};
+mod sram_footprint;
+pub use sram_footprint::SramFootprint;
 #[cfg(test)]
 mod tests;
 mod tpc_train;
@@ -275,6 +277,7 @@ pub struct Dag {
     compile_bases: Option<DynamicBaseLayout>,
     dynamic_active_groups: u8,
     dynamic_bases: Option<DynamicBasePlan>,
+    sram_footprint: SramFootprint,
 }
 
 impl Dag {
@@ -793,6 +796,31 @@ impl Dag {
         signaling: Signaling,
         dynamic_bases: Option<&DynamicBaseLayout>,
     ) -> Result<Self> {
+        Self::build_with_options(
+            graph,
+            buffers,
+            commands,
+            kernels,
+            pool,
+            verified_h6_table,
+            signaling,
+            dynamic_bases,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_with_options(
+        graph: &GraphNodes<'_>,
+        buffers: &[Span],
+        commands: Span,
+        kernels: &[KernelBinding],
+        pool: &SyncPool,
+        verified_h6_table: Option<Span>,
+        signaling: Signaling,
+        dynamic_bases: Option<&DynamicBaseLayout>,
+        sram_capacity: Option<u64>,
+    ) -> Result<Self> {
         let Some(layout) = dynamic_bases else {
             return Self::build_inner(
                 graph,
@@ -803,6 +831,7 @@ impl Dag {
                 verified_h6_table,
                 signaling,
                 None,
+                sram_capacity,
             );
         };
         if layout.overlaps_any(commands) || buffers.iter().any(|&b| layout.overlaps_any(b)) {
@@ -838,6 +867,7 @@ impl Dag {
             verified_h6_table,
             signaling,
             Some(layout),
+            sram_capacity,
         )?;
         dag.compile_bases = None;
         let prefix_page = dag
@@ -862,6 +892,7 @@ impl Dag {
         verified_h6_table: Option<Span>,
         signaling: Signaling,
         dynamic_bases: Option<&DynamicBaseLayout>,
+        sram_capacity: Option<u64>,
     ) -> Result<Self> {
         let nodes = graph.nodes;
         let has_exchange = nodes.iter().any(|n| {
@@ -1073,6 +1104,7 @@ impl Dag {
             verified_h6_table,
             compact_table,
             windowed || has_exchange || (balance == Some(Fusion::TiledMixed) && !has_edma),
+            sram_capacity,
         )?;
         let mut dag = Self::empty(
             commands,
@@ -1080,6 +1112,7 @@ impl Dag {
             validated.compact.take(),
             validated.stock_mme_wds,
         );
+        dag.sram_footprint = validated.sram_footprint;
         dag.compile_bases = dynamic_bases.cloned();
         dag.external_exchanges = validated.exchange_sigs.len() as u32;
         dag.parallel = graph.parallel.clone();
@@ -1852,7 +1885,14 @@ impl Dag {
             compile_bases: None,
             dynamic_active_groups: 0,
             dynamic_bases: None,
+            sram_footprint: SramFootprint::default(),
         }
+    }
+
+    /// Authoritative SRAM footprint computed from all validated SRAM operand
+    /// accesses in this DAG.
+    pub const fn sram_footprint(&self) -> SramFootprint {
+        self.sram_footprint
     }
 
     /// Sealed dynamic-base plan when this DAG was compiled with a
@@ -2504,8 +2544,10 @@ impl Dag {
             None,
             None,
             false,
+            None,
         )?;
         let mut plan = Self::empty(commands, validated.needs_h6, None, validated.stock_mme_wds);
+        plan.sram_footprint = validated.sram_footprint;
         for step in validated.schedule {
             let validate::ScheduleStep::Single(id) = step else {
                 return Err(PacketError::Job);

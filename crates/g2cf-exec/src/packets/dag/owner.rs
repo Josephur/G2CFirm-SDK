@@ -34,6 +34,7 @@ pub(crate) struct OwnerPlan<'a> {
     h6_table: Option<Span>,
     signaling: Signaling,
     dynamic_bases: Option<&'a DynamicBaseLayout>,
+    sram_capacity: Option<u64>,
 }
 
 /// True if a graph needs the run-table pool of a Compact owner.
@@ -93,7 +94,16 @@ impl<'a> OwnerPlan<'a> {
             h6_table: None,
             signaling,
             dynamic_bases: None,
+            sram_capacity: None,
         })
+    }
+
+    /// Pin the owning session's backing SRAM capacity (`SRAM_BYTES` or
+    /// `SRAM_BYTES - SCAL_BARRIER_BYTES`) for authoritative footprint reporting.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn with_sram_capacity(mut self, capacity_bytes: u64) -> Self {
+        self.sram_capacity = Some(capacity_bytes);
+        self
     }
 
     /// Attach a prepare-time [`DynamicBaseLayout`] so references to its
@@ -119,7 +129,7 @@ impl<'a> OwnerPlan<'a> {
     }
 
     pub(crate) fn compile(&self, commands: Span) -> Result<Dag> {
-        let dag = Dag::build_with_dynamic(
+        let dag = Dag::build_with_options(
             self.graph,
             self.buffers,
             commands,
@@ -128,6 +138,7 @@ impl<'a> OwnerPlan<'a> {
             self.h6_table,
             self.signaling,
             self.dynamic_bases,
+            self.sram_capacity,
         )
         .inspect(|dag| dag.check_page_bound(self.graph.nodes))?;
         let mut expected = self

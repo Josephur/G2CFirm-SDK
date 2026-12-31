@@ -291,6 +291,7 @@ impl Dag {
             compile_bases: None,
             dynamic_active_groups: 0,
             dynamic_bases: None,
+            sram_footprint: self.sram_footprint,
         };
         let entry_addr = scratch.address() + Self::EXCHANGE_SPAN_ENTRY_OFFSET as u64;
         let exit_addr = scratch.address() + Self::EXCHANGE_SPAN_EXIT_OFFSET as u64;
