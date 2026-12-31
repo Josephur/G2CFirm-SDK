@@ -752,12 +752,12 @@ fn nine_mib_per_peer_transfers_encode_and_enforce_bounds_on_2_4_8_cards() -> Res
             assert_eq!(ag_len, 3_145_728);
         }
 
-        // > MAX_EXCHANGE_BYTES (16 MiB + 128 B) must fail closed.
-        let over_arena = Arena::hbm(base, PREFIX + 40 * (1 << 20))?.backing();
+        // > MAX_EXCHANGE_BYTES (64 MiB + 128 B) must fail closed.
+        let over_arena = Arena::hbm(base, PREFIX + (160 << 20))?.backing();
         let m_over = ExchangeMemory::offline_for_cards(over_arena, n)?;
         let too_big = u64::from(MAX_EXCHANGE_BYTES) + 128;
         let bad_tx = m_over.hbm.subspan(0, too_big)?;
-        let bad_rx = m_over.hbm.subspan(20 << 20, too_big)?;
+        let bad_rx = m_over.hbm.subspan(72 << 20, too_big)?;
         let mut bad_recv = vec![vec![None; n]; n];
         for (dst, row) in bad_recv.iter_mut().enumerate() {
             for (src, slot) in row.iter_mut().enumerate() {
@@ -775,6 +775,119 @@ fn nine_mib_per_peer_transfers_encode_and_enforce_bounds_on_2_4_8_cards() -> Res
             DEFAULT_STRIPE_CUTOFF_BYTES,
         )
         .is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn thirty_two_and_sixty_four_mib_transfers_encode_and_replay_offline() -> Result<()> {
+    assert_eq!(MAX_EXCHANGE_BYTES, 64 << 20);
+    for bytes in [32u64 << 20, 64u64 << 20] {
+        // 1. Descriptor encoding, 3-port striping, CRC-32C, and 4 GiB boundary crossing on 2/4/8 cards.
+        for n in [2usize, 4, 8] {
+            let modules: Vec<u8> = (0..n as u8).collect();
+            let lease_bytes = PREFIX + (n as u64 + 1) * bytes;
+            let base = 0x1001_6000_ffc0_0000u64;
+            let m = ExchangeMemory::offline_for_cards(Arena::hbm(base, lease_bytes)?.backing(), n)?;
+            let tx = m.hbm.subspan(0, bytes)?;
+            let mut rx_row = vec![vec![None; n]; n];
+            for (dst, row) in rx_row.iter_mut().enumerate() {
+                for (i, src) in (0..n).filter(|&s| s != dst).enumerate() {
+                    row[src] = Some(m.hbm.subspan(((i + 1) as u64) * bytes, bytes)?);
+                }
+            }
+            let step = ExchangeStepSpec::all_gather(vec![tx; n], rx_row);
+            let plan = ExchangePlan::build(
+                &modules,
+                &[step],
+                &vec![m.dummy_tx; n],
+                &vec![m.dummy_rx; n],
+                DEFAULT_STRIPE_CUTOFF_BYTES,
+            )?;
+            assert_eq!(plan.total_exchange_count(), 2); // 1 user + E_close
+            assert_eq!(plan.steps()[0].active_lanes, 0b111);
+            // Sum of 3 lane stripe lengths equals exact transfer size without overflow.
+            let lane_sum: u64 = (0..3u8)
+                .map(|sub| {
+                    let (descs, crc) = plan.build_port_descs(0, 1, sub).unwrap();
+                    assert_ne!(crc, 0);
+                    u64::from(descs[0].bytes)
+                })
+                .sum();
+            assert_eq!(lane_sum, bytes);
+            for port in plan.ports() {
+                let link = encode(&plan, &vec![m; n], *port, Cursor::default())?;
+                assert!(!link.slots.is_empty());
+                assert!(link.slots[0][20] <= bytes as u32);
+            }
+        }
+
+        // 2. Full 2-card offline wire replay at 32 MiB and 64 MiB verifying bit-exact bytes
+        //    across start, stripe boundaries, middle, and tail of the transfer.
+        let lease_bytes = PREFIX + 2 * bytes;
+        let m = ExchangeMemory::offline_for_cards(
+            Arena::hbm(0x1001_6000_2000_0000, lease_bytes)?.backing(),
+            2,
+        )?;
+        let tx = m.hbm.subspan(0, bytes)?;
+        let rx = m.hbm.subspan(bytes, bytes)?;
+        let step = ExchangeStepSpec::all_gather(
+            vec![tx; 2],
+            vec![vec![None, Some(rx)], vec![Some(rx), None]],
+        );
+        let plan = ExchangePlan::build(
+            &[0, 1],
+            &[step],
+            &[m.dummy_tx; 2],
+            &[m.dummy_rx; 2],
+            DEFAULT_STRIPE_CUTOFF_BYTES,
+        )?;
+        let mut graphs = Vec::new();
+        for c in 0..2 {
+            let mut nodes = vec![
+                Node { op: Operation::ExternalSignal(plan.signal_op(c, 0)?), after: vec![] },
+                Node { op: Operation::ExternalWait(plan.wait_op(c, 0)?), after: vec![0] },
+            ];
+            plan.append_closing_nodes(c, &mut nodes, vec![1])?;
+            graphs.push(ExchangeGraph {
+                plan: &plan,
+                nodes,
+                buffers: vec![m.hbm],
+                reuse: vec![],
+                kernels: vec![],
+            });
+        }
+        let mut hbm = vec![vec![0u8; m.hbm.bytes() as usize]; 2];
+        let sample_offsets = [
+            0usize,
+            4096,
+            (bytes / 3) as usize - 16,
+            (bytes / 3) as usize,
+            (bytes / 3) as usize + 16,
+            (2 * bytes / 3) as usize - 16,
+            (2 * bytes / 3) as usize,
+            (bytes as usize) - 64,
+        ];
+        for (c, buf) in hbm.iter_mut().enumerate() {
+            for (idx, &off) in sample_offsets.iter().enumerate() {
+                let tag = ((c as u8) + 1) * 0x20 + (idx as u8) + 1;
+                buf[off..off + 16].fill(tag);
+            }
+        }
+        let completed = ExchangeGraph::replay(&graphs, &[m; 2], &mut hbm)?;
+        assert_eq!(completed, vec![0, 0]);
+        for (dst, dst_buf) in hbm.iter().enumerate() {
+            let src = 1 - dst;
+            for (idx, &off) in sample_offsets.iter().enumerate() {
+                let expected = ((src as u8) + 1) * 0x20 + (idx as u8) + 1;
+                let rx_off = bytes as usize + off;
+                assert_eq!(
+                    &dst_buf[rx_off..rx_off + 16],
+                    &[expected; 16],
+                    "bytes={bytes} dst={dst} sample_offset={off}"
+                );
+            }
+        }
     }
     Ok(())
 }

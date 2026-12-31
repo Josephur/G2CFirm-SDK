@@ -108,9 +108,13 @@ impl Dag {
             return Err(PacketError::Job);
         }
         let producer = self.stage_tile(op, 0, gates)?;
+        let (tpc_prog, used) = tpc.program_with_bases(self.compile_bases.as_ref())?;
+        if used {
+            self.dynamic_active_groups |= dynamic_bases::GROUP_BIT_TPC;
+        }
         let consumer = self.stage_page(
             Group::Tpc,
-            tpc.program(),
+            &tpc_prog,
             false,
             Some(&chain::producer_wait(tpc)),
         )?;

@@ -61,6 +61,7 @@ pub use encode::PairedReduction;
 pub use fp32::{BLayout, BatchError, Fp32Batch, Fp32Gemm, Fp32Matrix};
 use geometry::Layout;
 pub use geometry::{Bf16Matrix, Fp8Matrix, LayoutError, MAX_BF16_K, MAX_DENSE_KN_K, MAX_FP8_K};
+pub use rows::{MAX_SB_LINES, MAX_SB_REUSE};
 
 #[cfg(test)]
 mod tests;
@@ -202,8 +203,9 @@ impl Gemm {
     pub fn with_b_address(mut self, address: u64) -> Result<Self, Error> {
         // New, packed-only geometries cannot be redirected to an
         // unqualified SRAM or sub-line destination after construction.
-        // Short row blocks have been qualified with B in either memory.
+        // Short row blocks and B-stationary walks accept B in either memory.
         let short = self.layout.rows == rows::Rows::Short;
+        let b_stat = matches!(self.layout.rows, rows::Rows::BStationary { .. });
         // So have dense BF16 N×K products, plain or in a repeated walk.
         let packed = self.layout.rows == rows::Rows::Standard
             && self.layout.trans_b()
@@ -213,7 +215,8 @@ impl Gemm {
             || self.layout.repeat_n != 0
             || self.layout.k > MAX_FP8_K
             || (!self.layout.fp32 && self.layout.trans_b() && self.input == Input::Bf16))
-            && (!address.is_multiple_of(128) || !(short || packed || is_valid_user_hbm_va(address)))
+            && (!address.is_multiple_of(128)
+                || !(short || b_stat || packed || is_valid_user_hbm_va(address)))
         {
             return Err(Error::Address);
         }
@@ -256,6 +259,12 @@ impl Gemm {
         check_target(tile, self.tile_count(), engine, sob_lbw)?;
         if let rows::Rows::Loop(keep) = self.layout.rows {
             return Ok(self.encode_loop(engine, sob_lbw, keep));
+        }
+        if let rows::Rows::BStationary { band, width_blocks } = self.layout.rows {
+            let width = u32::from(width_blocks) * 256;
+            let col = tile * width;
+            let cols = (self.layout.n - col).min(width);
+            return Ok(self.encode_b_stationary(col, cols, u32::from(band), engine, sob_lbw));
         }
         if self.layout.repeat_n != 0 {
             // Never mix a clipped plane into repeated full-width walks.

@@ -14,9 +14,10 @@ use crate::{
     packets::{
         self, Group, SyncPool,
         dag::{
-            CompactOwner, CompactTrain, Dag, DagCompactPlan, DispatchInfo, EarlyEnd, Fusion,
-            GraphNodes, KernelBinding, MmeContextDmaStats, Node, Operation, OwnerPlan,
-            ParallelGemm, ScheduleReport, Signaling, WindowPolicy, needs_table,
+            CompactOwner, CompactTrain, Dag, DagCompactPlan, DispatchInfo, DynamicBaseLayout,
+            DynamicBaseSlot, EarlyEnd, Fusion, GraphNodes, KernelBinding, MmeContextDmaStats, Node,
+            Operation, OwnerPlan, ParallelGemm, ScheduleReport, Signaling, WindowPolicy,
+            dynamic_bases::PREFIX_STATIC_ECB_OFFSET, needs_table,
         },
         h6::{READBACK_BYTES, VerifiedH6},
     },
@@ -645,6 +646,35 @@ impl PreparedDag {
             && self.compact_table_id.is_some()
             && self.compact_table_id == other.compact_table_id
     }
+
+    /// Declared per-launch dynamic base register slots, or empty for a static
+    /// [`PreparedDag`].
+    pub fn dynamic_slots(&self) -> &[DynamicBaseSlot] {
+        self.graph
+            .dynamic_bases()
+            .map_or(&[], |plan| plan.slots())
+    }
+
+    /// True if this [`PreparedDag`] declares per-launch dynamic base slots
+    /// and must be launched via [`DagSession::run_with_bases`] or
+    /// [`DagSession::run_sequence_with_bases`].
+    pub fn has_dynamic_bases(&self) -> bool {
+        self.graph.dynamic_bases().is_some()
+    }
+
+    /// Which compute engine groups (`[MME, TPC, eDMA]`) reference dynamic base
+    /// slots in this [`PreparedDag`].
+    pub fn dynamic_active_groups(&self) -> [bool; 3] {
+        self.graph
+            .dynamic_bases()
+            .map_or([false; 3], |plan| plan.active_groups())
+    }
+
+    /// Dedicated 4 KiB shared-HBM prefix page holding per-launch
+    /// `QMAN_WR64_BASE_ADDR*` updates and immutable ECBs, if dynamic.
+    pub fn dynamic_prefix_page(&self) -> Option<Span> {
+        self.graph.dynamic_bases().map(|plan| plan.prefix_page())
+    }
 }
 
 fn normalized_compact_cfg(mut cfg: G2cfMmeCtrlV1) -> [u8; G2CF_MME_CTRL_SIZE] {
@@ -1179,6 +1209,20 @@ impl ResidentState {
         space: IndexSpace,
         cache: Cache,
     ) -> Result<Launch> {
+        self.bind_tpc_launch_with_extra(staged, kernel, tensors, scalars, space, cache, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_tpc_launch_with_extra(
+        &self,
+        staged: StagedKernel,
+        kernel: &Authenticated<'_>,
+        tensors: &[Tensor],
+        scalars: &[u32],
+        space: IndexSpace,
+        cache: Cache,
+        extra_buffers: &[Span],
+    ) -> Result<Launch> {
         self.check_healthy()?;
         if staged.owner_id != self.owner_id || !self.staged_kernels.contains(&staged) {
             return Err("foreign or unstaged TPC kernel handle".into());
@@ -1190,13 +1234,15 @@ impl ResidentState {
             self.admit_h6()?;
         }
         for t in tensors {
-            if !self.data_buffers.iter().any(|b| b.contains(t.buffer))
-                || self.overlaps_private(t.buffer)
-            {
+            let in_owned = self.data_buffers.iter().any(|b| b.contains(t.buffer))
+                || extra_buffers.iter().any(|b| b.contains(t.buffer));
+            if !in_owned || self.overlaps_private(t.buffer) {
                 return Err("TPC tensor outside owned resident data buffers".into());
             }
         }
-        let mut owned = self.data_buffers.clone();
+        let mut owned = Vec::with_capacity(self.data_buffers.len() + extra_buffers.len() + 1);
+        owned.extend_from_slice(&self.data_buffers);
+        owned.extend_from_slice(extra_buffers);
         owned.push(staged.span);
         Ok(kernel.bind(&owned, staged.span, tensors, scalars, space, cache)?)
     }
@@ -1262,6 +1308,7 @@ impl ResidentState {
         Ok((first, pages, graph))
     }
 
+    #[cfg(test)]
     fn plan_dag_with_sharing(
         &self,
         input: &GraphNodes<'_>,
@@ -1269,6 +1316,25 @@ impl ResidentState {
         signaling: Signaling,
         share_identical_tables: bool,
         early_end: EarlyEnd,
+    ) -> Result<(usize, usize, Dag, Option<u64>)> {
+        self.plan_dag_with_options(
+            input,
+            pool,
+            signaling,
+            share_identical_tables,
+            early_end,
+            None,
+        )
+    }
+
+    fn plan_dag_with_options(
+        &self,
+        input: &GraphNodes<'_>,
+        pool: &SyncPool,
+        signaling: Signaling,
+        share_identical_tables: bool,
+        early_end: EarlyEnd,
+        dynamic_bases: Option<&DynamicBaseLayout>,
     ) -> Result<(usize, usize, Dag, Option<u64>)> {
         self.check_healthy()?;
         let nodes = input.nodes;
@@ -1300,7 +1366,15 @@ impl ResidentState {
                     .into(),
             );
         }
-        let max_pages = if matches!(signaling, Signaling::Chains) {
+        let max_pages = if dynamic_bases.is_some() {
+            if matches!(signaling, Signaling::Chains) {
+                Dag::chain_pages(nodes)?
+                    .checked_add(1)
+                    .ok_or(packets::PacketError::Length)?
+            } else {
+                Dag::page_count_dynamic(nodes)?
+            }
+        } else if matches!(signaling, Signaling::Chains) {
             Dag::chain_pages(nodes)?
         } else {
             Dag::page_count(nodes)?
@@ -1337,7 +1411,8 @@ impl ResidentState {
             compact.map(|c| c.table_pool),
             signaling,
         )?
-        .with_h6(h6)?;
+        .with_h6(h6)?
+        .with_dynamic_bases(dynamic_bases);
         let mut graph = owner.compile(slot_span)?;
         // The bound picks a run far longer than a windowed image needs.
         // Encode again in the first run that fits the image, so that small
@@ -1351,7 +1426,7 @@ impl ResidentState {
                 ..
             }
         ) {
-            let pages = graph.image().1.len() / PAGE as usize;
+            let pages = graph.command_pages();
             if let Some((first, span)) = self
                 .shared
                 .find_command_slot(pages, false)
@@ -1376,7 +1451,7 @@ impl ResidentState {
             };
             graph.place_compact_table(c.table_pool, table)?;
         }
-        let actual_bytes = graph.image().0.bytes();
+        let actual_bytes = graph.reserved_bytes();
         if actual_bytes == 0
             || !actual_bytes.is_multiple_of(PAGE)
             || actual_bytes > slot_span.bytes()
@@ -1553,7 +1628,7 @@ impl ResidentState {
         }
     }
 
-    fn validate_sequence(&self, programs: &[&PreparedDag]) -> Result<()> {
+    fn validate_sequence_allowing_dynamic(&self, programs: &[&PreparedDag]) -> Result<()> {
         if programs.is_empty() {
             return Err("empty resident DAG sequence".into());
         }
@@ -1561,6 +1636,55 @@ impl ResidentState {
             self.validate_prepared(program)?;
         }
         Ok(())
+    }
+
+    fn validate_sequence(&self, programs: &[&PreparedDag]) -> Result<()> {
+        self.validate_sequence_allowing_dynamic(programs)?;
+        if programs.iter().any(|p| p.has_dynamic_bases()) {
+            return Err(
+                "PreparedDag has dynamic base slots; launch with run_with_bases or run_sequence_with_bases"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_dynamic_bindings(
+        &self,
+        program: &PreparedDag,
+        bases: &[Span],
+    ) -> Result<Option<(Span, Vec<u8>)>> {
+        self.validate_prepared(program)?;
+        let Some(plan) = program.graph.dynamic_bases() else {
+            if !bases.is_empty() {
+                return Err("static PreparedDag accepts no dynamic base bindings".into());
+            }
+            return Ok(None);
+        };
+        if bases.iter().any(|&span| self.overlaps_private(span)) {
+            return Err("dynamic base span overlaps private session reservation".into());
+        }
+        let addrs = plan.validate_launch_bindings(bases, Some(&self.data_buffers))?;
+        if let Some(c) = &self.compact {
+            for (i, (&span, &slot)) in bases.iter().zip(plan.slots()).enumerate() {
+                if (plan.slot_writes() >> i) & 1 != 0 {
+                    let eff = span.subspan(0, slot.bytes)?;
+                    if c.table_slots
+                        .iter()
+                        .any(|ts| overlaps_reserved(&[eff], &ts.passthrough_zero_spans))
+                    {
+                        return Err(
+                            "dynamic base write overlaps a reserved Compact passthrough slot"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        if plan.prefix_increments() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(plan.build_prefix_upload(&addrs)?))
     }
 
     fn release_prepared(&mut self, program: PreparedDag) -> Result<Option<u64>> {
@@ -1734,6 +1858,171 @@ impl DagBinder<'_> {
             c,
             routes,
         )
+    }
+}
+
+/// Checked helper passed into [`DagSession::prepare_dynamic`] closures.
+///
+/// Exposes the declared per-launch dynamic base slots (`QMAN_WR64_BASE_ADDR0..K-1`)
+/// as disjoint prepare-time template [`Span`]s via [`Self::dynamic_span`] and
+/// [`Self::dynamic_subspan`], while keeping all static resident-buffer and
+/// staged-kernel checks intact.
+pub struct DynamicDagBinder<'a> {
+    state: &'a ResidentState,
+    layout: &'a DynamicBaseLayout,
+}
+
+impl DynamicDagBinder<'_> {
+    fn effective_buffers(&self) -> Vec<Span> {
+        let mut all = Vec::with_capacity(self.state.data_buffers.len() + self.layout.slot_count());
+        all.extend_from_slice(&self.state.data_buffers);
+        all.extend_from_slice(self.layout.template_spans());
+        all
+    }
+
+    /// Number of declared dynamic base slots (`1..=16`).
+    pub fn dynamic_slot_count(&self) -> usize {
+        self.layout.slot_count()
+    }
+
+    /// Declared dynamic base slot metadata (`bytes`, `align`) in slot order.
+    pub fn dynamic_slots(&self) -> &[DynamicBaseSlot] {
+        self.layout.slots()
+    }
+
+    /// Return the full prepare-time template [`Span`] for dynamic base `slot`.
+    pub fn dynamic_span(&self, slot: u8) -> Result<Span> {
+        Ok(self.layout.template_span(slot)?)
+    }
+
+    /// Return a bounds-checked subspan at `(byte_offset, byte_len)` inside
+    /// dynamic base `slot`.
+    pub fn dynamic_subspan(&self, slot: u8, byte_offset: u64, byte_len: u64) -> Result<Span> {
+        Ok(self.layout.subspan(slot, byte_offset, byte_len)?)
+    }
+
+    /// True if the owning session currently holds a live verified H6
+    /// installation.
+    pub fn has_h6(&self) -> bool {
+        self.state.has_h6()
+    }
+
+    /// True if the owning session was opened with verified Compact MME
+    /// firmware on both MME ARCs.
+    pub fn has_compact_mme(&self) -> bool {
+        self.state.has_compact_mme()
+    }
+
+    /// Construct a checked TPC [`Launch`] bound to a kernel staged on this
+    /// session and tensors inside resident data buffers or dynamic base slots.
+    pub fn tpc_launch(
+        &self,
+        staged: StagedKernel,
+        kernel: &Authenticated<'_>,
+        tensors: &[Tensor],
+        scalars: &[u32],
+        space: IndexSpace,
+        cache: Cache,
+    ) -> Result<Launch> {
+        self.state.bind_tpc_launch_with_extra(
+            staged,
+            kernel,
+            tensors,
+            scalars,
+            space,
+            cache,
+            self.layout.template_spans(),
+        )
+    }
+
+    /// Construct a checked Compact MME Mode 3 [`CompactTrain`] bound to static
+    /// resident data buffers on this session (Compact MME operands cannot
+    /// reference dynamic base slots).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compact_train(
+        &self,
+        k: u32,
+        n: u32,
+        rows: u32,
+        slots: u32,
+        runs: &[(u32, Input)],
+        a: Span,
+        b: Span,
+        count: u32,
+        stride_bytes: u32,
+        c: Span,
+        routes: Span,
+    ) -> Result<CompactTrain> {
+        self.state.bind_compact_train(
+            k,
+            n,
+            rows,
+            slots,
+            runs,
+            a,
+            b,
+            count,
+            stride_bytes,
+            c,
+            routes,
+        )
+    }
+
+    /// Infer checked producer edges across both static resident buffers and
+    /// dynamic base template slots.
+    pub fn with_data_dependencies(&self, nodes: Vec<Node>) -> Result<Vec<Node>> {
+        self.state.check_healthy()?;
+        Ok(Dag::with_data_dependencies(
+            nodes,
+            &self.effective_buffers(),
+        )?)
+    }
+
+    /// Infer edges for tiled pipelines / tiled windows across static resident
+    /// buffers and dynamic base template slots.
+    pub fn with_tiled_dependencies(&self, nodes: Vec<Node>) -> Result<Vec<Node>> {
+        self.state.check_healthy()?;
+        Ok(Dag::with_tiled_dependencies(
+            nodes,
+            &self.effective_buffers(),
+        )?)
+    }
+
+    /// Infer edges with explicit `reuse` spans across static resident buffers
+    /// and dynamic base template slots.
+    pub fn with_tiled_reuse(&self, nodes: Vec<Node>, reuse: &[Span]) -> Result<Vec<Node>> {
+        self.state.check_healthy()?;
+        Ok(Dag::with_tiled_reuse(
+            nodes,
+            &self.effective_buffers(),
+            reuse,
+        )?)
+    }
+
+    /// Infer parallel GEMM dependencies across static resident buffers and
+    /// dynamic base template slots.
+    pub fn with_parallel_dependencies(
+        &self,
+        nodes: Vec<Node>,
+        pairs: &[ParallelGemm],
+    ) -> Result<Vec<Node>> {
+        self.state.check_healthy()?;
+        Ok(Dag::with_parallel_dependencies(
+            nodes,
+            pairs,
+            &self.effective_buffers(),
+        )?)
+    }
+
+    /// Build a graph with optional overlap at designated adjacent pairs across
+    /// static resident buffers and dynamic base template slots.
+    pub fn with_adjacent_pairs(&self, nodes: Vec<Node>, ordered: &[usize]) -> Result<Vec<Node>> {
+        self.state.check_healthy()?;
+        Ok(Dag::with_adjacent_pairs(
+            nodes,
+            &self.effective_buffers(),
+            ordered,
+        )?)
     }
 }
 
@@ -1957,6 +2246,11 @@ impl DagSession {
     /// Disabling preserves the generation and returns to serial MMIO.
     pub fn set_mme_completion_reports(&mut self, enabled: bool) -> Result<()> {
         self.configure_reports(enabled, false)
+    }
+
+    /// Whether opt-in G2R1 MME completion reports are currently enabled.
+    pub fn mme_completion_reports(&self) -> bool {
+        self.mme.as_ref().is_some_and(Pair::reports_enabled)
     }
 
     /// Longest wait for a completion report, [MME_REPORT_LIMIT](super::MME_REPORT_LIMIT) at first.
@@ -3357,6 +3651,178 @@ impl DagSession {
         )
     }
 
+    /// Validate, compile, upload, and readback-verify a DAG with per-launch
+    /// dynamic base registers (`QMAN_WR64_BASE_ADDR0..K-1`, `1 <= K <= 16`).
+    ///
+    /// Tensor base addresses inside MME, TPC, and eDMA descriptors referencing
+    /// [`DynamicDagBinder::dynamic_span`] / [`DynamicDagBinder::dynamic_subspan`]
+    /// are encoded with Gaudi 2 `PACKET_WREG_64_SHORT` / `PACKET_WREG_64_LONG`
+    /// packets so a single immutable [`PreparedDag`] can serve arbitrary
+    /// per-launch HBM [`Span`]s via [`Self::run_with_bases`] or
+    /// [`Self::run_sequence_with_bases`] with zero Stage-5 ARC firmware changes.
+    pub fn prepare_dynamic(
+        &mut self,
+        slots: &[DynamicBaseSlot],
+        bind: impl FnOnce(&DynamicDagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_dynamic_with(slots, Signaling::PerNode, &[], false, bind)
+    }
+
+    /// Like [`Self::prepare_dynamic`] with [`Self::prepare_grouped`] signaling.
+    pub fn prepare_dynamic_grouped(
+        &mut self,
+        slots: &[DynamicBaseSlot],
+        bind: impl FnOnce(&DynamicDagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_dynamic_with(slots, Signaling::Grouped, &[], false, bind)
+    }
+
+    /// Like [`Self::prepare_dynamic`] with [`Self::prepare_mixed_pipeline`]
+    /// packing.
+    pub fn prepare_dynamic_mixed_pipeline(
+        &mut self,
+        slots: &[DynamicBaseSlot],
+        bind: impl FnOnce(&DynamicDagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_dynamic_with(
+            slots,
+            Signaling::Fused {
+                table: None,
+                depth: self.completion_depth(),
+                policy: Fusion::MixedThroughput,
+            },
+            &[],
+            true,
+            bind,
+        )
+    }
+
+    /// Like [`Self::prepare_dynamic`] with [`Self::prepare_short_programs`]
+    /// MME list packing.
+    pub fn prepare_dynamic_short_programs(
+        &mut self,
+        slots: &[DynamicBaseSlot],
+        bind: impl FnOnce(&DynamicDagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_dynamic_with(
+            slots,
+            Signaling::Fused {
+                table: None,
+                depth: self.completion_depth(),
+                policy: Fusion::ShortPrograms,
+            },
+            &[],
+            true,
+            bind,
+        )
+    }
+
+    /// Like [`Self::prepare_dynamic`] with [`Self::prepare_tiled_windows`]
+    /// multi-window packing.
+    pub fn prepare_dynamic_tiled_windows(
+        &mut self,
+        slots: &[DynamicBaseSlot],
+        bind: impl FnOnce(&DynamicDagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_dynamic_tiled_windows_reusing(slots, &[], bind)
+    }
+
+    /// Like [`Self::prepare_dynamic_tiled_windows`] with explicit `reuse`
+    /// spans (which may lie in static resident buffers or dynamic base slots).
+    pub fn prepare_dynamic_tiled_windows_reusing(
+        &mut self,
+        slots: &[DynamicBaseSlot],
+        reuse: &[Span],
+        bind: impl FnOnce(&DynamicDagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_dynamic_with(
+            slots,
+            Signaling::tiled_windows(self.completion_depth()),
+            reuse,
+            true,
+            bind,
+        )
+    }
+
+    /// Like [`Self::prepare_dynamic`] with [`Self::prepare_edma_pipeline`]
+    /// single-barrier compute eDMA + MME + TPC packing.
+    pub fn prepare_dynamic_edma_pipeline(
+        &mut self,
+        slots: &[DynamicBaseSlot],
+        bind: impl FnOnce(&DynamicDagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.prepare_dynamic_with(
+            slots,
+            Signaling::Fused {
+                table: None,
+                depth: self.completion_depth(),
+                policy: Fusion::EdmaRetire,
+            },
+            &[],
+            true,
+            bind,
+        )
+    }
+
+    fn prepare_dynamic_with(
+        &mut self,
+        slots: &[DynamicBaseSlot],
+        signaling: Signaling,
+        reuse: &[Span],
+        check_chain_pools: bool,
+        bind: impl FnOnce(&DynamicDagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.state.check_healthy()?;
+        if check_chain_pools {
+            self.session.dev.check_chain_pools()?;
+        }
+        self.state.clear_carried_idle();
+        let mut reserved = self.state.hbm.segment_spans();
+        reserved.push(self.state.h6_reserved);
+        reserved.push(self.state.h6_readback);
+        reserved.push(self.state.shared.backing);
+        if let Some(ex) = self.state.exchange_hbm {
+            reserved.push(ex);
+        }
+        if let Some(c) = &self.state.compact {
+            reserved.push(c.table_pool);
+            reserved.push(c.route_backing);
+            reserved.push(c.reset_nop_page);
+        }
+        let layout = DynamicBaseLayout::new(slots, &reserved)?;
+        let effective = {
+            let binder = DynamicDagBinder {
+                state: &self.state,
+                layout: &layout,
+            };
+            binder.effective_buffers()
+        };
+        if !reuse
+            .iter()
+            .all(|r| effective.iter().any(|b| b.contains(*r)))
+        {
+            return Err("reused spans must lie inside owned data buffers or dynamic base slots".into());
+        }
+        let nodes = {
+            let binder = DynamicDagBinder {
+                state: &self.state,
+                layout: &layout,
+            };
+            bind(&binder)?
+        };
+        let input = GraphNodes::plain(&nodes).reusing(reuse);
+        if input.nodes.iter().any(|n| {
+            matches!(
+                n.op,
+                Operation::ExternalSignal(_) | Operation::ExternalWait(_)
+            )
+        }) {
+            return Err(crate::packets::PacketError::UnsupportedExchangePath.into());
+        }
+        let plan = self.plan_resident_with_dynamic(&input, signaling, None, Some(&layout))?;
+        self.stage_resident(plan, None)
+    }
+
     fn prepare_with(
         &mut self,
         signaling: Signaling,
@@ -3401,6 +3867,19 @@ impl DagSession {
         signaling: Signaling,
         flight: Option<FlightBank>,
     ) -> Result<PlannedDag> {
+        self.plan_resident_with_dynamic(input, signaling, flight, None)
+    }
+
+    fn plan_resident_with_dynamic(
+        &self,
+        input: &GraphNodes<'_>,
+        signaling: Signaling,
+        flight: Option<FlightBank>,
+        dynamic_bases: Option<&DynamicBaseLayout>,
+    ) -> Result<PlannedDag> {
+        if dynamic_bases.is_some() && flight.is_some() {
+            return Err("overlapping flights do not support dynamic base registers".into());
+        }
         let second = flight == Some(FlightBank::B);
         let alternate = second.then(|| self.sync.second_pool()).transpose()?;
         let pool = alternate.as_ref().unwrap_or(&self.sync.pool);
@@ -3413,12 +3892,13 @@ impl DagSession {
         } else {
             EarlyEnd::Never
         };
-        let (first_page, pages, graph, shared_table_id) = self.state.plan_dag_with_sharing(
+        let (first_page, pages, graph, shared_table_id) = self.state.plan_dag_with_options(
             input,
             pool,
             signaling,
             self.compact_setup.share_identical_tables,
             early_end,
+            dynamic_bases,
         )?;
         // Sealed Compact run tables may require SRAM B or pitched clips.
         // Reject unsupported bindings before the first table or page upload.
@@ -3429,12 +3909,19 @@ impl DagSession {
         }
         // All legal Compact route arrays share the table's HBM2 window.
         // Remember writes even on graphs prepared before a conflicting table.
+        // Dynamic base writes are checked against live tables at launch time.
         let route_window_writes = if let Some(c) = &self.state.compact {
             let window = c.table_pool.address() >> 28;
-            let writes: Vec<_> = packets::dag::graph_accesses(input, &self.state.data_buffers)?
+            let mut effective_buffers = self.state.data_buffers.clone();
+            if let Some(layout) = dynamic_bases {
+                effective_buffers.extend_from_slice(layout.template_spans());
+            }
+            let writes: Vec<_> = packets::dag::graph_accesses(input, &effective_buffers)?
                 .into_iter()
                 .filter_map(|(s, write)| {
+                    let is_template = dynamic_bases.is_some_and(|l| l.overlaps_any(s));
                     (write
+                        && !is_template
                         && s.address() >> 28 <= window
                         && (s.address() + s.bytes() - 1) >> 28 >= window)
                         .then_some(s)
@@ -3479,6 +3966,14 @@ impl DagSession {
             if self.session.download(span)? != image {
                 return Err("DAG command page readback mismatch".into());
             }
+            if let Some(plan) = graph.dynamic_bases() {
+                let prefix_span = plan.prefix_page();
+                let prefix_image = plan.prefix_ecb_image();
+                self.session.upload(prefix_span, prefix_image)?;
+                if self.session.download(prefix_span)? != prefix_image {
+                    return Err("DAG dynamic base prefix page readback mismatch".into());
+                }
+            }
             if let Some(plan) = graph.compact_plan() {
                 if shared_table_id.is_none() {
                     self.session.upload(plan.table_span, &plan.table_bytes)?;
@@ -3507,8 +4002,9 @@ impl DagSession {
         Ok(prepared)
     }
 
-    /// Re-read a prepared DAG's command pages (and Compact MME run table when
-    /// applicable) from device memory and verify they remain byte-for-byte identical.
+    /// Re-read a prepared DAG's command pages (and Compact MME run table /
+    /// immutable dynamic-base prefix ECB tail when applicable) from device
+    /// memory and verify they remain byte-for-byte identical.
     pub fn verify_program(&mut self, program: &PreparedDag) -> Result<()> {
         self.state.validate_prepared(program)?;
         self.state.clear_carried_idle();
@@ -3523,6 +4019,22 @@ impl DagSession {
         if data != image {
             self.state.taint();
             return Err("DAG command image changed after execution".into());
+        }
+        if let Some(plan) = program.graph.dynamic_bases() {
+            let prefix = match self.session.download(plan.prefix_page()) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.state.taint();
+                    return Err(e);
+                }
+            };
+            let expected = plan.prefix_ecb_image();
+            if prefix.len() != expected.len()
+                || prefix[PREFIX_STATIC_ECB_OFFSET..] != expected[PREFIX_STATIC_ECB_OFFSET..]
+            {
+                self.state.taint();
+                return Err("DAG dynamic base prefix ECB changed after execution".into());
+            }
         }
         if let Some(plan) = program.graph.compact_plan() {
             let tbl = match self.session.download(plan.table_span) {
@@ -3737,6 +4249,119 @@ impl DagSession {
         self.state
             .store_carried_idle(self.compact_setup.carry_verified_idle_state, drained);
         Ok(report)
+    }
+
+    /// Execute a [`PreparedDag`] after binding concrete caller-owned HBM
+    /// [`Span`]s to its declared dynamic base register slots
+    /// (`QMAN_WR64_BASE_ADDR0..K-1`).
+    ///
+    /// Fails closed before issuing any DMA upload or doorbell if any `Span` is
+    /// unowned, non-HBM, misaligned, smaller than its declared slot size, or
+    /// aliases a written dynamic or static buffer. Synchronously uploads the
+    /// per-launch base-load prefix payload (`<= 760` bytes) to the program's
+    /// dedicated prefix page, executes the broadcast `WREG_BULK 0xa900` +
+    /// H6-3262 `QmanDelay` prefix dispatch ahead of the immutable DAG body,
+    /// and drains synchronously to exact V3 completion.
+    pub fn run_with_bases(
+        &mut self,
+        program: &PreparedDag,
+        bases: &[Span],
+    ) -> Result<RunReport> {
+        let (report, _) = self.run_with_bases_inner::<false>(program, bases)?;
+        Ok(report)
+    }
+
+    /// Like [`Self::run_with_bases`], returning host phase timings.
+    pub fn run_with_bases_profiled(
+        &mut self,
+        program: &PreparedDag,
+        bases: &[Span],
+    ) -> Result<(RunReport, RunProfile)> {
+        self.run_with_bases_inner::<true>(program, bases)
+    }
+
+    fn run_with_bases_inner<const PROFILE: bool>(
+        &mut self,
+        program: &PreparedDag,
+        bases: &[Span],
+    ) -> Result<(RunReport, RunProfile)> {
+        let start = PROFILE.then(Instant::now);
+        self.state.validate_sequence_allowing_dynamic(&[program])?;
+        self.validate_execution_capacity::<false>(&[program])?;
+        let prefix_upload = self.state.validate_dynamic_bindings(program, bases)?;
+        let validation = start.map_or(Duration::ZERO, |t| t.elapsed());
+        let prior = self
+            .state
+            .take_carried_idle(self.compact_setup.carry_verified_idle_state);
+        if let Some((upload_span, upload_bytes)) = prefix_upload {
+            self.session
+                .upload(upload_span, &upload_bytes)
+                .inspect_err(|_| self.taint_and_restore())?;
+        }
+        let (report, drained, mut profile) = self.run_validated::<PROFILE>(
+            program,
+            &program.graph,
+            prior,
+            false,
+            Session::encode_graph,
+        )?;
+        self.state
+            .store_carried_idle(self.compact_setup.carry_verified_idle_state, drained);
+        profile.validation = validation;
+        Ok((report, profile))
+    }
+
+    /// Execute a nonempty ordered sequence of `(PreparedDag, &[Span])` pairs,
+    /// validating every handle and every per-launch dynamic base binding
+    /// upfront before issuing any upload or doorbell.
+    ///
+    /// Each step drains synchronously before the next step updates its
+    /// `QMAN_WR64_BASE_ADDR*` prefix page, guaranteeing zero overlap or race
+    /// on shared QMAN base registers across steps (including repeated launches
+    /// of the same [`PreparedDag`] with different concrete HBM [`Span`]s).
+    /// Static programs may be mixed in the same sequence by passing `&[]`.
+    pub fn run_sequence_with_bases(
+        &mut self,
+        steps: &[(&PreparedDag, &[Span])],
+    ) -> Result<Vec<RunReport>> {
+        if steps.is_empty() {
+            return Err("empty resident DAG sequence".into());
+        }
+        let programs: Vec<&PreparedDag> = steps.iter().map(|&(p, _)| p).collect();
+        self.state.validate_sequence_allowing_dynamic(&programs)?;
+        self.validate_execution_capacity::<false>(&programs)?;
+        let mut uploads = Vec::with_capacity(steps.len());
+        for &(program, bases) in steps {
+            uploads.push(self.state.validate_dynamic_bindings(program, bases)?);
+        }
+        let mut reports = Vec::with_capacity(steps.len());
+        let mut prior = self
+            .state
+            .take_carried_idle(self.compact_setup.carry_verified_idle_state);
+        for (i, (&(program, _), prefix_upload)) in steps.iter().zip(uploads).enumerate() {
+            if let Some((upload_span, upload_bytes)) = prefix_upload {
+                self.session
+                    .upload(upload_span, &upload_bytes)
+                    .inspect_err(|_| self.taint_and_restore())
+                    .map_err(|e| RouteRefusal::at(e, i))?;
+            }
+            let (report, drained, _) = self
+                .run_validated::<false>(
+                    program,
+                    &program.graph,
+                    prior,
+                    i > 0,
+                    Session::encode_graph,
+                )
+                .map_err(|e| RouteRefusal::at(e, i))?;
+            reports.push(report);
+            prior = Some(drained);
+        }
+        if let Some(drained) = prior {
+            self.state
+                .store_carried_idle(self.compact_setup.carry_verified_idle_state, drained);
+        }
+        Ok(reports)
     }
 
     /// Execute a nonempty ordered slice, including repeats, with a separate
@@ -3980,21 +4605,26 @@ impl DagSession {
             let mut previous = None;
             let (ccb, prefix) = encode(&self.session, commands)?;
             profile.encoding = elapsed();
-            let mut start = 0;
+            let extra = commands.dynamic_prefix_increments();
+            let mut start = 0u32;
+            let mut submitted = 0u32;
             // The following CCBs were encoded using this exact CG configuration.
             let depth = self.session.compute.state.sos_num;
             let cg = self.session.compute.completion();
             for (i, (part, w)) in prefix.into_iter().zip(&commands.windows).enumerate() {
+                let credits = (w.end - start) + if i == 0 { extra } else { 0 };
                 let timing = self
                     .session
                     .compute
-                    .submit(&self.session.dev, part, w.end - start)?;
+                    .submit(&self.session.dev, part, credits)?;
+                start = w.end;
+                submitted += credits;
                 if PROFILE {
                     if let Some(boundary) = previous {
                         profile.inter_window_gap += timing.submitted.duration_since(boundary);
                     }
                     previous = Some(timing.completed);
-                    observe((w.end, timing));
+                    observe((submitted, timing));
                 }
                 let current = self.session.compute.completion();
                 if depth != self.session.compute.state.sos_num
@@ -4004,7 +4634,6 @@ impl DagSession {
                 {
                     return Err("compute completion configuration changed between windows".into());
                 }
-                start = w.end;
                 doorbell += timing.doorbell;
                 drained += timing.drained;
                 profile.submission += elapsed();
@@ -4032,7 +4661,7 @@ impl DagSession {
             let timing = self.session.compute.submit(
                 &self.session.dev,
                 ccb,
-                program.graph.increments() - start,
+                program.graph.increments() - submitted,
             )?;
             if let Some(boundary) = previous {
                 profile.inter_window_gap += timing.submitted.duration_since(boundary);
@@ -4180,6 +4809,7 @@ pub(super) mod tests {
     mod budget;
     mod capacity;
     mod compact_windows;
+    mod dynamic_bases;
     mod host_compile;
     mod page_bound;
     mod table_pool;

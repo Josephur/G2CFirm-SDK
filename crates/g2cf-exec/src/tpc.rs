@@ -44,6 +44,36 @@ pub const COPY_BYTES: u64 = WIDTH as u64 * ROWS as u64 * 2;
 /// Reserve a complete aligned instruction prefetch window in shared HBM.
 pub const KERNEL_BYTES: u64 = 64 * 1024;
 
+// Tier B: `TPCProgramHeader::partialStore` in `tpc_kernels/include/tpc_elf_api.hpp`
+// (`#pragma pack(push, 1)`): little-endian `uint16_t` tensor bitmask at bytes 42..44
+// inside the 262-byte `.tpc_metadata` binary section (`TPCMetadataSectionSize = 262`
+// in `tpc_llvm` `TPCMetadataSection.cpp`, where earlier versions zero-fill bytes 30..262).
+const TPC_METADATA_PARTIAL_STORE_OFFSET: usize = 42;
+const TPC_METADATA_MIN_BYTES: usize = TPC_METADATA_PARTIAL_STORE_OFFSET + 2;
+
+/// Validate a binary `.tpc_metadata` section before loading a TPC ELF.
+///
+/// Direct-SCAL TPC launches program fixed `TENSOR_CONFIG` fields without
+/// applying per-tensor `.tpc_metadata` `partialStore` bitmasks. On Gaudi 2
+/// silicon, kernels using `ST_TNSR_SQZ` (`partialStore != 0`) can pass
+/// `libtpcsim` yet silently diverge on hardware, and Gaudi 2 (Gen4) lacks
+/// `ST_TNSR_SQZ_FLUSH` / `SW_FLUSH`. Fails closed with
+/// [`PacketError::Length`] if the section is truncated below the
+/// `partialStore` field (44 bytes) and [`PacketError::PartialStore`] if any
+/// `partialStore` bit is set.
+pub fn check_tpc_metadata(metadata: &[u8]) -> Result<(), PacketError> {
+    let bytes: [u8; 2] = metadata
+        .get(TPC_METADATA_PARTIAL_STORE_OFFSET..TPC_METADATA_MIN_BYTES)
+        .ok_or(PacketError::Length)?
+        .try_into()
+        .map_err(|_| PacketError::Length)?;
+    let partial_store = u16::from_le_bytes(bytes);
+    if partial_store != 0 {
+        return Err(PacketError::PartialStore(partial_store));
+    }
+    Ok(())
+}
+
 const TEXT_BYTES: usize = 1120;
 const TEXT_SHA384: [u8; 48] = [
     0x29, 0x7a, 0xfe, 0xfc, 0x3b, 0xe9, 0x41, 0x83, 0xe3, 0x33, 0x94, 0x56, 0x6f, 0xe2, 0x03, 0xed,
@@ -115,6 +145,9 @@ fn pointer(out: &mut Vec<u32>, reg: u32, slot: u32) {
 
 fn tensor(out: &mut Vec<u32>, base: u32, t: &Tensor, element: Element) {
     // CFG_QM_TENSOR_n. The low/high base words are already populated.
+    // Direct-SCAL TPC launches emit fixed TENSOR_CONFIG fields without applying
+    // `.tpc_metadata` `partialStore` bitmasks (e.g. `ST_TNSR_SQZ`); ELF loads
+    // fail closed in `check_tpc_metadata` / `Kernel::elf` when `partialStore != 0`.
     write(out, base + 8, 0, MB); // padding value
     let last = t.size.iter().rposition(|&size| size > 1).unwrap_or(0) as u32;
     let config = element as u32 | (0x1f << 8) | (last << 16);
@@ -232,6 +265,23 @@ fn encode(
     fetch: Option<Fetch>,
     small_vlm: bool,
 ) -> (Vec<u32>, usize) {
+    let (out, prefetch_words, _) =
+        encode_with_bases(kernel, entry, tensors, operands, scalars, fetch, small_vlm, None)
+            .expect("static TPC encode is infallible");
+    (out, prefetch_words)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_with_bases(
+    kernel: u64,
+    entry: u32,
+    tensors: &[Tensor],
+    operands: &[Operand],
+    scalars: &[u32],
+    fetch: Option<Fetch>,
+    small_vlm: bool,
+    bases: Option<&crate::packets::dag::DynamicBaseLayout>,
+) -> Result<(Vec<u32>, usize, bool), PacketError> {
     let mut out = Vec::with_capacity(50 + 26 * tensors.len() + 2 * scalars.len());
     if let Some(width) = fetch {
         prefetch(&mut out, kernel, width);
@@ -239,12 +289,31 @@ fn encode(
     }
     let prefetch_words = out.len();
     absolute(&mut out, 0xbae4, kernel + u64::from(entry));
+    let mut used_dynamic = false;
     for (i, (t, operand)) in tensors.iter().zip(operands).enumerate() {
         let reg = tensor_base(i);
-        absolute(&mut out, reg, t.buffer.address());
+        if let Some(layout) = bases {
+            if let Some(dyn_ref) = layout.resolve_span(t.buffer)? {
+                let pkt = g2cf_proto::qman::encode_wreg64_auto(
+                    reg as u16,
+                    dyn_ref.slot,
+                    dyn_ref.offset,
+                    false,
+                    false,
+                    true,
+                )
+                .map_err(|_| PacketError::Address)?;
+                out.extend_from_slice(pkt.as_slice());
+                used_dynamic = true;
+            } else {
+                absolute(&mut out, reg, t.buffer.address());
+            }
+        } else {
+            absolute(&mut out, reg, t.buffer.address());
+        }
         tensor(&mut out, reg, t, operand.element());
     }
-    (finish(out, scalars, small_vlm), prefetch_words)
+    Ok((finish(out, scalars, small_vlm), prefetch_words, used_dynamic))
 }
 
 fn finish(mut out: Vec<u32>, scalars: &[u32], small_vlm: bool) -> Vec<u32> {
@@ -365,6 +434,22 @@ mod tests {
             }
             assert!(build(DST, SRC, SRC - KERNEL_BYTES).is_ok());
         }
+    }
+
+    #[test]
+    fn tpc_metadata_partial_store_guard() {
+        let mut meta = [0u8; 262];
+        meta[..4].copy_from_slice(&20u32.to_le_bytes()); // version 20
+        assert_eq!(check_tpc_metadata(&meta), Ok(()));
+        assert_eq!(check_tpc_metadata(&meta[..43]), Err(PacketError::Length));
+        meta[42..44].copy_from_slice(&0x0004u16.to_le_bytes());
+        let err = check_tpc_metadata(&meta).unwrap_err();
+        assert_eq!(err, PacketError::PartialStore(0x0004));
+        let msg = err.to_string();
+        assert!(msg.contains("partialStore=0x0004"));
+        assert!(msg.contains("ST_TNSR_SQZ"));
+        assert!(msg.contains("TENSOR_CONFIG"));
+        assert!(msg.contains("ST_TNSR_SQZ_FLUSH"));
     }
 }
 

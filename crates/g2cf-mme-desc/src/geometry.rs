@@ -141,6 +141,7 @@ impl Layout {
             Rows::Loop(_) => return (m, self.n),
             Rows::Diagonal => return (256, self.n),
             Rows::Panel { height, width, .. } => return (height as u32, width as u32),
+            Rows::BStationary { width_blocks, .. } => return (m, (width_blocks as u32) * 256),
         }
         let [a, b, c] = self.strides;
         if !self.fp32 && !self.trans_b() && self.k == K && self.n == N && a == K && b == N && c == N

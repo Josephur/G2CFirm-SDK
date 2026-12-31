@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Dense native FP32 inputs and output, with the batch traversed by the MME.
 
-use super::{
-    BLayout, Descriptor, Error, Fp32Matrix, check_target, is_valid_user_hbm_va, matrix_end,
-};
+use super::{BLayout, Descriptor, Error, Fp32Matrix, check_target, matrix_end};
 use core::fmt;
 
 /// A binding failure before any work is issued.
@@ -23,7 +21,7 @@ impl fmt::Display for DenseF32Error {
             Self::Count => "expected 1 to 256 FP32 matrices, or a multiple of 8 up to 1024",
             Self::Shape => "each FP32 batch dimension M, K and N must be 64 or 128",
             Self::Stride => "FP32 batch requires tightly packed rows",
-            Self::Address => "expected a 128-byte aligned stack inside user HBM",
+            Self::Address => "expected a 128-byte aligned stack inside user HBM or device SRAM",
             Self::Capacity => "insufficient capacity for the complete FP32 stack",
             Self::Overlap => "FP32 output stack overlaps an input",
         })
@@ -121,8 +119,8 @@ impl DenseF32Batch {
     /// M×K, B as K×N (Kn) or N×K (Nk), C as M×N. Stack consecutive
     /// row-major matrices without gaps or broadcasts.
     ///
-    /// The three 128-byte aligned user HBM views must each cover their
-    /// entire stack. A and B are read-only and may coincide. C must be
+    /// The three 128-byte aligned user HBM or device SRAM views must each cover
+    /// their entire stack. A and B are read-only and may coincide. C must be
     /// disjoint from both, including across members. The caller remains
     /// responsible for allocation ownership, physical aliases and lifetime.
     pub fn new(
@@ -182,7 +180,7 @@ impl DenseF32Batch {
             if view.bytes < size {
                 return Err(DenseF32Error::Capacity);
             }
-            if !is_valid_user_hbm_va(address) || matrix_end(address, view.bytes, 128).is_err() {
+            if matrix_end(address, view.bytes, 128).is_err() {
                 return Err(DenseF32Error::Address);
             }
         }

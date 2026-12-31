@@ -168,8 +168,17 @@ pub(crate) struct LaunchSequence<'a> {
 
 impl<'a> LaunchSequence<'a> {
     pub(crate) fn append(&mut self, t: &'a Launch, words: &mut Vec<u32>) -> Result<(), Error> {
+        self.append_with_bases(t, words, None).map(|_| ())
+    }
+
+    pub(crate) fn append_with_bases(
+        &mut self,
+        t: &'a Launch,
+        words: &mut Vec<u32>,
+        bases: Option<&crate::packets::dag::DynamicBaseLayout>,
+    ) -> Result<bool, Error> {
         let mut covered = t.active_boxes();
-        if let Some(p) = self.previous {
+        let used = if let Some(p) = self.previous {
             let reuse = p.entry.is_some()
                 && t.entry.is_some()
                 && p.code == t.code
@@ -178,17 +187,22 @@ impl<'a> LaunchSequence<'a> {
                 && (t.context[15] & 0xff) == 0
                 && !p.prefetch_on_growth
                 && !t.prefetch_on_growth;
-            if reuse {
-                words.extend(t.program_after_covered(p, self.covered)?);
+            let (prog, used) = if reuse {
+                let res = t.program_after_covered_with_bases(p, self.covered, bases)?;
                 covered = covered.max(self.covered);
+                res
             } else {
-                words.extend(t.program_after(p)?);
-            }
+                t.program_after_covered_with_bases(p, p.active_boxes(), bases)?
+            };
+            words.extend(prog);
+            used
         } else {
-            words.extend_from_slice(t.program());
-        }
+            let (prog, used) = t.program_with_bases(bases)?;
+            words.extend(prog);
+            used
+        };
         self.covered = covered;
         self.previous = Some(t);
-        Ok(())
+        Ok(used)
     }
 }

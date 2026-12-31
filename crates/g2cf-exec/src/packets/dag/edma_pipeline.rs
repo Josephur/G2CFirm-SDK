@@ -372,6 +372,55 @@ impl Dag {
         if banks.is_empty() || banks.len() > MAX_BANKS || banks.len() != targets.len() {
             return Err(PacketError::Job);
         }
+        let any_dynamic = match self.compile_bases.as_ref() {
+            Some(bases) => {
+                let mut hit = false;
+                for bank in banks {
+                    if bank.transfer.touches_dynamic(bases)? {
+                        hit = true;
+                    }
+                }
+                hit
+            }
+            None => false,
+        };
+        let mut programs: [Vec<u32>; RANKS] = std::array::from_fn(|_| Vec::new());
+        if any_dynamic {
+            let bases = self.compile_bases.as_ref().ok_or(PacketError::Job)?;
+            for program in programs.iter_mut() {
+                edma::push_edma_core_ctx_init(program)?;
+            }
+            for (bank_idx, bank) in banks.iter().enumerate() {
+                for &dep_bank in &bank.intra_deps {
+                    let monitor = pool.monitor_plan(
+                        EDMA_SOBS[dep_bank],
+                        FIRST_MON,
+                        targets[dep_bank],
+                        Group::Edma,
+                        None,
+                    )?;
+                    for (rank, program) in programs.iter_mut().enumerate() {
+                        program.extend(pool.arm_message(&monitor, rank));
+                        program.extend(qman_fence3());
+                    }
+                }
+                for (rank, program) in programs.iter_mut().enumerate() {
+                    for i in 0..bank.transfer.packets() {
+                        if let Some((src, dst, bytes)) = bank.transfer.slice(rank, i) {
+                            edma::push_edma_core_ctx_copy(program, src, dst, bytes, bases)?;
+                        }
+                    }
+                    program.extend(pool.signal(EDMA_SOBS[bank_idx])?);
+                }
+            }
+            edma::equalize_rank_programs(&mut programs)?;
+            let n = u32::try_from(programs[0].len().checked_mul(4).ok_or(PacketError::Length)?)
+                .map_err(|_| PacketError::Length)?;
+            engine::check_program_length(n)?;
+            self.dynamic_active_groups |= dynamic_bases::GROUP_BIT_EDMA;
+            return self.stage_edma_programs(n, &programs);
+        }
+
         let mut total_words = 0usize;
         for bank in banks {
             let words = bank
@@ -405,8 +454,9 @@ impl Dag {
         };
         job.validate()?;
 
-        let mut programs: [Vec<u32>; RANKS] =
-            std::array::from_fn(|_| Vec::with_capacity(total_words));
+        for program in programs.iter_mut() {
+            program.reserve(total_words);
+        }
         for (bank_idx, bank) in banks.iter().enumerate() {
             for &dep_bank in &bank.intra_deps {
                 let monitor = pool.monitor_plan(

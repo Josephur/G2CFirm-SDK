@@ -34,9 +34,9 @@ use std::fmt;
 /// [`ExchangePlan`].
 pub const DEFAULT_STRIPE_CUTOFF_BYTES: u32 = 8192;
 
-/// Maximum payload bytes per peer in a single exchange (`16 MiB`), supporting
-/// large contiguous block transfers (including 9 MiB / 9 MB per-peer steps).
-pub const MAX_EXCHANGE_BYTES: u32 = 16 << 20;
+/// Maximum payload bytes per peer in a single exchange (`64 MiB`), supporting
+/// large contiguous block transfers across 1-port or 3-port striped links.
+pub const MAX_EXCHANGE_BYTES: u32 = 64 << 20;
 
 /// Maximum resident exchange programs per port in the NIC ARC directory.
 pub const MAX_RESIDENT_PROGRAMS: usize = g2cf_proto::network::prog::PROG_SLOTS as usize;

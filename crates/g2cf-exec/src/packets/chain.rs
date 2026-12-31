@@ -4,8 +4,7 @@
 //! An independent pair of jobs does not provide these ordering guarantees.
 
 use super::{
-    Ccb, Completion, Group, Job, PacketError, Result, core_span, engine, mme_context, mme_program,
-    tpc_ecb,
+    Ccb, Completion, Group, Job, PacketError, Result, core_span, engine, mme_context, tpc_ecb,
 };
 use crate::{
     arena::{Arena, Span},
@@ -241,6 +240,19 @@ impl MmeTpcMme {
         gates: &[Vec<u32>; 2],
         combined: bool,
     ) -> Result<Self> {
+        Self::encode_with_bases(commands, first, launch, last, gates, combined, None)
+            .map(|(c, _)| c)
+    }
+
+    pub(super) fn encode_with_bases(
+        commands: Span,
+        first: &Gemm,
+        launch: &Launch,
+        last: &Gemm,
+        gates: &[Vec<u32>; 2],
+        combined: bool,
+        bases: Option<&super::dag::DynamicBaseLayout>,
+    ) -> Result<(Self, u8)> {
         let base = commands.address();
         if !base.is_multiple_of(PAGE as u64)
             || commands.bytes() != Self::COMMAND_BYTES
@@ -256,15 +268,37 @@ impl MmeTpcMme {
         {
             return Err(PacketError::Length);
         }
-        let prefix = (gates[0].len() * 4) as u32;
+        let mut active_groups = 0u8;
         let mut program = Vec::with_capacity(CONTEXT / 4);
+        let mut sizes = [0u32; 2];
         for (engine, gate) in gates.iter().enumerate() {
+            let start0 = program.len();
             program.extend_from_slice(gate);
-            for gemm in [first, last] {
-                let desc = gemm
-                    .descriptor(0, engine as u32, 0)
-                    .map_err(|_| PacketError::Job)?;
-                program.extend(mme_program(desc.words())?);
+            let desc0 = first
+                .descriptor(0, engine as u32, 0)
+                .map_err(|_| PacketError::Job)?;
+            let (enc0, used0) = engine::mme_program_with_bases(desc0.words(), bases)?;
+            if used0 {
+                active_groups |= super::dag::dynamic_bases::GROUP_BIT_MME;
+            }
+            program.extend(enc0);
+            let size0 = ((program.len() - start0) * 4) as u32;
+
+            let start1 = program.len();
+            let desc1 = last
+                .descriptor(0, engine as u32, 0)
+                .map_err(|_| PacketError::Job)?;
+            let (enc1, used1) = engine::mme_program_with_bases(desc1.words(), bases)?;
+            if used1 {
+                active_groups |= super::dag::dynamic_bases::GROUP_BIT_MME;
+            }
+            program.extend(enc1);
+            let size1 = ((program.len() - start1) * 4) as u32;
+
+            if engine == 0 {
+                sizes = [size0, size1];
+            } else if sizes != [size0, size1] {
+                return Err(PacketError::Length);
             }
         }
         // Tier B gaudi2_arc_eng_packets.h, virt_sob_ids_t, mme_wd_ctxt_t
@@ -274,16 +308,20 @@ impl MmeTpcMme {
         let tpc = producer_wait(launch);
         consumer[1] |= 1 << 24; // wait on the TPC group
         consumer[2] = 1 << 5; // TPC SOB offset 0, threshold 32
-        let tpc_bytes = std::mem::size_of_val(launch.program()) as u32;
+        let (tpc_prog, used_tpc) = launch.program_with_bases(bases)?;
+        if used_tpc {
+            active_groups |= super::dag::dynamic_bases::GROUP_BIT_TPC;
+        }
+        let tpc_bytes = std::mem::size_of_val(tpc_prog.as_slice()) as u32;
         let mut image = vec![0; Self::COMMAND_BYTES as usize];
         let (mme_page, tpc_page) = image.split_at_mut(PAGE);
         write_words(&mut mme_page[..CONTEXT], &program)?;
         write_words(&mut mme_page[CONTEXT..ECB], &[producer, consumer].concat())?;
         write_words(
             &mut mme_page[ECB..],
-            &engine::mme_pair_ecb(prefix, combined),
+            &engine::mme_pair_ecb_sized(sizes, combined),
         )?;
-        write_words(&mut tpc_page[..CONTEXT], launch.program())?;
+        write_words(&mut tpc_page[..CONTEXT], &tpc_prog)?;
         write_words(&mut tpc_page[CONTEXT..ECB], &tpc)?;
         write_words(&mut tpc_page[ECB..], &tpc_ecb(tpc_bytes)?)?;
 
@@ -297,17 +335,20 @@ impl MmeTpcMme {
             completions: group.expected_completions(),
         };
         let jobs = [
-            job(Group::Mme, base, 2 * 736 + prefix),
+            job(Group::Mme, base, sizes[0] + sizes[1]),
             job(Group::Tpc, base + PAGE as u64, tpc_bytes),
         ];
         for job in jobs {
             job.validate()?;
         }
-        Ok(Self {
-            commands,
-            image,
-            jobs,
-        })
+        Ok((
+            Self {
+                commands,
+                image,
+                jobs,
+            },
+            active_groups,
+        ))
     }
 
     // One MSG_LONG and one FENCE per predecessor on both MME CPs.

@@ -30,7 +30,7 @@
 //! Register all cards together with [ExchangeSession::register]. Each of 24
 //! slots holds up to 512 exchanges, including an extra closing exchange on
 //! odd counts. Use the session's HBM or SRAM (excluding the top 2 KiB), up to
-//! 8 MiB per shard, with addresses and lengths divisible by 16. TPC views need
+//! 64 MiB per shard, with addresses and lengths divisible by 16. TPC views need
 //! 128-byte alignment. Keep sends immutable through the next wait (through drain for the
 //! last send). Finish receive readers before the signal preceding reuse.
 //! Explicitly enable the inter-step barrier for reuse across program tails.
@@ -157,7 +157,7 @@ use crate::{
         MAX_RESIDENT_PROGRAMS, Node, OwnerPlan, PlanPort, Signaling,
         ProgramBoundarySpans, validate_cross_step_receive_reuse, verify_matching_schedule_digests,
     }},
-    runtime::dag::{DagBinder, DagConfig, DagSession, PreparedDag, ResidentBuffer, RunReport, StagedKernel},
+    runtime::dag::{CompactSetupPolicy, DagBinder, DagConfig, DagSession, PreparedDag, ResidentBuffer, RunReport, StagedKernel},
     tpc::Authenticated,
 };
 use g2cf_proto::network::sm2::SM2_BASE_64;
@@ -563,7 +563,7 @@ trait SessionFabric: ProgExchangeFabric {
         active: &mut Option<u64>,
     ) -> Result<bool>;
     fn verify_compute(
-        &self,
+        &mut self,
         card: usize,
         target: u64,
         image: &ExchangeImage,
@@ -615,14 +615,14 @@ impl SessionFabric for LiveProgExchangeFabric {
     }
 
     fn verify_compute(
-        &self,
+        &mut self,
         card: usize,
         target: u64,
         image: &ExchangeImage,
         baseline: &Self::Baseline,
     ) -> Result<()> {
         self.cards[card]
-            .dag()?
+            .dag_mut()?
             .verify_exchange(target, image.graph(), *baseline)
     }
 
@@ -1196,9 +1196,11 @@ impl ExchangeSession {
             ExchangeMemory::offline_for_cards(allocation,modules.len())?;
             topology.check_shared_layout(tables.address() as u32,tables.bytes(),false)?;
         }
-        let compact = crate::runtime::collective::nic_card::verify_joined_images(modules.len())?;
-        if sessions.iter().any(|d| d.has_compact_mme() != compact) {
-            return Err("joined MME image changed between open and join".into());
+        let joined = crate::runtime::collective::nic_card::verify_joined_images(modules.len())?;
+        for dag in &sessions {
+            if dag.has_compact_mme() != joined.compact || dag.exchange_wide()? != joined.wide {
+                return Err("joined MME or wide shared configuration changed between open and join".into());
+            }
         }
         let current = discover_cards_sysfs()?;
         for dag in &mut sessions {
@@ -1355,6 +1357,39 @@ impl ExchangeSession {
     pub fn prepare_local(&mut self, card: usize, bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>)
         -> Result<PreparedDag> {
         self.local(card,|d| d.prepare(bind))
+    }
+
+    /// Prepare ordinary multi-window tiled single-card work with explicit scratch reuse
+    /// while idle (matching [`DagSession::prepare_tiled_windows_reusing`]).
+    pub fn prepare_local_tiled_windows_reusing(
+        &mut self,
+        card: usize,
+        reuse: &[Span],
+        bind: impl FnOnce(&DagBinder<'_>) -> Result<Vec<Node>>,
+    ) -> Result<PreparedDag> {
+        self.local(card, |d| d.prepare_tiled_windows_reusing(reuse, bind))
+    }
+
+    /// Enable or disable G2R1 MME completion reports on one Compact card while idle.
+    pub fn set_mme_completion_reports(&mut self, card: usize, enabled: bool) -> Result<()> {
+        self.local(card, |d| d.set_mme_completion_reports(enabled))
+    }
+
+    /// Whether G2R1 MME completion reports are currently enabled on `card`.
+    pub fn mme_completion_reports(&self, card: usize) -> Result<bool> {
+        self.idle()?;
+        Ok(self.card(card)?.mme_completion_reports())
+    }
+
+    /// Active [`CompactSetupPolicy`] on `card`.
+    pub fn compact_setup_policy(&self, card: usize) -> Result<CompactSetupPolicy> {
+        self.idle()?;
+        Ok(self.card(card)?.compact_setup_policy())
+    }
+
+    /// Configure [`CompactSetupPolicy`] on one Compact card while idle.
+    pub fn set_compact_setup_policy(&mut self, card: usize, policy: CompactSetupPolicy) -> Result<()> {
+        self.local(card, |d| d.set_compact_setup_policy(policy))
     }
 
     /// Run an ordinary program prepared before or after joining.
@@ -1679,6 +1714,12 @@ impl Drop for ExchangeSession {
 }
 
 pub(super) mod model;
+mod participant;
 pub(super) mod trace;
 #[cfg(test)]
 mod audit_tests;
+
+pub use participant::{
+    ExchangeParticipant, RANK_CONNECT_INFO_BYTES, RANK_CONNECT_INFO_MAGIC,
+    RANK_CONNECT_INFO_VERSION, RankConnectInfo,
+};

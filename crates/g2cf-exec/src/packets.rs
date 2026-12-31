@@ -75,6 +75,13 @@ pub enum PacketError {
     /// auto-incrementing local access through the register follows it
     /// directly. Names both byte offsets.
     StaleAddress(crate::tpc::StaleAddress),
+    /// The TPC ELF's `.tpc_metadata` section sets a non-zero `partialStore`
+    /// tensor bitmask (for example from `ST_TNSR_SQZ`, `st_tnsr_partial`, or
+    /// `st_g`). Direct-SCAL TPC launches program fixed `TENSOR_CONFIG` fields
+    /// without applying `.tpc_metadata` `partialStore` bitmasks, and Gaudi 2
+    /// (Gen4) lacks `ST_TNSR_SQZ_FLUSH` / `SW_FLUSH`, so such kernels can pass
+    /// simulation yet silently diverge on silicon.
+    PartialStore(u16),
     /// This DAG compilation path does not support external exchange nodes
     /// (`Operation::ExternalSignal` / `Operation::ExternalWait`).
     UnsupportedExchangePath,
@@ -105,6 +112,15 @@ impl fmt::Display for PacketError {
                      follows a write of S{0} at byte {2:#x} and would use the old value; put \
                      another instruction between them",
                     p.register, p.reader, p.writer
+                );
+            }
+            Self::PartialStore(mask) => {
+                return write!(
+                    f,
+                    "TPC ELF .tpc_metadata sets partialStore={mask:#06x} (e.g. ST_TNSR_SQZ / \
+                     partial store), which is unsupported on Direct-SCAL TPC loads: TENSOR_CONFIG \
+                     uses fixed fields without applying partialStore metadata and Gaudi 2 (Gen4) \
+                     lacks ST_TNSR_SQZ_FLUSH / SW_FLUSH"
                 );
             }
             Self::Alignment => "invalid CCB alignment or byte PI",

@@ -53,7 +53,7 @@ fn resident_sram_waves_across_tiled_exchanges() -> Result<()> {
                 image[130*i..][..2].copy_from_slice(&0x3f80u16.to_le_bytes());
             }
             let (mut s,pool,shared,tables) = state()?;
-            s.add_exchange_storage(allocation,tables,shared,ExchangeScale::Standard)?;
+            s.add_exchange_storage(allocation,tables,shared,ExchangeScale::Standard,false)?;
             let a = s.alloc_data(Memory::Sram,TILE,128)?.span;
             let b = s.alloc_data(Memory::Sram,TILE,128)?.span;
             let reuse = vec![a,b];
@@ -146,7 +146,7 @@ fn resident_sram_wire_aliases_obey_the_next_wait() -> Result<()> {
     let allocation = span(0x4000_0000,2<<20);
     let m = ExchangeMemory::offline(allocation)?;
     let (mut s,pool,shared,tables) = state()?;
-    s.add_exchange_storage(allocation,tables,shared,ExchangeScale::Standard)?;
+    s.add_exchange_storage(allocation,tables,shared,ExchangeScale::Standard,false)?;
     let scratch = s.alloc_data(Memory::Sram,2*TILE,128)?.span;
     let target = scratch.subspan(0,TILE)?;
     // Only the last half of the rewrite overlaps the wire buffer.

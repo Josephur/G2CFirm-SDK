@@ -29,6 +29,15 @@ impl<'a> Kernel<'a> {
         }
         Ok(Self(text))
     }
+    /// Extract a relocation-free executable section from a little-endian ELF32
+    /// or ELF64 object.
+    ///
+    /// When a `.tpc_metadata` (or `.TPC_METADATA`) section is present, it is
+    /// validated via [`crate::tpc::check_tpc_metadata`] and fails closed with
+    /// [`Error::PartialStore`] if `partialStore != 0` (such as kernels using
+    /// `ST_TNSR_SQZ`), because Direct-SCAL TPC launches program fixed
+    /// `TENSOR_CONFIG` fields and Gaudi 2 lacks `ST_TNSR_SQZ_FLUSH`. Objects
+    /// without `.tpc_metadata` preserve their existing behavior.
     pub fn elf(data: &'a [u8], name: &str) -> Result<Self, Error> {
         if !data.starts_with(b"\x7fELF")
             || data.get(5..7) != Some(&[1, 1])
@@ -86,17 +95,27 @@ impl<'a> Kernel<'a> {
         }
         let names = body(section(strings))?;
         let mut found = None;
+        let mut metadata = None;
         for i in 1..count {
             let s = section(i);
             let tail = names.get(word(s, 0)? as usize..).ok_or(Error::Length)?;
             let end = tail.iter().position(|&x| x == 0).ok_or(Error::Job)?;
-            if &tail[..end] == name.as_bytes()
+            let sec_name = &tail[..end];
+            if sec_name == name.as_bytes()
                 && (found.replace(i).is_some() || word(s, 4)? != 1 || word(s, 8)? & 7 != 6)
+            {
+                return Err(Error::Job);
+            }
+            if matches!(sec_name, b".tpc_metadata" | b".TPC_METADATA")
+                && (metadata.replace(i).is_some() || word(s, 4)? == 8)
             {
                 return Err(Error::Job);
             }
         }
         let index = found.ok_or(Error::Job)?;
+        if let Some(meta_idx) = metadata {
+            crate::tpc::check_tpc_metadata(body(section(meta_idx))?)?;
+        }
         for i in 1..count {
             let s = section(i);
             if matches!(word(s, 4)?, 4 | 9)
@@ -182,5 +201,119 @@ mod tests {
         for len in [0, 1, 65540] {
             assert!(Kernel::binary(&vec![0; len]).is_err())
         }
+    }
+
+    fn elf32_with_metadata(meta_name: Option<&[u8]>, meta_bytes: &[u8]) -> Vec<u8> {
+        // Sections: 0=null, 1=.shstrtab, 2=.text, [3=meta_name]
+        let mut shstrtab = b"\0.shstrtab\0.text\0".to_vec();
+        let meta_name_off = meta_name.map(|n| {
+            let off = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(n);
+            shstrtab.push(0);
+            off
+        });
+        let text = [33u8; 32];
+        let shstr_off = 52usize;
+        let text_off = shstr_off + shstrtab.len();
+        let meta_off = text_off + text.len();
+        let shoff = meta_off + if meta_name.is_some() { meta_bytes.len() } else { 0 };
+        let count: u16 = if meta_name.is_some() { 4 } else { 3 };
+        let mut blob = vec![0u8; shoff + usize::from(count) * 40];
+        blob[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        blob[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        blob[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        blob[32..36].copy_from_slice(&(shoff as u32).to_le_bytes());
+        blob[40..42].copy_from_slice(&52u16.to_le_bytes());
+        blob[46..48].copy_from_slice(&40u16.to_le_bytes());
+        blob[48..50].copy_from_slice(&count.to_le_bytes());
+        blob[50..52].copy_from_slice(&1u16.to_le_bytes()); // shstrndx
+        blob[shstr_off..shstr_off + shstrtab.len()].copy_from_slice(&shstrtab);
+        blob[text_off..text_off + text.len()].copy_from_slice(&text);
+        if meta_name.is_some() {
+            blob[meta_off..meta_off + meta_bytes.len()].copy_from_slice(meta_bytes);
+        }
+        let write_shdr = |buf: &mut [u8], idx: usize, name: u32, ty: u32, flags: u32, off: usize, size: usize| {
+            let s = &mut buf[shoff + idx * 40..shoff + (idx + 1) * 40];
+            s[0..4].copy_from_slice(&name.to_le_bytes());
+            s[4..8].copy_from_slice(&ty.to_le_bytes());
+            s[8..12].copy_from_slice(&flags.to_le_bytes());
+            s[16..20].copy_from_slice(&(off as u32).to_le_bytes());
+            s[20..24].copy_from_slice(&(size as u32).to_le_bytes());
+        };
+        write_shdr(&mut blob, 1, 1, 3, 0, shstr_off, shstrtab.len()); // .shstrtab
+        write_shdr(&mut blob, 2, 11, 1, 6, text_off, text.len()); // .text (ALLOC|EXEC)
+        if let Some(name_off) = meta_name_off {
+            write_shdr(&mut blob, 3, name_off, 1, 0, meta_off, meta_bytes.len());
+        }
+        blob
+    }
+
+    fn elf64_with_metadata(meta_bytes: &[u8]) -> Vec<u8> {
+        let shstrtab = b"\0.shstrtab\0.text\0.tpc_metadata\0";
+        let text = [44u8; 32];
+        let shstr_off = 64usize;
+        let text_off = shstr_off + shstrtab.len();
+        let meta_off = text_off + text.len();
+        let shoff = meta_off + meta_bytes.len();
+        let count: u16 = 4;
+        let mut blob = vec![0u8; shoff + usize::from(count) * 64];
+        blob[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        blob[16..18].copy_from_slice(&1u16.to_le_bytes());
+        blob[20..24].copy_from_slice(&1u32.to_le_bytes());
+        blob[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        blob[52..54].copy_from_slice(&64u16.to_le_bytes());
+        blob[58..60].copy_from_slice(&64u16.to_le_bytes());
+        blob[60..62].copy_from_slice(&count.to_le_bytes());
+        blob[62..64].copy_from_slice(&1u16.to_le_bytes());
+        blob[shstr_off..shstr_off + shstrtab.len()].copy_from_slice(shstrtab);
+        blob[text_off..text_off + text.len()].copy_from_slice(&text);
+        blob[meta_off..meta_off + meta_bytes.len()].copy_from_slice(meta_bytes);
+        let write_shdr = |buf: &mut [u8], idx: usize, name: u32, ty: u32, flags: u64, off: usize, size: usize| {
+            let s = &mut buf[shoff + idx * 64..shoff + (idx + 1) * 64];
+            s[0..4].copy_from_slice(&name.to_le_bytes());
+            s[4..8].copy_from_slice(&ty.to_le_bytes());
+            s[8..16].copy_from_slice(&flags.to_le_bytes());
+            s[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+            s[32..40].copy_from_slice(&(size as u64).to_le_bytes());
+        };
+        write_shdr(&mut blob, 1, 1, 3, 0, shstr_off, shstrtab.len());
+        write_shdr(&mut blob, 2, 11, 1, 6, text_off, text.len());
+        write_shdr(&mut blob, 3, 17, 1, 0, meta_off, meta_bytes.len());
+        blob
+    }
+
+    #[test]
+    fn tpc_metadata_partial_store_checks_synthetic_elfs() {
+        // Without `.tpc_metadata`: unchanged behavior.
+        let without = elf32_with_metadata(None, &[]);
+        assert_eq!(Kernel::elf(&without, ".text").unwrap().text(), [33; 32]);
+
+        // With `.tpc_metadata` and `partialStore == 0`: accepted (ELF32 and ELF64).
+        let mut meta = [0u8; 262];
+        meta[..4].copy_from_slice(&20u32.to_le_bytes());
+        let ok32 = elf32_with_metadata(Some(b".tpc_metadata"), &meta);
+        assert_eq!(Kernel::elf(&ok32, ".text").unwrap().text(), [33; 32]);
+        let ok64 = elf64_with_metadata(&meta);
+        assert_eq!(Kernel::elf(&ok64, ".text").unwrap().text(), [44; 32]);
+
+        // With `.tpc_metadata` and `partialStore != 0`: refused fail-closed.
+        meta[42..44].copy_from_slice(&0x0008u16.to_le_bytes()); // tensor 3
+        let bad32 = elf32_with_metadata(Some(b".tpc_metadata"), &meta);
+        let err = Kernel::elf(&bad32, ".text").unwrap_err();
+        assert_eq!(err, Error::PartialStore(0x0008));
+        assert!(err.to_string().contains("ST_TNSR_SQZ"));
+        let bad64 = elf64_with_metadata(&meta);
+        assert_eq!(Kernel::elf(&bad64, ".text").unwrap_err(), Error::PartialStore(0x0008));
+
+        // Uppercase `.TPC_METADATA` with `partialStore != 0`: also refused.
+        let bad_upper = elf32_with_metadata(Some(b".TPC_METADATA"), &meta);
+        assert_eq!(
+            Kernel::elf(&bad_upper, ".text").unwrap_err(),
+            Error::PartialStore(0x0008)
+        );
+
+        // Truncated `.tpc_metadata` (< 44 bytes): fails closed with Length.
+        let truncated = elf32_with_metadata(Some(b".tpc_metadata"), &meta[..43]);
+        assert_eq!(Kernel::elf(&truncated, ".text").unwrap_err(), Error::Length);
     }
 }

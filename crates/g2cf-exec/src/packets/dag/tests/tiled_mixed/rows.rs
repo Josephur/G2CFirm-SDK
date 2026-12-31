@@ -310,7 +310,7 @@ fn stock_fp32_lists_take_other_formats_and_column_cuts() {
     for g in [
         quant,
         subline,
-        dense_row_product(128, 2048, 4096, BLayout::Kn, 0),
+        dense_row_product(128, 2048, 4096, BLayout::Kn, 0).without_short_rows(),
     ] {
         let nodes = [Node {
             op: Operation::Fp32(g),
@@ -336,8 +336,14 @@ fn stock_fp32_lists_take_other_formats_and_column_cuts() {
 #[test]
 fn short_fp32_rows_join_one_list_in_both_formats() {
     let auth = kernel(&[0; 32]);
-    let (m, k) = (128u32, 4096u32);
-    for n in [1024u32, 2048] {
+    let m = 128u32;
+    for (k, n) in [
+        (4096u32, 768u32),
+        (4096, 1024),
+        (7168, 1536),
+        (4096, 2048),
+        (4096, 2688),
+    ] {
         for fp8 in [false, true] {
             let g = if fp8 {
                 Fp32Gemm::fp8_143(
@@ -355,7 +361,7 @@ fn short_fp32_rows_join_one_list_in_both_formats() {
             };
             assert!(g.is_short_rows());
             let tiles = g.without_short_rows();
-            for (plan, wds) in [(g, 1), (tiles, 2 * n / 1024)] {
+            for (plan, wds) in [(g, 1), (tiles, 2 * n.div_ceil(1024))] {
                 let nodes = [
                     Node {
                         op: add_from(&auth, 1, 0, Cache::Prefetch),

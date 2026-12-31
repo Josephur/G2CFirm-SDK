@@ -265,13 +265,13 @@ fn broadcast_send_recv_reduce_scatter_and_nine_mib_bounds() {
     diag_tx[0][0] = Some(matrix(10));
     assert!(ExchangeStepSpec::reduce_scatter(diag_tx, rs_rx).is_err());
 
-    // 9 MiB and 16 MiB (MAX_EXCHANGE_BYTES) succeed; > 16 MiB fails closed.
-    let big_arena = Arena::hbm(0x1001_6000_8000_0000, 128 << 20).unwrap().backing();
+    // 9 MiB, 32 MiB, and 64 MiB (MAX_EXCHANGE_BYTES) succeed; > 64 MiB fails closed.
+    let big_arena = Arena::hbm(0x1001_6000_8000_0000, 256 << 20).unwrap().backing();
     let dtx = big_arena.subspan(0, 64).unwrap();
     let drx = big_arena.subspan(4096, ExchangePlan::dummy_sink_bytes(2)).unwrap();
-    for bytes in [9u64 << 20, u64::from(MAX_EXCHANGE_BYTES)] {
+    for bytes in [9u64 << 20, 32u64 << 20, u64::from(MAX_EXCHANGE_BYTES)] {
         let tx = big_arena.subspan(1 << 20, bytes).unwrap();
-        let rx = big_arena.subspan(32 << 20, bytes).unwrap();
+        let rx = big_arena.subspan(96 << 20, bytes).unwrap();
         let step = ExchangeStepSpec::all_gather(
             vec![tx; 2],
             vec![vec![None, Some(rx)], vec![Some(rx), None]],
@@ -286,7 +286,7 @@ fn broadcast_send_recv_reduce_scatter_and_nine_mib_bounds() {
     }
     let too_big = u64::from(MAX_EXCHANGE_BYTES) + 256;
     let tx_bad = big_arena.subspan(1 << 20, too_big).unwrap();
-    let rx_bad = big_arena.subspan(32 << 20, too_big).unwrap();
+    let rx_bad = big_arena.subspan(96 << 20, too_big).unwrap();
     let bad_step = ExchangeStepSpec::all_gather(
         vec![tx_bad; 2],
         vec![vec![None, Some(rx_bad)], vec![Some(rx_bad), None]],

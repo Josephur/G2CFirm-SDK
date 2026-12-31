@@ -212,6 +212,9 @@ enum Admission {
 // A refusal here leaves the existing queue usable.
 #[inline]
 fn admit(pending: &VecDeque<Pending<'_>>, plan: &PreparedFlight, depth: u32) -> Result<Admission> {
+    if plan.program.has_dynamic_bases() {
+        return Err("overlapping flights do not support dynamic base registers".into());
+    }
     check_single_ccb(&plan.program.graph, depth)?;
     if pending.len() >= 2 {
         return Err("two outstanding flights".into());
@@ -866,6 +869,52 @@ mod tests {
             true
         ));
         assert!(conflicts(&accesses, pool.subspan(2303, 2).unwrap(), false));
+    }
+
+    #[test]
+    fn dynamic_base_flight_is_refused_by_admit() {
+        use super::super::tests::make_state;
+        use crate::packets::dag::{DynamicBaseLayout, DynamicBaseSlot, EdmaTransfer};
+        use crate::tpc::Element;
+
+        let mut state = make_state(4 << 20, MIN_SHARED_BYTES);
+        let slots = [DynamicBaseSlot::hbm_128(16384).unwrap()];
+        let mut reserved = state.hbm.segment_spans();
+        reserved.push(state.h6_reserved);
+        reserved.push(state.h6_readback);
+        reserved.push(state.shared.backing);
+        let layout = DynamicBaseLayout::new(&slots, &reserved).unwrap();
+        let src = layout.subspan(0, 0, 8192).unwrap();
+        let dst = layout.subspan(0, 8192, 8192).unwrap();
+        let node = Node {
+            op: Operation::Edma(EdmaTransfer::linear(src, dst, 8192, Element::U8).unwrap()),
+            after: vec![],
+        };
+        let sync = SyncPool::new(0x1000_007f_fc50_0000, 512, 8, 640, 24).unwrap();
+        let (first, pages, graph, shared) = state
+            .plan_dag_with_options(
+                &GraphNodes::plain(&[node]),
+                &sync,
+                Signaling::PerNode,
+                false,
+                EarlyEnd::Never,
+                Some(&layout),
+            )
+            .unwrap();
+        let program = state
+            .commit_prepared_with_table(first, pages, graph, shared)
+            .unwrap();
+        let flight = PreparedFlight {
+            bank: FlightBank::A,
+            program,
+            accesses: vec![(src, false), (dst, true)],
+        };
+        let pending = VecDeque::new();
+        let err = admit(&pending, &flight, 128).err().unwrap();
+        assert!(
+            err.to_string().contains("dynamic base registers"),
+            "unexpected error: {err}"
+        );
     }
 }
 

@@ -129,6 +129,330 @@ struct LiveCardIb {
     cqs: BTreeMap<u8, CqHandle>,
 }
 
+pub(super) struct LiveSingleRankFabric {
+    card: Option<LiveCard>,
+    ib: Option<LiveCardIb>,
+    qps: BTreeMap<(usize, u8), QpHandle>,
+    owned_ib_mask: u64,
+    pre_snapshot: CardPortSnapshot,
+    ib_name: String,
+    qps_destroyed: bool,
+    qp_errors: Vec<String>,
+}
+
+impl LiveSingleRankFabric {
+    pub(super) fn attach(
+        plan: &ProgExchangePlan,
+        rank: usize,
+        dag: DagSession,
+    ) -> Result<(Self, [[u32; 3]; HLS2_MODULES])> {
+        let card = LiveCard::attach(dag, plan.hw_port_masks[rank])?;
+        let owned_ib_mask = card.uverbs.allowed_ib_mask;
+        let pre_snapshot = card.pre_snapshot.clone();
+        let ib_name = card.pre_snapshot.ib_name.clone();
+        let req_links = plan.required_qp_links();
+        let mut qps: BTreeMap<(usize, u8), QpHandle> = BTreeMap::new();
+        let mut cqs: BTreeMap<u8, CqHandle> = BTreeMap::new();
+        let mut qpns = [[0u32; 3]; HLS2_MODULES];
+        let pd = card.uverbs.alloc_pd()?;
+        let mut errs = Vec::new();
+        for &(src, dst, sub, link) in &req_links {
+            if src != rank {
+                continue;
+            }
+            let ib_port = match card.uverbs.ib_port_for_hw(link.local_port) {
+                Ok(p) => p,
+                Err(e) => {
+                    errs.push(format!("mod {} hw {}: {e}", plan.modules[rank], link.local_port));
+                    continue;
+                }
+            };
+            if let Err(e) = card.uverbs.set_port_ex(
+                ib_port,
+                16,
+                DEFAULT_WQ_SIZE,
+                WqPlacement::Device,
+                true,
+            ) {
+                errs.push(format!(
+                    "mod {} ib_port={ib_port} hw {}: {e}",
+                    plan.modules[rank], link.local_port
+                ));
+                continue;
+            }
+            let cq = match card.uverbs.create_cq(ib_port, DEFAULT_CQ_SIZE) {
+                Ok(c) => c,
+                Err(e) => {
+                    errs.push(format!("mod {} CREATE_CQ hw {}: {e}", plan.modules[rank], link.local_port));
+                    continue;
+                }
+            };
+            cqs.insert(link.local_port, cq);
+            match card
+                .uverbs
+                .create_and_init_qp(pd, cq, link.local_port, DEFAULT_WQ_SIZE)
+            {
+                Ok(qp) => {
+                    qpns[dst][usize::from(sub)] = qp.qpn;
+                    qps.insert((dst, sub), qp);
+                }
+                Err(e) => errs.push(format!(
+                    "mod {} CREATE_QP hw {}: {e}",
+                    plan.modules[rank], link.local_port
+                )),
+            }
+        }
+        if !errs.is_empty() {
+            for (_, qp) in qps {
+                let _ = card.uverbs.destroy_qp(qp);
+            }
+            for (_, cq) in cqs {
+                let _ = card.uverbs.destroy_cq(cq);
+            }
+            let _ = card.uverbs.dealloc_pd(pd);
+            return Err(format!("IB attach failed (0 packets sent): {}", errs.join(" | ")).into());
+        }
+        Ok((
+            Self {
+                card: Some(card),
+                ib: Some(LiveCardIb { pd, cqs }),
+                qps,
+                owned_ib_mask,
+                pre_snapshot,
+                ib_name,
+                qps_destroyed: false,
+                qp_errors: Vec::new(),
+            },
+            qpns,
+        ))
+    }
+
+    pub(super) fn connect_peers(
+        &mut self,
+        plan: &ProgExchangePlan,
+        rank: usize,
+        peers: &[session::RankConnectInfo],
+    ) -> Result<()> {
+        let card = self.card.as_ref().ok_or("detached participant card")?;
+        let mut errs = Vec::new();
+        for (&(dst, sub), qp) in &mut self.qps {
+            let remote_qpn = match peers
+                .get(dst)
+                .ok_or_else(|| -> Box<dyn std::error::Error> { format!("missing peer rank {dst}").into() })
+                .and_then(|p| p.qpn_for(rank, sub))
+            {
+                Ok(q) => q,
+                Err(e) => {
+                    errs.push(e.to_string());
+                    continue;
+                }
+            };
+            if let Err(e) = card.uverbs.connect_qp(qp, remote_qpn, false) {
+                errs.push(format!(
+                    "CONNECT_QP mod {} hw {} -> mod {}: {e}",
+                    plan.modules[rank], qp.hw_port, plan.modules[dst]
+                ));
+                continue;
+            }
+            match card.uverbs.query_qp(qp) {
+                Ok(info) if info.qp_state == 3 && info.dest_qp_num == remote_qpn => {}
+                Ok(info) => errs.push(format!(
+                    "QUERY_QP mod {} hw {}: state={} dest_qpn={} (expected 3, {remote_qpn})",
+                    plan.modules[rank], qp.hw_port, info.qp_state, info.dest_qp_num
+                )),
+                Err(e) => errs.push(format!(
+                    "QUERY_QP mod {} hw {}: {e}",
+                    plan.modules[rank], qp.hw_port
+                )),
+            }
+        }
+        if !errs.is_empty() {
+            return Err(format!("IB connect failed (0 packets sent): {}", errs.join(" | ")).into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn card_ref(&self) -> Result<&LiveCard> {
+        self.card.as_ref().ok_or_else(|| "participant closed".into())
+    }
+
+    pub(super) fn card_mut(&mut self) -> Result<&mut LiveCard> {
+        self.card.as_mut().ok_or_else(|| "participant closed".into())
+    }
+
+    pub(super) fn dag(&self) -> Result<&DagSession> {
+        self.card_ref()?.dag()
+    }
+
+    pub(super) fn dag_mut(&mut self) -> Result<&mut DagSession> {
+        self.card_mut()?.dag_mut()
+    }
+
+    pub(super) fn hbm_va(&self) -> u64 {
+        self.card.as_ref().map_or(0, |c| c.hbm.address())
+    }
+
+    pub(super) fn hbm_bytes(&self) -> u32 {
+        self.card.as_ref().map_or(0, |c| c.hbm.bytes() as u32)
+    }
+
+    pub(super) fn shared_device_va(&self) -> u64 {
+        self.card.as_ref().map_or(0, |c| c.shared.address())
+    }
+
+    pub(super) fn shared_core_addr(&self) -> u32 {
+        self.card.as_ref().map_or(0, |c| c.shared.address() as u32)
+    }
+
+    pub(super) fn shared_bytes(&self) -> u64 {
+        self.card.as_ref().map_or(0, |c| c.shared.bytes())
+    }
+
+    pub(super) fn sram_pool(&self) -> (u32, u32) {
+        self.card.as_ref().map_or((0, 0), |c| c.sram)
+    }
+
+    pub(super) fn local_qpn(&self, dst: usize, sub: u8) -> Result<u32> {
+        self.qps
+            .get(&(dst, sub))
+            .map(|q| q.qpn)
+            .ok_or_else(|| format!("missing local QP for peer rank {dst} sub={sub}").into())
+    }
+
+    pub(super) fn dccm(&self, hw_port: u8) -> Result<&nic_card::NicDccmMap> {
+        self.card_ref()?
+            .dccms()
+            .get(&hw_port)
+            .ok_or_else(|| "missing NIC DCCM".into())
+    }
+
+    pub(super) fn sm2(&self) -> Result<&NetworkSync> {
+        Ok(self.card_ref()?.sm2())
+    }
+
+    pub(super) fn sm2_mut(&mut self) -> Result<&mut NetworkSync> {
+        Ok(self.card_mut()?.sm2_mut())
+    }
+
+    pub(super) fn upload(&mut self, dst_va: u64, data: &[u8]) -> Result<()> {
+        let c = self.card_mut()?;
+        let span = c.internal(dst_va, data.len())?;
+        c.dag_mut()?.exchange_upload(span, data)
+    }
+
+    pub(super) fn check_async_errors(&self) -> Result<()> {
+        let card = self.card_ref()?;
+        let events: Vec<AsyncEvent> = card.uverbs.poll_async_events();
+        for ev in events {
+            let name = async_event_name(ev.event_type);
+            if matches!(ev.event_type, 0 | 1 | 2 | 3 | 7 | 8 | 10) {
+                let mut detail = format!(
+                    "mod {} IB async event {name} (type={}, element={:#x})",
+                    card.module_id, ev.event_type, ev.element
+                );
+                for qp in self.qps.values() {
+                    if let Ok(info) = card.uverbs.query_qp(qp)
+                        && (info.qp_access_flags & 0xff) != 0
+                    {
+                        let _ = write!(
+                            detail,
+                            " [hw {} qpn {} state={} syndrome={:#x}({})]",
+                            qp.hw_port,
+                            qp.qpn,
+                            info.qp_state,
+                            info.qp_access_flags & 0xff,
+                            decode_qp_syndrome(info.qp_access_flags)
+                        );
+                    }
+                }
+                return Err(detail.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn destroy_all_qps(&mut self) {
+        if self.qps_destroyed {
+            return;
+        }
+        self.qps_destroyed = true;
+        let qps = std::mem::take(&mut self.qps);
+        if let Some(card) = self.card.as_ref() {
+            for (_, qp) in qps {
+                if let Err(e) = card.uverbs.destroy_qp(qp) {
+                    self.qp_errors.push(e.to_string());
+                }
+            }
+        }
+    }
+
+    pub(super) fn qps_closed_cleanly(&self) -> bool {
+        self.qps_destroyed && self.qp_errors.is_empty()
+    }
+
+    fn close_links(&mut self) {
+        self.destroy_all_qps();
+        if let (Some(card), Some(st)) = (self.card.as_ref(), self.ib.take()) {
+            for &cq in st.cqs.values() {
+                if let Err(e) = card.uverbs.destroy_cq(cq) {
+                    self.qp_errors.push(e.to_string());
+                }
+            }
+            if let Err(e) = card.uverbs.dealloc_pd(st.pd) {
+                self.qp_errors.push(e.to_string());
+            }
+        }
+    }
+
+    fn verify_non_interference(&self) -> Result<()> {
+        if self.ib_name.is_empty() {
+            return Ok(());
+        }
+        let after = CardPortSnapshot::read(&self.ib_name)?;
+        CardPortSnapshot::verify_non_interference(
+            &self.pre_snapshot,
+            &after,
+            self.owned_ib_mask,
+        )
+    }
+
+    pub(super) fn disconnect(mut self, health: &CardHealthSnapshot, retain: bool) -> Result<()> {
+        self.destroy_all_qps();
+        let audit = self.verify_non_interference();
+        self.close_links();
+        let mut errors = std::mem::take(&mut self.qp_errors);
+        if let Some(card) = self.card.take()
+            && let Err(e) = card.close(retain)
+        {
+            errors.push(e.to_string());
+        }
+        drop(self);
+        if retain {
+            println!("{}", format_runner_reset_check(std::slice::from_ref(health)));
+            if let Err(e) = audit {
+                errors.push(e.to_string());
+            }
+            return Err(format!(
+                "NOT_DRAINED: device mappings retained until process exit. {}",
+                errors.join(", ")
+            )
+            .into());
+        }
+        check_closed(std::slice::from_ref(health))?;
+        audit?;
+        if !errors.is_empty() {
+            return Err(errors.join(", ").into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LiveSingleRankFabric {
+    fn drop(&mut self) {
+        self.close_links();
+    }
+}
+
 pub(super) struct LiveProgExchangeFabric {
     pub(super) cards: Vec<LiveCard>,
     ib: Vec<LiveCardIb>,
@@ -692,7 +1016,7 @@ pub(super) fn wait_port_prog_done(
     fab.read_prog_completion_counts(card, hw_port)
 }
 
-fn port_is_halted(pc: &g2cf_proto::network::prog::ProgCtrl) -> bool {
+pub(super) fn port_is_halted(pc: &g2cf_proto::network::prog::ProgCtrl) -> bool {
     pc.arm == pc.issued
         && ((pc.state == PROG_STATE_IDLE && pc.complete == pc.arm)
             || pc.state == g2cf_proto::network::prog::PROG_STATE_ABORTING)

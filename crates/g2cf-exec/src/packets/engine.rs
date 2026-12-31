@@ -82,6 +82,172 @@ pub fn mme_program(desc: &[u32; 182]) -> Result<Vec<u32>> {
     Ok(program)
 }
 
+/// Like [`mme_program`], replacing any `COut0` (`0xb010`), `A` (`0xb018`), or
+/// `B` (`0xb020`) base address that falls inside `bases` with a
+/// `PACKET_WREG_64_SHORT` / `PACKET_WREG_64_LONG` write relative to the
+/// corresponding `QMAN_WR64_BASE_ADDR` slot. Returns `(words, used_dynamic)`.
+pub(crate) fn mme_program_with_bases(
+    desc: &[u32; 182],
+    bases: Option<&super::dag::DynamicBaseLayout>,
+) -> Result<(Vec<u32>, bool)> {
+    let Some(layout) = bases else {
+        return Ok((mme_program(desc)?, false));
+    };
+    validate_mme_addresses(desc)?;
+    let addrs = [
+        (
+            g2cf_proto::qman::MME_ARCH_BASE_ADDR_COUT0,
+            u64::from(desc[2]) | (u64::from(desc[3]) << 32),
+        ),
+        (
+            g2cf_proto::qman::MME_ARCH_BASE_ADDR_A,
+            u64::from(desc[4]) | (u64::from(desc[5]) << 32),
+        ),
+        (
+            g2cf_proto::qman::MME_ARCH_BASE_ADDR_B,
+            u64::from(desc[6]) | (u64::from(desc[7]) << 32),
+        ),
+    ];
+    let any_dynamic = addrs
+        .iter()
+        .any(|&(_, a)| layout.resolve_addr(a).is_some());
+    if !any_dynamic {
+        return Ok((mme_program(desc)?, false));
+    }
+    let mut program = Vec::with_capacity(192);
+    // COut1 (`0xb008..=0xb00c`) is always zero; emit 1-qword WREG_BULK.
+    let cout1_hdr = g2cf_proto::qman::encode_wreg_bulk_header(
+        g2cf_proto::qman::MME_ARCH_BASE_ADDR_COUT1,
+        1,
+        false,
+        false,
+        true,
+    )
+    .map_err(|_| PacketError::Address)?;
+    program.extend_from_slice(&cout1_hdr);
+    program.extend_from_slice(&desc[0..2]);
+    // Emit COut0, A, B via WREG64 (if dynamic) or 1-qword WREG_BULK (if static).
+    for (reg, addr) in addrs {
+        super::dag::dynamic_bases::push_addr64(&mut program, reg, addr, Some(layout), false)?;
+    }
+    // Emit remaining 87 non-address qwords (`0xb028..=0xb2dc`) with SWTC=1.
+    let tail_qwords = (MME_DESC_QWORDS - 4) as u32;
+    let tail_reg = (MME_DESC_BASE + 32) as u16;
+    let tail_hdr = g2cf_proto::qman::encode_wreg_bulk_header(tail_reg, tail_qwords, false, true, true)
+        .map_err(|_| PacketError::Address)?;
+    program.extend_from_slice(&tail_hdr);
+    program.extend_from_slice(&desc[8..182]);
+    check_program_length((program.len() * 4) as u32)?;
+    Ok((program, true))
+}
+
+/// Like [`mme_program_after`], emitting `PACKET_WREG_64_SHORT` / `LONG` for
+/// changed dynamic `{COut0, A, B}` base registers while preserving delta
+/// compression for the remaining descriptor fields (`0xb028..=0xb2dc`).
+pub(crate) fn mme_program_after_with_bases(
+    prev: &[u32; 182],
+    curr: &[u32; 182],
+    bases: Option<&super::dag::DynamicBaseLayout>,
+) -> Result<(Vec<u32>, bool)> {
+    let Some(layout) = bases else {
+        return Ok((mme_program_after(prev, curr)?, false));
+    };
+    validate_stock_mme_descriptor(prev)?;
+    validate_stock_mme_descriptor(curr)?;
+    let addr_pairs = [
+        (g2cf_proto::qman::MME_ARCH_BASE_ADDR_COUT0, 2usize),
+        (g2cf_proto::qman::MME_ARCH_BASE_ADDR_A, 4usize),
+        (g2cf_proto::qman::MME_ARCH_BASE_ADDR_B, 6usize),
+    ];
+    let any_dynamic = addr_pairs.iter().any(|&(_, idx)| {
+        let p = u64::from(prev[idx]) | (u64::from(prev[idx + 1]) << 32);
+        let c = u64::from(curr[idx]) | (u64::from(curr[idx + 1]) << 32);
+        layout.resolve_addr(p).is_some() || layout.resolve_addr(c).is_some()
+    });
+    if !any_dynamic {
+        return Ok((mme_program_after(prev, curr)?, false));
+    }
+
+    // Collect changed address writes (for qwords 1..4) and non-address writes
+    // (for qwords 4..91) using the same DP as mme_program_after.
+    let mut addr_changes: Vec<(u16, u64)> = Vec::new();
+    for (reg, idx) in addr_pairs {
+        let p = u64::from(prev[idx]) | (u64::from(prev[idx + 1]) << 32);
+        let c = u64::from(curr[idx]) | (u64::from(curr[idx + 1]) << 32);
+        if p != c {
+            addr_changes.push((reg, c));
+        }
+    }
+
+    const TAIL_QWORDS: usize = MME_DESC_QWORDS - 4;
+    let mut bulk_start = [None; TAIL_QWORDS];
+    let mut best = (0usize, 0usize);
+    let mut open = (usize::MAX, usize::MAX);
+    let mut start = 0;
+    for (q, choice) in bulk_start.iter_mut().enumerate() {
+        let offset = 8 + q * 2;
+        let changes = usize::from(prev[offset] != curr[offset])
+            + usize::from(prev[offset + 1] != curr[offset + 1]);
+        let header = (best.0 + 2, best.1 + 1);
+        if header < open {
+            start = q;
+            open = header;
+        }
+        open.0 += 2;
+        let singles = (best.0 + 2 * changes, best.1 + changes);
+        if open < singles {
+            *choice = Some(start);
+            best = open;
+        } else {
+            best = singles;
+        }
+    }
+
+    if addr_changes.is_empty() && best.0 == 0 {
+        return Ok((QMAN_NOP_SWITCH.to_vec(), true));
+    }
+
+    let mut writes = Vec::with_capacity(best.1);
+    let mut end = TAIL_QWORDS;
+    while end > 0 {
+        if let Some(first) = bulk_start[end - 1] {
+            writes.push(8 + 2 * first..8 + 2 * end);
+            end = first;
+        } else {
+            end -= 1;
+            for i in (8 + 2 * end..8 + 2 * end + 2).rev() {
+                if curr[i] != prev[i] {
+                    writes.push(i..i + 1);
+                }
+            }
+        }
+    }
+
+    let mut program = Vec::with_capacity(addr_changes.len() * 4 + best.0);
+    let has_tail = !writes.is_empty();
+    for (i, &(reg, addr)) in addr_changes.iter().enumerate() {
+        let swtc = !has_tail && i + 1 == addr_changes.len();
+        super::dag::dynamic_bases::push_addr64(&mut program, reg, addr, Some(layout), swtc)?;
+    }
+    while let Some(range) = writes.pop() {
+        let reg_offset = MME_DESC_BASE + 4 * range.start as u32;
+        let ctl = (1 << 31) | (u32::from(writes.is_empty()) << 30) | (reg_offset << 8);
+        if range.len() == 1 {
+            program.extend([curr[range.start], ctl | (1 << 24)]);
+        } else {
+            program.extend([(range.len() / 2) as u32, ctl | (2 << 24)]);
+            program.extend_from_slice(&curr[range]);
+        }
+    }
+
+    let (full, used_full) = mme_program_with_bases(curr, Some(layout))?;
+    if program.len() >= full.len() {
+        return Ok((full, used_full));
+    }
+    check_program_length((program.len() * 4) as u32)?;
+    Ok((program, true))
+}
+
 /// Build a checked minimal static QMAN program (`WREG_32` / 8-byte-aligned
 /// `WREG_BULK` / `NOP`) updating the architectural MME descriptor registers
 /// (`0xb008..=0xb2dc`) from `prev` to `curr` within the same ordinary stock
@@ -260,7 +426,7 @@ pub fn tpc_ecb(program_bytes: u32) -> Result<Vec<u32>> {
 
 /// Two WDs on each MME, with separate DMA destinations and matching
 /// per-engine static chunks. Programs are [engine][activation][word].
-pub(super) fn mme_pair_ecb(prefix: u32, combined: bool) -> Vec<u32> {
+pub(super) fn mme_pair_ecb_sized(sizes: [u32; 2], combined: bool) -> Vec<u32> {
     let mut out = Vec::with_capacity(3 * CHUNK_WORDS);
     out.extend([LIST_START, NOP | SWITCH]);
     let bytes = Group::Mme.context_bytes();
@@ -289,7 +455,7 @@ pub(super) fn mme_pair_ecb(prefix: u32, combined: bool) -> Vec<u32> {
     let mut offset = 0;
     for _ in 0..2 {
         out.push(LIST_START);
-        for bytes in [736 + prefix, 736] {
+        for bytes in sizes {
             out.extend([5 | YIELD | (ALL << 8) | (bytes << 16) | (1 << 29), offset]);
             offset += bytes;
         }

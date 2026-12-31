@@ -516,3 +516,149 @@ fn extended_walks_require_stock_windows_without_changing_older_products() {
         }
     }
 }
+
+#[test]
+fn b_stationary_full_m_walks_compile_and_replay_in_stock_windows() {
+    let auth = kernel(&[0; 32]);
+    let all = buffers();
+    let hot_addr = all[2].address();
+
+    let ops = [
+        // Single-tile and multi-tile BF16/FP8 with BF16 or FP32 outputs, Kn and Nk.
+        (
+            Operation::Gemm(
+                Gemm::bf16_b_stationary(
+                    1024,
+                    512,
+                    1536,
+                    BLayout::Kn,
+                    bf(A_AT, 1024, 512),
+                    bf(B_AT, 512, 1536),
+                    bf(C_AT, 1024, 1536),
+                )
+                .unwrap()
+                .with_b_stationary_walk(256, 1024)
+                .unwrap(),
+            ),
+            2,
+        ),
+        (
+            Operation::Fp32(
+                Fp32Gemm::bf16_b_stationary(
+                    2048,
+                    1024,
+                    2688,
+                    BLayout::Nk,
+                    bf(A_AT, 2048, 1024),
+                    bf(B_AT, 2688, 1024),
+                    f32m(C_AT, 2048, 2688),
+                )
+                .unwrap()
+                .with_b_stationary_walk(256, 1536)
+                .unwrap(),
+            ),
+            2,
+        ),
+        (
+            Operation::Gemm(
+                Gemm::fp8_143_b_stationary(
+                    4096,
+                    2048,
+                    1024,
+                    BLayout::Kn,
+                    fp8(A_AT, 4096, 2048),
+                    fp8(hot_addr, 2048, 1024),
+                    bf(C_AT, 4096, 1024),
+                )
+                .unwrap()
+                .with_b_stationary_walk(512, 1024)
+                .unwrap(),
+            ),
+            1,
+        ),
+        (
+            Operation::Fp32(
+                Fp32Gemm::fp8_143_b_stationary(
+                    4096,
+                    1024,
+                    1536,
+                    BLayout::Nk,
+                    fp8(A_AT, 4096, 1024),
+                    fp8(B_AT, 1536, 1024),
+                    f32m(C_AT, 4096, 1536),
+                )
+                .unwrap()
+                .with_b_stationary_walk(512, 768)
+                .unwrap(),
+            ),
+            2,
+        ),
+    ];
+
+    for (op, expected_tiles) in ops {
+        assert_eq!(tiles(&op), expected_tiles);
+        let nodes = chain(&auth, op.clone());
+        let d = stock(&nodes, &all, &auth).unwrap();
+        assert_eq!(
+            (d.issued_mme_wds, d.stock_mme_wds, d.increments()),
+            (expected_tiles, expected_tiles, 1)
+        );
+        check_registers(&d, &nodes, &[]);
+
+        // Non-stock-window policies must refuse B-stationary walks.
+        let one = [Node { op, after: vec![] }];
+        for policy in [
+            Signaling::PerNode,
+            Signaling::Chains,
+            Signaling::Compact(data()),
+            Signaling::Fused {
+                table: None,
+                depth: 8,
+                policy: Fusion::MixedPipeline,
+            },
+            Signaling::Fused {
+                table: None,
+                depth: 8,
+                policy: Fusion::Trains,
+            },
+            Signaling::Fused {
+                table: None,
+                depth: 8,
+                policy: Fusion::TiledMixed,
+            },
+        ] {
+            assert!(matches!(
+                Dag::new_with_capabilities(&one, &all, commands(), &[], &pool(), None, policy),
+                Err(PacketError::Sync)
+            ));
+        }
+    }
+
+    // Automatic dependency inference rejects conflicting writers of a B-stationary output.
+    let g1 = Operation::Fp32(
+        Fp32Gemm::bf16_b_stationary(
+            1024,
+            512,
+            1024,
+            BLayout::Kn,
+            bf(A_AT, 1024, 512),
+            bf(B_AT, 512, 1024),
+            f32m(C_AT, 1024, 1024),
+        )
+        .unwrap(),
+    );
+    let clash = vec![
+        Node {
+            op: g1.clone(),
+            after: vec![],
+        },
+        Node {
+            op: g1,
+            after: vec![],
+        },
+    ];
+    assert_eq!(
+        Dag::with_tiled_dependencies(clash, &all).err(),
+        Some(PacketError::Address)
+    );
+}

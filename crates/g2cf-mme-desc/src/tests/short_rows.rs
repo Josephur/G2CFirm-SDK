@@ -205,17 +205,14 @@ fn other_products_keep_the_ordinary_tiles() {
             [127, 4096, 1024],
             [129, 4096, 1024],
             [256, 4096, 1024],
-            [128, 3968, 1024],
-            [128, 4224, 1024],
-            [128, 8192, 1024],
-            [128, 2048, 1024],
+            [128, 4096, 128],
+            [128, 4096, 256],
             [128, 4096, 512],
+            [128, 4096, 704],
             [128, 4096, 1023],
             [128, 4096, 1025],
-            [128, 4096, 1536],
-            [128, 4096, 3072],
         ];
-        let mut others = [base; 13]
+        let mut others = [base; 10]
             .into_iter()
             .zip(dims)
             .map(|(s, dims)| Shape { dims, ..s });
@@ -259,6 +256,138 @@ fn other_products_keep_the_ordinary_tiles() {
         assert!(g.without_short_rows().with_b_address(B + 64).is_ok());
         assert!(g.with_tall_rows().is_none() && g.with_split_rows().is_none());
     }
+}
+
+#[test]
+fn generalized_short_rows_encode_and_replay_valid_kn_geometries() {
+    extern crate std;
+    use super::replay::{a_reads, b_reads, c_writes, check_fields};
+    use std::vec;
+
+    for fp8 in [false, true] {
+        for [m, k, n] in [
+            [128, 2048, 768],
+            [128, 4096, 768],
+            [128, 4096, 1152],
+            [128, 7168, 1536],
+            [128, 2048, 2688],
+            [128, 4096, 2688],
+            [128, 7168, 2688],
+            [128, 7168, 4096],
+        ] {
+            let s = Shape {
+                dims: [m, k, n],
+                ..shape(n, fp8)
+            };
+            let g = s.plan();
+            assert!(g.is_short_rows(), "fp8={fp8} {m}x{k}x{n}");
+            assert_eq!((g.tile_count(), g.row_tile_count()), (1, 1));
+
+            let bytes = g.input().bytes();
+            let line = 128 / bytes;
+            let loops = n.div_ceil(1024);
+            let held = loops > 1 && k * bytes <= 4096;
+            let c_lines = (n / 128) as usize;
+            let mut stored = vec![0u8; m as usize * c_lines];
+
+            for engine in 0..2 {
+                let desc = g.descriptor(0, engine, 0).unwrap();
+                let d = desc.words();
+                check_fields(d);
+                assert_eq!((address(d, 2), address(d, 4), address(d, 6)), (C, A, B));
+                assert_eq!((d[158] & 0xff) + 1, loops);
+                assert_eq!(d[158] >> 8, 0);
+                // Tensor COut roiSize[0] (word 68) must remain 256 on multi-loop
+                // short walks so earlier 1024-column iterations are not clipped.
+                if loops > 1 {
+                    assert_eq!(d[68], 256, "fp8={fp8} {m}x{k}x{n} engine={engine}");
+                } else {
+                    let want_roi = n.saturating_sub(engine * 512).clamp(1, 256);
+                    assert_eq!(d[68], want_roi, "fp8={fp8} {m}x{k}x{n} engine={engine}");
+                }
+                assert_eq!(d[163], if held { loops - 1 } else { 0 });
+                assert_eq!(d[8] & 0x3f, u32::from(held));
+
+                let mut columns = vec![0u32; c_lines];
+                c_writes(d, |w| {
+                    assert!(w.flat.is_multiple_of(u64::from(n)) && w.column.is_multiple_of(128));
+                    let row = (w.flat / u64::from(n)) as usize;
+                    assert!(row < m as usize && w.column < n);
+                    stored[row * c_lines + w.column as usize / 128] += 1;
+                    columns[w.column as usize / 128] += 1;
+                });
+                assert!(columns.iter().all(|&c| c == 0 || c == m));
+
+                let mut rows = vec![0u32; m as usize];
+                a_reads(d, |r| {
+                    assert!(r.column == 0 && r.flat.is_multiple_of(u64::from(k)));
+                    rows[(r.flat / u64::from(k)) as usize] += 1;
+                });
+                let expected_a = if held { 1 } else { loops };
+                assert!(rows.iter().all(|&r| r == expected_a));
+
+                let b_inner = n / line;
+                let mut reads = vec![0u8; (k * b_inner) as usize];
+                b_reads(d, |r| {
+                    assert!(r.flat.is_multiple_of(u64::from(n)));
+                    let row = (r.flat / u64::from(n)) as u32;
+                    assert!(row < k && r.column < n && r.column.is_multiple_of(line));
+                    reads[(row * b_inner + r.column / line) as usize] += 1;
+                });
+                for row in 0..k {
+                    for at in 0..b_inner {
+                        let got = reads[(row * b_inner + at) as usize];
+                        let col = at * line;
+                        let used = columns[col as usize / 128] != 0;
+                        assert_eq!(got, u8::from(used), "B {row},{at} engine={engine}");
+                    }
+                }
+            }
+            assert!(
+                stored.iter().all(|&v| v == 1),
+                "fp8={fp8} {m}x{k}x{n}: every C line written once"
+            );
+
+            // without_short_rows() restores the 64-row tiled plan cleanly.
+            let plain = g.without_short_rows();
+            assert!(!plain.is_short_rows());
+            assert_eq!(plain.row_tile_count(), 2);
+            assert_eq!(plain.tile_count(), 2 * n.div_ceil(1024));
+        }
+    }
+
+    // Verify loop / SB-reuse ceiling: with K*bytes <= 4096, max_loops = MAX_SB_REUSE + 1 (241);
+    // with K*bytes > 4096 (no A reuse), max_loops = 256.
+    let wide_bases = [HBM, HBM + (1 << 30), HBM + (4 << 30)];
+    let fp8_held_ok = Shape {
+        dims: [128, 128, (MAX_SB_REUSE + 1) * 1024],
+        bases: wide_bases,
+        ..shape(1024, true)
+    }
+    .plan();
+    assert!(fp8_held_ok.is_short_rows());
+    let fp8_held_over = Shape {
+        dims: [128, 128, (MAX_SB_REUSE + 2) * 1024],
+        bases: wide_bases,
+        ..shape(1024, true)
+    }
+    .plan();
+    assert!(!fp8_held_over.is_short_rows());
+
+    let bf16_reload_ok = Shape {
+        dims: [128, 2112, 256 * 1024],
+        bases: wide_bases,
+        ..shape(1024, false)
+    }
+    .plan();
+    assert!(bf16_reload_ok.is_short_rows());
+    let bf16_reload_over = Shape {
+        dims: [128, 2112, 257 * 1024],
+        bases: wide_bases,
+        ..shape(1024, false)
+    }
+    .plan();
+    assert!(!bf16_reload_over.is_short_rows());
 }
 
 /// Slot plans with a BF16 store, as routed trains use them.

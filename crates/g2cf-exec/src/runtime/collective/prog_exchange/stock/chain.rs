@@ -993,7 +993,7 @@ mod tests {
     fn unsupported_requests_are_refused_and_an_early_end_is_not_a_pass() {
         let opts = ChainOptions::default();
         for steps in [0, 2, 5, 514] { assert!(run_chain(config(2, &[256], steps), opts).is_err()); }
-        for sizes in [&[][..], &[300], &[256, 256], &[(16 << 20) + 256]] {
+        for sizes in [&[][..], &[300], &[256, 256], &[MAX_EXCHANGE_BYTES + 256]] {
             assert!(run_chain(config(2, sizes, 8), opts).is_err());
         }
         assert!(run_chain(config(2, &[65792], 8), ChainOptions { mme: true, ..opts }).is_err());

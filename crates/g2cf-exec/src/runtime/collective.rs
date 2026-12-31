@@ -209,6 +209,7 @@ fn moving(before: &[topology::ArcStatus], after: &[topology::ArcStatus]) -> Resu
 
 pub use prog_exchange::ExchangeScale;
 pub use prog_exchange::session::{
-    ExchangeGraph, ExchangeLayout, ExchangeMemory, ExchangeQueueStats, ExchangeRunReport,
-    ExchangeSession,
+    ExchangeGraph, ExchangeLayout, ExchangeMemory, ExchangeParticipant, ExchangeQueueStats,
+    ExchangeRunReport, ExchangeSession, RANK_CONNECT_INFO_BYTES, RANK_CONNECT_INFO_MAGIC,
+    RANK_CONNECT_INFO_VERSION, RankConnectInfo,
 };

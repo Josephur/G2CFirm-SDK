@@ -305,3 +305,85 @@ fn same_stack_consumer_waits_for_one_batch_or_every_disjoint_member() {
         );
     }
 }
+
+#[test]
+fn sram_dense_f32_batches_validate_and_replay_in_stock_windows() {
+    let auth = copy_kernel();
+    let kernels = [KernelBinding::from_authenticated(code(), &auth)];
+    let hot = crate::arena::Arena::sram(
+        crate::arena::SRAM_BYTES - crate::arena::SCAL_BARRIER_BYTES,
+    )
+    .unwrap()
+    .backing();
+    let hbm_src = slot(0);
+    let hbm_dst = slot(1);
+    let sram_a = hot.subspan(0, 4 << 20).unwrap();
+    let sram_b = hot.subspan(4 << 20, 4 << 20).unwrap();
+    let sram_c = hot.subspan(8 << 20, 4 << 20).unwrap();
+    let buffers = [hbm_src, hbm_dst, hot];
+
+    for layout in [BLayout::Kn, BLayout::Nk] {
+        let dims @ [m, k, n] = [128, 64, 128];
+        let count = 16;
+        let nodes = vec![
+            copy(&auth, hbm_src, sram_a, [k, m, count]),
+            batch(count, dims, layout, [sram_a, sram_b, sram_c]),
+            copy(&auth, sram_c, hbm_dst, [n, m, count]),
+        ];
+        let nodes = Dag::with_tiled_dependencies(nodes, &buffers).unwrap();
+        assert_eq!(
+            (nodes[1].after.as_slice(), nodes[2].after.as_slice()),
+            (&[0][..], &[1][..])
+        );
+        let d = stock(&nodes, &buffers, &kernels).unwrap();
+        assert_eq!(
+            (d.issued_mme_wds, d.stock_mme_wds, d.increments()),
+            (1, 1, 1)
+        );
+        check_registers(&d, &nodes, &[]);
+
+        // Without the SRAM allocation in `buffers`, validation refuses the DAG.
+        assert_eq!(
+            Dag::with_tiled_dependencies(nodes.clone(), &[hbm_src, hbm_dst]).err(),
+            Some(PacketError::Address)
+        );
+        assert_eq!(
+            stock(&nodes, &[hbm_src, hbm_dst], &kernels).err(),
+            Some(PacketError::Address)
+        );
+
+        // Missing the dependency edge in SRAM is refused as a hazard.
+        let mut missing = nodes.clone();
+        missing[2].after.clear();
+        assert_eq!(
+            stock(&missing, &buffers, &kernels).err(),
+            Some(PacketError::Address)
+        );
+    }
+
+    // An SRAM operand extending into the reserved 2 KiB SCAL barrier at the
+    // top of SRAM is refused by the DAG validator.
+    let bytes = 4 * 128 * 64 * 8u64;
+    let barrier_c = Fp32Matrix::new(
+        g2cf_proto::mem_map::SRAM_BASE_ADDR + g2cf_proto::mem_map::SRAM_SIZE - bytes,
+        bytes,
+        64,
+    );
+    let barrier_plan = DenseF32Batch::new(
+        8,
+        [128, 64, 64],
+        BLayout::Kn,
+        Fp32Matrix::new(sram_a.address(), sram_a.bytes(), 64),
+        Fp32Matrix::new(sram_b.address(), sram_b.bytes(), 64),
+        barrier_c,
+    )
+    .unwrap();
+    let bad = [Node {
+        op: Operation::DenseF32(barrier_plan),
+        after: vec![],
+    }];
+    assert_eq!(
+        stock(&bad, &buffers, &kernels).err(),
+        Some(PacketError::Address)
+    );
+}

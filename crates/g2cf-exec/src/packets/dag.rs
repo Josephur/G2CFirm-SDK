@@ -16,6 +16,11 @@ pub use branches::Branch;
 mod compact;
 mod dispatch_map;
 pub use dispatch_map::DispatchInfo;
+pub(crate) mod dynamic_bases;
+pub use dynamic_bases::{
+    DynamicBaseLayout, DynamicBasePlan, DynamicBaseRef, DynamicBaseSlot, MAX_DYNAMIC_BASE_SLOTS,
+    QmanReplayState, ReplayOp, final_register_state, replay_qman_program, replayed_edma_copies,
+};
 mod edma;
 mod edma_issues;
 mod edma_pipeline;
@@ -267,6 +272,9 @@ pub struct Dag {
     widest: Option<dispatch_map::WideProduct>,
     updates_outputs: bool,
     external_exchanges: u32,
+    compile_bases: Option<DynamicBaseLayout>,
+    dynamic_active_groups: u8,
+    dynamic_bases: Option<DynamicBasePlan>,
 }
 
 impl Dag {
@@ -318,6 +326,177 @@ impl Dag {
         pool: &SyncPool,
     ) -> Result<Self> {
         Self::stock(nodes, buffers, commands, kernels, pool, Signaling::Grouped)
+    }
+
+    /// Like [`Self::new`], compiling tensor references to `dynamic` template
+    /// spans into `PACKET_WREG_64_SHORT` / `PACKET_WREG_64_LONG` packets
+    /// relative to `QMAN_WR64_BASE_ADDR0..K-1`.
+    pub fn new_dynamic(
+        nodes: &[Node],
+        buffers: &[Span],
+        dynamic: &DynamicBaseLayout,
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+    ) -> Result<Self> {
+        Self::stock_dynamic(
+            nodes,
+            buffers,
+            &[],
+            dynamic,
+            commands,
+            kernels,
+            pool,
+            Signaling::PerNode,
+        )
+    }
+
+    /// Like [`Self::new_grouped`], with per-launch dynamic base slots.
+    pub fn new_dynamic_grouped(
+        nodes: &[Node],
+        buffers: &[Span],
+        dynamic: &DynamicBaseLayout,
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+    ) -> Result<Self> {
+        Self::stock_dynamic(
+            nodes,
+            buffers,
+            &[],
+            dynamic,
+            commands,
+            kernels,
+            pool,
+            Signaling::Grouped,
+        )
+    }
+
+    /// Like [`Self::new_short_programs`], with per-launch dynamic base slots.
+    pub fn new_dynamic_short_programs(
+        nodes: &[Node],
+        buffers: &[Span],
+        dynamic: &DynamicBaseLayout,
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+    ) -> Result<Self> {
+        Self::stock_dynamic(
+            nodes,
+            buffers,
+            &[],
+            dynamic,
+            commands,
+            kernels,
+            pool,
+            Signaling::Fused {
+                table: None,
+                depth: 0,
+                policy: Fusion::ShortPrograms,
+            },
+        )
+    }
+
+    /// Like [`Self::new_mixed_pipeline`], with per-launch dynamic base slots.
+    pub fn new_dynamic_mixed_pipeline(
+        nodes: &[Node],
+        buffers: &[Span],
+        reuse: &[Span],
+        dynamic: &DynamicBaseLayout,
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+    ) -> Result<Self> {
+        Self::stock_dynamic(
+            nodes,
+            buffers,
+            reuse,
+            dynamic,
+            commands,
+            kernels,
+            pool,
+            Signaling::Fused {
+                table: None,
+                depth: 0,
+                policy: Fusion::MixedThroughput,
+            },
+        )
+    }
+
+    /// Offline stock tiled windows with per-launch dynamic base slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_dynamic_tiled_windows(
+        nodes: &[Node],
+        buffers: &[Span],
+        reuse: &[Span],
+        dynamic: &DynamicBaseLayout,
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+        depth: u32,
+    ) -> Result<Self> {
+        Self::stock_dynamic(
+            nodes,
+            buffers,
+            reuse,
+            dynamic,
+            commands,
+            kernels,
+            pool,
+            Signaling::tiled_windows(depth),
+        )
+    }
+
+    /// Offline two-bank eDMA pipeline with per-launch dynamic base slots.
+    pub fn new_dynamic_edma_pipeline(
+        nodes: &[Node],
+        buffers: &[Span],
+        dynamic: &DynamicBaseLayout,
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+    ) -> Result<Self> {
+        Self::stock_dynamic(
+            nodes,
+            buffers,
+            &[],
+            dynamic,
+            commands,
+            kernels,
+            pool,
+            Signaling::Fused {
+                table: None,
+                depth: 0,
+                policy: Fusion::EdmaRetire,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stock_dynamic(
+        nodes: &[Node],
+        buffers: &[Span],
+        reuse: &[Span],
+        dynamic: &DynamicBaseLayout,
+        commands: Span,
+        kernels: &[(Span, &Authenticated<'_>)],
+        pool: &SyncPool,
+        signaling: Signaling,
+    ) -> Result<Self> {
+        let bindings: Vec<_> = kernels
+            .iter()
+            .map(|&(w, k)| KernelBinding::from_authenticated(w, k))
+            .collect();
+        Self::build_with_dynamic(
+            &GraphNodes::plain(nodes).reusing(reuse),
+            buffers,
+            commands,
+            &bindings,
+            pool,
+            None,
+            signaling,
+            Some(dynamic),
+        )
     }
 
     fn stock(
@@ -432,15 +611,67 @@ impl Dag {
     // An owning session never offers the encoder more than this bound.
     // Direct callers may, so a debug build checks the bound itself there.
     fn check_page_bound(&self, nodes: &[Node]) {
-        debug_assert!(
-            Self::command_pages_upper_bound(nodes).is_ok_and(|n| self.image.len() <= n * PAGE),
-            "command page bound is too small"
-        );
+        if self.dynamic_bases.is_some() {
+            debug_assert!(
+                Self::command_pages_upper_bound_dynamic(nodes)
+                    .is_ok_and(|n| self.reserved_bytes() <= (n * PAGE) as u64),
+                "dynamic command page bound is too small"
+            );
+        } else {
+            debug_assert!(
+                Self::command_pages_upper_bound(nodes).is_ok_and(|n| self.image.len() <= n * PAGE),
+                "command page bound is too small"
+            );
+        }
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     pub(crate) fn page_count(nodes: &[Node]) -> Result<usize> {
         Self::command_pages_upper_bound(nodes)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub(crate) fn page_count_dynamic(nodes: &[Node]) -> Result<usize> {
+        Self::command_pages_upper_bound_dynamic(nodes)
+    }
+
+    /// Upper bound on 4 KiB command pages for a dynamic-base DAG, including
+    /// the dedicated per-launch `QMAN_WR64_BASE_ADDR` prefix page and
+    /// `CORE_CTX`-encoded eDMA programs.
+    pub fn command_pages_upper_bound_dynamic(nodes: &[Node]) -> Result<usize> {
+        if nodes.is_empty() {
+            return Err(PacketError::Empty);
+        }
+        let mut pages = 1usize; // dedicated 4 KiB dynamic base-load prefix page
+        for node in nodes {
+            let add = match &node.op {
+                Operation::Gemm(g) => {
+                    g.tile_count().checked_add(1).ok_or(PacketError::Length)? as usize
+                }
+                Operation::Fp32(g) => {
+                    g.tile_count().checked_add(1).ok_or(PacketError::Length)? as usize
+                }
+                Operation::DenseF32(_) => 2,
+                Operation::Reduction(_) => {
+                    let gates = node.after.len().checked_mul(6).ok_or(PacketError::Length)?;
+                    reduction_pages_dynamic(gates)? + 1
+                }
+                Operation::Tpc(_) => usize::from(!node.after.is_empty()) + 2,
+                Operation::Edma(t) => t.dynamic_pages(node.after.len())?,
+                Operation::CompactMme(t) => {
+                    let gate_words = node.after.len().checked_mul(6).ok_or(PacketError::Length)?;
+                    Train::pages(t.slots() as usize, gate_words, true)?
+                        .checked_add(1)
+                        .ok_or(PacketError::Length)?
+                }
+                Operation::ExternalWait(w) if w.waiter == ExchangeWaiter::ComputeEdma(0) => {
+                    exchange_waiter::pages(node.after.len())?
+                }
+                Operation::ExternalSignal(_) | Operation::ExternalWait(_) => 1,
+            };
+            pages = pages.checked_add(add).ok_or(PacketError::Length)?;
+        }
+        Ok(pages)
     }
 
     /// Command pages to reserve for one TPC node, whatever its predecessors.
@@ -538,6 +769,99 @@ impl Dag {
         pool: &SyncPool,
         verified_h6_table: Option<Span>,
         signaling: Signaling,
+    ) -> Result<Self> {
+        Self::build_with_dynamic(
+            graph,
+            buffers,
+            commands,
+            kernels,
+            pool,
+            verified_h6_table,
+            signaling,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_with_dynamic(
+        graph: &GraphNodes<'_>,
+        buffers: &[Span],
+        commands: Span,
+        kernels: &[KernelBinding],
+        pool: &SyncPool,
+        verified_h6_table: Option<Span>,
+        signaling: Signaling,
+        dynamic_bases: Option<&DynamicBaseLayout>,
+    ) -> Result<Self> {
+        let Some(layout) = dynamic_bases else {
+            return Self::build_inner(
+                graph,
+                buffers,
+                commands,
+                kernels,
+                pool,
+                verified_h6_table,
+                signaling,
+                None,
+            );
+        };
+        if layout.overlaps_any(commands) || buffers.iter().any(|&b| layout.overlaps_any(b)) {
+            return Err(PacketError::Address);
+        }
+        for node in graph.nodes {
+            match &node.op {
+                Operation::CompactMme(t) => {
+                    for s in [t.a(), t.b_accessed(), t.c(), t.routes()] {
+                        if layout.overlaps_any(s) {
+                            return Err(PacketError::Job);
+                        }
+                    }
+                }
+                Operation::ExternalSignal(_) | Operation::ExternalWait(_) => {
+                    return Err(PacketError::UnsupportedExchangePath);
+                }
+                Operation::Tpc(t) if layout.overlaps_any(t.code) => {
+                    return Err(PacketError::Address);
+                }
+                _ => {}
+            }
+        }
+        let mut all_buffers = Vec::with_capacity(buffers.len() + layout.slot_count());
+        all_buffers.extend_from_slice(buffers);
+        all_buffers.extend_from_slice(layout.template_spans());
+        let mut dag = Self::build_inner(
+            graph,
+            &all_buffers,
+            commands,
+            kernels,
+            pool,
+            verified_h6_table,
+            signaling,
+            Some(layout),
+        )?;
+        dag.compile_bases = None;
+        let prefix_page = dag
+            .storage
+            .subspan(dag.image.len() as u64, PAGE as u64)
+            .map_err(|_| PacketError::CommandSpace)?;
+        let all_accesses = validate::graph_accesses(graph, &all_buffers)?;
+        let plan =
+            DynamicBasePlan::build(layout, &all_accesses, dag.dynamic_active_groups, prefix_page)?;
+        plan.audit_no_template_leaks(&dag.image)?;
+        dag.dynamic_bases = Some(plan);
+        Ok(dag)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_inner(
+        graph: &GraphNodes<'_>,
+        buffers: &[Span],
+        commands: Span,
+        kernels: &[KernelBinding],
+        pool: &SyncPool,
+        verified_h6_table: Option<Span>,
+        signaling: Signaling,
+        dynamic_bases: Option<&DynamicBaseLayout>,
     ) -> Result<Self> {
         let nodes = graph.nodes;
         let has_exchange = nodes.iter().any(|n| {
@@ -721,7 +1045,8 @@ impl Dag {
             // Use the stock tile matcher without creating host windows.
             None if has_exchange && compact_table.is_none() && balance == Some(Fusion::TiledMixed) => Partition::stock_only(0),
             None => Partition::new(signaling),
-        };
+        }
+        .with_first_window_reserve(u32::from(dynamic_bases.is_some()));
         let windowed = matches!(
             signaling,
             Signaling::CompactWindowed(..) | Signaling::Fused { table: Some(_), .. }
@@ -755,6 +1080,7 @@ impl Dag {
             validated.compact.take(),
             validated.stock_mme_wds,
         );
+        dag.compile_bases = dynamic_bases.cloned();
         dag.external_exchanges = validated.exchange_sigs.len() as u32;
         dag.parallel = graph.parallel.clone();
         dag.updates_outputs = updates_outputs;
@@ -1523,7 +1849,46 @@ impl Dag {
             tpc_train_lengths: vec![],
             updates_outputs: false,
             external_exchanges: 0,
+            compile_bases: None,
+            dynamic_active_groups: 0,
+            dynamic_bases: None,
         }
+    }
+
+    /// Sealed dynamic-base plan when this DAG was compiled with a
+    /// [`DynamicBaseLayout`], or `None` for static-address DAGs.
+    pub fn dynamic_bases(&self) -> Option<&DynamicBasePlan> {
+        self.dynamic_bases.as_ref()
+    }
+
+    /// Extra compute increments consumed by the per-launch dynamic base-load
+    /// prefix dispatch (`1` when any engine group uses dynamic bases, `0` otherwise).
+    pub(crate) fn dynamic_prefix_increments(&self) -> u32 {
+        self.dynamic_bases
+            .as_ref()
+            .map_or(0, DynamicBasePlan::prefix_increments)
+    }
+
+    fn dynamic_prefix_dispatch(&self) -> Result<Option<Dispatch>> {
+        match &self.dynamic_bases {
+            Some(plan) => plan.prefix_dispatch(),
+            None => Ok(None),
+        }
+    }
+
+    /// Total shared-HBM bytes reserved by this DAG (`image` plus the dedicated
+    /// 4 KiB per-launch prefix page when dynamic bases are enabled).
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        (self.image.len() + usize::from(self.dynamic_bases.is_some()) * PAGE) as u64
+    }
+
+    /// Validate concrete launch-time HBM `Span`s against this DAG's declared
+    /// dynamic base slots and build the `(target_span, bytes)` upload for its
+    /// per-launch `QMAN_WR64_BASE_ADDR` prefix page.
+    pub fn build_dynamic_prefix_upload(&self, bindings: &[Span]) -> Result<(Span, Vec<u8>)> {
+        let plan = self.dynamic_bases.as_ref().ok_or(PacketError::Job)?;
+        let addrs = plan.validate_launch_bindings(bindings, None)?;
+        plan.build_prefix_upload(&addrs)
     }
 
     /// Number of card-started external exchanges (`ExternalSignal`/`ExternalWait`
@@ -1636,7 +2001,7 @@ impl Dag {
     }
 
     pub fn increments(&self) -> u32 {
-        self.dispatches.len() as u32
+        self.dispatches.len() as u32 + self.dynamic_prefix_increments()
     }
 
     pub fn image(&self) -> (Span, &[u8]) {
@@ -1658,7 +2023,16 @@ impl Dag {
         counts: [u32; 2],
         depth: u32,
     ) -> Result<Ccb> {
-        Self::encode(&self.dispatches, ccb, stream, cg, counts, depth).map_err(|e| {
+        let mut combined;
+        let lists = if let Some(prefix) = self.dynamic_prefix_dispatch()? {
+            combined = Vec::with_capacity(self.dispatches.len() + 1);
+            combined.push(prefix);
+            combined.extend_from_slice(&self.dispatches);
+            combined.as_slice()
+        } else {
+            self.dispatches.as_slice()
+        };
+        Self::encode(lists, ccb, stream, cg, counts, depth).map_err(|e| {
             match self.widest {
                 Some(product) if e == PacketError::Completion && self.increments() >= depth => {
                     product.exceeds(self.increments(), depth)
@@ -1764,12 +2138,20 @@ impl Dag {
         gates: &[Vec<u32>; 2],
     ) -> Result<(Job, u32, u32)> {
         let offset = self.image.len();
-        let bytes = reduction_pages(gates[0].len())? * PAGE;
+        let bytes = if self.compile_bases.is_some() {
+            reduction_pages_dynamic(gates[0].len())? * PAGE
+        } else {
+            reduction_pages(gates[0].len())? * PAGE
+        };
         let space = self
             .storage
             .subspan(offset as u64, bytes as u64)
             .map_err(|_| PacketError::CommandSpace)?;
-        let encoded = Train::reduction(space, plan, gates)?;
+        let (encoded, used) =
+            Train::reduction_with_bases(space, plan, gates, self.compile_bases.as_ref())?;
+        if used {
+            self.dynamic_active_groups |= dynamic_bases::GROUP_BIT_MME;
+        }
         let (job, d, s) = encoded.dispatch();
         self.image.resize(offset + bytes, 0);
         self.image[offset..offset + encoded.image.len()].copy_from_slice(&encoded.image);
@@ -1804,7 +2186,12 @@ impl Dag {
                     return Err(PacketError::Job);
                 }
             }?;
-            programs.extend(mme_program(desc.words())?);
+            let (encoded, used) =
+                engine::mme_program_with_bases(desc.words(), self.compile_bases.as_ref())?;
+            if used {
+                self.dynamic_active_groups |= dynamic_bases::GROUP_BIT_MME;
+            }
+            programs.extend(encoded);
         }
         let job = self.stage_page(Group::Mme, &programs, true, Some(&mme_context(CMD_COMMIT)))?;
         self.issued_mme_wds = self
@@ -1831,7 +2218,11 @@ impl Dag {
         // Emit any incoming SM2 relay for the TPC producer first.
         let tpc_gates = signals.gates(pool, Group::Tpc, &nodes[tpc].after, None)?;
         let mut tpc_program = self.tpc_prefix(tpc_gates)?;
-        tpc_program.extend(tpc_launch.program());
+        let (encoded, used) = tpc_launch.program_with_bases(self.compile_bases.as_ref())?;
+        if used {
+            self.dynamic_active_groups |= dynamic_bases::GROUP_BIT_TPC;
+        }
+        tpc_program.extend(encoded);
         let tpc_job =
             self.stage_page(Group::Tpc, &tpc_program, false, Some(tpc_launch.context()))?;
         // Compact MME waits on the fused TPC via VIRTUAL_SOB_INDEX_TPC,
@@ -2142,6 +2533,14 @@ fn reduction_pages(gate_words: usize) -> Result<usize> {
         return Err(PacketError::Length);
     }
     Ok(((4 * 736 + 72 + 8 * gate_words).next_multiple_of(256) + 3 * 256).div_ceil(PAGE))
+}
+
+fn reduction_pages_dynamic(gate_words: usize) -> Result<usize> {
+    if gate_words > CONTEXT / 8 {
+        return Err(PacketError::Length);
+    }
+    // Dynamic MME descriptor with all 3 operands using WREG64_LONG is at most 768 bytes.
+    Ok(((4 * 768 + 72 + 8 * gate_words).next_multiple_of(256) + 3 * 256).div_ceil(PAGE))
 }
 
 fn build_gates(

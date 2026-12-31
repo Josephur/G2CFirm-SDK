@@ -203,7 +203,16 @@ impl Dag {
             .storage
             .subspan(self.image.len() as u64, MmeTpcMme::COMMAND_BYTES)
             .map_err(|_| PacketError::CommandSpace)?;
-        let chain = MmeTpcMme::encode(commands, first, tpc, last, gates, combined)?;
+        let (chain, active) = MmeTpcMme::encode_with_bases(
+            commands,
+            first,
+            tpc,
+            last,
+            gates,
+            combined,
+            self.compile_bases.as_ref(),
+        )?;
+        self.dynamic_active_groups |= active;
         self.image.extend_from_slice(chain.image().1);
         self.dispatches
             .push(Dispatch::Fused(chain.jobs.map(|job| (job, 1, 1))));

@@ -23,7 +23,9 @@ mod session;
 mod slices;
 mod sram_placement;
 mod tpc_trains;
-pub use crate::packets::dag::MmeContextDmaStats;
+pub use crate::packets::dag::{
+    DynamicBaseLayout, DynamicBaseRef, DynamicBaseSlot, MAX_DYNAMIC_BASE_SLOTS, MmeContextDmaStats,
+};
 pub use crate::runtime::compute::mme::pair::{
     MME_REPORT_LIMIT, MmeReportPending, RouteFault, RouteRefusal,
 };
@@ -48,7 +50,8 @@ pub use fusion::{
 pub use large::large_sweep;
 pub use resident::resident_sweep;
 pub use session::{
-    CommandFootprint, CompactSetupPolicy, DagBinder, DagConfig, DagSession, CoreSightRun, DeviceMarkers, Flight,
+    CommandFootprint, CompactSetupPolicy, CoreSightRun, DagBinder, DagConfig, DagSession,
+    DeviceMarkers, DynamicDagBinder, Flight,
     FlightBank, FlightProfile, FlightQueue, FlightReport, HBM_APERTURE_BYTES, MAX_HBM_BYTES,
     MAX_COMPACT_SHARED_BYTES, MAX_COMPACT_WIDE_SHARED_BYTES, MAX_SHARED_BYTES,
     MAX_STOCK_SHARED_BYTES,

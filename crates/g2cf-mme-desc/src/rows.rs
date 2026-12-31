@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Optional row mappings for dense full-K products.
-use super::geometry::{MAX_BLOCKED_M, packed_columns};
+use super::geometry::{Layout, MAX_BLOCKED_M, packed_columns};
 use super::{
     BLayout, Bf16Matrix, Error, Fp8Matrix, Fp32Gemm, Fp32Matrix, Gemm, Input, LayoutError,
-    MAX_DENSE_KN_K, MAX_M,
+    MAX_DENSE_KN_K, MAX_M, matrix_end,
 };
+
+/// Gaudi 2 MME input scratch buffer capacity per port, in 128-byte cache lines.
+/// Tier B: `specs/gaudi2/mme.h` (`Gaudi2::Mme::c_mme_sb_size = 2768`).
+pub const MAX_SB_LINES: u32 = 2768;
+
+/// Gaudi 2 MME maximum SB repeat count minus one.
+/// Tier B: `specs/gaudi2/mme.h` (`Gaudi2::Mme::c_mme_max_sb_reuse = 240`;
+/// hardware loop decrement bug above 240).
+pub const MAX_SB_REUSE: u32 = 240;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rows {
@@ -20,6 +29,13 @@ pub(super) enum Rows {
         height: u16,
         width: u16,
         hold: bool,
+    },
+    /// Full-M hardware loop (Loop 0) holding each B column strip in the
+    /// input scratch buffers across all `M / band` bands, with Loop 1
+    /// advancing across `width_blocks * 256` output columns per tile.
+    BStationary {
+        band: u16,
+        width_blocks: u16,
     },
 }
 
@@ -383,12 +399,17 @@ impl Gemm {
     /// completion policy. A raw descriptor still has the normal contract.
     pub fn requires_stock_tiling(&self) -> bool {
         match self.layout.rows {
-            Rows::Loop(_) => true,
+            Rows::Loop(_) | Rows::BStationary { .. } => true,
             Rows::Panel { width, .. } => {
                 width > 8192 || (self.m > 256 && !super::is_valid_user_hbm_va(self.a))
             }
             _ => self.m > MAX_M,
         }
+    }
+
+    /// Whether this plan uses a B-stationary full-M hardware walk.
+    pub const fn is_b_stationary(&self) -> bool {
+        matches!(self.layout.rows, Rows::BStationary { .. })
     }
 
     /// Whether this is a dense long-reduction panel product.
@@ -570,11 +591,23 @@ impl Fp32Gemm {
 }
 
 impl Fp32Gemm {
-    // The FP32 constructors apply this mapping wherever it was qualified.
+    // The FP32 constructors apply this mapping wherever the 128-row wide
+    // routing fits Gaudi 2 hardware geometry and alignment invariants:
+    // M = 128, dense Kn views, 128-byte aligned bases (C in user HBM),
+    // N > 512 in multiples of 128 within the 8-bit loop and SB-reuse limits,
+    // and BF16 or FP8-143 (biases 7, 7).
     pub(super) fn or_short_rows(mut self) -> Self {
         let [m, k, n] = self.dimensions();
-        if (m, k) == (128, 4096)
-            && matches!(n, 1024 | 2048)
+        let loops = n.div_ceil(super::N);
+        let max_loops = if k * self.input().bytes() <= 4096 {
+            MAX_SB_REUSE + 1
+        } else {
+            256
+        };
+        if m == SHORT_ROWS
+            && n > super::N / 2
+            && n.is_multiple_of(128)
+            && loops <= max_loops
             && self.b_layout() == BLayout::Kn
             && matches!(
                 self.input(),
@@ -594,13 +627,15 @@ impl Fp32Gemm {
     }
 
     /// True for the single 128-row activation that [Self::new] and
-    /// [Self::fp8_143] select for dense K×N products with M = 128, K = 4096
-    /// and N = 1024 or 2048. Requires 128-byte aligned views, C in user HBM
-    /// and FP8-143 biases of 7. [Self::tile_count] is then one.
+    /// [Self::fp8_143] select for dense K×N products with M = 128, N > 512 in
+    /// multiples of 128 within the hardware column-loop and SB-reuse bounds,
+    /// 128-byte aligned views, C in user HBM, and BF16 or FP8-143 biases of 7.
+    /// [Self::tile_count] is then one.
     ///
     /// Both cores of an engine exchange 64 rows of A, so B is read once
-    /// instead of once per 64 rows. This remains slower per multiply than
-    /// 256 or more rows, which share each read of B among more outputs.
+    /// instead of once per 64 rows. When `K × input_bytes ≤ 4096`, A also
+    /// stays in the input scratch buffers across column loops; larger K
+    /// reloads A per column walk.
     pub const fn is_short_rows(&self) -> bool {
         matches!(self.0.layout.rows, Rows::Short)
     }
@@ -613,5 +648,296 @@ impl Fp32Gemm {
             self.0.layout.rows = Rows::Standard;
         }
         self
+    }
+}
+
+impl Gemm {
+    /// Plan a full-M B-stationary BF16 product with a BF16 store.
+    ///
+    /// Each activation walks all M rows in an inner hardware loop while
+    /// holding each column strip of B in the MME input scratch buffers
+    /// (at most [`MAX_SB_LINES`] 128-byte lines per B port, so `K ≤ 2752`
+    /// in steps of 64 for BF16). M must be at least 256 and a multiple of
+    /// 128 with at least one valid band height `{128, 256, 512}` dividing M
+    /// into `2..=MAX_SB_REUSE + 1` steps. N must be a positive multiple of
+    /// 128. A and C are dense; B rows may be 128-byte line strided. All
+    /// views must be 128-byte aligned in user HBM or device SRAM.
+    ///
+    /// Tune the `(band, width)` walk with [Self::with_b_stationary_walk]
+    /// before budgeting lists. Requires stock tiled windows in a graph.
+    pub fn bf16_b_stationary(
+        m: u32,
+        k: u32,
+        n: u32,
+        layout: BLayout,
+        a: Bf16Matrix,
+        b: Bf16Matrix,
+        c: Bf16Matrix,
+    ) -> Result<Self, LayoutError> {
+        Self::b_stationary(
+            [m, k, n],
+            Input::Bf16,
+            layout,
+            false,
+            [
+                (a.address, a.bytes, a.row_stride),
+                (b.address, b.bytes, b.row_stride),
+                (c.address, c.bytes, c.row_stride),
+            ],
+        )
+    }
+
+    /// As [Self::bf16_b_stationary] with FP8-143 inputs at any valid
+    /// exponent biases (`K ≤ 5504` in steps of 128) and a BF16 store.
+    pub fn fp8_143_b_stationary(
+        m: u32,
+        k: u32,
+        n: u32,
+        layout: BLayout,
+        a: Fp8Matrix,
+        b: Fp8Matrix,
+        c: Bf16Matrix,
+    ) -> Result<Self, LayoutError> {
+        Self::b_stationary(
+            [m, k, n],
+            Input::Fp8_143 {
+                bias_a: a.bias,
+                bias_b: b.bias,
+            },
+            layout,
+            false,
+            [
+                (a.address, a.bytes, a.row_stride),
+                (b.address, b.bytes, b.row_stride),
+                (c.address, c.bytes, c.row_stride),
+            ],
+        )
+    }
+
+    fn b_stationary(
+        [m, k, n]: [u32; 3],
+        input: Input,
+        b_layout: BLayout,
+        fp32: bool,
+        [(a, a_bytes, lda), (b, b_bytes, ldb), (c, c_bytes, ldc)]: [(u64, u64, u32); 3],
+    ) -> Result<Self, LayoutError> {
+        if m < 256 || !m.is_multiple_of(128) {
+            return Err(Error::Rows.into());
+        }
+        let bytes = input.bytes();
+        let k_step = 128 / bytes;
+        if k < k_step || !k.is_multiple_of(k_step) || (k * bytes) / 2 > MAX_SB_LINES {
+            return Err(LayoutError::Reduction);
+        }
+        if n == 0 || !n.is_multiple_of(128) {
+            return Err(LayoutError::Columns);
+        }
+        let trans_b = matches!(b_layout, BLayout::Nk);
+        let b_width = if trans_b { k } else { n };
+        if lda != k || ldc != n || ldb < b_width || !(ldb * bytes).is_multiple_of(128) {
+            return Err(LayoutError::Stride);
+        }
+        let plan = Self {
+            m,
+            input,
+            bias: input.bias()?,
+            a,
+            b,
+            c,
+            layout: Layout {
+                rows: Rows::Standard,
+                repeat_n: 0,
+                fp32,
+                b_layout,
+                k,
+                n,
+                strides: [lda, ldb, ldc],
+            },
+        };
+        let views = [
+            (a_bytes, 128),
+            (b_bytes, 128),
+            (c_bytes, 128),
+        ];
+        for ((cap, align), (addr, used)) in views.into_iter().zip(plan.matrix_spans()) {
+            if cap < used {
+                return Err(LayoutError::Capacity);
+            }
+            matrix_end(addr, cap, align)?;
+        }
+        plan.check_spans()?;
+
+        // Pick a default band height that divides M within MAX_SB_REUSE + 1
+        // steps and keeps both engines active when possible.
+        let (band, step) = if m.is_multiple_of(512)
+            && (2..=MAX_SB_REUSE + 1).contains(&(m / 512))
+            && n <= 256
+        {
+            (512, 256)
+        } else if m.is_multiple_of(256)
+            && (2..=MAX_SB_REUSE + 1).contains(&(m / 256))
+            && n > 256
+        {
+            (256, 512)
+        } else if m.is_multiple_of(512) && (2..=MAX_SB_REUSE + 1).contains(&(m / 512)) {
+            (512, 256)
+        } else if m.is_multiple_of(256) && (2..=MAX_SB_REUSE + 1).contains(&(m / 256)) {
+            (256, 512)
+        } else if (2..=MAX_SB_REUSE + 1).contains(&(m / 128)) {
+            (128, 1024)
+        } else {
+            return Err(Error::Rows.into());
+        };
+        let default_width = n.next_multiple_of(step).min(32768);
+        // If `default_width` overflows signed B plane on very large strides,
+        // fall back to a single column strip of `step`.
+        plan.with_b_stationary_walk(band, default_width)
+            .or_else(|| plan.with_b_stationary_walk(band, step))
+            .ok_or(LayoutError::Overflow)
+    }
+
+    /// Opt into a B-stationary full-M walk: each activation traverses all M
+    /// rows in an inner hardware loop of `band` rows per step (`128`, `256` or
+    /// `512`) while holding each B column strip in the MME input scratch
+    /// buffers, and advances across up to `width` columns in an outer hardware
+    /// loop (`tile_count() == N.div_ceil(width)`).
+    ///
+    /// Hardware invariants (Gaudi 2 `specs/gaudi2/mme.h`, Tier B):
+    /// - `band` is `128` (1024-column strips), `256` (512-column strips) or
+    ///   `512` (256-column strips), dividing `M` into `2..=MAX_SB_REUSE + 1`
+    ///   steps (`repeatBMinus1 ≤ 240`).
+    /// - `width` is a multiple of the strip width (`1024`, `512` or `256`)
+    ///   covering at most 256 outer N iterations.
+    /// - Each B port holds `(K × input_bytes) / 2 ≤ MAX_SB_LINES` (`2768`)
+    ///   128-byte cache lines (`K ≤ 2752` BF16, `K ≤ 5504` FP8).
+    /// - `N` is a positive multiple of 128; `K` is a multiple of `128 / bytes`.
+    /// - A and C are dense; B rows are 128-byte line strided; all views are
+    ///   128-byte aligned in HBM or SRAM; all signed 32-bit descriptor fields
+    ///   fit `i32::MAX`.
+    ///
+    /// Returns `None` otherwise. Recompute [Self::tile_count] before budgeting
+    /// lists. Requires stock tiled windows in a graph.
+    pub fn with_b_stationary_walk(mut self, band: u32, width: u32) -> Option<Self> {
+        let [m, k, n] = self.dimensions();
+        let base_n_step = match band {
+            128 => super::N,
+            256 => super::N / 2,
+            512 => super::N / 4,
+            _ => return None,
+        };
+        if !m.is_multiple_of(band) {
+            return None;
+        }
+        let m_steps = m / band;
+        if !(2..=MAX_SB_REUSE + 1).contains(&m_steps) {
+            return None;
+        }
+        let bytes = self.input.bytes();
+        let k_step = 128 / bytes;
+        if k == 0 || !k.is_multiple_of(k_step) || (k * bytes) / 2 > MAX_SB_LINES {
+            return None;
+        }
+        if n == 0 || !n.is_multiple_of(128) {
+            return None;
+        }
+        if width == 0 || !width.is_multiple_of(base_n_step) || width / base_n_step > 256 {
+            return None;
+        }
+        let b_width = if self.layout.trans_b() { k } else { n };
+        if !self.strided_b(b_width) || !self.line_aligned() {
+            return None;
+        }
+        let [lda, ldb, ldc] = self.row_strides();
+        let tail = if n.is_multiple_of(width) {
+            width
+        } else {
+            n % width
+        };
+        let max_planes = u64::from(if band != 512 && tail <= base_n_step / 2 {
+            2u32
+        } else {
+            1u32
+        });
+        let max_i32 = i32::MAX as u64;
+        if max_planes * u64::from(m) * u64::from(lda) > max_i32
+            || max_planes * u64::from(m) * u64::from(ldc) > max_i32
+        {
+            return None;
+        }
+        let max_cols = width.min(n);
+        let b_rows = if self.layout.trans_b() { max_cols } else { k };
+        if max_planes * u64::from(b_rows) * u64::from(ldb) > max_i32 {
+            return None;
+        }
+        let width_blocks = u16::try_from(width / 256).ok()?;
+        self.layout.rows = Rows::BStationary {
+            band: band as u16,
+            width_blocks,
+        };
+        self.layout.repeat_n = 0;
+        Some(self)
+    }
+}
+
+impl Fp32Gemm {
+    /// As [Gemm::bf16_b_stationary], with a direct FP32 store.
+    pub fn bf16_b_stationary(
+        m: u32,
+        k: u32,
+        n: u32,
+        layout: BLayout,
+        a: Bf16Matrix,
+        b: Bf16Matrix,
+        c: Fp32Matrix,
+    ) -> Result<Self, LayoutError> {
+        Gemm::b_stationary(
+            [m, k, n],
+            Input::Bf16,
+            layout,
+            true,
+            [
+                (a.address, a.bytes, a.row_stride),
+                (b.address, b.bytes, b.row_stride),
+                (c.address, c.bytes, c.row_stride),
+            ],
+        )
+        .map(Self)
+    }
+
+    /// As [Gemm::fp8_143_b_stationary], with a direct FP32 store.
+    pub fn fp8_143_b_stationary(
+        m: u32,
+        k: u32,
+        n: u32,
+        layout: BLayout,
+        a: Fp8Matrix,
+        b: Fp8Matrix,
+        c: Fp32Matrix,
+    ) -> Result<Self, LayoutError> {
+        Gemm::b_stationary(
+            [m, k, n],
+            Input::Fp8_143 {
+                bias_a: a.bias,
+                bias_b: b.bias,
+            },
+            layout,
+            true,
+            [
+                (a.address, a.bytes, a.row_stride),
+                (b.address, b.bytes, b.row_stride),
+                (c.address, c.bytes, c.row_stride),
+            ],
+        )
+        .map(Self)
+    }
+
+    /// As [Gemm::with_b_stationary_walk], preserving the direct FP32 store.
+    pub fn with_b_stationary_walk(self, band: u32, width: u32) -> Option<Self> {
+        self.0.with_b_stationary_walk(band, width).map(Self)
+    }
+
+    /// See [Gemm::is_b_stationary].
+    pub const fn is_b_stationary(&self) -> bool {
+        self.0.is_b_stationary()
     }
 }

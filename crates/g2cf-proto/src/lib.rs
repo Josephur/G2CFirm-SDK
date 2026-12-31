@@ -20,6 +20,7 @@ pub mod mem_map;
 pub mod mme_indirect;
 pub mod network;
 pub mod pdma;
+pub mod qman;
 pub mod regs;
 pub mod rot;
 pub mod sched;

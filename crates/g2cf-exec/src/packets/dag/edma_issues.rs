@@ -73,6 +73,9 @@ impl Dag {
     /// many slots. Skips monitor waits, receipts and triple-NOP padding.
     /// The original immutable host image is used even before submission.
     pub fn edma_issues(&self) -> Result<Vec<EdmaIssue>> {
+        if self.dynamic_bases.is_some() {
+            return Err(PacketError::Job);
+        }
         let mut out = Vec::new();
         let mut sync = ListSync::default();
         let mut workers = 0;

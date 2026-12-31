@@ -572,7 +572,7 @@ impl SessionFabric for CountingFakeFabric {
     }
 
     fn verify_compute(
-        &self,
+        &mut self,
         _card: usize,
         _target: u64,
         _image: &ExchangeImage,

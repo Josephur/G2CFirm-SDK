@@ -71,7 +71,7 @@ fn fp32_tiles(g: &g2cf_mme_desc::Fp32Gemm) -> Option<usize> {
 // Products above one list that take consecutive lists of their own.
 fn wide_tiles(op: &Operation) -> Option<usize> {
     let count = match op {
-        Operation::Gemm(g) if packed_nk(g) => g.tile_count(),
+        Operation::Gemm(g) if packed_nk(g) || g.is_b_stationary() => g.tile_count(),
         Operation::Fp32(g) => g.tile_count(),
         _ => return None,
     } as usize;
@@ -450,11 +450,12 @@ impl Dag {
                         Operation::Gemm(g)
                             if tiled
                                 && partition.is_stock_only()
-                                && g.b_layout() == g2cf_mme_desc::BLayout::Nk
-                                && (g.is_diagonal_halves()
-                                    || (g.input() == g2cf_mme_desc::Input::Bf16
-                                        || row_blocked(g))
-                                        && g.dimensions()[1] <= 1024)
+                                && (g.is_b_stationary()
+                                    || g.b_layout() == g2cf_mme_desc::BLayout::Nk
+                                        && (g.is_diagonal_halves()
+                                            || (g.input() == g2cf_mme_desc::Input::Bf16
+                                                || row_blocked(g))
+                                                && g.dimensions()[1] <= 1024))
                                 && (2..=LONG_LIMIT).contains(&(g.tile_count() as usize)) =>
                         {
                             Some(g.tile_count() as usize)
@@ -1220,7 +1221,14 @@ impl Dag {
                 }
                 match &nodes[id].op {
                     Operation::Tpc(t) if !per_engine => {
-                        tpc.append(t, &mut programs)?;
+                        let used = tpc.append_with_bases(
+                            t,
+                            &mut programs,
+                            self.compile_bases.as_ref(),
+                        )?;
+                        if used {
+                            self.dynamic_active_groups |= dynamic_bases::GROUP_BIT_TPC;
+                        }
                     }
                     Operation::Reduction(r) if per_engine => {
                         // Neither descriptor is a delta, and the following
@@ -1229,7 +1237,12 @@ impl Dag {
                         let pair = r.descriptors(cp as u32).map_err(|_| PacketError::Job)?;
                         let desc = pair[part].words();
                         engine::validate_stock_mme_descriptor(desc)?;
-                        programs.extend(mme_program(desc)?);
+                        let (encoded, used) =
+                            engine::mme_program_with_bases(desc, self.compile_bases.as_ref())?;
+                        if used {
+                            self.dynamic_active_groups |= dynamic_bases::GROUP_BIT_MME;
+                        }
+                        programs.extend(encoded);
                     }
                     Operation::CompactMme(train) if per_engine => {
                         // The first routed WD gets a complete reload on
@@ -1266,14 +1279,25 @@ impl Dag {
                                 .map_err(|_| PacketError::Job)?,
                             _ => return Err(PacketError::Job),
                         };
-                        if let Some(prev) = &prior_mme {
-                            programs.extend(mme_program_after(prev, desc.words())?);
+                        let (encoded, used) = if let Some(prev) = &prior_mme {
+                            engine::mme_program_after_with_bases(
+                                prev,
+                                desc.words(),
+                                self.compile_bases.as_ref(),
+                            )?
                         } else {
                             if short {
                                 engine::validate_stock_mme_descriptor(desc.words())?;
                             }
-                            programs.extend(mme_program(desc.words())?);
+                            engine::mme_program_with_bases(
+                                desc.words(),
+                                self.compile_bases.as_ref(),
+                            )?
+                        };
+                        if used {
+                            self.dynamic_active_groups |= dynamic_bases::GROUP_BIT_MME;
                         }
+                        programs.extend(encoded);
                         if short {
                             prior_mme = Some(*desc.words());
                         }

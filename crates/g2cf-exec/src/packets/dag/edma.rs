@@ -156,6 +156,126 @@ impl EdmaTransfer {
         let n = self.program_bytes(deps)? as usize;
         Ok(((n * RANKS).next_multiple_of(256) + LIST_BYTES).div_ceil(PAGE))
     }
+
+    pub(super) fn dynamic_pages(&self, deps: usize) -> Result<usize> {
+        // Worst-case CORE_CTX dynamic eDMA program per rank:
+        // deps * 24 B + 112 B one-time CTRL/zero init + packets * 56 B + 16 B signal.
+        let bytes = deps
+            .checked_mul(LIN_BYTES)
+            .and_then(|n| n.checked_add(112))
+            .and_then(|n| n.checked_add(self.packets().checked_mul(56)?))
+            .and_then(|n| n.checked_add(16))
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(PacketError::Length)?;
+        engine::check_program_length(bytes)?;
+        Ok(((bytes as usize * RANKS).next_multiple_of(256) + LIST_BYTES).div_ceil(PAGE))
+    }
+
+    pub(super) fn touches_dynamic(&self, bases: &dynamic_bases::DynamicBaseLayout) -> Result<bool> {
+        Ok(bases.resolve_span(self.src)?.is_some() || bases.resolve_span(self.dst)?.is_some())
+    }
+}
+
+/// Emit one-time eDMA `CORE_CTX` zero initialization (`CTRL = 0`,
+/// `SRC_TSIZE_0..DST_OFFSET_HI = 0`) so 1D linear `CTX_COMMIT` (`LIN = 1`)
+/// inherits no stale strides, offsets, or write-completion state.
+/// Tier B: `dcore0_edma0_core_ctx_regs.h`, `gaudi2_security.c`.
+pub(super) fn push_edma_core_ctx_init(program: &mut Vec<u32>) -> Result<()> {
+    let ctrl = g2cf_proto::qman::encode_wreg32(
+        g2cf_proto::qman::EDMA_CORE_CTX_CTRL,
+        0,
+        false,
+        false,
+        true,
+    )
+    .map_err(|_| PacketError::Address)?;
+    program.extend_from_slice(&ctrl);
+    // 12 qwords (`0xb878..=0xb8d4`): SRC_TSIZE_0..4, SRC_STRIDE_1..4,
+    // DST_TSIZE_1..4, DST_STRIDE_1..4, WR_COMP_*, SRC/DST_OFFSET_LO/HI.
+    let zero_hdr = g2cf_proto::qman::encode_wreg_bulk_header(
+        g2cf_proto::qman::EDMA_CORE_CTX_SRC_TSIZE_0,
+        12,
+        false,
+        false,
+        true,
+    )
+    .map_err(|_| PacketError::Address)?;
+    program.extend_from_slice(&zero_hdr);
+    program.resize(program.len() + 24, 0);
+    Ok(())
+}
+
+/// Emit one 1D linear eDMA `CORE_CTX` transfer using `PACKET_WREG_64_SHORT` /
+/// `PACKET_WREG_64_LONG` for any dynamic endpoint and `PACKET_WREG_BULK` for
+/// any static endpoint, ending with `WREG_32(CORE_CTX_COMMIT, LIN)`.
+/// Tier B: `dcore0_edma0_core_ctx_regs.h`, `dma_core_ctx_regs.h`,
+/// `synapse/src/platform/gaudi2/graph_compiler/command_queue.cpp:355-380`.
+pub(super) fn push_edma_core_ctx_copy(
+    program: &mut Vec<u32>,
+    src: u64,
+    dst: u64,
+    bytes: u32,
+    bases: &dynamic_bases::DynamicBaseLayout,
+) -> Result<()> {
+    let src_sz = g2cf_proto::qman::encode_wreg32(
+        g2cf_proto::qman::EDMA_CORE_CTX_SRC_TSIZE_0,
+        bytes,
+        false,
+        false,
+        true,
+    )
+    .map_err(|_| PacketError::Address)?;
+    program.extend_from_slice(&src_sz);
+    dynamic_bases::push_addr64(
+        program,
+        g2cf_proto::qman::EDMA_CORE_CTX_SRC_BASE_LO,
+        src,
+        Some(bases),
+        false,
+    )?;
+    dynamic_bases::push_addr64(
+        program,
+        g2cf_proto::qman::EDMA_CORE_CTX_DST_BASE_LO,
+        dst,
+        Some(bases),
+        false,
+    )?;
+    let dst_sz = g2cf_proto::qman::encode_wreg32(
+        g2cf_proto::qman::EDMA_CORE_CTX_DST_TSIZE_0,
+        bytes,
+        false,
+        false,
+        true,
+    )
+    .map_err(|_| PacketError::Address)?;
+    program.extend_from_slice(&dst_sz);
+    let commit = g2cf_proto::qman::encode_wreg32(
+        g2cf_proto::qman::EDMA_CORE_CTX_COMMIT,
+        g2cf_proto::qman::EDMA_COMMIT_LIN,
+        false,
+        false,
+        true,
+    )
+    .map_err(|_| PacketError::Address)?;
+    program.extend_from_slice(&commit);
+    Ok(())
+}
+
+/// Pad all five rank programs to the same even dword length with `qman_nop()`.
+pub(super) fn equalize_rank_programs(programs: &mut [Vec<u32>; RANKS]) -> Result<()> {
+    let max_words = programs.iter().map(Vec::len).max().unwrap_or(0);
+    if !max_words.is_multiple_of(2) {
+        return Err(PacketError::Length);
+    }
+    for program in programs.iter_mut() {
+        if !program.len().is_multiple_of(2) {
+            return Err(PacketError::Length);
+        }
+        while program.len() < max_words {
+            program.extend(qman_nop());
+        }
+    }
+    Ok(())
 }
 
 impl Dag {
@@ -222,7 +342,18 @@ impl Dag {
         if packets == 0 {
             return Err(PacketError::Empty);
         }
-        let n = EdmaTransfer::list_bytes(packets, deps.len())?;
+        let any_dynamic = match self.compile_bases.as_ref() {
+            Some(bases) => {
+                let mut hit = false;
+                for t in copies {
+                    if t.touches_dynamic(bases)? {
+                        hit = true;
+                    }
+                }
+                hit
+            }
+            None => false,
+        };
         let mut programs: [Vec<u32>; RANKS] = std::array::from_fn(|_| Vec::new());
         for &dep in deps {
             let (sob, target) = signals.targets[dep];
@@ -232,31 +363,55 @@ impl Dag {
                 program.extend(qman_fence3());
             }
         }
-        for (rank, program) in programs.iter_mut().enumerate() {
-            for t in copies {
-                for i in 0..t.packets() {
-                    if let Some((src, dst, bytes)) = t.slice(rank, i) {
-                        // Tier B gaudi2_packets.h packet_lin_dma. MB, opcode 9,
-                        // no register-based WRCOMP or format conversion. EB on
-                        // the following message waits for all earlier copies.
-                        program.extend([
-                            bytes,
-                            0x8900_0000,
-                            src as u32,
-                            (src >> 32) as u32,
-                            dst as u32,
-                            (dst >> 32) as u32,
-                        ]);
-                    } else {
-                        for _ in 0..3 {
-                            program.extend(qman_nop());
+        if any_dynamic {
+            let bases = self.compile_bases.as_ref().ok_or(PacketError::Job)?;
+            for (rank, program) in programs.iter_mut().enumerate() {
+                push_edma_core_ctx_init(program)?;
+                for t in copies {
+                    for i in 0..t.packets() {
+                        if let Some((src, dst, bytes)) = t.slice(rank, i) {
+                            push_edma_core_ctx_copy(program, src, dst, bytes, bases)?;
                         }
                     }
                 }
             }
-            program.extend(pool.signal(SOB)?);
+            equalize_rank_programs(&mut programs)?;
+            for program in programs.iter_mut() {
+                program.extend(pool.signal(SOB)?);
+            }
+            let n = u32::try_from(programs[0].len().checked_mul(4).ok_or(PacketError::Length)?)
+                .map_err(|_| PacketError::Length)?;
+            engine::check_program_length(n)?;
+            self.dynamic_active_groups |= dynamic_bases::GROUP_BIT_EDMA;
+            self.stage_edma_programs(n, &programs)
+        } else {
+            let n = EdmaTransfer::list_bytes(packets, deps.len())?;
+            for (rank, program) in programs.iter_mut().enumerate() {
+                for t in copies {
+                    for i in 0..t.packets() {
+                        if let Some((src, dst, bytes)) = t.slice(rank, i) {
+                            // Tier B gaudi2_packets.h packet_lin_dma. MB, opcode 9,
+                            // no register-based WRCOMP or format conversion. EB on
+                            // the following message waits for all earlier copies.
+                            program.extend([
+                                bytes,
+                                0x8900_0000,
+                                src as u32,
+                                (src >> 32) as u32,
+                                dst as u32,
+                                (dst >> 32) as u32,
+                            ]);
+                        } else {
+                            for _ in 0..3 {
+                                program.extend(qman_nop());
+                            }
+                        }
+                    }
+                }
+                program.extend(pool.signal(SOB)?);
+            }
+            self.stage_edma_programs(n, &programs)
         }
-        self.stage_edma_programs(n, &programs)
     }
 
     pub(super) fn stage_edma_programs(&mut self, n: u32, programs: &[Vec<u32>; RANKS]) -> Result<Job> {

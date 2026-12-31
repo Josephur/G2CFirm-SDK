@@ -205,6 +205,9 @@ impl Dag {
             updates_outputs: self.updates_outputs,
             external_exchanges: self.external_exchanges,
             widest: self.widest,
+            compile_bases: None,
+            dynamic_active_groups: 0,
+            dynamic_bases: None,
         })
     }
 }

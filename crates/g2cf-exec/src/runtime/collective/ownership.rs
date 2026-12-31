@@ -30,9 +30,13 @@ use std::fmt;
 /// with disjoint `g2cf_sos` (`512+8`), `g2cf_monitors` (`640+24`), `g2cf_net_sos` (`768+64`),
 /// and `g2cf_net_monitors` (`768+48`).
 pub const COMPUTE_NET_CONFIG: &[u8] = include_bytes!("../../../compute-net.json");
+/// Like [`COMPUTE_NET_CONFIG`], raising `hbm_shared` in `ARC_REGION5_HBM1` from 128 MiB to 224 MiB.
+pub const COMPUTE_NET_WIDE_CONFIG: &[u8] = include_bytes!("../../../compute-net-wide.json");
 /// Unified SCAL RFC 6902 override: G2CFirm MME (`eng_g2cf_mme`) + stock compute scheduler/TPC/eDMA,
 /// with `eng_g2cf_nic_scale_up`, full SRAM, and disjoint compute & network SM2 pools.
 pub const MME_SRAM_NET_CONFIG: &[u8] = include_bytes!("../../../mme-sram-net.json");
+/// Like [`MME_SRAM_NET_CONFIG`], raising `hbm_shared` in `ARC_REGION5_HBM1` from 128 MiB to 224 MiB.
+pub const MME_SRAM_NET_WIDE_CONFIG: &[u8] = include_bytes!("../../../mme-sram-net-wide.json");
 /// Unified SCAL RFC 6902 override: G2CFirm compute (`sched_g2cf_cmpt`, `eng_g2cf_tpc`,
 /// `eng_g2cf_mme`, `eng_g2cf_edma`), with `eng_g2cf_nic_scale_up`, full SRAM, and disjoint pools.
 pub const COMBINED_NET_CONFIG: &[u8] = include_bytes!("../../../combined-net.json");
@@ -1145,7 +1149,9 @@ mod tests {
     fn unified_configs_are_valid_disjoint_and_keep_network_domain_stock() {
         for (name, bytes) in [
             ("compute-net.json", COMPUTE_NET_CONFIG),
+            ("compute-net-wide.json", COMPUTE_NET_WIDE_CONFIG),
             ("mme-sram-net.json", MME_SRAM_NET_CONFIG),
+            ("mme-sram-net-wide.json", MME_SRAM_NET_WIDE_CONFIG),
             ("combined-net.json", COMBINED_NET_CONFIG),
         ] {
             for cards in [2usize, 4, 8] {
@@ -1167,7 +1173,13 @@ mod tests {
     fn no_existing_scal_override_uses_frozen_net_sm2_ranges() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut checked = 0usize;
-        let unified_names = ["compute-net.json", "mme-sram-net.json", "combined-net.json"];
+        let unified_names = [
+            "compute-net.json",
+            "compute-net-wide.json",
+            "mme-sram-net.json",
+            "mme-sram-net-wide.json",
+            "combined-net.json",
+        ];
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {

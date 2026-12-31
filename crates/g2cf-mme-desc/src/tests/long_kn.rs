@@ -240,7 +240,10 @@ fn earlier_plans_are_bit_identical() {
                         bf(B, n, k)
                     };
                     let g = Fp32Gemm::new(m, k, n, layout, bf(A, m, k), b, f32m(C, m, n));
-                    let g = g.unwrap();
+                    let mut g = g.unwrap();
+                    if m == 128 && layout == Kn && !(k == 4096 && n == 1024) {
+                        g = g.without_short_rows();
+                    }
                     let split = if k <= 4096 { g.with_split_rows() } else { None };
                     for g in [Some(g), split, g.with_tall_rows(), g.with_split_loop(false)] {
                         g.into_iter().for_each(&mut add);

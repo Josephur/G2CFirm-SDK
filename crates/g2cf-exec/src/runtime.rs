@@ -267,6 +267,25 @@ pub fn dag_override(image: crate::firmware::MmeImage, wide: bool) -> &'static [u
     }
 }
 
+/// Exact SCAL override bytes for a joined multi-card exchange session.
+///
+/// Write the bytes unchanged to the file named by `SCAL_CFG_OVERRIDE_PATH`
+/// before [`dag::DagSession::open_exchange`] or
+/// [`dag::DagSession::open_exchange_for_scale`]. Set `compact` for the pinned
+/// Compact/Reports MME image and `wide` to enlarge `hbm_shared` from 128 MiB
+/// to 224 MiB inside `ARC_REGION5_HBM1`.
+pub fn exchange_override(compact: bool, wide: bool) -> &'static [u8] {
+    use collective::ownership::{
+        COMPUTE_NET_CONFIG, COMPUTE_NET_WIDE_CONFIG, MME_SRAM_NET_CONFIG, MME_SRAM_NET_WIDE_CONFIG,
+    };
+    match (compact, wide) {
+        (false, false) => COMPUTE_NET_CONFIG,
+        (false, true) => COMPUTE_NET_WIDE_CONFIG,
+        (true, false) => MME_SRAM_NET_CONFIG,
+        (true, true) => MME_SRAM_NET_WIDE_CONFIG,
+    }
+}
+
 /// Exact SCAL override bytes for a stock-image session that owns the whole SRAM.
 ///
 /// Write the bytes unchanged to the file named by `SCAL_CFG_OVERRIDE_PATH`

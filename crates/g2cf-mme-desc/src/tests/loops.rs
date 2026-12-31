@@ -564,3 +564,513 @@ fn accepted_extremes_fit_signed_fields_and_loop_counters() {
         }
     }
 }
+
+/// Replay a B-stationary plan across all tiles and both engines.
+/// Checks every C line written once, Loop 0/1 structure, SB repeat
+/// registers, A row coverage per output step, and that every active B line
+/// is read ONLY ONCE across the entire M walk (B-stationary SB reuse).
+fn replay_b_stationary(g: &Gemm, band: u32, width: u32) {
+    let [m, k, n] = g.dimensions();
+    let [lda, ldb, ldc] = g.row_strides();
+    let nk = g.b_layout() == Nk;
+    let in_bytes = g.input().bytes();
+    let out_bytes = g.layout.c_bytes();
+    let line = 128 / in_bytes;
+    let [(a, a_len), (b, b_len), (c, c_len)] = g.matrix_spans();
+    assert!(g.is_b_stationary() && g.requires_stock_tiling());
+    assert_eq!(g.tile_count(), n.div_ceil(width));
+    assert_eq!(g.layout.tile_shape(m), (m, width));
+
+    let m_steps = m / band;
+    let split = match band {
+        128 => 1,
+        256 => 2,
+        512 => 4,
+        _ => unreachable!(),
+    };
+    let mut lines = Lines::new(m, n);
+    let c_lines = (n / 128) as usize;
+    let (b_outer, b_inner) = if nk { (n, 1) } else { (k, n / line) };
+    let mut b_seen = [
+        std::vec![0u32; (b_outer * b_inner) as usize],
+        std::vec![0u32; (b_outer * b_inner) as usize],
+    ];
+
+    for tile in 0..g.tile_count() {
+        let first_col = tile * width;
+        let cols = (n - first_col).min(width);
+        let planes = if split != 4 && cols <= N / split / 2 {
+            2
+        } else {
+            1
+        };
+        let n_step = N / split / planes;
+        let n_steps = cols.div_ceil(n_step);
+
+        for engine in 0..2 {
+            let desc = g.descriptor(tile, engine, 0).unwrap();
+            let d = desc.words();
+            check_fields(d);
+            assert_eq!(address(d, 4), a);
+            let b_shift = u64::from(first_col) * u64::from(if nk { ldb } else { 1 }) * u64::from(in_bytes);
+            assert_eq!(address(d, 6), b + b_shift);
+            assert_eq!(address(d, 2), c + u64::from(first_col) * u64::from(out_bytes));
+            assert_eq!(&d[80..85], &[0x0001_bf7f, 0, 0x8000_0001, 0, 0x8000_0001]);
+
+            assert_eq!(loop_count(d, 0), m_steps);
+            assert_eq!(loop_count(d, 1), n_steps);
+            assert_eq!(associated(d, 0), [1, 5, 1]);
+            assert_eq!(associated(d, 1), [5, u32::from(nk), 0]);
+            // AGU B masks Loop 0 (M) and replays B from SB across all m_steps.
+            assert_eq!(d[8] >> 8 & 0x3f, 1);
+            assert_eq!(d[REPEAT] & 0xff, 0);
+            assert_eq!(d[REPEAT] >> 8 & 0xff, m_steps - 1);
+
+            // Track C writes shifted back into full-matrix column space.
+            let mut active_cols = std::vec![false; c_lines];
+            let mut c_steps = std::vec::Vec::new();
+            replay::c_writes(d, |w| {
+                assert_eq!(w.flat % u64::from(ldc), 0);
+                assert!(w.column.is_multiple_of(128) && w.column < cols);
+                let row = (w.flat / u64::from(ldc)) as u32;
+                let global_col = first_col + w.column;
+                assert!(row < m && global_col + 128 <= n);
+                let byte_end =
+                    (u64::from(row) * u64::from(ldc) + u64::from(global_col) + 128)
+                        * u64::from(out_bytes);
+                assert!(byte_end <= c_len);
+                let _ = &mut lines; // checked via shifted replay below
+                active_cols[global_col as usize / 128] = true;
+                c_steps.push((w.iteration, row));
+            });
+            c_steps.sort_unstable();
+            c_steps.dedup();
+
+            // Shared replay::rows verifies every 128-col output line is written once.
+            let mut shifted = *d;
+            for port in [137, 142, 147, 152] {
+                shifted[port] += first_col;
+            }
+            shifted[58] += first_col;
+            let r = replay::rows(&shifted, [lda, ldc], [0, 0], n, &mut lines);
+            assert!(r.c.iter().all(|c| r.a.contains(c)));
+            if let Some(&(_, last_a)) = r.a.last() {
+                assert!(u64::from(last_a + 1) * u64::from(lda) * u64::from(in_bytes) <= a_len);
+            }
+
+            // B is read ONCE per active B line per engine across the entire M walk.
+            replay::b_reads(d, |r| {
+                assert_eq!(r.flat % u64::from(ldb), 0);
+                let local_row = (r.flat / u64::from(ldb)) as u32;
+                let byte_end = b_shift
+                    + (u64::from(local_row) * u64::from(ldb) + u64::from(r.column) + u64::from(line))
+                        * u64::from(in_bytes);
+                assert!(byte_end <= b_len);
+                if nk {
+                    let global_row = first_col + local_row;
+                    assert!(global_row < n && r.column == 0);
+                    b_seen[engine as usize][global_row as usize] += 1;
+                } else {
+                    let global_col = first_col + r.column;
+                    assert!(local_row < k && global_col < n && global_col.is_multiple_of(line));
+                    b_seen[engine as usize][(local_row * b_inner + global_col / line) as usize] += 1;
+                }
+            });
+        }
+    }
+    assert!(lines.full(m), "every output line written once");
+    // No engine may read any B line more than once across all `m_steps` M steps.
+    // For band == 512 (split rows), both engines read every B line once;
+    // for band in {128, 256} (split columns), exactly one engine reads each B line.
+    let expected_total = if band == 512 { 2 } else { 1 };
+    for (&c0, &c1) in b_seen[0].iter().zip(&b_seen[1]) {
+        assert!(
+            c0 <= 1 && c1 <= 1 && c0 + c1 == expected_total,
+            "band={band} m_steps={m_steps}: engine B reads ({c0}, {c1}), expected total {expected_total}"
+        );
+    }
+    assert_eq!(g.descriptor(g.tile_count(), 0, 0), Err(Error::Tile));
+}
+
+#[test]
+fn b_stationary_full_m_walks_cover_all_rows_and_read_b_once() {
+    let make = |m, k, n, layout, fp8, fp32, pad_b: u32, bases: [u64; 3]| -> Gemm {
+        let b_rows = if layout == Nk { n } else { k };
+        let b_width = if layout == Nk { k } else { n };
+        let ldb = b_width + pad_b;
+        let [a_addr, b_addr, c_addr] = bases;
+        match (fp8, fp32) {
+            (false, false) => Gemm::bf16_b_stationary(
+                m,
+                k,
+                n,
+                layout,
+                bf(a_addr, m, k),
+                bf(b_addr, b_rows, ldb),
+                bf(c_addr, m, n),
+            )
+            .unwrap(),
+            (false, true) => Fp32Gemm::bf16_b_stationary(
+                m,
+                k,
+                n,
+                layout,
+                bf(a_addr, m, k),
+                bf(b_addr, b_rows, ldb),
+                f32m(c_addr, m, n),
+            )
+            .unwrap()
+            .0,
+            (true, false) => Gemm::fp8_143_b_stationary(
+                m,
+                k,
+                n,
+                layout,
+                Fp8Matrix::new(a_addr, u64::from(m) * u64::from(k), k, 3),
+                Fp8Matrix::new(b_addr, u64::from(b_rows) * u64::from(ldb), ldb, 15),
+                bf(c_addr, m, n),
+            )
+            .unwrap(),
+            (true, true) => Fp32Gemm::fp8_143_b_stationary(
+                m,
+                k,
+                n,
+                layout,
+                Fp8Matrix::new(a_addr, u64::from(m) * u64::from(k), k, 11),
+                Fp8Matrix::new(b_addr, u64::from(b_rows) * u64::from(ldb), ldb, 7),
+                f32m(c_addr, m, n),
+            )
+            .unwrap()
+            .0,
+        }
+    };
+
+    for (m, k, n, band, width) in [
+        (512, 256, 128, 128, 1024),
+        (512, 256, 384, 128, 1024),
+        (1024, 512, 768, 256, 1024),
+        (1024, 1024, 1536, 512, 512),
+        (2048, 1024, 2688, 256, 1024),
+        (2048, 2688, 1024, 128, 1024),
+        (4096, 1024, 1536, 512, 1024),
+        (4096, 2048, 2688, 256, 3072),
+        (8192, 512, 1024, 512, 1024),
+    ] {
+        for layout in [Kn, Nk] {
+            for fp8 in [false, true] {
+                for fp32 in [false, true] {
+                    let g = make(m, k, n, layout, fp8, fp32, 0, [A, B, C])
+                        .with_b_stationary_walk(band, width)
+                        .unwrap();
+                    replay_b_stationary(&g, band, width);
+                }
+            }
+        }
+    }
+
+    // BF16 handles K up to 2752 (step 64) and FP8 handles K up to 5504 (step 128),
+    // both fitting within MAX_SB_LINES = 2768 cache lines per B port, including strided B.
+    let bf16_max_k = make(2048, 2752, 1024, Kn, false, false, 64, [A, B, C])
+        .with_b_stationary_walk(128, 1024)
+        .unwrap();
+    replay_b_stationary(&bf16_max_k, 128, 1024);
+    let fp8_max_k = make(2048, 5504, 1024, Nk, true, true, 128, [A, B, C])
+        .with_b_stationary_walk(256, 1024)
+        .unwrap();
+    replay_b_stationary(&fp8_max_k, 256, 1024);
+
+    // Opt-in from an ordinary Gemm / Fp32Gemm produces identical descriptors.
+    let plain = Fp32Gemm::new(
+        1024,
+        512,
+        1536,
+        Kn,
+        bf(A, 1024, 512),
+        bf(B, 512, 1536),
+        f32m(C, 1024, 1536),
+    )
+    .unwrap();
+    assert!(!plain.is_b_stationary());
+    let walked = plain.with_b_stationary_walk(256, 1024).unwrap();
+    let direct = Fp32Gemm::bf16_b_stationary(
+        1024,
+        512,
+        1536,
+        Kn,
+        bf(A, 1024, 512),
+        bf(B, 512, 1536),
+        f32m(C, 1024, 1536),
+    )
+    .unwrap()
+    .with_b_stationary_walk(256, 1024)
+    .unwrap();
+    assert_eq!(walked, direct);
+    assert_eq!(walked.tile_shape(), [1024, 1024]);
+    assert_eq!(walked.row_tile_count(), 1);
+    replay_b_stationary(&walked.0, 256, 1024);
+
+    // SRAM operands (A, B, C) and with_b_address rebind to SRAM/HBM.
+    let hot = SRAM_BASE_ADDR;
+    let a_bytes = 1024 * 256 * 2u64;
+    let b_bytes = 256 * 512 * 2u64;
+    let sram_g = make(
+        1024,
+        256,
+        512,
+        Kn,
+        false,
+        false,
+        0,
+        [hot, hot + a_bytes, hot + a_bytes + b_bytes],
+    )
+    .with_b_stationary_walk(256, 512)
+    .unwrap();
+    replay_b_stationary(&sram_g, 256, 512);
+    let moved_b = sram_g.with_b_address(B).unwrap();
+    assert_eq!(address(moved_b.descriptor(0, 0, 0).unwrap().words(), 6), B);
+    let back_to_sram = moved_b.with_b_address(hot + a_bytes).unwrap();
+    assert_eq!(
+        address(back_to_sram.descriptor(0, 0, 0).unwrap().words(), 6),
+        hot + a_bytes
+    );
+    assert_eq!(sram_g.with_b_address(B + 64), Err(Error::Address));
+    assert_eq!(sram_g.with_b_address(hot + a_bytes + b_bytes), Err(Error::Overlap));
+}
+
+#[test]
+fn b_stationary_enforces_scratch_reuse_and_geometry_bounds() {
+    // Scratch capacity ceiling (MAX_SB_LINES = 2768 cache lines per B port):
+    // BF16 max K = 2752 (2752 lines); K = 2816 (2816 lines) refused.
+    assert!(
+        Gemm::bf16_b_stationary(
+            1024,
+            2752,
+            512,
+            Kn,
+            bf(A, 1024, 2752),
+            bf(B, 2752, 512),
+            bf(C, 1024, 512),
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        Gemm::bf16_b_stationary(
+            1024,
+            2816,
+            512,
+            Kn,
+            bf(A, 1024, 2816),
+            bf(B, 2816, 512),
+            bf(C, 1024, 512),
+        ),
+        Err(LayoutError::Reduction)
+    );
+    // FP8 max K = 5504 (2752 lines); K = 5632 (2816 lines) refused.
+    assert!(
+        Gemm::fp8_143_b_stationary(
+            1024,
+            5504,
+            512,
+            Nk,
+            Fp8Matrix::new(A, 1024 * 5504, 5504, 7),
+            Fp8Matrix::new(B, 512 * 5504, 5504, 7),
+            bf(C, 1024, 512),
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        Gemm::fp8_143_b_stationary(
+            1024,
+            5632,
+            512,
+            Nk,
+            Fp8Matrix::new(A, 1024 * 5632, 5632, 7),
+            Fp8Matrix::new(B, 512 * 5632, 5632, 7),
+            bf(C, 1024, 512),
+        ),
+        Err(LayoutError::Reduction)
+    );
+
+    // Hardware SB repeat ceiling (MAX_SB_REUSE = 240 => max 241 M steps):
+    let max_m_128 = (MAX_SB_REUSE + 1) * 128; // 30_848
+    let g_max_128 = Gemm::bf16_b_stationary(
+        max_m_128,
+        128,
+        1024,
+        Kn,
+        bf(A, max_m_128, 128),
+        bf(B, 128, 1024),
+        bf(C, max_m_128, 1024),
+    )
+    .unwrap()
+    .with_b_stationary_walk(128, 1024)
+    .unwrap();
+    for engine in 0..2 {
+        let desc = g_max_128.descriptor(0, engine, 0).unwrap();
+        check_fields(desc.words());
+        assert_eq!(desc.words()[REPEAT] >> 8 & 0xff, MAX_SB_REUSE);
+    }
+    // 242 steps of band=128 is rejected, though band=256 (121 steps) fits.
+    let over_128 = (MAX_SB_REUSE + 2) * 128;
+    let g_over_128 = Gemm::bf16_b_stationary(
+        over_128,
+        128,
+        1024,
+        Kn,
+        bf(A, over_128, 128),
+        bf(B, 128, 1024),
+        bf(C, over_128, 1024),
+    )
+    .unwrap();
+    assert!(g_over_128.with_b_stationary_walk(128, 1024).is_none());
+    assert!(g_over_128.with_b_stationary_walk(256, 1024).is_some());
+
+    // Beyond 241 * 512 rows, no band fits MAX_SB_REUSE.
+    let over_512 = (MAX_SB_REUSE + 2) * 512;
+    assert_eq!(
+        Gemm::bf16_b_stationary(
+            over_512,
+            128,
+            256,
+            Kn,
+            bf(A, over_512, 128),
+            bf(B, 128, 256),
+            bf(C, over_512, 256),
+        ),
+        Err(Error::Rows.into())
+    );
+
+    // Invalid M, K, N, stride, alignment, overlap, capacity, band, and width.
+    for bad_m in [0, 64, 128, 192, 300] {
+        assert_eq!(
+            Gemm::bf16_b_stationary(
+                bad_m,
+                128,
+                256,
+                Kn,
+                bf(A, bad_m.max(1), 128),
+                bf(B, 128, 256),
+                bf(C, bad_m.max(1), 256),
+            ),
+            Err(Error::Rows.into()),
+            "M={bad_m}"
+        );
+    }
+    for bad_k in [0, 32, 96, 2816] {
+        assert_eq!(
+            Gemm::bf16_b_stationary(
+                512,
+                bad_k,
+                256,
+                Kn,
+                bf(A, 512, bad_k.max(1)),
+                bf(B, bad_k.max(1), 256),
+                bf(C, 512, 256),
+            ),
+            Err(LayoutError::Reduction),
+            "K={bad_k}"
+        );
+    }
+    for bad_n in [0, 64, 192, 300] {
+        assert_eq!(
+            Gemm::bf16_b_stationary(
+                512,
+                128,
+                bad_n,
+                Kn,
+                bf(A, 512, 128),
+                bf(B, 128, bad_n.max(1)),
+                bf(C, 512, bad_n.max(1)),
+            ),
+            Err(LayoutError::Columns),
+            "N={bad_n}"
+        );
+    }
+    // Pitched A/C or unaligned B stride.
+    assert_eq!(
+        Gemm::bf16_b_stationary(512, 128, 256, Kn, bf(A, 512, 256), bf(B, 128, 256), bf(C, 512, 256)),
+        Err(LayoutError::Stride)
+    );
+    assert_eq!(
+        Gemm::bf16_b_stationary(512, 128, 256, Kn, bf(A, 512, 128), bf(B, 128, 256), bf(C, 512, 384)),
+        Err(LayoutError::Stride)
+    );
+    assert_eq!(
+        Gemm::bf16_b_stationary(512, 128, 256, Kn, bf(A, 512, 128), bf(B, 128, 288), bf(C, 512, 256)),
+        Err(LayoutError::Stride)
+    );
+    // Misaligned base, SRAM overflow, capacity, overlap, bad FP8 bias.
+    assert_eq!(
+        Gemm::bf16_b_stationary(512, 128, 256, Kn, bf(A + 64, 512, 128), bf(B, 128, 256), bf(C, 512, 256)),
+        Err(Error::Address.into())
+    );
+    assert_eq!(
+        Gemm::bf16_b_stationary(
+            512,
+            128,
+            256,
+            Kn,
+            bf(SRAM_BASE_ADDR + SRAM_SIZE - 128, 512, 128),
+            bf(B, 128, 256),
+            bf(C, 512, 256),
+        ),
+        Err(Error::Address.into())
+    );
+    assert_eq!(
+        Gemm::bf16_b_stationary(
+            512,
+            128,
+            256,
+            Kn,
+            Bf16Matrix::new(A, 512 * 128 * 2 - 1, 128),
+            bf(B, 128, 256),
+            bf(C, 512, 256),
+        ),
+        Err(LayoutError::Capacity)
+    );
+    assert_eq!(
+        Gemm::bf16_b_stationary(512, 128, 256, Kn, bf(A, 512, 128), bf(B, 128, 256), bf(A, 512, 256)),
+        Err(Error::Overlap.into())
+    );
+    assert_eq!(
+        Gemm::fp8_143_b_stationary(
+            512,
+            128,
+            256,
+            Kn,
+            Fp8Matrix::new(A, 512 * 128, 128, 5),
+            Fp8Matrix::new(B, 128 * 256, 256, 7),
+            bf(C, 512, 256),
+        ),
+        Err(Error::Bias.into())
+    );
+
+    // Invalid (band, width) parameters on with_b_stationary_walk.
+    let g = Gemm::bf16_b_stationary(
+        512,
+        256,
+        1024,
+        Kn,
+        bf(A, 512, 256),
+        bf(B, 256, 1024),
+        bf(C, 512, 1024),
+    )
+    .unwrap();
+    for (band, width) in [
+        (0, 1024),
+        (64, 1024),
+        (192, 1024),
+        (512, 256),       // m_steps == 1 (no reuse)
+        (1024, 1024),     // invalid band
+        (128, 0),         // zero width
+        (128, 512),       // not multiple of 1024
+        (256, 256),       // not multiple of 512
+        (256, 768),       // not multiple of 512
+        (128, 257 * 1024), // > 256 N-loops
+    ] {
+        assert!(g.with_b_stationary_walk(band, width).is_none(), "{band}x{width}");
+    }
+    assert_eq!(g.descriptor(g.tile_count(), 0, 0), Err(Error::Tile));
+    assert_eq!(g.descriptor(0, 2, 0), Err(Error::Engine));
+    assert_eq!(g.descriptor(0, 0, 1), Err(Error::Sob));
+}

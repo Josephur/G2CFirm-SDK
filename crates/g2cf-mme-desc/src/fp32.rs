@@ -49,8 +49,8 @@ impl Fp32Gemm {
     /// fits [Self::with_row_block] (Nk) or [Self::with_split_rows] (Kn).
     /// The returned plan already uses that mapping.
     ///
-    /// Dense Kn products of 128 × 4096 by 1024 or 2048 use one 128-row
-    /// activation. See [Self::is_short_rows] for the conditions and
+    /// Dense Kn products of 128 rows with N > 512 in multiples of 128 use one
+    /// 128-row activation. See [Self::is_short_rows] for the conditions and
     /// [Self::without_short_rows] for the earlier 64-row tiles.
     ///
     /// # K above 8192

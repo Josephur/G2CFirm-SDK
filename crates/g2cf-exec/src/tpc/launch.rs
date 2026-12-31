@@ -336,6 +336,7 @@ pub struct Launch {
     pub(crate) needs_h6: bool,
     pub(crate) small_vlm: bool,
     pub(crate) cache: Cache,
+    fetch: Fetch,
     pub(crate) views: Vec<View>,
     scalars: Vec<u32>,
     program: Vec<u32>,
@@ -398,6 +399,7 @@ impl Launch {
 
     // Only within a single ordered train. All ranks received the complete
     // first descriptor. No other list can change their CFG_QM registers.
+    #[cfg(test)]
     pub(crate) fn program_after(&self, previous: &Self) -> Result<Vec<u32>, Error> {
         self.program_after_covered(previous, previous.active_boxes())
     }
@@ -462,6 +464,134 @@ impl Launch {
 
     pub fn program(&self) -> &[u32] {
         &self.program
+    }
+
+    pub(crate) fn program_with_bases(
+        &self,
+        bases: Option<&crate::packets::dag::DynamicBaseLayout>,
+    ) -> Result<(Vec<u32>, bool), Error> {
+        let Some(layout) = bases else {
+            return Ok((self.program.clone(), false));
+        };
+        if layout.overlaps_any(self.code) {
+            return Err(Error::Address);
+        }
+        let tensors: Vec<Tensor> = self.views.iter().map(|v| v.descriptor).collect();
+        let operands: Vec<Operand> = self.views.iter().map(|v| v.operand).collect();
+        let (words, _, used) = super::encode_with_bases(
+            self.code.address(),
+            self.entry.unwrap_or(0),
+            &tensors,
+            &operands,
+            &self.scalars,
+            (self.cache == Cache::Prefetch).then_some(self.fetch),
+            self.small_vlm,
+            Some(layout),
+        )?;
+        Ok((words, used))
+    }
+
+    pub(crate) fn program_after_covered_with_bases(
+        &self,
+        previous: &Self,
+        covered: u32,
+        bases: Option<&crate::packets::dag::DynamicBaseLayout>,
+    ) -> Result<(Vec<u32>, bool), Error> {
+        let Some(layout) = bases else {
+            return Ok((self.program_after_covered(previous, covered)?, false));
+        };
+        if layout.overlaps_any(self.code) {
+            return Err(Error::Address);
+        }
+        if self.requires_fresh_list(previous)
+            || !(previous.active_boxes()..=TPCS).contains(&covered)
+        {
+            return Err(Error::Job);
+        }
+        let tensors: Vec<Tensor> = self.views.iter().map(|v| v.descriptor).collect();
+        let operands: Vec<Operand> = self.views.iter().map(|v| v.operand).collect();
+        let same_window = self.code == previous.code && self.digest == previous.digest;
+        if !same_window || self.entry != previous.entry {
+            if self.cache != Cache::Prefetch {
+                return Err(Error::Job);
+            }
+            let (words, prefetch_words, used) = super::encode_with_bases(
+                self.code.address(),
+                self.entry.unwrap_or(0),
+                &tensors,
+                &operands,
+                &self.scalars,
+                Some(self.fetch),
+                self.small_vlm,
+                Some(layout),
+            )?;
+            if same_window
+                && self.entry.is_some()
+                && previous.entry.is_some()
+                && self.active_boxes() <= covered
+            {
+                return Ok((
+                    words.get(prefetch_words..).ok_or(Error::Length)?.to_vec(),
+                    used,
+                ));
+            }
+            return Ok((words, used));
+        }
+        if self.context[5..15] != previous.context[5..15]
+            || self.small_vlm != previous.small_vlm
+            || self.scalars.len() != previous.scalars.len()
+            || self.views.len() != previous.views.len()
+            || self.views.iter().zip(&previous.views).any(|(a, b)| {
+                a.operand != b.operand
+                    || a.descriptor.size != b.descriptor.size
+                    || a.descriptor.stride != b.descriptor.stride
+            })
+        {
+            let (words, _, used) = super::encode_with_bases(
+                self.code.address(),
+                self.entry.unwrap_or(0),
+                &tensors,
+                &operands,
+                &self.scalars,
+                (self.cache == Cache::Prefetch).then_some(self.fetch),
+                self.small_vlm,
+                Some(layout),
+            )?;
+            return Ok((words, used));
+        }
+        let mut out = Vec::new();
+        let mut used_dynamic = false;
+        for (i, (a, b)) in self.views.iter().zip(&previous.views).enumerate() {
+            let dyn_a = layout.resolve_span(a.descriptor.buffer)?;
+            if dyn_a.is_some() {
+                used_dynamic = true;
+            }
+            let addr = a.descriptor.buffer.address();
+            if addr != b.descriptor.buffer.address() {
+                let reg = super::tensor_base(i);
+                if let Some(dyn_ref) = dyn_a {
+                    let pkt = g2cf_proto::qman::encode_wreg64_auto(
+                        reg as u16,
+                        dyn_ref.slot,
+                        dyn_ref.offset,
+                        false,
+                        false,
+                        true,
+                    )
+                    .map_err(|_| Error::Address)?;
+                    out.extend_from_slice(pkt.as_slice());
+                } else {
+                    super::absolute(&mut out, reg, addr);
+                }
+            }
+        }
+        for (i, (&a, &b)) in self.scalars.iter().zip(&previous.scalars).enumerate() {
+            if a != b {
+                super::scalar(&mut out, i, a);
+            }
+        }
+        super::return_to_arc(&mut out);
+        Ok((out, used_dynamic))
     }
     pub(crate) fn scalars(&self) -> &[u32] {
         &self.scalars
@@ -603,6 +733,7 @@ impl Authenticated<'_> {
             needs_h6: self.needs_h6,
             small_vlm,
             cache,
+            fetch: self.fetch,
             views,
             scalars: scalars.to_vec(),
             program,

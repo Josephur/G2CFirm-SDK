@@ -309,25 +309,68 @@ pub fn verify_prog_environment_for_cards(
     Ok(())
 }
 
-/// Joined sessions accept exactly two configurations. The standalone
-/// network probes above retain their stock compute requirement.
-pub(in crate::runtime) fn verify_joined_images(card_count: usize) -> Result<bool> {
+/// Verified SCAL override selection for a joined multi-card exchange session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct JoinedImages {
+    /// `true` when `eng_g2cf_mme` (Compact/Reports) is selected (`mme-sram-net*.json`).
+    pub compact: bool,
+    /// `true` when `hbm_shared` is raised to `224 MiB` in `ARC_REGION5_HBM1` (`*-wide.json`).
+    pub wide: bool,
+}
+
+/// Inspect raw SCAL override bytes for joined exchange session eligibility without opening hardware.
+pub(in crate::runtime) fn classify_joined_override(
+    card_count: usize,
+    cfg: &[u8],
+) -> Result<JoinedImages> {
+    use super::ownership::{
+        COMPUTE_NET_CONFIG, COMPUTE_NET_WIDE_CONFIG, MME_SRAM_NET_CONFIG, MME_SRAM_NET_WIDE_CONFIG,
+        SessionPolicy, validate_session_ownership,
+    };
+    validate_session_ownership(SessionPolicy::multi_card_exchange(card_count, true), Some(cfg))?;
+    if cfg == COMPUTE_NET_CONFIG {
+        Ok(JoinedImages {
+            compact: false,
+            wide: false,
+        })
+    } else if cfg == COMPUTE_NET_WIDE_CONFIG {
+        Ok(JoinedImages {
+            compact: false,
+            wide: true,
+        })
+    } else if cfg == MME_SRAM_NET_CONFIG {
+        Ok(JoinedImages {
+            compact: true,
+            wide: false,
+        })
+    } else if cfg == MME_SRAM_NET_WIDE_CONFIG {
+        Ok(JoinedImages {
+            compact: true,
+            wide: true,
+        })
+    } else {
+        Err(
+            "joined sessions require compute-net.json, compute-net-wide.json, mme-sram-net.json, or mme-sram-net-wide.json"
+                .into(),
+        )
+    }
+}
+
+/// Joined sessions accept the pinned 128 MiB and 224 MiB wide variants of
+/// `compute-net` (stock compute) and `mme-sram-net` (Compact/Reports MME).
+/// Standalone network probes retain their stock compute requirement.
+pub(in crate::runtime) fn verify_joined_images(card_count: usize) -> Result<JoinedImages> {
     let cfg = crate::runtime::read_override()?.ok_or("missing exchange SCAL override")?;
     joined_images(card_count, &cfg)
 }
 
-fn joined_images(card_count: usize, cfg: &[u8]) -> Result<bool> {
-    use super::ownership::{COMPUTE_NET_CONFIG, MME_SRAM_NET_CONFIG, SessionPolicy, validate_session_ownership};
-    validate_session_ownership(SessionPolicy::multi_card_exchange(card_count,true),Some(cfg))?;
-    let compact = cfg == MME_SRAM_NET_CONFIG;
-    if !compact && cfg != COMPUTE_NET_CONFIG {
-        return Err("joined sessions require compute-net.json or mme-sram-net.json".into());
-    }
+fn joined_images(card_count: usize, cfg: &[u8]) -> Result<JoinedImages> {
+    let joined = classify_joined_override(card_count, cfg)?;
     let nic: crate::runtime::ImagePin = (NIC_WTD_IMAGE_NAME, &[NIC_PROG_SHA256]);
     let mme: crate::runtime::ImagePin = ("eng_g2cf_mme.bin", &[crate::runtime::MME_REPORTS_DEFAULT]);
-    let pins = [nic,mme];
-    crate::runtime::check_images(cfg,&pins[..1+usize::from(compact)])?;
-    Ok(compact)
+    let pins = [nic, mme];
+    crate::runtime::check_images(cfg, &pins[..1 + usize::from(joined.compact)])?;
+    Ok(joined)
 }
 
 /// Single-card convenience wrapper for [`verify_prog_environment_for_cards`].
@@ -2666,5 +2709,51 @@ mod tests {
         );
         assert_eq!(map.read_prog_dir_entry(7), dir);
         assert_eq!(map.read_prog_dir_header(7), (dir.prog_gen, dir.valid));
+    }
+
+    #[test]
+    fn joined_override_classifies_standard_and_224_mib_wide_configs() {
+        use super::super::ownership::{
+            COMBINED_NET_CONFIG, COMPUTE_NET_CONFIG, COMPUTE_NET_WIDE_CONFIG, MME_SRAM_NET_CONFIG,
+            MME_SRAM_NET_WIDE_CONFIG,
+        };
+        for cards in [1usize, 2, 4, 8] {
+            assert_eq!(
+                classify_joined_override(cards, COMPUTE_NET_CONFIG).unwrap(),
+                JoinedImages {
+                    compact: false,
+                    wide: false,
+                }
+            );
+            assert_eq!(
+                classify_joined_override(cards, COMPUTE_NET_WIDE_CONFIG).unwrap(),
+                JoinedImages {
+                    compact: false,
+                    wide: true,
+                }
+            );
+            assert_eq!(
+                classify_joined_override(cards, MME_SRAM_NET_CONFIG).unwrap(),
+                JoinedImages {
+                    compact: true,
+                    wide: false,
+                }
+            );
+            assert_eq!(
+                classify_joined_override(cards, MME_SRAM_NET_WIDE_CONFIG).unwrap(),
+                JoinedImages {
+                    compact: true,
+                    wide: true,
+                }
+            );
+            // Non-joined or unpinned overrides fail closed.
+            assert!(classify_joined_override(cards, COMBINED_NET_CONFIG).is_err());
+            assert!(classify_joined_override(cards, b"[]").is_err());
+            // Tampering 224 -> 256 fails closed via ownership allowlist.
+            let bad_wide = String::from_utf8(COMPUTE_NET_WIDE_CONFIG.to_vec())
+                .unwrap()
+                .replace("\"value\":224", "\"value\":256");
+            assert!(classify_joined_override(cards, bad_wide.as_bytes()).is_err());
+        }
     }
 }

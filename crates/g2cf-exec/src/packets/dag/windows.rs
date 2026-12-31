@@ -16,6 +16,7 @@ pub(crate) struct Window {
 #[derive(Default)]
 pub(super) struct Partition {
     depth: u32,
+    first_window_reserve: u32,
     stock_only: bool,
     pair_relays: bool,
     candidate: bool,
@@ -34,6 +35,11 @@ impl Partition {
             stock_only: true,
             ..Self::default()
         }
+    }
+
+    pub(super) fn with_first_window_reserve(mut self, reserve: u32) -> Self {
+        self.first_window_reserve = reserve;
+        self
     }
 
     pub(super) fn new(signaling: Signaling) -> Self {
@@ -70,7 +76,12 @@ impl Partition {
     }
 
     pub(super) fn fits_group(&self, credits: u32) -> bool {
-        self.depth == 0 || credits < self.depth
+        let limit = self.depth.saturating_sub(if self.windows.is_empty() {
+            self.first_window_reserve
+        } else {
+            0
+        });
+        self.depth == 0 || credits < limit
     }
 
     // Each unpaired TPC list costs one barrier, plus its own MME relay
@@ -125,7 +136,12 @@ impl Partition {
             return Ok(());
         }
         let mut end = dag.increments();
-        if end <= self.progress.end || end - self.progress.end >= self.depth {
+        let cur_limit = self.depth.saturating_sub(if self.windows.is_empty() {
+            self.first_window_reserve
+        } else {
+            0
+        });
+        if end <= self.progress.end || end - self.progress.end >= cur_limit {
             return Err(PacketError::Completion);
         }
         // Greedily extend the last window while retaining one free CG slot.
@@ -134,12 +150,17 @@ impl Partition {
         } else {
             self.windows[self.windows.len() - 2].end
         };
+        let win_limit = self.depth.saturating_sub(if start == 0 {
+            self.first_window_reserve
+        } else {
+            0
+        });
         // The TPC signal remains behind the producer's B2B fence. The
         // relay can arm before or after that signal because its monitor
         // waits for >= target. Both lists must finish before the consumer.
         // Never join groups across a drain or change the command image.
         if std::mem::take(&mut self.candidate)
-            && end - start <= self.depth
+            && end - start <= win_limit
             && pair_static_lists(dag, self.progress.end as usize)
         {
             end -= 1;
@@ -149,7 +170,7 @@ impl Partition {
         self.progress.edma = dag.edma_counter();
         self.progress.edma_bank = dag.edma_counters()[1];
         self.progress.routed += routed;
-        if end - start < self.depth && !self.windows.is_empty() {
+        if end - start < win_limit && !self.windows.is_empty() {
             self.windows.pop();
         }
         self.windows.push(self.progress);
@@ -271,9 +292,23 @@ impl Dag {
         let mut pi = first.start;
         let mut batches = Vec::new();
         let step = ((depth - 1) / 3).clamp(1, 127) as usize;
-        for lists in self.dispatches.chunks(step) {
+        let prefix = self.dynamic_prefix_dispatch()?;
+        for (i, lists) in self.dispatches.chunks(step).enumerate() {
+            let mut combined;
+            let slice = if i == 0 {
+                if let Some(p) = prefix {
+                    combined = Vec::with_capacity(lists.len() + 1);
+                    combined.push(p);
+                    combined.extend_from_slice(lists);
+                    combined.as_slice()
+                } else {
+                    lists
+                }
+            } else {
+                lists
+            };
             let words = Self::encode(
-                lists,
+                slice,
                 Ccb::new(pi, 256, first.quantum)?,
                 stream,
                 cg,
@@ -282,7 +317,7 @@ impl Dag {
             )?
             .finish()?;
             pi = pi.wrapping_add((words.len() * 4) as u32);
-            batches.push((words, lists.len() as u32));
+            batches.push((words, slice.len() as u32));
         }
         Ok(batches)
     }
@@ -303,13 +338,27 @@ impl Dag {
         let mut pi = first.start;
         let mut start = 0;
         let mut out = Vec::with_capacity(self.windows.len());
-        for w in &self.windows {
+        let prefix = self.dynamic_prefix_dispatch()?;
+        for (i, w) in self.windows.iter().enumerate() {
             let lists = self
                 .dispatches
                 .get(start..w.end as usize)
                 .ok_or(PacketError::Length)?;
+            let mut combined;
+            let slice = if i == 0 {
+                if let Some(p) = prefix {
+                    combined = Vec::with_capacity(lists.len() + 1);
+                    combined.push(p);
+                    combined.extend_from_slice(lists);
+                    combined.as_slice()
+                } else {
+                    lists
+                }
+            } else {
+                lists
+            };
             let ccb = Self::encode(
-                lists,
+                slice,
                 Ccb::new(pi, 256, first.quantum)?,
                 stream,
                 cg,

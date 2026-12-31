@@ -4221,8 +4221,8 @@ mod stock;
 /// Check the exact override and binary pins without acquiring a device.
 /// Set `compact` for the combined MME and network image set.
 pub fn verify_reader_images(card_count: usize, compact: bool) -> Result<()> {
-    if crate::runtime::collective::nic_card::verify_joined_images(card_count)?!=compact {
-        return Err("use mme-sram-net.json for --waiter compact and compute-net.json for stock readers".into());
+    if crate::runtime::collective::nic_card::verify_joined_images(card_count)?.compact != compact {
+        return Err("use mme-sram-net*.json for --waiter compact and compute-net*.json for stock readers".into());
     }
     Ok(())
 }

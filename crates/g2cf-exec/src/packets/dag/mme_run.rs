@@ -221,7 +221,7 @@ impl Dag {
             .map_err(|_| PacketError::Job)?;
             Ok(*d.words())
         };
-        let (train, pages) = if use_short {
+        let (train, pages) = if use_short || self.compile_bases.is_some() {
             let remaining = self
                 .storage
                 .bytes()
@@ -231,7 +231,17 @@ impl Dag {
                 .storage
                 .subspan(offset as u64, remaining)
                 .map_err(|_| PacketError::CommandSpace)?;
-            let train = Train::stock_short(span, tiles.len(), gates, descriptor)?;
+            let (train, used) = Train::stock_with_bases(
+                span,
+                tiles.len(),
+                gates,
+                descriptor,
+                use_short,
+                self.compile_bases.as_ref(),
+            )?;
+            if used {
+                self.dynamic_active_groups |= dynamic_bases::GROUP_BIT_MME;
+            }
             let pages = train.image.len().div_ceil(PAGE);
             if (pages * PAGE) as u64 > remaining {
                 return Err(PacketError::CommandSpace);

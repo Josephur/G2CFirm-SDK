@@ -29,6 +29,7 @@ pub(super) struct ExchangeStorage {
     allocation: Span,
     tables: Span,
     scale: ExchangeScale,
+    wide: bool,
     saved_monitors: Vec<(usize,u32)>,
 }
 
@@ -58,16 +59,61 @@ fn lease_size(bytes: u32) -> Result<u32> {
 
 // Pure admission runs for both dry lowering and the real SCAL opener.
 // Setup pages are already deducted from the corresponding shared limit.
-fn exchange_request(config: DagConfig, compact: bool, scale: ExchangeScale) -> Result<Request> {
+fn exchange_request(config: DagConfig, compact: bool, scale: ExchangeScale, wide: bool) -> Result<Request> {
     let storage = Storage::new(compact);
-    let limit = storage.shared_limit(false) - scale.table_bytes() - COMMAND_POOL;
+    let limit = storage.shared_limit(wide) - scale.table_bytes() - COMMAND_POOL;
     let mut request = DagCandidate::from(config).request(storage, limit)?;
     request.need.hbm_shared += COMMAND_POOL;
     Ok(request)
 }
 
+fn check_mme_join_ready(
+    has_profiles: bool,
+    owed: Option<pair::MmeReportPending>,
+    reports_enabled: bool,
+    report_and_storage: Option<(Span, Span, Span)>,
+) -> Result<()> {
+    if has_profiles {
+        return Err("evict retained profiles before joining".into());
+    }
+    if let Some(pending) = owed {
+        return Err(pending.into());
+    }
+    if reports_enabled {
+        let (report, allocation, tables) =
+            report_and_storage.ok_or("missing report storage for joined MME reports")?;
+        check_exchange_report_disjoint(report, allocation, tables)?;
+    }
+    Ok(())
+}
+
+/// Verify that the G2R1 completion report area on private setup page 1 stays
+/// strictly inside `ARC_REGION5_HBM1` and disjoint from all joined exchange
+/// HBM leases and NIC descriptor tables.
+fn check_exchange_report_disjoint(report: Span, allocation: Span, tables: Span) -> Result<()> {
+    if report.bytes() != pair::reports::GUARDED as u64
+        || !Session::dag_shared_mapping(report.address() as u32, report.bytes())
+        || !safe_hbm_pool(
+            report.address() as u32,
+            (report.address() >> 32) as u32,
+            u32::try_from(report.bytes())?,
+        )
+        || !Span::disjoint(&[report, allocation, tables])
+    {
+        return Err("MME completion report area conflicts with joined exchange storage".into());
+    }
+    Ok(())
+}
+
 impl ResidentState {
-    fn add_exchange_storage(&mut self, allocation: Span, tables: Span, shared: Span, scale: ExchangeScale) -> Result<()> {
+    fn add_exchange_storage(
+        &mut self,
+        allocation: Span,
+        tables: Span,
+        shared: Span,
+        scale: ExchangeScale,
+        wide: bool,
+    ) -> Result<()> {
         let memory = ExchangeMemory::offline_for_cards(allocation,if scale==ExchangeScale::Standard {4} else {8})?;
         let mut regions = self.hbm.segment_spans();
         // Arena checks the full 64-bit user aperture. NIC safety additionally
@@ -82,13 +128,24 @@ impl ResidentState {
             regions.push(Arena::hbm(self.h6_reserved.address()+H6_BYTES,COMPACT_RESERVE_BYTES)?.backing());
         }
         let bytes = scale.table_bytes();
+        let pool_cap = if wide { 224 << 20 } else { 128 << 20 };
+        let combined_shared = tables
+            .bytes()
+            .checked_add(shared.bytes())
+            .ok_or("joined shared HBM overflow")?;
         if self.exchange_hbm.is_some() || !Span::disjoint(&regions)
             || !self.sram_backing.contains(memory.sram) || tables.bytes() != bytes
             || !tables.address().is_multiple_of(PAGE)
+            || combined_shared > pool_cap
             || !Session::dag_shared_mapping(tables.address() as u32, bytes)
+            || !Session::dag_shared_mapping(shared.address() as u32, shared.bytes())
             || !safe_hbm_pool(tables.address() as u32, (tables.address() >> 32) as u32, bytes as u32)
+            || !safe_hbm_pool(shared.address() as u32, (shared.address() >> 32) as u32, u32::try_from(shared.bytes())?)
         {
             return Err("invalid or overlapping exchange arenas".into());
+        }
+        if self.compact.is_some() {
+            check_exchange_report_disjoint(report_area(shared)?, allocation, tables)?;
         }
         self.data_buffers.push(memory.hbm);
         self.exchange_hbm = Some(memory.hbm);
@@ -124,13 +181,15 @@ impl DagSession {
     /// (plus a private 1 MiB prefix) and 32 MiB shared command arena.
     ///
     /// Requires the normal exclusive device lease for every selected card.
-    /// `compute-net.json` selects stock compute. `mme-sram-net.json` selects
-    /// the pinned Compact pair. Both share 24 MiB of command pages with
-    /// the normal resident allocator. At most 96 MiB minus two setup pages
-    /// (three for Compact) remain for caller-specified commands and code.
-    /// Hold the participating cards exclusively in one process. Move these
-    /// sessions into [crate::runtime::collective::ExchangeSession::join] on
-    /// the opening thread before preparing any graph with exchange nodes.
+    /// `compute-net.json` / `compute-net-wide.json` select stock compute.
+    /// `mme-sram-net.json` / `mme-sram-net-wide.json` select the pinned Compact
+    /// pair. Both share 24 MiB of command pages with the normal resident
+    /// allocator. At most 96 MiB minus setup pages (192 MiB minus setup pages
+    /// under the 224 MiB `*-wide.json` overrides) remain for caller-specified
+    /// commands and code. Move these sessions into
+    /// [crate::runtime::collective::ExchangeSession::join] (single-process) or
+    /// [crate::runtime::collective::ExchangeParticipant::attach] (multi-process)
+    /// before preparing any graph with exchange nodes.
     pub fn open_exchange(module: u8, config: DagConfig, exchange_bytes: u32) -> Result<Self> {
         Self::open_exchange_for_scale(module,config,exchange_bytes,ExchangeScale::Standard)
     }
@@ -144,8 +203,10 @@ impl DagSession {
         let size = lease_size(exchange_bytes)?;
         if module >= 8 { return Err("exchange module outside 0..8".into()); }
         let owner = OwnerId::reserve()?;
-        let compact = verify_joined_images(1)?;
-        let request = exchange_request(config,compact,scale)?;
+        let joined = verify_joined_images(1)?;
+        let compact = joined.compact;
+        let wide = joined.wide;
+        let request = exchange_request(config,compact,scale,wide)?;
         let tables_size = scale.table_bytes();
         let images = if compact {Images::DagCompactReports} else {Images::Stock};
         crate::runtime::lease()?;
@@ -179,12 +240,12 @@ impl DagSession {
             if dag.session.mme.num_completions != 4 || dag.session.tpc.num_completions != 24 {
                 return Err("unexpected exchange cluster completions".into());
             }
-            dag.state.add_exchange_storage(allocation,tables,dag.session.shared_span()?,scale)?;
+            dag.state.add_exchange_storage(allocation,tables,dag.session.shared_span()?,scale,wide)?;
             // The private prefix and command arena are visible to the internal
             // transfer path only. The binder sees just the application buffer.
             dag.session.hbm_segments.extend([allocation, tables]);
             dag.exchange = Some(ExchangeStorage {
-                sysfs, ports, health: Some(health.clone()), allocation, tables, scale, saved_monitors: Vec::new(),
+                sysfs, ports, health: Some(health.clone()), allocation, tables, scale, wide, saved_monitors: Vec::new(),
             });
             Ok(dag)
         };
@@ -212,10 +273,19 @@ impl DagSession {
         Ok(self.exchange.as_ref().ok_or("missing exchange storage")?.scale)
     }
 
+    pub(in crate::runtime) fn exchange_wide(&self) -> Result<bool> {
+        Ok(self.exchange.as_ref().ok_or("missing exchange storage")?.wide)
+    }
+
     pub(in crate::runtime) fn check_exchange_capacity(config: DagConfig, bytes: u32, compact: bool,
         scale: ExchangeScale) -> Result<()> {
+        Self::check_exchange_capacity_wide(config, bytes, compact, scale, false)
+    }
+
+    pub(in crate::runtime) fn check_exchange_capacity_wide(config: DagConfig, bytes: u32, compact: bool,
+        scale: ExchangeScale, wide: bool) -> Result<()> {
         lease_size(bytes)?;
-        exchange_request(config,compact,scale)?;
+        exchange_request(config,compact,scale,wide)?;
         Ok(())
     }
 
@@ -224,7 +294,7 @@ impl DagSession {
     // Budget the worst page-aligned loss at the top of the kernel window.
     pub(in crate::runtime) fn check_qualification_pages(config: DagConfig, runs: &[(usize,usize)]) -> Result<()> {
         let bytes = config.shared_bytes.checked_add(COMMAND_POOL).ok_or("shared capacity overflow")?;
-        let end = 0x1001_6000_5800_0000u64 - PAGE;
+        let end = 0x1001_6000_6000_0000u64 - PAGE;
         let base = end.checked_sub(bytes).ok_or("shared capacity underflow")?;
         let mut pool = SharedPool::new(Arena::hbm(base,bytes)?.backing())?;
         let (code,limit) = pool.peek_code()?;
@@ -275,10 +345,21 @@ impl DagSession {
 
     pub(in crate::runtime) fn join_ready(&mut self, timeout: Duration) -> Result<()> {
         self.exchange_info()?;
-        if self.mme.as_ref().is_some_and(|p| p.has_profiles() || p.reports_enabled()) {
-            return Err("evict retained profiles and disable MME completion reports before joining".into());
-        }
+        let (has_profiles, owed, reports_enabled) = match self.mme.as_mut() {
+            Some(pair) => (pair.has_profiles(), pair.poll_owed(), pair.reports_enabled()),
+            None => (false, None, false),
+        };
         let storage = self.exchange.as_ref().unwrap();
+        let report_and_storage = if reports_enabled {
+            Some((
+                report_area(self.session.shared_span()?)?,
+                storage.allocation,
+                storage.tables,
+            ))
+        } else {
+            None
+        };
+        check_mme_join_ready(has_profiles, owed, reports_enabled, report_and_storage)?;
         let sysfs = &storage.sysfs;
         let health = CardHealthSnapshot::read(sysfs.accel_index,sysfs.module_id)?;
         if Some(&health) != storage.health.as_ref() {
@@ -435,20 +516,30 @@ impl DagSession {
             || if drain { Ok(()) } else { check_not_stopped() })
     }
 
-    pub(in crate::runtime) fn verify_exchange(&self, target: u64, dag: &Dag,
+    pub(in crate::runtime) fn verify_exchange(&mut self, target: u64, dag: &Dag,
         before: Option<[G2cfMmeCtrlV1;2]>) -> Result<()> {
         if self.session.compute.state.current_value != target {
             return Err("unexpected compute CG after exchange".into());
         }
-        check_sobs(self.sync.all_counters(),dag.exchange_counters())?;
-        if dag.edma_counters()[1] != 0 {
-            self.sync.check_exchange_monitors()?;
-        }
-        match (&self.mme,before) {
-            (Some(mme),Some(start)) => {
-                pair::check_dag_counters(start,mme.read()?,dag.compact_plan(),dag.stock_mme_wds())?;
+        let sync = &self.sync;
+        let check_local = |_session: &Session| -> Result<Duration> {
+            check_sobs(sync.all_counters(), dag.exchange_counters())?;
+            if dag.edma_counters()[1] != 0 {
+                sync.check_exchange_monitors()?;
             }
-            (None,None) if !dag.uses_compact_mme() => {}
+            Ok(Duration::ZERO)
+        };
+        match (&mut self.mme, before) {
+            (Some(mme), Some(start)) => {
+                let mut ignored = Duration::ZERO;
+                let after = mme
+                    .read_boundary::<false>(&mut self.session, &mut ignored, check_local)
+                    .inspect_err(|_| self.state.taint())?;
+                pair::check_dag_counters(start, after, dag.compact_plan(), dag.stock_mme_wds())?;
+            }
+            (None, None) if !dag.uses_compact_mme() => {
+                check_local(&self.session)?;
+            }
             _ => return Err("missing exchange MME progress baseline".into()),
         }
         Ok(())
@@ -532,27 +623,127 @@ mod tests {
     #[test]
     fn large_group_stock_and_compact_check_tables_shared_limit_lease_and_replacement() -> Result<()> {
         use ExchangeScale::*;
-        for (scale,table_mib) in [(Standard,8),(QualifyFiveToEight,16)] {
-            for (compact,setup) in [(false,2*PAGE),(true,3*PAGE)] {
-                let limit = ((128-table_mib-24)<<20)-setup;
-                let config = DagConfig {shared_bytes:limit,..Default::default()};
-                let request = exchange_request(config,compact,scale)?;
-                let (private,bytes) = (request.private_bytes, request.need.hbm_shared);
-                assert_eq!(scale.table_bytes(),table_mib<<20);
-                assert_eq!(scale.table_bytes()+bytes,128<<20);
-                assert!(exchange_request(DagConfig {shared_bytes:limit+PAGE,..config},compact,scale).is_err());
-                assert!(DagSession::check_exchange_capacity(config,u32::MAX-4095,compact,scale).is_err());
-                let pool = SyncPool::new(SM2_BASE_64,512,8,640,24)?;
-                let allocation = span(0x4000_0000,2<<20);
-                let tables = span(0x5000_0000,scale.table_bytes());
-                let shared = span(0x5000_0000+scale.table_bytes(),bytes);
-                let mut state = ResidentState::from_pools(span(0x7000_0000,private),
-                    &[span(2<<30,1<<30)],crate::arena::SRAM_BYTES,shared,&pool,compact)?;
-                assert!(state.add_exchange_storage(allocation,span(0x5000_0000,scale.table_bytes()-PAGE),
-                    shared,scale).is_err());
-                assert!(state.add_exchange_storage(allocation,span(0x5000_0000+PAGE,scale.table_bytes()),
-                    shared,scale).is_err());
-                state.add_exchange_storage(allocation,tables,shared,scale)?;
+        for wide in [false, true] {
+            let pool_mib = if wide { 224u64 } else { 128u64 };
+            let base = if wide { 0x5200_0000u64 } else { 0x5000_0000u64 };
+            for (scale, table_mib) in [(Standard, 8), (QualifyFiveToEight, 16)] {
+                for (compact, setup) in [(false, 2 * PAGE), (true, 3 * PAGE)] {
+                    let limit = ((pool_mib - table_mib - 24) << 20) - setup;
+                    let config = DagConfig {
+                        shared_bytes: limit,
+                        ..Default::default()
+                    };
+                    let request = exchange_request(config, compact, scale, wide)?;
+                    let (private, bytes) = (request.private_bytes, request.need.hbm_shared);
+                    assert_eq!(scale.table_bytes(), table_mib << 20);
+                    assert_eq!(scale.table_bytes() + bytes, pool_mib << 20);
+                    assert!(
+                        exchange_request(
+                            DagConfig {
+                                shared_bytes: limit + PAGE,
+                                ..config
+                            },
+                            compact,
+                            scale,
+                            wide
+                        )
+                        .is_err()
+                    );
+                    if wide {
+                        // A 224 MiB request MUST be refused when wide == false!
+                        assert!(exchange_request(config, compact, scale, false).is_err());
+                        assert!(
+                            DagSession::check_exchange_capacity(config, 4096, compact, scale)
+                                .is_err()
+                        );
+                        DagSession::check_exchange_capacity_wide(
+                            config, 4096, compact, scale, true,
+                        )?;
+                    } else {
+                        DagSession::check_exchange_capacity(config, 4096, compact, scale)?;
+                    }
+                    assert!(
+                        DagSession::check_exchange_capacity_wide(
+                            config,
+                            u32::MAX - 4095,
+                            compact,
+                            scale,
+                            wide
+                        )
+                        .is_err()
+                    );
+                    let pool = SyncPool::new(SM2_BASE_64, 512, 8, 640, 24)?;
+                    let allocation = span(0x4000_0000, 2 << 20);
+                    let tables = span(base, scale.table_bytes());
+                    let shared = span(base + scale.table_bytes(), bytes);
+                    let mut state = ResidentState::from_pools(
+                        span(0x7000_0000, private),
+                        &[span(2 << 30, 1 << 30)],
+                        crate::arena::SRAM_BYTES,
+                        shared,
+                        &pool,
+                        compact,
+                    )?;
+                    assert!(
+                        state
+                            .add_exchange_storage(
+                                allocation,
+                                span(base, scale.table_bytes() - PAGE),
+                                shared,
+                                scale,
+                                wide,
+                            )
+                            .is_err()
+                    );
+                    assert!(
+                        state
+                            .add_exchange_storage(
+                                allocation,
+                                span(base + PAGE, scale.table_bytes()),
+                                shared,
+                                scale,
+                                wide,
+                            )
+                            .is_err()
+                    );
+                    if wide {
+                        // 224 MiB layout must be refused under non-wide (128 MiB) cap!
+                        assert!(
+                            state
+                                .add_exchange_storage(allocation, tables, shared, scale, false)
+                                .is_err()
+                        );
+                        // Shifting base up by 1 page overflows ARC_REGION5_HBM1 (0x6000_0000).
+                        let overflow_tables = span(base + PAGE, scale.table_bytes());
+                        let overflow_shared = span(base + PAGE + scale.table_bytes(), bytes);
+                        assert!(
+                            !Session::dag_shared_mapping(
+                                overflow_shared.address() as u32,
+                                overflow_shared.bytes()
+                            )
+                        );
+                        let mut overflow_state = ResidentState::from_pools(
+                            span(0x7000_0000, private),
+                            &[span(2 << 30, 1 << 30)],
+                            crate::arena::SRAM_BYTES,
+                            overflow_shared,
+                            &pool,
+                            compact,
+                        )?;
+                        assert!(
+                            overflow_state
+                                .add_exchange_storage(
+                                    allocation,
+                                    overflow_tables,
+                                    overflow_shared,
+                                    scale,
+                                    true,
+                                )
+                                .is_err()
+                        );
+                    }
+                    state.add_exchange_storage(allocation, tables, shared, scale, wide)?;
+                }
             }
         }
         let cfg = DagConfig::default();
@@ -560,6 +751,129 @@ mod tests {
         let err = DagSession::check_qualification_pages(cfg,&[(3200,0),(3200,0)]).unwrap_err();
         assert!(err.to_string().contains("resident command pages"));
         assert!(DagSession::check_qualification_pages(cfg,&[(3200,3200)]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn joined_compact_reports_policy_and_tiled_windows_reusing_have_zero_conflict() -> Result<()> {
+        use crate::packets::dag::CompactTrain;
+        use g2cf_mme_desc::Input;
+        let pool = SyncPool::new(SM2_BASE_64, 512, 8, 640, 24)?;
+        let allocation = span(0x4000_0000, 2 << 20);
+        for wide in [false, true] {
+            let base = if wide { 0x5200_0000u64 } else { 0x5000_0000u64 };
+            let total_mib = if wide { 224u64 } else { 128u64 };
+            let tables = span(base, COMMAND_BASE);
+            let shared = span(base + COMMAND_BASE, (total_mib << 20) - COMMAND_BASE);
+            let private = span(0x7000_0000, H6_BYTES + COMPACT_RESERVE_BYTES);
+            let mut st = ResidentState::from_pools(
+                private,
+                &[span(2 << 30, 1 << 30)],
+                crate::arena::SRAM_BYTES,
+                shared,
+                &pool,
+                true,
+            )?;
+            st.add_exchange_storage(allocation, tables, shared, ExchangeScale::Standard, wide)?;
+
+            // Verify G2R1 report area on private setup page 1 is strictly inside
+            // ARC_REGION5_HBM1 and disjoint from tables, exchange lease, and command pool.
+            let report = report_area(shared)?;
+            check_exchange_report_disjoint(report, allocation, tables)?;
+            check_mme_join_ready(false, None, true, Some((report, allocation, tables)))?;
+            check_mme_join_ready(false, None, false, None)?;
+            assert!(check_mme_join_ready(true, None, false, None).is_err());
+            assert!(check_mme_join_ready(false, None, true, None).is_err());
+            assert!(check_mme_join_ready(false, None, true, Some((report, allocation, shared))).is_err());
+            assert!(shared.contains(report));
+            // Refusals: overlapping tables, overlapping lease, wrong size, outside region 5.
+            assert!(check_exchange_report_disjoint(report, allocation, shared).is_err());
+            assert!(check_exchange_report_disjoint(report, report, tables).is_err());
+            assert!(check_exchange_report_disjoint(report.subspan(0, 128)?, allocation, tables).is_err());
+            assert!(check_exchange_report_disjoint(span(0x6000_0000, report.bytes()), allocation, tables).is_err());
+
+            // Verify CompactSetupPolicy variants (Compact trains) AND stock tiled-window
+            // preparation with explicit scratch reuse (`prepare_tiled_windows_reusing`)
+            // on the same joined Compact session's ResidentState.
+            use g2cf_mme_desc::{Bf16Matrix, Gemm};
+            let b = st.alloc_data(Memory::Hbm, 8192, 128)?.span();
+            let a = st.alloc_data(Memory::Hbm, 8192, 128)?.span();
+            let scratch = st.alloc_data(Memory::Hbm, 8192, 128)?.span();
+            let out = st.alloc_data(Memory::Hbm, 8192, 128)?.span();
+            let routes = st.alloc_compact_routes(128)?.span();
+            let exch_buf = st.exchange_hbm.unwrap().subspan(0, 8192)?;
+            let train = |src: Span, dst: Span, off: u64| -> Result<Operation> {
+                Ok(Operation::CompactMme(CompactTrain::packed(
+                    64,
+                    64,
+                    16,
+                    4,
+                    &[(4, Input::Bf16)],
+                    src,
+                    b,
+                    1,
+                    dst,
+                    routes.subspan(off, 16)?,
+                )?))
+            };
+            let mid = st.alloc_data(Memory::Hbm, 8192, 128)?.span();
+            let compact_nodes = vec![
+                Node { op: train(a, mid, 0)?, after: vec![] },
+                Node { op: train(mid, exch_buf, 16)?, after: vec![0] },
+                Node { op: train(exch_buf, out, 32)?, after: vec![1] },
+            ];
+            let reuse = [scratch];
+            for policy in [
+                CompactSetupPolicy::default(),
+                CompactSetupPolicy::NONE,
+                CompactSetupPolicy {
+                    allow_nonzero_initial_cursor: true,
+                    share_identical_tables: true,
+                    carry_verified_idle_state: true,
+                    end_trains_early: true,
+                    ..CompactSetupPolicy::NONE
+                },
+            ] {
+                let input = GraphNodes::plain(&compact_nodes);
+                let (first, pages, dag, table_id) = st.plan_dag_with_sharing(
+                    &input,
+                    &pool,
+                    ExchangeLayout::Tiled.signaling(128),
+                    policy.share_identical_tables,
+                    policy.early_end(),
+                )?;
+                let prog = st.commit_prepared_with_table(first, pages, dag, table_id)?;
+                // Command pages must never overlap the G2R1 report area or NIC tables.
+                assert!(!prog.command_span().overlaps(report));
+                assert!(!prog.command_span().overlaps(tables));
+                assert!(prog.graph.compact_plan().is_some());
+                st.validate_prepared(&prog)?;
+                st.release_prepared(prog)?;
+            }
+
+            // Stock tiled windows with explicit scratch reuse (`Signaling::tiled_windows`,
+            // matching `prepare_tiled_windows_reusing`) on the same joined session.
+            let mat = |s: Span| Bf16Matrix::new(s.address(), s.bytes(), 64);
+            let stock_nodes = vec![
+                Node { op: Operation::Gemm(Gemm::bf16(64, 64, 64, mat(a), mat(b), mat(scratch))?), after: vec![] },
+                Node { op: Operation::Gemm(Gemm::bf16(64, 64, 64, mat(scratch), mat(b), mat(exch_buf))?), after: vec![0] },
+                Node { op: Operation::Gemm(Gemm::bf16(64, 64, 64, mat(exch_buf), mat(b), mat(scratch))?), after: vec![1] },
+                Node { op: Operation::Gemm(Gemm::bf16(64, 64, 64, mat(scratch), mat(b), mat(out))?), after: vec![2] },
+            ];
+            let stock_input = GraphNodes::plain(&stock_nodes).reusing(&reuse);
+            let (first, pages, dag, table_id) = st.plan_dag_with_sharing(
+                &stock_input,
+                &pool,
+                Signaling::tiled_windows(128),
+                true,
+                EarlyEnd::WhereFaster,
+            )?;
+            let stock_prog = st.commit_prepared_with_table(first, pages, dag, table_id)?;
+            assert!(!stock_prog.command_span().overlaps(report));
+            assert!(!stock_prog.command_span().overlaps(tables));
+            st.validate_prepared(&stock_prog)?;
+            st.release_prepared(stock_prog)?;
+        }
         Ok(())
     }
 
@@ -583,7 +897,7 @@ mod tests {
             let private = span(0x7000_0000,H6_BYTES+if routed {COMPACT_RESERVE_BYTES} else {0});
             let mut state = ResidentState::from_pools(private,&[span(2<<30,1<<30)],
                 crate::arena::SRAM_BYTES,shared,&pool,routed)?;
-            state.add_exchange_storage(allocation,tables,shared,ExchangeScale::Standard)?;
+            state.add_exchange_storage(allocation,tables,shared,ExchangeScale::Standard,false)?;
             let input = state.alloc_data(Memory::Hbm,2048,128)?.span();
             let b = state.alloc_data(Memory::Hbm,8192,128)?.span();
             let out = state.alloc_data(Memory::Hbm,145*2048,128)?.span();
@@ -638,8 +952,8 @@ mod tests {
             crate::arena::SRAM_BYTES,shared,&pool,true)?;
         let allocation = span(0x4000_0000,2<<20);
         let tables = span(0x5000_0000,COMMAND_BASE);
-        assert!(s.add_exchange_storage(private,tables,shared,ExchangeScale::Standard).is_err());
-        s.add_exchange_storage(allocation,tables,shared,ExchangeScale::Standard)?;
+        assert!(s.add_exchange_storage(private,tables,shared,ExchangeScale::Standard,false).is_err());
+        s.add_exchange_storage(allocation,tables,shared,ExchangeScale::Standard,false)?;
         let m = ExchangeMemory::offline(allocation)?;
         let tx = m.hbm.subspan(0,8192)?;
         let rx = m.hbm.subspan(8192,8192)?;
@@ -688,10 +1002,10 @@ mod tests {
         let (mut s,_,shared,tables) = state()?;
         let lease = span(0x4000_0000,2<<20);
         for bad in [span(0,2<<20),span(2<<30,2<<20),tables,shared] {
-            assert!(s.add_exchange_storage(bad,tables,shared,ExchangeScale::Standard).is_err());
+            assert!(s.add_exchange_storage(bad,tables,shared,ExchangeScale::Standard,false).is_err());
         }
-        assert!(s.add_exchange_storage(lease,span(0x5000_0000,SHARED),shared,ExchangeScale::Standard).is_err());
-        s.add_exchange_storage(lease,tables,shared,ExchangeScale::Standard)?;
+        assert!(s.add_exchange_storage(lease,span(0x5000_0000,SHARED),shared,ExchangeScale::Standard,false).is_err());
+        s.add_exchange_storage(lease,tables,shared,ExchangeScale::Standard,false)?;
         let mut buffer = ResidentBuffer {owner_id:s.owner_id, memory:Memory::Hbm,
             span:s.exchange_hbm.unwrap()};
         assert_eq!(s.check_data_transfer(buffer,0,256)?.address(),lease.address()+PREFIX);
@@ -700,7 +1014,7 @@ mod tests {
             buffer.span = private;
             assert!(s.check_data_transfer(buffer,0,256).is_err());
         }
-        assert!(s.add_exchange_storage(lease,tables,shared,ExchangeScale::Standard).is_err());
+        assert!(s.add_exchange_storage(lease,tables,shared,ExchangeScale::Standard,false).is_err());
         Ok(())
     }
 
@@ -729,7 +1043,7 @@ mod tests {
             let mut local = vec![];
             for c in 0..n {
                 let (mut s,pool,shared,tables) = state()?;
-                s.add_exchange_storage(allocation,tables,shared,ExchangeScale::Standard)?;
+                s.add_exchange_storage(allocation,tables,shared,ExchangeScale::Standard,false)?;
                 assert_eq!(s.hbm.capacity(),12<<30);
                 // Occupy one whole segment. The second is entirely above 4 GiB.
                 let weights = s.alloc_data(Memory::Hbm,6<<30,PAGE)?;
@@ -888,7 +1202,7 @@ mod tests {
                 &pool,
                 routed,
             )?;
-            st.add_exchange_storage(allocation, tables, shared, ExchangeScale::Standard)?;
+            st.add_exchange_storage(allocation, tables, shared, ExchangeScale::Standard, false)?;
             let input = st.alloc_data(Memory::Hbm, 2048, 128)?.span();
             let b = st.alloc_data(Memory::Hbm, 8192, 128)?.span();
             let out = st.alloc_data(Memory::Hbm, 135 * 2048, 128)?.span();
@@ -973,7 +1287,7 @@ mod tests {
 
         // 2. Non-exchange ordinary DAG is refused by exchange_span_markers.
         let (mut st, _pool, shared, tables) = state()?;
-        st.add_exchange_storage(allocation, tables, shared, ExchangeScale::Standard)?;
+        st.add_exchange_storage(allocation, tables, shared, ExchangeScale::Standard, false)?;
         let copy = Plan { kernel: Pointwise::Bf16Copy, unroll: 1 };
         let text = copy.emit()?;
         let kernel = copy.authenticate(Kernel::binary(&text)?)?;

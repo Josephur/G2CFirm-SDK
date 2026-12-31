@@ -119,7 +119,21 @@ fn bounds_apply_to_all_members_and_both_layouts() {
             ),
             (
                 Fp32Matrix {
-                    address: SRAM_BASE_ADDR,
+                    address: SRAM_BASE_ADDR + 64,
+                    ..[a, b, c][i]
+                },
+                Address,
+            ),
+            (
+                Fp32Matrix {
+                    address: SRAM_BASE_ADDR - 128,
+                    ..[a, b, c][i]
+                },
+                Address,
+            ),
+            (
+                Fp32Matrix {
+                    address: SRAM_BASE_ADDR + SRAM_SIZE - [a, b, c][i].bytes + 128,
                     ..[a, b, c][i]
                 },
                 Address,
@@ -171,6 +185,94 @@ fn bounds_apply_to_all_members_and_both_layouts() {
     for sob in [1, 0xfc10_0002, 0xfc10_8000, 0xfc90_0000] {
         assert_eq!(g.descriptor(0, 1, sob), Err(Error::Sob));
     }
+}
+
+#[test]
+fn sram_operands_are_accepted_when_aligned_and_in_bounds() {
+    use DenseF32Error::*;
+    let shape @ [m, k, n] = [128, 64, 128];
+    let count = 8;
+    let a_bytes = 4 * u64::from(m * k * count);
+    let b_bytes = 4 * u64::from(k * n * count);
+    let c_bytes = 4 * u64::from(m * n * count);
+    let hot = SRAM_BASE_ADDR;
+    let sram_a = hot;
+    let sram_b = hot + a_bytes;
+    let sram_c = hot + a_bytes + b_bytes;
+    let sram_last_c = hot + SRAM_SIZE - c_bytes;
+
+    for layout in [Kn, Nk] {
+        let ldb = if layout == Nk { k } else { n };
+        for [addr_a, addr_b, addr_c] in [
+            [sram_a, B, C],
+            [A, sram_b, C],
+            [A, B, sram_c],
+            [sram_a, sram_b, sram_c],
+            [sram_a, sram_b, sram_last_c],
+        ] {
+            let va = Fp32Matrix::new(addr_a, a_bytes, k);
+            let vb = Fp32Matrix::new(addr_b, b_bytes, ldb);
+            let vc = Fp32Matrix::new(addr_c, c_bytes, n);
+            let g = DenseF32Batch::new(count, shape, layout, va, vb, vc).unwrap();
+            assert_eq!(
+                g.matrix_spans(),
+                [(addr_a, a_bytes), (addr_b, b_bytes), (addr_c, c_bytes)]
+            );
+            let last = g.member(count - 1).unwrap();
+            assert_eq!(last[2].address + last[2].bytes, addr_c + c_bytes);
+            for cp in 0..2 {
+                let desc = g.descriptor(0, cp, 0).unwrap();
+                let w = desc.words();
+                assert_eq!(
+                    [address(w, 4), address(w, 6), address(w, 2)],
+                    [addr_a, addr_b, addr_c]
+                );
+            }
+            let added = g.add_to_output().unwrap();
+            let strict = g.strict();
+            for cp in 0..2 {
+                let wa = added.selected_descriptor(0, cp, 0).unwrap();
+                let ws = strict.descriptor(0, cp, 0).unwrap();
+                assert_eq!(address(wa.words(), 2), addr_c);
+                assert_eq!(address(ws.words(), 2), addr_c);
+            }
+        }
+    }
+
+    // Transposed A and K-half selections also accept SRAM operands.
+    let sq = 4 * 128 * 128 * 8u64;
+    let va = Fp32Matrix::new(hot, sq, 128);
+    let vb = Fp32Matrix::new(hot + sq, sq, 128);
+    let vc = Fp32Matrix::new(hot + 2 * sq, sq, 128);
+    let g = DenseF32Batch::transposed_a(8, [128; 3], Kn, va, vb, vc).unwrap();
+    let half = g.k_half(KHalf::Upper).unwrap();
+    for cp in 0..2 {
+        let w = half.selected_descriptor(0, cp, 0).unwrap();
+        assert_eq!(
+            [address(w.words(), 4), address(w.words(), 6), address(w.words(), 2)],
+            [hot, hot + sq, hot + 2 * sq]
+        );
+    }
+
+    // Misaligned, out-of-bounds, wrapping and overlapping SRAM operands are refused.
+    let make = |aa, ab, ac| {
+        DenseF32Batch::new(
+            count,
+            shape,
+            Kn,
+            Fp32Matrix::new(aa, a_bytes, k),
+            Fp32Matrix::new(ab, b_bytes, n),
+            Fp32Matrix::new(ac, c_bytes, n),
+        )
+    };
+    assert_eq!(make(sram_a + 4, sram_b, sram_c), Err(Address));
+    assert_eq!(make(sram_a, sram_b + 64, sram_c), Err(Address));
+    assert_eq!(make(sram_a, sram_b, sram_c + 64), Err(Address));
+    assert_eq!(make(hot - 128, sram_b, sram_c), Err(Address));
+    assert_eq!(make(sram_a, sram_b, sram_last_c + 128), Err(Address));
+    assert_eq!(make(u64::MAX - 127, sram_b, sram_c), Err(Address));
+    assert_eq!(make(sram_a, sram_b, sram_a + a_bytes - 128), Err(Overlap));
+    assert_eq!(make(sram_a, sram_b, sram_b + b_bytes - 128), Err(Overlap));
 }
 
 // Walk the encoded batch axis on all four cores. In paired-port mode

@@ -4,9 +4,7 @@
 use super::engine::{ALL, CHUNK_WORDS, NOP, SWITCH, YIELD, finish_chunk};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use super::{Ccb, Completion};
-use super::{
-    Group, Job, PacketError, Result, core_span, mme_context, mme_program, mme_program_after,
-};
+use super::{Group, Job, PacketError, Result, core_span, mme_context, mme_program};
 use crate::arena::Span;
 use g2cf_mme_desc::{CMD_COMMIT, Descriptor, Gemm, PairedReduction};
 
@@ -228,11 +226,21 @@ impl Train {
 
     /// Two full register writes on each engine. No opportunity for another
     /// node, signal list or barrier to intervene while accumulators are live.
+    #[cfg(test)]
     pub(super) fn reduction(
         commands: Span,
         plan: PairedReduction,
         gates: &[Vec<u32>; 2],
     ) -> Result<Self> {
+        Self::reduction_with_bases(commands, plan, gates, None).map(|(t, _)| t)
+    }
+
+    pub(super) fn reduction_with_bases(
+        commands: Span,
+        plan: PairedReduction,
+        gates: &[Vec<u32>; 2],
+        bases: Option<&super::dag::DynamicBaseLayout>,
+    ) -> Result<(Self, bool)> {
         let base = commands.address();
         if !base.is_multiple_of(256) || (base as u32) >> 28 != 5 || gates[0].len() != gates[1].len()
         {
@@ -251,6 +259,7 @@ impl Train {
         let dynamic_chunks = seal(&mut dynamic);
         let mut programs = Vec::new();
         let mut first_size = 0;
+        let mut used_dynamic = false;
         for (engine, gate) in gates.iter().enumerate() {
             let mut list = vec![0];
             let pair = plan
@@ -261,10 +270,15 @@ impl Train {
                 if i == 0 {
                     programs.extend_from_slice(gate);
                 }
-                programs.extend(mme_program(desc.words())?);
+                let (encoded, used) = super::engine::mme_program_with_bases(desc.words(), bases)?;
+                used_dynamic |= used;
+                programs.extend(encoded);
                 let size = programs.len() as u32 * 4 - offset;
                 super::engine::check_program_length(size)?;
                 if i == 0 {
+                    if engine != 0 && first_size != size {
+                        return Err(PacketError::Length);
+                    }
                     first_size = size;
                 }
                 list.extend([5 | YIELD | (ALL << 8) | (size << 16) | (1 << 29), offset]);
@@ -278,14 +292,17 @@ impl Train {
         partial[1] = 1; // SWTC, zero virtual signal increment
         programs.extend(partial);
         programs.extend(mme_context(CMD_COMMIT));
-        Self::finish(
-            commands,
-            programs,
-            context,
-            dynamic,
-            [dynamic_chunks, 1],
-            first_size,
-        )
+        Ok((
+            Self::finish(
+                commands,
+                programs,
+                context,
+                dynamic,
+                [dynamic_chunks, 1],
+                first_size,
+            )?,
+            used_dynamic,
+        ))
     }
 
     fn finish(
@@ -421,7 +438,7 @@ impl Train {
         gates: &[Vec<u32>; 2],
         descriptor: impl FnMut(usize, u32) -> Result<[u32; 182]>,
     ) -> Result<Self> {
-        Self::stock_list(commands, wds, gates, descriptor, false)
+        Self::stock_list(commands, wds, gates, descriptor, false, None).map(|(t, _)| t)
     }
 
     /// Checked shorter static program encoder for ordinary stock multi-WD MME
@@ -429,13 +446,25 @@ impl Train {
     /// static chunk boundaries, gate prefixes, and full 736-byte WD 0
     /// descriptor per engine (no cross-list carry), emitting minimal verified
     /// QMAN deltas ([`mme_program_after`]) for WDs `1..wds` on each engine.
+    #[cfg(test)]
     pub(super) fn stock_short(
         commands: Span,
         wds: usize,
         gates: &[Vec<u32>; 2],
         descriptor: impl FnMut(usize, u32) -> Result<[u32; 182]>,
     ) -> Result<Self> {
-        Self::stock_list(commands, wds, gates, descriptor, true)
+        Self::stock_list(commands, wds, gates, descriptor, true, None).map(|(t, _)| t)
+    }
+
+    pub(super) fn stock_with_bases(
+        commands: Span,
+        wds: usize,
+        gates: &[Vec<u32>; 2],
+        descriptor: impl FnMut(usize, u32) -> Result<[u32; 182]>,
+        short: bool,
+        bases: Option<&super::dag::DynamicBaseLayout>,
+    ) -> Result<(Self, bool)> {
+        Self::stock_list(commands, wds, gates, descriptor, short, bases)
     }
 
     fn stock_list(
@@ -444,13 +473,15 @@ impl Train {
         gates: &[Vec<u32>; 2],
         mut descriptor: impl FnMut(usize, u32) -> Result<[u32; 182]>,
         short: bool,
-    ) -> Result<Self> {
+        bases: Option<&super::dag::DynamicBaseLayout>,
+    ) -> Result<(Self, bool)> {
         let max_pages = Self::stock_pages(wds, gates[0].len())?;
+        let flexible = short || bases.is_some();
         let base = commands.address();
         if !base.is_multiple_of(4096)
             || (base as u32) >> 28 != 5
             || gates[0].len() != gates[1].len()
-            || (!short && commands.bytes() != (max_pages * 4096) as u64)
+            || (!flexible && commands.bytes() != (max_pages * 4096) as u64)
         {
             return Err(PacketError::Job);
         }
@@ -461,7 +492,8 @@ impl Train {
         let dynamic_chunks = seal(&mut dynamic);
         let mut programs = Vec::new();
         let mut static_chunks = 0;
-        let first_size = 736 + (4 * gates[0].len()) as u32;
+        let mut first_size = 0u32;
+        let mut used_dynamic = false;
         for (engine, gate) in gates.iter().enumerate() {
             let mut list = vec![0];
             let mut prev: Option<[u32; 182]> = None;
@@ -477,16 +509,24 @@ impl Train {
                         super::engine::validate_stock_mme_descriptor(&desc)?;
                     }
                 }
-                if let Some(previous) = &prev {
-                    programs.extend(mme_program_after(previous, &desc)?);
+                let (encoded, used) = if let Some(previous) = &prev {
+                    super::engine::mme_program_after_with_bases(previous, &desc, bases)?
                 } else {
-                    programs.extend(mme_program(&desc)?);
-                }
+                    super::engine::mme_program_with_bases(&desc, bases)?
+                };
+                used_dynamic |= used;
+                programs.extend(encoded);
                 if short {
                     prev = Some(desc);
                 }
                 let size = (4 * programs.len()) as u32 - offset;
                 super::engine::check_program_length(size)?;
+                if i == 0 {
+                    if engine != 0 && first_size != size {
+                        return Err(PacketError::Length);
+                    }
+                    first_size = size;
+                }
                 list.extend([5 | YIELD | (ALL << 8) | (size << 16) | (1 << 29), offset]);
             }
             list.push(NOP | SWITCH);
@@ -499,11 +539,11 @@ impl Train {
         }
         let context = base + 4 * programs.len() as u64;
         programs.extend(mme_context(CMD_COMMIT));
-        if short {
+        if flexible {
             let padded_prog_words = programs.len().next_multiple_of(CHUNK_WORDS);
             let total_bytes = (padded_prog_words + dynamic.len()) * 4;
             let pages = total_bytes.div_ceil(4096);
-            if pages > max_pages {
+            if short && bases.is_none() && pages > max_pages {
                 return Err(PacketError::Length);
             }
             let page_bytes = u32::try_from(pages * 4096).map_err(|_| PacketError::Length)?;
@@ -514,14 +554,17 @@ impl Train {
                 return Err(PacketError::Address);
             }
         }
-        Self::finish(
-            commands,
-            programs,
-            context,
-            dynamic,
-            [dynamic_chunks, static_chunks],
-            first_size,
-        )
+        Ok((
+            Self::finish(
+                commands,
+                programs,
+                context,
+                dynamic,
+                [dynamic_chunks, static_chunks],
+                first_size,
+            )?,
+            used_dynamic,
+        ))
     }
 }
 

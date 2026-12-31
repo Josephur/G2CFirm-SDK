@@ -87,6 +87,7 @@ cargo run --locked --offline -p g2cf-exec --example refused_route -- offline
 cargo run --locked --offline -p g2cf-exec --example card_exchange_two
 cargo run --locked --offline -p g2cf-exec --example card_exchange_four
 cargo run --locked --offline -p g2cf-exec --example card_exchange_eight
+cargo run --locked --offline -p g2cf-exec --example dynamic_bases
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- audit
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- image-sweep
 cargo run --locked --offline -p g2cf-exec --bin g2cf-rot -- axes-audit
@@ -108,6 +109,14 @@ use a C11 compiler (`cc` or `CC`) to build temporary test libraries.
 They need no vendor installation or hardware.
 
 ## Snapshots
+
+### Per-launch dynamic base registers, multi-process `ExchangeParticipant`, `g2cf-mme-desc` SRAM/short-row/B-stationary, and `.tpc_metadata` `partialStore` guard
+
+- Added engine-agnostic per-launch dynamic base registers on `PreparedDag` (`g2cf_proto::qman` `QMAN_WR64_BASE_ADDR0..15` + `WREG64_SHORT`/`WREG64_LONG` + H6-3262 `QmanDelay`, `DynamicDagBinder`, `DagSession::prepare_dynamic*`, `run_with_bases*`, `run_sequence_with_bases`, and `examples/dynamic_bases.rs`) with zero firmware changes.
+- Added multi-process per-rank `ExchangeParticipant` + `RankConnectInfo` + `LiveSingleRankFabric`, `224 MiB` wide joined `hbm_shared` (`compute-net-wide.json` / `mme-sram-net-wide.json`), Compact MME completion reports and `CompactSetupPolicy` / `prepare_tiled_windows_reusing` across `join_ready()`, and raised `MAX_EXCHANGE_BYTES` to `64 MiB`.
+- Allowed valid Gaudi 2 SRAM VAs on `DenseF32Batch` operands, generalized `Fp32Gemm::or_short_rows` (`Rows::Short` + `out_roi = 256` fix when `short && loops > 1`), and added opt-in B-stationary full-`M` hardware walks (`MAX_SB_LINES`, `MAX_SB_REUSE`, `Rows::BStationary`, `Gemm::*_b_stationary`).
+- Added fail-closed `.tpc_metadata` `partialStore != 0` (`ST_TNSR_SQZ`) guard in `g2cf-exec` TPC kernel loading and DAG validation (`allow_partial_store()` opt-in).
+- Previous snapshot: `9cf8d46` (upstream `dd30c91e`).
 
 ### Standalone Direct-SCAL V1 MME (`MODE_INDEXED` and `MODE_ROUTED`) checks
 
@@ -1364,6 +1373,13 @@ teardown port rechecks come from upstream revision
 The standalone Direct-SCAL V1 MME (`MODE_INDEXED` and `MODE_ROUTED`) checks and
 `Train::stock` come from upstream revision
 `dd30c91e58edb7f6d651ac5e942d814bfd8257fd`.
+
+Per-launch dynamic base registers on `PreparedDag`, multi-process
+`ExchangeParticipant` / `224 MiB` wide joined shared / Compact reports across
+`join_ready()` / `64 MiB` `MAX_EXCHANGE_BYTES`, `DenseF32Batch` SRAM VAs /
+generalized short rows / B-stationary full-`M` walks, and the fail-closed
+`.tpc_metadata` `partialStore` guard come from upstream revision
+`62077b88b5a5b33ca1142a46234356d7e4d5cf7e`.
 
 ## License
 

@@ -33,6 +33,7 @@ pub(crate) struct OwnerPlan<'a> {
     pool: &'a SyncPool,
     h6_table: Option<Span>,
     signaling: Signaling,
+    dynamic_bases: Option<&'a DynamicBaseLayout>,
 }
 
 /// True if a graph needs the run-table pool of a Compact owner.
@@ -91,7 +92,19 @@ impl<'a> OwnerPlan<'a> {
             pool,
             h6_table: None,
             signaling,
+            dynamic_bases: None,
         })
+    }
+
+    /// Attach a prepare-time [`DynamicBaseLayout`] so references to its
+    /// template spans compile into `PACKET_WREG_64_SHORT` / `LONG` packets.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn with_dynamic_bases(
+        mut self,
+        layout: Option<&'a DynamicBaseLayout>,
+    ) -> Self {
+        self.dynamic_bases = layout;
+        self
     }
 
     /// Admit lookup kernels with the proof of an installed table.
@@ -106,7 +119,7 @@ impl<'a> OwnerPlan<'a> {
     }
 
     pub(crate) fn compile(&self, commands: Span) -> Result<Dag> {
-        let dag = Dag::build(
+        let dag = Dag::build_with_dynamic(
             self.graph,
             self.buffers,
             commands,
@@ -114,6 +127,7 @@ impl<'a> OwnerPlan<'a> {
             self.pool,
             self.h6_table,
             self.signaling,
+            self.dynamic_bases,
         )
         .inspect(|dag| dag.check_page_bound(self.graph.nodes))?;
         let mut expected = self
@@ -301,20 +315,23 @@ impl Dag {
         if self.windows.is_empty() {
             return vec![self.increments()];
         }
+        let extra = self.dynamic_prefix_increments();
         let mut start = 0;
         self.windows
             .iter()
-            .map(|w| {
-                let n = w.end - start;
+            .enumerate()
+            .map(|(i, w)| {
+                let n = w.end - start + if i == 0 { extra } else { 0 };
                 start = w.end;
                 n
             })
             .collect()
     }
 
-    /// Number of 4 KiB command pages of this program.
+    /// Number of 4 KiB command pages of this program (including the dedicated
+    /// per-launch base-load prefix page when dynamic bases are active).
     pub fn command_pages(&self) -> usize {
-        self.image.len() / PAGE
+        self.image.len() / PAGE + usize::from(self.dynamic_bases.is_some())
     }
 
     /// Number of 64-byte run-table records, or `None` without a routed product.

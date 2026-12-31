@@ -172,7 +172,11 @@ impl Dag {
         mut programs: Vec<u32>,
     ) -> Result<Job> {
         if let [launch] = work {
-            programs.extend(launch.program());
+            let (prog, used) = launch.program_with_bases(self.compile_bases.as_ref())?;
+            if used {
+                self.dynamic_active_groups |= dynamic_bases::GROUP_BIT_TPC;
+            }
+            programs.extend(prog);
             return self.stage_page(Group::Tpc, &programs, false, Some(launch.context()));
         }
         if !(2..=SLOTS).contains(&work.len()) {
@@ -182,7 +186,14 @@ impl Dag {
         let mut lengths = Vec::with_capacity(work.len());
         let mut offset = 0;
         for launch in work {
-            sequence.append(launch, &mut programs)?;
+            let used = sequence.append_with_bases(
+                launch,
+                &mut programs,
+                self.compile_bases.as_ref(),
+            )?;
+            if used {
+                self.dynamic_active_groups |= dynamic_bases::GROUP_BIT_TPC;
+            }
             lengths.push((programs.len() - offset) as u32 * 4);
             offset = programs.len();
         }

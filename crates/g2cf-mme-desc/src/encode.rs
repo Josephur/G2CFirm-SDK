@@ -145,7 +145,14 @@ impl Gemm {
             engine * (n_step / 2)
         };
         let tail = cols - (loops - 1) * n_step;
-        let out_roi = tail.saturating_sub(engine_col).clamp(1, 256);
+        // On multi-loop 128-row wide walks where N is not a multiple of 1024,
+        // keep full 256-column EU/output ROI width so earlier loop iterations
+        // are not clipped; validElements[0] clips out-of-range tail columns.
+        let out_roi = if short && loops > 1 {
+            256
+        } else {
+            tail.saturating_sub(engine_col).clamp(1, 256)
+        };
         let pack = 2 / bytes; // FP8 doubles elements per cache line.
 
         // MmeBrainsCtrl: master + slave on every brain, mask the N loop
@@ -428,5 +435,191 @@ impl Gemm {
             }
             Descriptor(d)
         }
+    }
+
+    /// One activation per engine for a B-stationary full-M column tile.
+    /// Loop 0 (inner) walks all M rows in `band`-row steps while AGU B masks
+    /// Loop 0 and `MmeSBRepeat.repeatBMinus1` replays each B strip from the
+    /// input scratch buffers across all `M / band` row steps. Loop 1 (outer)
+    /// advances across column strips of `first_col..first_col + cols`, loading
+    /// a fresh B strip per outer step and resetting A and C to row 0.
+    pub(super) fn encode_b_stationary(
+        &self,
+        first_col: u32,
+        cols: u32,
+        band: u32,
+        engine: u32,
+        sob: u32,
+    ) -> Descriptor {
+        let mut d = [0; WORDS];
+        let bytes = self.input.bytes();
+        let m = self.m;
+        let k = self.layout.k;
+        let [lda, ldb, ldc] = self.layout.strides;
+        let trans_b = self.layout.trans_b();
+        let b_step = if trans_b { ldb } else { 1 };
+        let a = self.a;
+        let b = self.b + u64::from(first_col) * u64::from(b_step) * u64::from(bytes);
+        let c = self.c + u64::from(first_col) * u64::from(self.layout.c_bytes());
+        bases(&mut d, [a, b, c]);
+
+        let split = match band {
+            128 => 1,
+            256 => 2,
+            512 => 4,
+            _ => unreachable!(),
+        };
+        let wide = split == 1;
+        let per_port = band / (2 * split);
+        let row_step = if split == 4 { 2 } else { 1 };
+        let start = engine * (row_step - 1);
+
+        let planes = if split != 4 && cols <= N / split / 2 {
+            2
+        } else {
+            1
+        };
+        let n_step = N / split / planes;
+        let m_steps = m / band;
+        let n_steps = cols.div_ceil(n_step);
+        let engine_col = if split == 4 || planes == 2 {
+            0
+        } else {
+            engine * (n_step / 2)
+        };
+        let tail = cols - (n_steps - 1) * n_step;
+        let out_roi = if n_steps > 1 {
+            256
+        } else {
+            tail.saturating_sub(engine_col).clamp(1, 256)
+        };
+        let pack = 2 / bytes;
+
+        // MmeBrainsCtrl: master + slave on every brain. Mask Loop 0 (M) on
+        // AGU B so each B strip is fetched once per outer N iteration and
+        // held in the input scratch buffers across all `m_steps` row bands.
+        let both = 0xc0;
+        let b_mask = u32::from(m_steps > 1) << 8;
+        d[BRAINS] = (both * 0x0101_0101) | b_mask;
+        d[BRAINS + 1] = both | both << 8 | (1 << 17) | (3 << 22);
+
+        let dtype = match self.input {
+            Input::Bf16 => 9,
+            Input::Fp8_143 { .. } => 12,
+        };
+        let (read_a, read_b) = if wide { (1, 0x1e) } else { (0x11, 0x0c) };
+        let output = if self.layout.fp32 { 10 } else { 9 };
+        d[HEADER] = 1
+            | (u32::from(trans_b) << 1)
+            | (read_a << 11)
+            | (read_b << 16)
+            | (1 << 21)
+            | (1 << 22)
+            | (dtype << 24)
+            | (output << 28);
+        // Loop 0 is M (partialHeightLoopA = 1), Loop 1 is N (partialHeightLoopB = 2).
+        d[HEADER + 1] = (1 << 16) | (2 << 24);
+        d[ROUTING] = route(wide, 0);
+        d[ROUTING + 1] = route(wide, 1);
+
+        let a_plane = m * lda;
+        Tensor {
+            width: k,
+            valid: a_plane,
+            plane: a_plane,
+            step: [0, band * lda],
+            roi: [k, band * lda],
+            spatial: 2 * split * lda,
+            start: start * lda,
+        }
+        .write(&mut d, TENSOR_A, planes);
+
+        let b_rows = if trans_b { cols } else { k };
+        let b_plane = b_rows * ldb;
+        let b_tensor = if trans_b {
+            Tensor {
+                width: k,
+                valid: b_plane,
+                plane: b_plane,
+                step: [0, n_step * ldb],
+                roi: [k, b_plane],
+                spatial: ldb,
+                start: 0,
+            }
+        } else {
+            Tensor {
+                width: cols,
+                valid: b_plane,
+                plane: b_plane,
+                step: [n_step, 0],
+                roi: [64 * pack, b_plane],
+                spatial: pack * ldb,
+                start: 0,
+            }
+        };
+        b_tensor.write(&mut d, TENSOR_B, planes);
+
+        let c_plane = m * ldc;
+        Tensor {
+            width: cols,
+            valid: c_plane,
+            plane: c_plane,
+            step: [n_step, band * ldc],
+            roi: [out_roi, band * ldc],
+            spatial: split * ldc,
+            start: start * ldc,
+        }
+        .write(&mut d, TENSOR_C, planes);
+
+        signal(&mut d, sob);
+
+        let batch = engine * (planes - 1);
+        for side in 0..2 {
+            let input = AGU_IN + 5 * side as usize;
+            let output = AGU_OUT + 5 * side as usize;
+            d[input + 1] = side * row_step * lda;
+            d[input + 2] = batch * a_plane;
+            let col = if wide {
+                engine_col + side * 256
+            } else {
+                d[input + 41] = (side + 2) * row_step * lda;
+                d[input + 42] = batch * a_plane;
+                engine_col
+            };
+            let b_col = if wide { col } else { col + side * 128 };
+            let ports = if wide { 1..5 } else { 2..4 };
+            for port in ports {
+                let lane = if wide { (port + 2) % 4 } else { port - 2 };
+                let i = input + 10 * port as usize;
+                if trans_b {
+                    d[i + 1] = (b_col + lane * 64) * ldb;
+                } else {
+                    d[i] = b_col + (lane / pack) * 64 * pack;
+                    d[i + 1] = (lane % pack) * ldb;
+                }
+                d[i + 2] = batch * b_plane;
+            }
+            for port in 0..2 {
+                let i = output + 10 * port as usize;
+                d[i] = col + port * 128;
+                d[i + 1] = if wide { 0 } else { side * row_step * ldc };
+                d[i + 2] = batch * c_plane;
+            }
+        }
+        d[135] = per_port - 1;
+        d[136] = if trans_b { out_roi.min(64) } else { k / pack } - 1;
+        d[157] = 2 * per_port - 1;
+
+        let along_m = dims(1, 5, 1);
+        let along_n = dims(5, u32::from(trans_b), 0);
+        d[CONV] = (m_steps - 1) | ((n_steps - 1) << 8);
+        d[CONV + 1] = along_m | (along_n << 16);
+        d[CONV + 2] = dims(5, 5, 2) | dims(5, 5, 3) << 16;
+        d[161] = dims(5, 5, 4);
+        // MmeSBRepeat: repeatBMinus1 = m_steps - 1 (bits 15:8), repeatBMask = 0.
+        d[163] = (m_steps - 1) << 8;
+        d[164] = self.bias;
+        d[165] = 4 | (4 << 8) | (4 << 16);
+        Descriptor(d)
     }
 }

@@ -87,7 +87,7 @@ impl Shape {
         }
         .unwrap();
         let cut = match self.cut {
-            Cut::Plain => Some(g),
+            Cut::Plain => Some(g.without_short_rows()),
             Cut::Block(h) => g.with_row_block(h),
             Cut::Split => g.with_split_rows(),
             Cut::Tall => g.with_tall_rows(),
