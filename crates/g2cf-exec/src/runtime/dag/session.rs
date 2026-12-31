@@ -1362,7 +1362,7 @@ impl ResidentState {
         ) && self.compact.is_none()
         {
             return Err(
-                "reused MME contexts require clean-room MME firmware (DagSession::open_compact_mme or open_compact_mme_reports)"
+                "reused MME contexts require clean-room MME firmware (DagSession::open_compact_mme, open_compact_mme_reports, or open_compact_mme_sram_b)"
                     .into(),
             );
         }
@@ -2238,9 +2238,20 @@ impl DagSession {
         Self::open_inner(config, Some(max_segment_bytes), Images::DagCompactReports)
     }
 
+    /// Like [Self::open_compact_mme_sram_b] with the same segmented data pool
+    /// and private window isolation as [Self::open_compact_mme_segmented].
+    pub fn open_compact_mme_sram_b_segmented(
+        config: DagConfig,
+        max_segment_bytes: u64,
+    ) -> Result<Self> {
+        Self::open_inner(config, Some(max_segment_bytes), Images::DagCompactSramB)
+    }
+
     /// Opt into a single guarded HBM transfer of both complete G2M1 records
     /// after each drained window, including stock work on the same owner.
-    /// Requires [Self::open_compact_mme_reports] and no parallel MMIO reader.
+    /// Requires [Self::open_compact_mme_reports] or [Self::open_compact_mme_sram_b]
+    /// (including their segmented, choosing, and joined forms) and no parallel
+    /// MMIO reader.
     /// First enable uses one TX and two RX completions to initialize storage
     /// and cross-check a probe. Each subsequent window adds one RX credit.
     /// Disabling preserves the generation and returns to serial MMIO.
@@ -2256,7 +2267,8 @@ impl DagSession {
     /// Longest wait for a completion report, [MME_REPORT_LIMIT](super::MME_REPORT_LIMIT) at first.
     /// It also covers the probe of the first
     /// [Self::set_mme_completion_reports]. After it the call returns
-    /// [MmeReportPending]. Requires [Self::open_compact_mme_reports].
+    /// [MmeReportPending]. Requires [Self::open_compact_mme_reports] or
+    /// [Self::open_compact_mme_sram_b].
     ///
     /// An answer normally takes microseconds. A limit that the engines can
     /// miss in normal operation ends the session for nothing.
@@ -2623,9 +2635,19 @@ impl DagSession {
     }
 
     /// True if this session was opened with verified Compact MME Mode 3
-    /// (`caps 0x1ff`) firmware on both MME ARCs.
+    /// (`caps 0x1ff` or higher) firmware on both MME ARCs.
     pub fn has_compact_mme(&self) -> bool {
         self.state.has_compact_mme()
+    }
+
+    /// True if this session was opened with the verified SRAM-B / pitched-view
+    /// Compact MME image (`CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES`) on both ARCs.
+    pub(in crate::runtime) fn has_sram_b_mme(&self) -> bool {
+        self.state.has_compact_mme()
+            && self
+                .mme
+                .as_ref()
+                .is_some_and(|pair| pair.kind() == pair::SRAM_B_CAPS)
     }
 
     /// Allocate a persistent 128-byte aligned resident buffer in global HBM.
@@ -3476,7 +3498,8 @@ impl DagSession {
     /// cuts and can use more credits than [Self::prepare_mixed_pipeline].
     ///
     /// Strictly gated to clean-room MME ARC sessions
-    /// ([Self::open_compact_mme] / [Self::open_compact_mme_reports]), which
+    /// ([Self::open_compact_mme] / [Self::open_compact_mme_reports] /
+    /// [Self::open_compact_mme_sram_b]), which
     /// verify pinned clean-room `eng_g2cf_mme.bin` images proving ordered
     /// channel-2 DMA retirement and `dma_completion = 0` context reuse.
     /// Fails closed on stock MME sessions.
@@ -3487,7 +3510,7 @@ impl DagSession {
         self.state.check_healthy()?;
         if !self.has_compact_mme() || self.mme.is_none() {
             return Err(
-                "reused MME contexts require clean-room MME firmware (DagSession::open_compact_mme or open_compact_mme_reports)"
+                "reused MME contexts require clean-room MME firmware (DagSession::open_compact_mme, open_compact_mme_reports, or open_compact_mme_sram_b)"
                     .into(),
             );
         }
@@ -6612,7 +6635,11 @@ pub(super) mod tests {
             [24 << 30; 3]
         );
         assert_eq!(Images::Stock.storage().alignment(true), PAGE);
-        for images in [Images::DagCompactMme, Images::DagCompactReports] {
+        for images in [
+            Images::DagCompactMme,
+            Images::DagCompactReports,
+            Images::DagCompactSramB,
+        ] {
             assert_eq!(images.storage().alignment(false), PAGE);
             let align = images.storage().alignment(true);
             assert!(align.is_power_of_two() && align >= bytes);

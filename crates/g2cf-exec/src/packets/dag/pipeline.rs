@@ -1256,12 +1256,12 @@ impl Dag {
                         if part == 0 {
                             programs.extend(mme_program(desc.words())?);
                             prior_mme = Some(*desc.words());
-                        } else {
-                            Train::routed_update(
-                                &mut programs,
-                                prior_mme.as_ref().ok_or(PacketError::Job)?,
-                                desc.words(),
-                            )?;
+                        } else if Train::routed_update(
+                            &mut programs,
+                            prior_mme.as_ref().ok_or(PacketError::Job)?,
+                            desc.words(),
+                        )? {
+                            prior_mme = Some(*desc.words());
                         }
                         if part + 1 == train.slots() as usize {
                             prior_mme = None;

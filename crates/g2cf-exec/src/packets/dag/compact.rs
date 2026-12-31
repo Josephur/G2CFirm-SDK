@@ -9,7 +9,7 @@ use crate::{
 };
 use g2cf_mme_desc::{
     BLayout, Bf16Matrix, Descriptor, Error as MatrixError, Fp8Matrix, Fp32Gemm, Fp32Matrix, Gemm,
-    Input,
+    Input, MAX_BF16_K,
 };
 use g2cf_proto::mem_map::SRAM_SIZE;
 use g2cf_proto::mme_indirect::{
@@ -159,7 +159,9 @@ pub struct CompactTrain {
     n: u32,
     rows: u32,
     slots: u32,
+    logical_slots: u32,
     input_width: u32,
+    fp32_output: bool,
     a: Span,
     b: Span,
     b_accessed: Span,
@@ -366,7 +368,274 @@ impl CompactTrain {
             n,
             rows,
             slots,
+            logical_slots: slots,
             input_width: width,
+            fp32_output: false,
+            a,
+            b,
+            b_accessed,
+            count,
+            stride_bytes,
+            c,
+            routes,
+            runs: compact_runs,
+            plans,
+            product: None,
+        })
+    }
+
+    /// Construct a checked Compact MME train over a strided weight bank `b` of
+    /// `count` matrices (`1..=65,536`) separated by `stride_bytes`, with direct
+    /// FP32 (4-byte) output stores in `c`.
+    ///
+    /// Supports [`Input::Bf16`] and [`Input::Fp8_143`], [`BLayout::Kn`] and
+    /// [`BLayout::Nk`] (BF16 `Nk` requires dense `ldb == k`), user HBM or
+    /// device SRAM for `b` (128-byte aligned base and `stride_bytes`), user HBM
+    /// for `a` and `c`, and `routes` inside a single 256 MiB HBM2 window.
+    ///
+    /// `rows` may be in `1..=64`, or `128` when [`Fp32Gemm::is_short_rows`]
+    /// applies (dense 128-byte aligned `Kn`, `n > 512`, `n % 128 == 0`, within
+    /// hardware column-loop limits). Output width `n` may span multiple column
+    /// tiles (`col_tiles = n.div_ceil(tile_width)`), including a narrower final
+    /// column tile; total work descriptors `logical_slots * col_tiles` must fit
+    /// `1..=64`.
+    ///
+    /// Work descriptors and route words are ordered column-tile-major: column
+    /// tile `col` (`0..col_tiles`) and logical slot `slot` (`0..logical_slots`)
+    /// occupy index `col * logical_slots + slot`, producing `col_tiles` run
+    /// records (`1..=64`). Each route word is `(m_rows << 16) | expert_id`
+    /// (`m_rows` in `1..=rows`, `expert_id` in `0..count`), or `0` for a null
+    /// descriptor skip.
+    ///
+    /// Unlike [`Self::from_fp32`], this train is not tied to a single stock
+    /// product, so `a` and `b_accessed` (including double-buffered device SRAM
+    /// banks) may lie in declared DAG reuse spans while `c` and `routes` remain
+    /// single-assignment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fp32_with_layout(
+        k: u32,
+        n: u32,
+        rows: u32,
+        logical_slots: u32,
+        input: Input,
+        a: Span,
+        b: Span,
+        count: u32,
+        stride_bytes: u32,
+        c: Span,
+        routes: Span,
+        b_layout: BLayout,
+        row_strides: [u32; 3],
+    ) -> Result<Self> {
+        if !(1..=MAX_WDS as u32).contains(&logical_slots)
+            || !(1..=MAX_COMPACT_ROWS).contains(&rows)
+            || !(1..=G2CF_MME_TABLE_MAX_ENTRIES).contains(&count)
+        {
+            return Err(PacketError::Job);
+        }
+        let width = input.bytes();
+        let [lda, ldb, ldc] = row_strides;
+        let trans_b = b_layout == BLayout::Nk;
+        let (b_rows, b_width) = if trans_b { (n, k) } else { (k, n) };
+        if k == 0 || k > MAX_BF16_K || n == 0 || lda < k || ldb < b_width || ldc < n {
+            return Err(PacketError::Job);
+        }
+        if lda.max(ldb).max(ldc) > G2CF_MME_MAX_DIM_V2 {
+            return Err(PacketError::Pitch);
+        }
+        // Firmware compact_view_bytes() supports COMPACT_TRANS_B only for FP8.
+        // BF16 Nk is exact only when B rows are dense (ldb == k).
+        if trans_b && width == 2 && ldb != k {
+            return Err(PacketError::Job);
+        }
+        let (base_flags, fp8_bias) = match input {
+            Input::Bf16 => (0, 0),
+            Input::Fp8_143 { bias_a, bias_b } => (
+                COMPACT_FP8,
+                fp8_143_bias(bias_a.into(), bias_b.into(), 0).map_err(|_| PacketError::Job)?,
+            ),
+        };
+        if !is_valid_user_hbm_va(a.address()) || !is_valid_user_hbm_va(c.address()) {
+            return Err(PacketError::Address);
+        }
+        if !b.address().is_multiple_of(128) || !stride_bytes.is_multiple_of(128) {
+            return Err(PacketError::Alignment);
+        }
+        let extent = |height: u32, pitch: u32, columns: u32, bytes: u32| {
+            (u64::from(height - 1) * u64::from(pitch) + u64::from(columns))
+                .checked_mul(u64::from(bytes))
+                .ok_or(PacketError::Length)
+        };
+        let matrix_bytes = extent(b_rows, ldb, b_width, width)?;
+        if u64::from(stride_bytes) < matrix_bytes {
+            return Err(PacketError::Alignment);
+        }
+        let bank_span = u64::from(count - 1)
+            .checked_mul(u64::from(stride_bytes))
+            .and_then(|off| off.checked_add(matrix_bytes))
+            .filter(|&span| span <= u64::from(u32::MAX))
+            .ok_or(PacketError::Length)?;
+        let total_rows = logical_slots.checked_mul(rows).ok_or(PacketError::Length)?;
+        let a_bytes = extent(total_rows, lda, k, width)?;
+        let c_bytes = extent(total_rows, ldc, n, 4)?;
+        if a.bytes() != a_bytes || c.bytes() != c_bytes || b.bytes() < bank_span {
+            return Err(PacketError::Address);
+        }
+        let b_accessed = b.subspan(0, bank_span).map_err(|_| PacketError::Address)?;
+
+        // Probe one logical slot with neutral FP8 bias (7, 7) to determine the
+        // exact single-row-block hardware tiling and short-row eligibility.
+        let a_used = extent(rows, lda, k, width)?;
+        let c_full_used = extent(rows, ldc, n, 4)?;
+        let prototype = if width == 2 {
+            Fp32Gemm::new(
+                rows,
+                k,
+                n,
+                b_layout,
+                Bf16Matrix::new(a.address(), a_used, lda),
+                Bf16Matrix::new(b.address(), matrix_bytes, ldb),
+                Fp32Matrix::new(c.address(), c_full_used, ldc),
+            )
+        } else {
+            Fp32Gemm::fp8_143(
+                rows,
+                k,
+                n,
+                b_layout,
+                Fp8Matrix::new(a.address(), a_used, lda, 7),
+                Fp8Matrix::new(b.address(), matrix_bytes, ldb, 7),
+                Fp32Matrix::new(c.address(), c_full_used, ldc),
+            )
+        }
+        .map_err(|_| PacketError::Job)?;
+        if prototype.row_tile_count() != 1
+            || prototype.is_diagonal_halves()
+            || (rows > MAX_FP32_TILE_ROWS && !prototype.is_short_rows())
+        {
+            return Err(PacketError::Job);
+        }
+        let [_, tile_width] = prototype.tile_shape();
+        let col_width = tile_width.min(n);
+        let col_tiles = prototype.tile_count();
+        let slots = logical_slots
+            .checked_mul(col_tiles)
+            .ok_or(PacketError::Length)?;
+        if slots > MAX_WDS as u32 || col_tiles > COMPACT_MAX_RUNS {
+            return Err(PacketError::Job);
+        }
+        let routes_bytes = u64::from(slots) * COMPACT_SLOT_BYTES as u64;
+        if routes.bytes() != routes_bytes
+            || !routes.address().is_multiple_of(COMPACT_SLOT_BYTES as u64)
+            || !in_single_hbm2_window(routes.address(), routes.bytes())
+            || !Span::disjoint(&[a, b_accessed, c, routes])
+        {
+            return Err(PacketError::Address);
+        }
+
+        let pitched = col_tiles > 1 || trans_b || row_strides != [k, n, n];
+        let mut compact_runs = Vec::with_capacity(col_tiles as usize);
+        let mut plans = Vec::with_capacity(slots as usize);
+        let a_step = u64::from(rows) * u64::from(lda) * u64::from(width);
+        let c_step = u64::from(rows) * u64::from(ldc) * 4;
+        for col in 0..col_tiles {
+            let col_start = col * col_width;
+            let tile_n = (n - col_start).min(col_width);
+            let b_col_off = if trans_b {
+                u64::from(col_start) * u64::from(ldb) * u64::from(width)
+            } else {
+                u64::from(col_start) * u64::from(width)
+            };
+            let b_col = b
+                .address()
+                .checked_add(b_col_off)
+                .ok_or(PacketError::Address)?;
+            if !b_col.is_multiple_of(128) {
+                return Err(PacketError::Alignment);
+            }
+            let (flags, reserved) = if pitched {
+                if trans_b && width == 1 {
+                    (
+                        base_flags | COMPACT_PITCHED | COMPACT_TRANS_B,
+                        [lda, ldb, ldc, 0],
+                    )
+                } else if trans_b {
+                    // Dense BF16 N×K tile has the same byte extent as dense K×N.
+                    (COMPACT_PITCHED, [lda, tile_n, ldc, 0])
+                } else {
+                    (base_flags | COMPACT_PITCHED, [lda, ldb, ldc, 0])
+                }
+            } else {
+                (base_flags, [0; 4])
+            };
+            compact_runs.push(G2cfMmeCompactRun {
+                b: [b_col; 2],
+                end: (col + 1) * logical_slots,
+                count,
+                stride_bytes,
+                k,
+                n: tile_n,
+                max_rows: rows,
+                flags,
+                fp8_bias,
+                reserved,
+            });
+        }
+        validate_compact_runs_with_caps(&compact_runs, slots, KNOWN_CAPS)
+            .map_err(|_| PacketError::Job)?;
+
+        for (col, run) in compact_runs.iter().enumerate() {
+            let col_start = col as u32 * col_width;
+            let tile_n = run.n;
+            let b_tile_bytes = if trans_b {
+                extent(tile_n, ldb, k, width)?
+            } else {
+                extent(k, ldb, tile_n, width)?
+            };
+            let c_tile_used = extent(rows, ldc, tile_n, 4)?;
+            for slot in 0..logical_slots {
+                let src = a.address() + u64::from(slot) * a_step;
+                let dst = c.address() + u64::from(slot) * c_step + u64::from(col_start) * 4;
+                // Template helper checks two-byte C; Fp32Gemm below checks the
+                // complete four-byte FP32 tile extent and alignment.
+                run.validate_template_with_caps([src; 2], [dst; 2], rows, KNOWN_CAPS)
+                    .map_err(|_| PacketError::Address)?;
+                let tile = if width == 2 {
+                    Fp32Gemm::new(
+                        rows,
+                        k,
+                        tile_n,
+                        b_layout,
+                        Bf16Matrix::new(src, a_used, lda),
+                        Bf16Matrix::new(run.b[0], b_tile_bytes, ldb),
+                        Fp32Matrix::new(dst, c_tile_used, ldc),
+                    )
+                } else {
+                    Fp32Gemm::fp8_143(
+                        rows,
+                        k,
+                        tile_n,
+                        b_layout,
+                        Fp8Matrix::new(src, a_used, lda, 7),
+                        Fp8Matrix::new(run.b[0], b_tile_bytes, ldb, 7),
+                        Fp32Matrix::new(dst, c_tile_used, ldc),
+                    )
+                }
+                .map_err(|_| PacketError::Job)?;
+                if tile.tile_count() != 1 || tile.is_short_rows() != prototype.is_short_rows() {
+                    return Err(PacketError::Job);
+                }
+                plans.push(Template::Fp32(tile));
+            }
+        }
+        Ok(Self {
+            k,
+            n,
+            rows,
+            slots,
+            logical_slots,
+            input_width: width,
+            fp32_output: true,
             a,
             b,
             b_accessed,
@@ -483,7 +752,9 @@ impl CompactTrain {
             n: width,
             rows,
             slots,
+            logical_slots: slots / count,
             input_width: 2,
+            fp32_output: true,
             a,
             b,
             b_accessed: b,
@@ -537,6 +808,21 @@ impl CompactTrain {
         self.slots
     }
 
+    /// Logical row-block slots of this train (`slots() / col_tiles()`).
+    pub const fn logical_slots(&self) -> u32 {
+        self.logical_slots
+    }
+
+    /// Number of column tiles per logical slot (`1` for single-tile trains).
+    pub const fn col_tiles(&self) -> u32 {
+        self.slots / self.logical_slots
+    }
+
+    /// Whether this train writes 4-byte FP32 elements to `C`.
+    pub const fn stores_fp32(&self) -> bool {
+        self.fp32_output
+    }
+
     /// Physical A, B and C pitches in elements.
     pub fn row_strides(&self) -> [u32; 3] {
         self.plans[0].row_strides()
@@ -584,6 +870,14 @@ impl CompactTrain {
         }
     }
 
+    pub(crate) fn output_element(&self) -> Element {
+        if self.fp32_output {
+            Element::F32
+        } else {
+            Element::Bf16
+        }
+    }
+
     pub(crate) const fn input_width(&self) -> u32 {
         self.input_width
     }
@@ -601,6 +895,17 @@ impl CompactTrain {
 
     pub(crate) fn plans(&self) -> &[Template] {
         &self.plans
+    }
+
+    /// Number of full 736-byte descriptor reloads emitted by this train (`1`
+    /// when all column tiles share one width, `2` when a narrower final column
+    /// tile changes geometry registers).
+    pub(crate) fn full_reloads(&self) -> usize {
+        if self.runs.first().map(|r| r.n) != self.runs.last().map(|r| r.n) {
+            2
+        } else {
+            1
+        }
     }
 
     /// The whole product behind a [`Self::from_fp32`] train.

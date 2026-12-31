@@ -1799,7 +1799,10 @@ impl ExchangeParticipant {
         let memory = ExchangeMemory::offline_for_cards(allocation, n)?;
         topology.check_shared_layout(tables.address() as u32, tables.bytes(), false)?;
         let joined = crate::runtime::collective::nic_card::verify_joined_images(n)?;
-        if dag.has_compact_mme() != joined.compact || wide != joined.wide {
+        if dag.has_compact_mme() != joined.compact
+            || dag.has_sram_b_mme() != joined.sram_b
+            || wide != joined.wide
+        {
             return Err("joined MME or wide shared configuration changed between open and attach".into());
         }
         let current = discover_cards_sysfs()?;

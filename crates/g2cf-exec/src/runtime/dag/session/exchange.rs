@@ -4,7 +4,7 @@
 use super::*;
 use crate::runtime::collective::{
     ExchangeGraph, ExchangeLayout, ExchangeMemory, ExchangeScale,
-    nic_card::{check_not_stopped, load_verified_api, verify_joined_images},
+    nic_card::{JoinedImages, check_not_stopped, load_verified_api, verify_joined_images},
     prog_exchange::{check_closed, session::{COMMAND_POOL, PREFIX}},
     uverbs::{CardHealthSnapshot, CardPortSnapshot, CardSysfs, discover_cards_sysfs, verify_pre_open_operational},
 };
@@ -65,6 +65,22 @@ fn exchange_request(config: DagConfig, compact: bool, scale: ExchangeScale, wide
     let mut request = DagCandidate::from(config).request(storage, limit)?;
     request.need.hbm_shared += COMMAND_POOL;
     Ok(request)
+}
+
+fn exchange_mme_images_and_caps(joined: JoinedImages) -> (Images<'static>, Option<u32>) {
+    if !joined.compact {
+        (Images::Stock, None)
+    } else if joined.sram_b {
+        (
+            Images::DagCompactSramB,
+            Some(pair::SRAM_B_CAPS | pair::LATER_CAPS),
+        )
+    } else {
+        (
+            Images::DagCompactReports,
+            Some(pair::PROFILE_CAPS | CAP_COMPACT_EARLY_END),
+        )
+    }
 }
 
 fn check_mme_join_ready(
@@ -208,7 +224,7 @@ impl DagSession {
         let wide = joined.wide;
         let request = exchange_request(config,compact,scale,wide)?;
         let tables_size = scale.table_bytes();
-        let images = if compact {Images::DagCompactReports} else {Images::Stock};
+        let (images, expected_caps) = exchange_mme_images_and_caps(joined);
         crate::runtime::lease()?;
         let api = load_verified_api()?;
         let sysfs = discover_cards_sysfs()?.remove(&module).ok_or("exchange module absent")?;
@@ -234,8 +250,10 @@ impl DagSession {
                 acquired.0.rx.group_timeout = Some(Duration::from_secs(2));
             }
             let mut dag = Self::from_acquired(owner, acquired, images)?;
-            if compact && dag.mme.as_ref().map(Pair::capabilities) != Some(pair::PROFILE_CAPS | CAP_COMPACT_EARLY_END) {
-                return Err("exchange MME capability mismatch".into());
+            if let Some(want_caps) = expected_caps {
+                if dag.mme.as_ref().map(Pair::capabilities) != Some(want_caps) {
+                    return Err("exchange MME capability mismatch".into());
+                }
             }
             if dag.session.mme.num_completions != 4 || dag.session.tpc.num_completions != 24 {
                 return Err("unexpected exchange cluster completions".into());
@@ -873,6 +891,80 @@ mod tests {
             assert!(!stock_prog.command_span().overlaps(tables));
             st.validate_prepared(&stock_prog)?;
             st.release_prepared(stock_prog)?;
+
+            // Verify CompactTrain::fp32_with_layout (FP8 + SRAM-B + multi-tile)
+            // plans cleanly on the joined Compact/SRAM-B ResidentState (128 & 224 MiB)
+            // with G2R1 report area intact and SRAM-B capabilities satisfied.
+            let sram_b = st.alloc_data(Memory::Sram, 2 * 1536 * 1536, 128)?.span();
+            let fp8_a = st.alloc_data(Memory::Hbm, 2 * 64 * 1536, 128)?.span();
+            let fp32_c = st.alloc_data(Memory::Hbm, 2 * 64 * 1536 * 4, 128)?.span();
+            let fp32_train = CompactTrain::fp32_with_layout(
+                1536,
+                1536,
+                64,
+                2,
+                Input::Fp8_143 {
+                    bias_a: 7,
+                    bias_b: 7,
+                },
+                fp8_a,
+                sram_b,
+                2,
+                1536 * 1536,
+                fp32_c,
+                routes.subspan(0, 16)?,
+                g2cf_mme_desc::BLayout::Kn,
+                [1536, 1536, 1536],
+            )
+            .map_err(|e| format!("fp32_train failed: {e}"))?;
+            assert_eq!(fp32_train.col_tiles(), 2);
+            assert_eq!(fp32_train.run_records(), 2);
+            let fp32_nodes = vec![Node {
+                op: Operation::CompactMme(fp32_train),
+                after: vec![],
+            }];
+            let (first, pages, dag, table_id) = st
+                .plan_dag_with_sharing(
+                    &GraphNodes::plain(&fp32_nodes),
+                    &pool,
+                    ExchangeLayout::Tiled.signaling(128),
+                    true,
+                    EarlyEnd::WhereFaster,
+                )
+                .map_err(|e| format!("plan_dag_with_sharing failed: {e}"))?;
+            let fp32_prog = st.commit_prepared_with_table(first, pages, dag, table_id)?;
+            assert!(!fp32_prog.command_span().overlaps(report));
+            assert!(!fp32_prog.command_span().overlaps(tables));
+            let plan = fp32_prog.graph.compact_plan().unwrap();
+            assert!(plan.validate_caps(pair::SRAM_B_CAPS | pair::LATER_CAPS).is_ok());
+            assert!(plan.validate_caps(pair::PROFILE_CAPS | CAP_COMPACT_EARLY_END).is_err());
+            st.validate_prepared(&fp32_prog)?;
+            st.release_prepared(fp32_prog)?;
+        }
+
+        // Verify exchange_mme_images_and_caps maps all joined image combinations cleanly.
+        for wide in [false, true] {
+            let (img, caps) = exchange_mme_images_and_caps(JoinedImages {
+                compact: false,
+                sram_b: false,
+                wide,
+            });
+            assert!(matches!(img, Images::Stock));
+            assert_eq!(caps, None);
+            let (img, caps) = exchange_mme_images_and_caps(JoinedImages {
+                compact: true,
+                sram_b: false,
+                wide,
+            });
+            assert!(matches!(img, Images::DagCompactReports));
+            assert_eq!(caps, Some(pair::PROFILE_CAPS | CAP_COMPACT_EARLY_END));
+            let (img, caps) = exchange_mme_images_and_caps(JoinedImages {
+                compact: true,
+                sram_b: true,
+                wide,
+            });
+            assert!(matches!(img, Images::DagCompactSramB));
+            assert_eq!(caps, Some(pair::SRAM_B_CAPS | pair::LATER_CAPS));
         }
         Ok(())
     }

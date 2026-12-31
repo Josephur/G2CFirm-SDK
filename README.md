@@ -110,6 +110,12 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### `CompactTrain::fp32_with_layout` and `open_compact_mme_sram_b` session parity
+
+- Added `CompactTrain::fp32_with_layout` (`Input::Bf16`/`Fp8_143`, `BLayout::Kn`/`Nk`, user HBM or device `SRAM-B` strided weight banks, 4-byte FP32 `C` output, `rows <= 64` or `128` via `Fp32Gemm::is_short_rows`, multi-tile `n.div_ceil(tile_width)` including narrower final tail column tiles, column-tile-outer / logical-slot-inner WD ordering collapsing `run_records()` to `col_tiles`, and `SRAM-B` `reuse` compatibility) with zero firmware binary changes.
+- Added `DagSession::open_compact_mme_sram_b_segmented` and `open_compact_mme_sram_b_choosing`, admitted `Images::DagCompactSramB` (`caps = 0x7fff`) across joined `mme-sram-net.json` and 224 MiB `mme-sram-net-wide.json` exchange sessions, and verified `set_mme_completion_reports(true)` parity.
+- Previous snapshot: `71cb34b` (upstream `62077b88`).
+
 ### Per-launch dynamic base registers, multi-process `ExchangeParticipant`, `g2cf-mme-desc` SRAM/short-row/B-stationary, and `.tpc_metadata` `partialStore` guard
 
 - Added engine-agnostic per-launch dynamic base registers on `PreparedDag` (`g2cf_proto::qman` `QMAN_WR64_BASE_ADDR0..15` + `WREG64_SHORT`/`WREG64_LONG` + H6-3262 `QmanDelay`, `DynamicDagBinder`, `DagSession::prepare_dynamic*`, `run_with_bases*`, `run_sequence_with_bases`, and `examples/dynamic_bases.rs`) with zero firmware changes.
@@ -1380,6 +1386,9 @@ Per-launch dynamic base registers on `PreparedDag`, multi-process
 generalized short rows / B-stationary full-`M` walks, and the fail-closed
 `.tpc_metadata` `partialStore` guard come from upstream revision
 `62077b88b5a5b33ca1142a46234356d7e4d5cf7e`.
+
+`CompactTrain::fp32_with_layout` and `open_compact_mme_sram_b` session parity
+come from upstream revision `be2d312d677988340c586c130a84da1c720b6102`.
 
 ## License
 

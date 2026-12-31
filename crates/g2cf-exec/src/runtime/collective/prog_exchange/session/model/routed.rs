@@ -24,8 +24,10 @@ impl Cursor {
             || cfg.table_hbm_addr()!=plan.table_span.address() || cfg.router_entries!=plan.total_mme_wds {
             return Err("Compact control resets or aliases the exchange cursor".into());
         }
-        let runs = plan.validate_caps(crate::runtime::compute::mme::pair::PROFILE_CAPS
-            | g2cf_proto::mme_indirect::CAP_COMPACT_EARLY_END)?;
+        let runs = plan.validate_caps(
+            crate::runtime::compute::mme::pair::SRAM_B_CAPS
+                | crate::runtime::compute::mme::pair::LATER_CAPS,
+        )?;
         let base = (cfg.table_hbm_addr() & !u64::from(G2CF_HBM_WINDOW_MASK)) | u64::from(cfg.router_hbm_off);
         Ok(Self {runs,base,next:0,routed:0,expected:[plan.total_mme_wds,plan.compact_wds]})
     }
@@ -67,7 +69,12 @@ impl Cursor {
 fn identity(train: &CompactTrain, part: u32, word: G2cfMmeCompactSlot, memory: ExchangeMemory,
     buf: &mut [u8], resident: &mut [(Span,Vec<u8>)]) -> Result<()> {
     let k = train.k();
-    if train.input_width()!=2 || train.product().is_some() || train.n()!=k || train.row_strides()!=[k;3] {
+    if train.input_width() != 2
+        || train.stores_fp32()
+        || train.product().is_some()
+        || train.n() != k
+        || train.row_strides() != [k; 3]
+    {
         return Err("model requires dense BF16 Compact identity".into());
     }
     let offset = u64::from(word.expert_id)*u64::from(train.stride_bytes());

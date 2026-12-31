@@ -1198,7 +1198,10 @@ impl ExchangeSession {
         }
         let joined = crate::runtime::collective::nic_card::verify_joined_images(modules.len())?;
         for dag in &sessions {
-            if dag.has_compact_mme() != joined.compact || dag.exchange_wide()? != joined.wide {
+            if dag.has_compact_mme() != joined.compact
+                || dag.has_sram_b_mme() != joined.sram_b
+                || dag.exchange_wide()? != joined.wide
+            {
                 return Err("joined MME or wide shared configuration changed between open and join".into());
             }
         }

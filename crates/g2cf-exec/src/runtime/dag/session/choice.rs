@@ -178,6 +178,16 @@ impl DagSession {
         Self::open_choosing_inner(candidates, Images::DagCompactReports)
     }
 
+    /// Like [Self::open_choosing] for the image and limits of
+    /// [Self::open_compact_mme_sram_b] and its segmented form. Capacities up
+    /// to [MAX_COMPACT_WIDE_SHARED_BYTES] may be offered under either Compact
+    /// override. On the default pool a smaller candidate is chosen.
+    pub fn open_compact_mme_sram_b_choosing(
+        candidates: &[DagCandidate],
+    ) -> Result<(Self, usize, PoolFree)> {
+        Self::open_choosing_inner(candidates, Images::DagCompactSramB)
+    }
+
     pub(in crate::runtime) fn open_choosing_inner(
         candidates: &[DagCandidate],
         images: Images,
@@ -218,7 +228,11 @@ mod tests {
             offer(93 * GIB, 64 << 20),
             offer(93 * GIB, 32 << 20),
         ];
-        for images in [Images::Stock, Images::DagCompactReports] {
+        for images in [
+            Images::Stock,
+            Images::DagCompactReports,
+            Images::DagCompactSramB,
+        ] {
             let compact = images.dag_mme().is_some();
             let r = requests(&offers, images).unwrap();
             let (private, setup) = if compact {
@@ -370,7 +384,11 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        for images in [Images::Stock, Images::DagCompactReports] {
+        for images in [
+            Images::Stock,
+            Images::DagCompactReports,
+            Images::DagCompactSramB,
+        ] {
             assert_eq!(open(&[], images), "no DAG session candidates");
             for (hbm, shared) in [
                 (0, 1 << 20),

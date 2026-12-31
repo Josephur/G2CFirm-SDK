@@ -834,6 +834,60 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn sram_b_image_caps_support_reports_and_profiles_parity() {
+        use g2cf_proto::arc_engine::ENGINE_ARC_DCCM_SIZE;
+        use g2cf_proto::mme_indirect::{profile, report};
+        use std::os::unix::fs::FileExt;
+
+        let area = crate::arena::Arena::hbm(0x1001_6000_5000_1780, reports::GUARDED as u64)
+            .unwrap()
+            .backing();
+        let stride = u64::from(ENGINE_ARC_DCCM_SIZE);
+        let base = 4096u64;
+        for caps in [SRAM_B_CAPS, SRAM_B_CAPS | LATER_CAPS] {
+            assert_eq!(caps & !LATER_CAPS, SRAM_B_CAPS);
+            let (file, mut pair) = memfd_pair(caps);
+            assert_eq!(pair.kind(), SRAM_B_CAPS);
+            assert_eq!(pair.capabilities(), caps);
+            // Initialize fresh G2R1 (with boot HBM1 window) and G2P1 ports on both cores.
+            let mut r_init = [0u8; report::PORT_BYTES];
+            r_init[0..4].copy_from_slice(&report::MAGIC.to_le_bytes());
+            r_init[4..8].copy_from_slice(&report::ABI.to_le_bytes());
+            r_init[32..36].copy_from_slice(&G2CF_HBM_VA_PREFIX_VAL.to_le_bytes());
+            r_init[36..40].copy_from_slice(&5u32.to_le_bytes());
+            let p_init = profile::PortV1 {
+                magic: profile::MAGIC,
+                abi_version: profile::ABI,
+                ..Default::default()
+            };
+            for i in 0..2 {
+                file.write_all_at(
+                    &r_init,
+                    base + i as u64 * stride + u64::from(report::DCCM_OFF),
+                )
+                .unwrap();
+                file.write_all_at(
+                    &p_init.to_le_bytes(),
+                    base + i as u64 * stride + u64::from(profile::DCCM_OFF),
+                )
+                .unwrap();
+            }
+            // Before probe_reports, enabling reports is refused.
+            assert!(pair.can_enable_reports().is_err());
+            assert_eq!(pair.reports_left(), None);
+            // probe_reports admits both G2R1 reports and G2P1 profiles on SRAM-B caps.
+            pair.probe_reports(area).unwrap();
+            pair.can_enable_reports().unwrap();
+            assert!(pair.reports_left().is_some());
+            assert!(!pair.reports_enabled());
+            pair.set_test_reports_enabled(true);
+            assert!(pair.reports_enabled());
+            assert!(pair.set_parallel_readback(true).is_err());
+            pair.set_test_reports_enabled(false);
+        }
+    }
+
+    #[test]
     fn parallel_setup_readback_and_apply_validate_both_cores() {
         use g2cf_proto::arc_engine::ENGINE_ARC_DCCM_SIZE;
         use g2cf_proto::mme_indirect::G2CF_MME_CTRL_DCCM_OFF;

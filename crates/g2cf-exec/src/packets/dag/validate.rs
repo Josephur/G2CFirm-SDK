@@ -164,7 +164,7 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
             let matrix_bytes = u64::from(t.k()) * u64::from(t.n()) * u64::from(t.input_width());
             let b_dense = b.bytes() == u64::from(t.count()) * matrix_bytes;
             let b_stride_elems = t.stride_bytes() / t.input_width();
-            let rows = t.slots() * t.rows();
+            let rows = t.logical_slots() * t.rows();
             return Ok(vec![
                 Access {
                     span: a,
@@ -193,7 +193,7 @@ pub(crate) fn accesses(op: &Operation, buffers: &[Span]) -> Result<Vec<Access>> 
                 Access {
                     span: c,
                     write: true,
-                    kind: Element::Bf16,
+                    kind: t.output_element(),
                     dense: rows == 1 || ldc == t.n(),
                     axes: axes([(t.n(), 1), (rows, ldc)]),
                     raw_bytes: false,

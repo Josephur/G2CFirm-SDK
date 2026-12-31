@@ -156,7 +156,7 @@ impl Images<'_> {
     }
 }
 
-fn check_image(dir: &Path, name: &str, digests: &[&str]) -> Result<()> {
+fn check_image(dir: &Path, name: &str, digests: &[&'static str]) -> Result<&'static str> {
     if !dir.is_absolute() || dir.to_string_lossy().contains(';') {
         return Err("expected one absolute image directory".into());
     }
@@ -165,14 +165,15 @@ fn check_image(dir: &Path, name: &str, digests: &[&str]) -> Result<()> {
         return Err("expected private image file".into());
     }
     let out = crate::host::output("sha256sum", &[image.as_os_str()])?;
-    if !out.success
-        || !digests
-            .iter()
-            .any(|pin| out.stdout.split(|&b| b == b' ').next() == Some(pin.as_bytes()))
-    {
+    if !out.success {
         return Err(format!("unexpected digest for {name}").into());
     }
-    Ok(())
+    let got = out.stdout.split(|&b| b == b' ').next();
+    digests
+        .iter()
+        .copied()
+        .find(|pin| got == Some(pin.as_bytes()))
+        .ok_or_else(|| format!("unexpected digest for {name}").into())
 }
 
 type ImagePin = (&'static str, &'static [&'static str]);
@@ -193,6 +194,10 @@ const ROT_AXES_PIN: ImagePin = (
 );
 
 fn check_images(expected: &[u8], pins: &[ImagePin]) -> Result<()> {
+    check_images_matched(expected, pins).map(|_| ())
+}
+
+fn check_images_matched(expected: &[u8], pins: &[ImagePin]) -> Result<Vec<&'static str>> {
     let value =
         crate::host::library_env("HABANA_SCAL_BIN_PATH").ok_or("no private image directory")?;
     let dir = Path::new(&value);
@@ -202,8 +207,9 @@ fn check_images(expected: &[u8], pins: &[ImagePin]) -> Result<()> {
     {
         return Err("unexpected Stage 5 configuration".into());
     }
+    let mut matched = Vec::with_capacity(pins.len());
     for &(name, digests) in pins {
-        check_image(dir, name, digests)?;
+        matched.push(check_image(dir, name, digests)?);
     }
     // Only unchanged stock symlinks may accompany the audited images.
     for item in fs::read_dir(dir)? {
@@ -216,7 +222,7 @@ fn check_images(expected: &[u8], pins: &[ImagePin]) -> Result<()> {
             return Err("unexpected file in private image directory".into());
         }
     }
-    Ok(())
+    Ok(matched)
 }
 
 fn expected_sram_bytes(images: Images) -> u64 {
@@ -252,7 +258,8 @@ fn check_stock_override(
 ///
 /// Write the bytes unchanged to the file named by `SCAL_CFG_OVERRIDE_PATH`
 /// before opening the session. Set `wide` to enlarge the shared command pool.
-/// For example, use `MmeImage::Reports` with `DagSession::open_compact_mme_reports`.
+/// For example, use `MmeImage::Reports` with `DagSession::open_compact_mme_reports`
+/// or `MmeImage::SramB` with `DagSession::open_compact_mme_sram_b`.
 /// This does not stage firmware, change the environment or open a device.
 pub fn dag_override(image: crate::firmware::MmeImage, wide: bool) -> &'static [u8] {
     use crate::firmware::MmeImage;
@@ -272,8 +279,8 @@ pub fn dag_override(image: crate::firmware::MmeImage, wide: bool) -> &'static [u
 /// Write the bytes unchanged to the file named by `SCAL_CFG_OVERRIDE_PATH`
 /// before [`dag::DagSession::open_exchange`] or
 /// [`dag::DagSession::open_exchange_for_scale`]. Set `compact` for the pinned
-/// Compact/Reports MME image and `wide` to enlarge `hbm_shared` from 128 MiB
-/// to 224 MiB inside `ARC_REGION5_HBM1`.
+/// Compact/Reports or SRAM-B MME image and `wide` to enlarge `hbm_shared` from
+/// 128 MiB to 224 MiB inside `ARC_REGION5_HBM1`.
 pub fn exchange_override(compact: bool, wide: bool) -> &'static [u8] {
     use collective::ownership::{
         COMPUTE_NET_CONFIG, COMPUTE_NET_WIDE_CONFIG, MME_SRAM_NET_CONFIG, MME_SRAM_NET_WIDE_CONFIG,

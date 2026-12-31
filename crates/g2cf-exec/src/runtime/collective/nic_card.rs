@@ -312,8 +312,10 @@ pub fn verify_prog_environment_for_cards(
 /// Verified SCAL override selection for a joined multi-card exchange session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runtime) struct JoinedImages {
-    /// `true` when `eng_g2cf_mme` (Compact/Reports) is selected (`mme-sram-net*.json`).
+    /// `true` when `eng_g2cf_mme` (Compact/Reports or SRAM-B) is selected (`mme-sram-net*.json`).
     pub compact: bool,
+    /// `true` when the staged `eng_g2cf_mme.bin` matches the pinned SRAM-B image (`caps = 0x7fff`).
+    pub sram_b: bool,
     /// `true` when `hbm_shared` is raised to `224 MiB` in `ARC_REGION5_HBM1` (`*-wide.json`).
     pub wide: bool,
 }
@@ -331,21 +333,25 @@ pub(in crate::runtime) fn classify_joined_override(
     if cfg == COMPUTE_NET_CONFIG {
         Ok(JoinedImages {
             compact: false,
+            sram_b: false,
             wide: false,
         })
     } else if cfg == COMPUTE_NET_WIDE_CONFIG {
         Ok(JoinedImages {
             compact: false,
+            sram_b: false,
             wide: true,
         })
     } else if cfg == MME_SRAM_NET_CONFIG {
         Ok(JoinedImages {
             compact: true,
+            sram_b: false,
             wide: false,
         })
     } else if cfg == MME_SRAM_NET_WIDE_CONFIG {
         Ok(JoinedImages {
             compact: true,
+            sram_b: false,
             wide: true,
         })
     } else {
@@ -356,8 +362,25 @@ pub(in crate::runtime) fn classify_joined_override(
     }
 }
 
+/// Pinned `eng_g2cf_mme.bin` digests admitted for compact joined exchange sessions.
+pub(in crate::runtime) const JOINED_MME_DIGESTS: &[&str] = &[
+    crate::runtime::MME_REPORTS_DEFAULT,
+    crate::runtime::MME_SRAM_B,
+];
+
+/// Map a verified joined MME image digest to whether it selects the SRAM-B image.
+pub(in crate::runtime) fn joined_mme_is_sram_b(digest: &str) -> Result<bool> {
+    if digest == crate::runtime::MME_REPORTS_DEFAULT {
+        Ok(false)
+    } else if digest == crate::runtime::MME_SRAM_B {
+        Ok(true)
+    } else {
+        Err(format!("unsupported joined MME image digest {digest}").into())
+    }
+}
+
 /// Joined sessions accept the pinned 128 MiB and 224 MiB wide variants of
-/// `compute-net` (stock compute) and `mme-sram-net` (Compact/Reports MME).
+/// `compute-net` (stock compute) and `mme-sram-net` (Compact/Reports or SRAM-B MME).
 /// Standalone network probes retain their stock compute requirement.
 pub(in crate::runtime) fn verify_joined_images(card_count: usize) -> Result<JoinedImages> {
     let cfg = crate::runtime::read_override()?.ok_or("missing exchange SCAL override")?;
@@ -365,11 +388,15 @@ pub(in crate::runtime) fn verify_joined_images(card_count: usize) -> Result<Join
 }
 
 fn joined_images(card_count: usize, cfg: &[u8]) -> Result<JoinedImages> {
-    let joined = classify_joined_override(card_count, cfg)?;
+    let mut joined = classify_joined_override(card_count, cfg)?;
     let nic: crate::runtime::ImagePin = (NIC_WTD_IMAGE_NAME, &[NIC_PROG_SHA256]);
-    let mme: crate::runtime::ImagePin = ("eng_g2cf_mme.bin", &[crate::runtime::MME_REPORTS_DEFAULT]);
+    let mme: crate::runtime::ImagePin = ("eng_g2cf_mme.bin", JOINED_MME_DIGESTS);
     let pins = [nic, mme];
-    crate::runtime::check_images(cfg, &pins[..1 + usize::from(joined.compact)])?;
+    let matched =
+        crate::runtime::check_images_matched(cfg, &pins[..1 + usize::from(joined.compact)])?;
+    if joined.compact {
+        joined.sram_b = joined_mme_is_sram_b(matched[1])?;
+    }
     Ok(joined)
 }
 
@@ -2722,6 +2749,7 @@ mod tests {
                 classify_joined_override(cards, COMPUTE_NET_CONFIG).unwrap(),
                 JoinedImages {
                     compact: false,
+                    sram_b: false,
                     wide: false,
                 }
             );
@@ -2729,6 +2757,7 @@ mod tests {
                 classify_joined_override(cards, COMPUTE_NET_WIDE_CONFIG).unwrap(),
                 JoinedImages {
                     compact: false,
+                    sram_b: false,
                     wide: true,
                 }
             );
@@ -2736,6 +2765,7 @@ mod tests {
                 classify_joined_override(cards, MME_SRAM_NET_CONFIG).unwrap(),
                 JoinedImages {
                     compact: true,
+                    sram_b: false,
                     wide: false,
                 }
             );
@@ -2743,6 +2773,7 @@ mod tests {
                 classify_joined_override(cards, MME_SRAM_NET_WIDE_CONFIG).unwrap(),
                 JoinedImages {
                     compact: true,
+                    sram_b: false,
                     wide: true,
                 }
             );
@@ -2755,5 +2786,10 @@ mod tests {
                 .replace("\"value\":224", "\"value\":256");
             assert!(classify_joined_override(cards, bad_wide.as_bytes()).is_err());
         }
+        // Joined MME digest classification accepts both Reports and SRAM-B images.
+        assert!(!joined_mme_is_sram_b(crate::runtime::MME_REPORTS_DEFAULT).unwrap());
+        assert!(joined_mme_is_sram_b(crate::runtime::MME_SRAM_B).unwrap());
+        assert!(joined_mme_is_sram_b(crate::runtime::MME_SRAM_B_64).is_err());
+        assert!(joined_mme_is_sram_b("0000").is_err());
     }
 }

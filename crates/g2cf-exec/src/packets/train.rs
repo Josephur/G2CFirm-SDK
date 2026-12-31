@@ -153,6 +153,7 @@ impl Train {
             let first = plans[0]
                 .descriptor(0, engine as u32, 0)
                 .map_err(|_| PacketError::Job)?;
+            let mut prev = *first.words();
             for (i, plan) in plans.iter().enumerate() {
                 if list.len() % CHUNK_WORDS == CHUNK_WORDS - 1 {
                     finish_chunk(&mut list);
@@ -169,12 +170,14 @@ impl Train {
                 }
                 if i == 0 {
                     programs.extend_from_slice(&gates[engine as usize]);
-                    programs.extend(mme_program(first.words())?);
+                    programs.extend(mme_program(&prev)?);
                 } else {
                     let desc = plan
                         .descriptor(0, engine as u32, 0)
                         .map_err(|_| PacketError::Job)?;
-                    Self::routed_update(&mut programs, first.words(), desc.words())?;
+                    if Self::routed_update(&mut programs, &prev, desc.words())? {
+                        prev = *desc.words();
+                    }
                 }
                 let size = programs.len() as u32 * 4 - offset;
                 super::engine::check_program_length(size)?;
@@ -207,21 +210,27 @@ impl Train {
         )
     }
 
-    /// The routed templates are homogeneous apart from COUT0 and A.
-    /// Mode 3 replaces B, bounds and bias on every active slot. This
+    /// Emit the shortest valid QMAN update from `prev` to `current` inside a
+    /// routed Compact train. Mode 3 overwrites `BASE_ADDR_B` (`[6..8]`), A/C
+    /// `validElements[1]`, and `FP8_BIAS` on every active slot, so slots sharing
+    /// the same tile geometry update only `COUT0` and `A` (`[2..6]`) via a
+    /// 6-word `WREG_BULK`. When a narrower final column tile changes geometry
+    /// registers (`[0..2]` or `[8..]`), emit a full `mme_program` and return
+    /// `Ok(true)` so subsequent slots in that tile diff against it. This
     /// encoding is never used for a passthrough WD.
     pub(super) fn routed_update(
         programs: &mut Vec<u32>,
-        first: &[u32; 182],
+        prev: &[u32; 182],
         current: &[u32; 182],
-    ) -> Result<()> {
-        if current[..2] != first[..2] || current[6..] != first[6..] {
-            return Err(PacketError::Job);
+    ) -> Result<bool> {
+        if current[..2] == prev[..2] && current[8..] == prev[8..] {
+            // WREG_BULK at 0xb010, two qwords, MB and SWTC.
+            programs.extend([2, 0xc2b0_1000]);
+            programs.extend_from_slice(&current[2..6]);
+            return Ok(false);
         }
-        // WREG_BULK at 0xb010, two qwords, MB and SWTC.
-        programs.extend([2, 0xc2b0_1000]);
-        programs.extend_from_slice(&current[2..6]);
-        Ok(())
+        programs.extend(mme_program(current)?);
+        Ok(true)
     }
 
     /// Two full register writes on each engine. No opportunity for another
@@ -344,8 +353,22 @@ impl Train {
 
     /// Exact number of 4 KiB pages required by [`Self::new_fenced`] for the
     /// given slot count and per-engine gate word count (without timestamps).
+    #[cfg(test)]
     pub(crate) fn pages(slots: usize, gate_words: usize, wait_virt_tpc_sob: bool) -> Result<usize> {
-        if !(1..=MAX_WDS).contains(&slots) {
+        Self::pages_for(slots, 1, gate_words, wait_virt_tpc_sob)
+    }
+
+    /// Exact number of 4 KiB pages required by [`Self::new_fenced`] when
+    /// `full_reloads` slots emit full 736-byte descriptor reloads (`1` for
+    /// uniform tiles, `2` when a narrower final column tile reloads geometry)
+    /// and the remaining slots emit 24-byte `COUT0`/`A` updates.
+    pub(crate) fn pages_for(
+        slots: usize,
+        full_reloads: usize,
+        gate_words: usize,
+        wait_virt_tpc_sob: bool,
+    ) -> Result<usize> {
+        if !(1..=MAX_WDS).contains(&slots) || !(1..=slots).contains(&full_reloads) {
             return Err(PacketError::Job);
         }
         let slot0_bytes = u32::try_from(gate_words)
@@ -355,8 +378,8 @@ impl Train {
             .ok_or(PacketError::Length)?;
         super::engine::check_program_length(slot0_bytes)?;
         let per_engine_words = gate_words
-            .checked_add(184)
-            .and_then(|w| w.checked_add((slots - 1) * 6))
+            .checked_add(full_reloads.checked_mul(184).ok_or(PacketError::Length)?)
+            .and_then(|w| w.checked_add((slots - full_reloads) * 6))
             .ok_or(PacketError::Length)?;
         let ctx_words = if wait_virt_tpc_sob { 18 } else { 9 };
         let prog_ctx_words = per_engine_words

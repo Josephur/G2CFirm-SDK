@@ -660,7 +660,7 @@ impl Dag {
                 Operation::Edma(t) => t.dynamic_pages(node.after.len())?,
                 Operation::CompactMme(t) => {
                     let gate_words = node.after.len().checked_mul(6).ok_or(PacketError::Length)?;
-                    Train::pages(t.slots() as usize, gate_words, true)?
+                    Train::pages_for(t.slots() as usize, t.full_reloads(), gate_words, true)?
                         .checked_add(1)
                         .ok_or(PacketError::Length)?
                 }
@@ -747,7 +747,7 @@ impl Dag {
                 Operation::Edma(t) => t.pages(node.after.len())?,
                 Operation::CompactMme(t) => {
                     let gate_words = node.after.len().checked_mul(6).ok_or(PacketError::Length)?;
-                    Train::pages(t.slots() as usize, gate_words, true)?
+                    Train::pages_for(t.slots() as usize, t.full_reloads(), gate_words, true)?
                         .checked_add(1)
                         .ok_or(PacketError::Length)?
                 }
@@ -2239,7 +2239,12 @@ impl Dag {
         wait_virt_tpc_sob: bool,
     ) -> Result<(Job, u32, u32)> {
         let offset = self.image.len();
-        let pages = Train::pages(train.slots() as usize, gates[0].len(), wait_virt_tpc_sob)?;
+        let pages = Train::pages_for(
+            train.slots() as usize,
+            train.full_reloads(),
+            gates[0].len(),
+            wait_virt_tpc_sob,
+        )?;
         let span = self
             .storage
             .subspan(offset as u64, (pages * PAGE) as u64)
