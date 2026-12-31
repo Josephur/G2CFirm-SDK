@@ -110,6 +110,12 @@ They need no vendor installation or hardware.
 
 ## Snapshots
 
+### Bounded `ST_TNSR` partial stores vs `ST_TNSR_SQZ` fail-closed scan (`#263`)
+
+- Replaced the overly broad `.tpc_metadata` `partialStore != 0` rejection with a TPC `.text` VLIW instruction scan (`tpc/scan.rs` + `Kernel::binary` / `Kernel::elf`) that fails closed with `PacketError::SqueezeStore` on `ST_TNSR_SQZ` (Store-slot opcode `0x16`) across both uncompressed 256-bit and compressed 128-bit memory slots while allowing ordinary bounded `v_*_st_tnsr_partial` (`ST_TNSR` opcode `11` + `SW_PARTIAL`) objects with non-zero `.tpc_metadata` `partialStore`.
+- Added `tpc::tpc_metadata_partial_store(metadata)` to inspect the `.tpc_metadata` `partialStore` bitmask (`u16` at bytes `42..44`), while `check_tpc_metadata` validates structural length (`>= 44` bytes).
+- Previous snapshot: `d186dcb` (upstream `be2d312d`).
+
 ### `CompactTrain::fp32_with_layout` and `open_compact_mme_sram_b` session parity
 
 - Added `CompactTrain::fp32_with_layout` (`Input::Bf16`/`Fp8_143`, `BLayout::Kn`/`Nk`, user HBM or device `SRAM-B` strided weight banks, 4-byte FP32 `C` output, `rows <= 64` or `128` via `Fp32Gemm::is_short_rows`, multi-tile `n.div_ceil(tile_width)` including narrower final tail column tiles, column-tile-outer / logical-slot-inner WD ordering collapsing `run_records()` to `col_tiles`, and `SRAM-B` `reuse` compatibility) with zero firmware binary changes.
@@ -1389,6 +1395,10 @@ generalized short rows / B-stationary full-`M` walks, and the fail-closed
 
 `CompactTrain::fp32_with_layout` and `open_compact_mme_sram_b` session parity
 come from upstream revision `be2d312d677988340c586c130a84da1c720b6102`.
+
+The `ST_TNSR_SQZ` (store opcode `0x16`) fail-closed scan and bounded
+`ST_TNSR` partial-store fix come from upstream revision
+`ec54fdd6b4b14309319c2a8ed3f61b8d46110b54`.
 
 ## License
 

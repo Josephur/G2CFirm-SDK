@@ -75,13 +75,14 @@ pub enum PacketError {
     /// auto-incrementing local access through the register follows it
     /// directly. Names both byte offsets.
     StaleAddress(crate::tpc::StaleAddress),
-    /// The TPC ELF's `.tpc_metadata` section sets a non-zero `partialStore`
-    /// tensor bitmask (for example from `ST_TNSR_SQZ`, `st_tnsr_partial`, or
-    /// `st_g`). Direct-SCAL TPC launches program fixed `TENSOR_CONFIG` fields
-    /// without applying `.tpc_metadata` `partialStore` bitmasks, and Gaudi 2
-    /// (Gen4) lacks `ST_TNSR_SQZ_FLUSH` / `SW_FLUSH`, so such kernels can pass
-    /// simulation yet silently diverge on silicon.
-    PartialStore(u16),
+    /// The TPC kernel `.text` stream contains a `ST_TNSR_SQZ` instruction
+    /// (Store-slot opcode `0b010110` = `0x16`, Tier B: `tpc-llvm`
+    /// `TPCInstrInfo.td` `StoreInst_ST_TNSR_SQZ<0b010110>`). Gaudi 2 (Gen4)
+    /// lacks `ST_TNSR_SQZ_FLUSH` / `SW_FLUSH` (`Requires<[Doron1]>`), so
+    /// `ST_TNSR_SQZ` is rejected fail-closed. Ordinary bounded partial tensor
+    /// stores (`v_*_st_tnsr_partial`, Store-slot opcode `0b001011` = `0x0b`
+    /// `ST_TNSR` with `SW_PARTIAL`) remain permitted.
+    SqueezeStore,
     /// This DAG compilation path does not support external exchange nodes
     /// (`Operation::ExternalSignal` / `Operation::ExternalWait`).
     UnsupportedExchangePath,
@@ -114,14 +115,9 @@ impl fmt::Display for PacketError {
                     p.register, p.reader, p.writer
                 );
             }
-            Self::PartialStore(mask) => {
-                return write!(
-                    f,
-                    "TPC ELF .tpc_metadata sets partialStore={mask:#06x} (e.g. ST_TNSR_SQZ / \
-                     partial store), which is unsupported on Direct-SCAL TPC loads: TENSOR_CONFIG \
-                     uses fixed fields without applying partialStore metadata and Gaudi 2 (Gen4) \
-                     lacks ST_TNSR_SQZ_FLUSH / SW_FLUSH"
-                );
+            Self::SqueezeStore => {
+                "TPC kernel text contains unsupported ST_TNSR_SQZ (store opcode 0x16): \
+                 Gaudi 2 (Gen4) lacks ST_TNSR_SQZ_FLUSH / SW_FLUSH"
             }
             Self::Alignment => "invalid CCB alignment or byte PI",
             Self::Address => "invalid, unaligned or wrapping device address",

@@ -23,21 +23,35 @@ fn half(data: &[u8], off: usize) -> Result<usize, Error> {
     Ok(u16::from_le_bytes(field(data, off)?) as usize)
 }
 impl<'a> Kernel<'a> {
+    /// Wrap already-linked TPC `.text` bytes.
+    ///
+    /// Fails closed with [`Error::Length`] on empty, oversized (`> 64 KiB`), or
+    /// non-dword-aligned inputs, and with [`Error::SqueezeStore`] if any
+    /// 32-byte VLIW bundle encodes `ST_TNSR_SQZ` (Store-slot opcode `0x16`,
+    /// Tier B: `tpc-llvm` `TPCInstrInfo.td`), because Gaudi 2 (Gen4) lacks
+    /// `ST_TNSR_SQZ_FLUSH` / `SW_FLUSH`.
     pub fn binary(text: &'a [u8]) -> Result<Self, Error> {
         if text.is_empty() || text.len() > KERNEL_BYTES as usize || !text.len().is_multiple_of(4) {
             return Err(Error::Length);
         }
+        crate::tpc::check_squeeze_store(text)?;
         Ok(Self(text))
     }
     /// Extract a relocation-free executable section from a little-endian ELF32
     /// or ELF64 object.
     ///
     /// When a `.tpc_metadata` (or `.TPC_METADATA`) section is present, it is
-    /// validated via [`crate::tpc::check_tpc_metadata`] and fails closed with
-    /// [`Error::PartialStore`] if `partialStore != 0` (such as kernels using
-    /// `ST_TNSR_SQZ`), because Direct-SCAL TPC launches program fixed
-    /// `TENSOR_CONFIG` fields and Gaudi 2 lacks `ST_TNSR_SQZ_FLUSH`. Objects
-    /// without `.tpc_metadata` preserve their existing behavior.
+    /// structurally validated via [`crate::tpc::check_tpc_metadata`] (failing
+    /// closed with [`Error::Length`] if truncated below 44 bytes). A non-zero
+    /// `partialStore` bitmask is permitted because `tpc-llvm` sets it for
+    /// ordinary bounded `v_*_st_tnsr_partial` (`ST_TNSR` opcode `0x0b` with
+    /// `SW_PARTIAL`), and Gaudi 2 `TENSOR_CONFIG` has no `partialStore` bit
+    /// (Tier B: `specs/gaudi2/asic_reg_structs/tpc_tensor_regs.h`).
+    ///
+    /// The extracted executable section is validated via [`Self::binary`],
+    /// which rejects `ST_TNSR_SQZ` (Store-slot opcode `0x16`, Tier B:
+    /// `tpc-llvm` `TPCInstrInfo.td`) fail-closed with [`Error::SqueezeStore`]
+    /// regardless of whether `.tpc_metadata` is present.
     pub fn elf(data: &'a [u8], name: &str) -> Result<Self, Error> {
         if !data.starts_with(b"\x7fELF")
             || data.get(5..7) != Some(&[1, 1])
@@ -132,7 +146,7 @@ impl<'a> Kernel<'a> {
     /// Every place where this text loses a scalar register write because an
     /// auto-incrementing local access follows it directly.
     /// [`crate::tpc::KernelSpec::authenticate`] refuses a text with any. The
-    /// rule and its limits are in the crate README.
+    /// rule and its limits are in docs/TPC_KERNEL_RULES.md.
     pub fn stale_addresses(&self) -> Result<Vec<crate::tpc::StaleAddress>, Error> {
         crate::tpc::stale_addresses(self.0)
     }
@@ -203,7 +217,11 @@ mod tests {
         }
     }
 
-    fn elf32_with_metadata(meta_name: Option<&[u8]>, meta_bytes: &[u8]) -> Vec<u8> {
+    fn elf32_with_text_and_metadata(
+        text: &[u8],
+        meta_name: Option<&[u8]>,
+        meta_bytes: &[u8],
+    ) -> Vec<u8> {
         // Sections: 0=null, 1=.shstrtab, 2=.text, [3=meta_name]
         let mut shstrtab = b"\0.shstrtab\0.text\0".to_vec();
         let meta_name_off = meta_name.map(|n| {
@@ -212,11 +230,15 @@ mod tests {
             shstrtab.push(0);
             off
         });
-        let text = [33u8; 32];
         let shstr_off = 52usize;
         let text_off = shstr_off + shstrtab.len();
         let meta_off = text_off + text.len();
-        let shoff = meta_off + if meta_name.is_some() { meta_bytes.len() } else { 0 };
+        let shoff = meta_off
+            + if meta_name.is_some() {
+                meta_bytes.len()
+            } else {
+                0
+            };
         let count: u16 = if meta_name.is_some() { 4 } else { 3 };
         let mut blob = vec![0u8; shoff + usize::from(count) * 40];
         blob[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
@@ -228,11 +250,17 @@ mod tests {
         blob[48..50].copy_from_slice(&count.to_le_bytes());
         blob[50..52].copy_from_slice(&1u16.to_le_bytes()); // shstrndx
         blob[shstr_off..shstr_off + shstrtab.len()].copy_from_slice(&shstrtab);
-        blob[text_off..text_off + text.len()].copy_from_slice(&text);
+        blob[text_off..text_off + text.len()].copy_from_slice(text);
         if meta_name.is_some() {
             blob[meta_off..meta_off + meta_bytes.len()].copy_from_slice(meta_bytes);
         }
-        let write_shdr = |buf: &mut [u8], idx: usize, name: u32, ty: u32, flags: u32, off: usize, size: usize| {
+        let write_shdr = |buf: &mut [u8],
+                          idx: usize,
+                          name: u32,
+                          ty: u32,
+                          flags: u32,
+                          off: usize,
+                          size: usize| {
             let s = &mut buf[shoff + idx * 40..shoff + (idx + 1) * 40];
             s[0..4].copy_from_slice(&name.to_le_bytes());
             s[4..8].copy_from_slice(&ty.to_le_bytes());
@@ -248,9 +276,8 @@ mod tests {
         blob
     }
 
-    fn elf64_with_metadata(meta_bytes: &[u8]) -> Vec<u8> {
+    fn elf64_with_text_and_metadata(text: &[u8], meta_bytes: &[u8]) -> Vec<u8> {
         let shstrtab = b"\0.shstrtab\0.text\0.tpc_metadata\0";
-        let text = [44u8; 32];
         let shstr_off = 64usize;
         let text_off = shstr_off + shstrtab.len();
         let meta_off = text_off + text.len();
@@ -266,9 +293,15 @@ mod tests {
         blob[60..62].copy_from_slice(&count.to_le_bytes());
         blob[62..64].copy_from_slice(&1u16.to_le_bytes());
         blob[shstr_off..shstr_off + shstrtab.len()].copy_from_slice(shstrtab);
-        blob[text_off..text_off + text.len()].copy_from_slice(&text);
+        blob[text_off..text_off + text.len()].copy_from_slice(text);
         blob[meta_off..meta_off + meta_bytes.len()].copy_from_slice(meta_bytes);
-        let write_shdr = |buf: &mut [u8], idx: usize, name: u32, ty: u32, flags: u64, off: usize, size: usize| {
+        let write_shdr = |buf: &mut [u8],
+                          idx: usize,
+                          name: u32,
+                          ty: u32,
+                          flags: u64,
+                          off: usize,
+                          size: usize| {
             let s = &mut buf[shoff + idx * 64..shoff + (idx + 1) * 64];
             s[0..4].copy_from_slice(&name.to_le_bytes());
             s[4..8].copy_from_slice(&ty.to_le_bytes());
@@ -282,38 +315,118 @@ mod tests {
         blob
     }
 
-    #[test]
-    fn tpc_metadata_partial_store_checks_synthetic_elfs() {
-        // Without `.tpc_metadata`: unchanged behavior.
-        let without = elf32_with_metadata(None, &[]);
-        assert_eq!(Kernel::elf(&without, ".text").unwrap().text(), [33; 32]);
+    fn tpc_bundle(lo: u128, hi: u128) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[..16].copy_from_slice(&lo.to_le_bytes());
+        out[16..].copy_from_slice(&hi.to_le_bytes());
+        out
+    }
 
-        // With `.tpc_metadata` and `partialStore == 0`: accepted (ELF32 and ELF64).
+    #[test]
+    fn allows_bounded_st_tnsr_partial_with_nonzero_metadata_and_rejects_st_tnsr_sqz() {
+        let alu_nop: u128 = (63 << 2) | (63 << 45);
+        let mem_nop: u128 = (31 << 18) | (31 << 61);
+        let halt_lo: u128 = (32 << 2) | (32 << 45);
+
+        // Minimal clean-room TPC text: bounded ST_TNSR (opcode 0b001011 = 11)
+        // with SW_PARTIAL (bit 74), followed by HALT.
+        let st_tnsr_partial_mem: u128 =
+            (31 << 18) | (0x82 << 45) | (1 << 53) | (11 << 61) | (1 << 74);
+        let mut partial_text = Vec::with_capacity(64);
+        partial_text.extend_from_slice(&tpc_bundle(alu_nop, st_tnsr_partial_mem));
+        partial_text.extend_from_slice(&tpc_bundle(halt_lo, mem_nop));
+
+        // Without `.tpc_metadata`: accepted.
+        let without = elf32_with_text_and_metadata(&partial_text, None, &[]);
+        assert_eq!(Kernel::elf(&without, ".text").unwrap().text(), partial_text);
+
+        // With `.tpc_metadata` and `partialStore == 0` OR non-zero partialStore
+        // masks (as emitted by tpc-llvm for bounded v_*_st_tnsr_partial):
+        // accepted for both ELF32/ELF64 and lowercase/uppercase section names,
+        // and authenticated by `KernelSpec::authenticate`.
         let mut meta = [0u8; 262];
         meta[..4].copy_from_slice(&20u32.to_le_bytes());
-        let ok32 = elf32_with_metadata(Some(b".tpc_metadata"), &meta);
-        assert_eq!(Kernel::elf(&ok32, ".text").unwrap().text(), [33; 32]);
-        let ok64 = elf64_with_metadata(&meta);
-        assert_eq!(Kernel::elf(&ok64, ".text").unwrap().text(), [44; 32]);
+        let spec = crate::tpc::KernelSpec {
+            text_sha384: g2cf_proto::crypto::sha384(&partial_text),
+            operands: &[
+                crate::tpc::Operand::Input(crate::tpc::Element::U32),
+                crate::tpc::Operand::Output(crate::tpc::Element::U32),
+            ],
+            scalar_words: 0,
+            validate: |_, _, _| Ok(()),
+        };
+        for mask in [0x0000u16, 0x0002, 0x0004, 0x000e, 0x0020] {
+            meta[42..44].copy_from_slice(&mask.to_le_bytes());
+            assert_eq!(crate::tpc::tpc_metadata_partial_store(&meta), Ok(mask));
 
-        // With `.tpc_metadata` and `partialStore != 0`: refused fail-closed.
-        meta[42..44].copy_from_slice(&0x0008u16.to_le_bytes()); // tensor 3
-        let bad32 = elf32_with_metadata(Some(b".tpc_metadata"), &meta);
-        let err = Kernel::elf(&bad32, ".text").unwrap_err();
-        assert_eq!(err, Error::PartialStore(0x0008));
-        assert!(err.to_string().contains("ST_TNSR_SQZ"));
-        let bad64 = elf64_with_metadata(&meta);
-        assert_eq!(Kernel::elf(&bad64, ".text").unwrap_err(), Error::PartialStore(0x0008));
+            let ok32 = elf32_with_text_and_metadata(&partial_text, Some(b".tpc_metadata"), &meta);
+            let k32 = Kernel::elf(&ok32, ".text").unwrap();
+            assert_eq!(k32.text(), partial_text);
+            let auth = spec.authenticate(k32).unwrap();
+            assert!(!auth.needs_h6());
 
-        // Uppercase `.TPC_METADATA` with `partialStore != 0`: also refused.
-        let bad_upper = elf32_with_metadata(Some(b".TPC_METADATA"), &meta);
-        assert_eq!(
-            Kernel::elf(&bad_upper, ".text").unwrap_err(),
-            Error::PartialStore(0x0008)
-        );
+            let ok64 = elf64_with_text_and_metadata(&partial_text, &meta);
+            let k64 = Kernel::elf(&ok64, ".text").unwrap();
+            assert_eq!(k64.text(), partial_text);
+            assert!(spec.authenticate(k64).is_ok());
 
-        // Truncated `.tpc_metadata` (< 44 bytes): fails closed with Length.
-        let truncated = elf32_with_metadata(Some(b".tpc_metadata"), &meta[..43]);
+            let ok_upper =
+                elf32_with_text_and_metadata(&partial_text, Some(b".TPC_METADATA"), &meta);
+            assert_eq!(
+                Kernel::elf(&ok_upper, ".text").unwrap().text(),
+                partial_text
+            );
+        }
+
+        // Truncated `.tpc_metadata` (< 44 bytes): still fails closed with Length.
+        let truncated =
+            elf32_with_text_and_metadata(&partial_text, Some(b".tpc_metadata"), &meta[..43]);
         assert_eq!(Kernel::elf(&truncated, ".text").unwrap_err(), Error::Length);
+
+        // ST_TNSR_SQZ (Store-slot opcode 0b010110 = 22 = 0x16) in uncompressed
+        // 256-bit and compressed 128-bit lo/hi slots: rejected fail-closed with
+        // Error::SqueezeStore in Kernel::binary and Kernel::elf (with or without
+        // `.tpc_metadata`, regardless of partialStore value).
+        let sqz_mem: u128 = (31 << 18) | (0x82 << 45) | (1 << 53) | (22 << 61);
+        for (lo, hi) in [
+            (alu_nop, sqz_mem),
+            (sqz_mem | 3, mem_nop | 3),
+            (mem_nop | 3, sqz_mem | 3),
+        ] {
+            let mut sqz_text = Vec::with_capacity(64);
+            sqz_text.extend_from_slice(&tpc_bundle(lo, hi));
+            sqz_text.extend_from_slice(&tpc_bundle(halt_lo, mem_nop));
+
+            let err = Kernel::binary(&sqz_text).unwrap_err();
+            assert_eq!(err, Error::SqueezeStore);
+            assert!(err.to_string().contains("ST_TNSR_SQZ"));
+            assert!(err.to_string().contains("0x16"));
+
+            let sqz_no_meta = elf32_with_text_and_metadata(&sqz_text, None, &[]);
+            assert_eq!(
+                Kernel::elf(&sqz_no_meta, ".text").unwrap_err(),
+                Error::SqueezeStore
+            );
+
+            for mask in [0x0000u16, 0x0004] {
+                meta[42..44].copy_from_slice(&mask.to_le_bytes());
+                let sqz32 = elf32_with_text_and_metadata(&sqz_text, Some(b".tpc_metadata"), &meta);
+                assert_eq!(
+                    Kernel::elf(&sqz32, ".text").unwrap_err(),
+                    Error::SqueezeStore
+                );
+                let sqz64 = elf64_with_text_and_metadata(&sqz_text, &meta);
+                assert_eq!(
+                    Kernel::elf(&sqz64, ".text").unwrap_err(),
+                    Error::SqueezeStore
+                );
+                let sqz_upper =
+                    elf32_with_text_and_metadata(&sqz_text, Some(b".TPC_METADATA"), &meta);
+                assert_eq!(
+                    Kernel::elf(&sqz_upper, ".text").unwrap_err(),
+                    Error::SqueezeStore
+                );
+            }
+        }
     }
 }

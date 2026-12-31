@@ -32,6 +32,7 @@ pub use launch::{
 };
 pub use pair::BF16_PAIR;
 pub use route::U32_ROUTE;
+pub(crate) use scan::check_squeeze_store;
 
 use crate::{arena::Arena, packets::PacketError};
 use g2cf_proto::crypto::sha384;
@@ -51,26 +52,47 @@ pub const KERNEL_BYTES: u64 = 64 * 1024;
 const TPC_METADATA_PARTIAL_STORE_OFFSET: usize = 42;
 const TPC_METADATA_MIN_BYTES: usize = TPC_METADATA_PARTIAL_STORE_OFFSET + 2;
 
-/// Validate a binary `.tpc_metadata` section before loading a TPC ELF.
+/// Read the `partialStore` tensor bitmask (`uint16_t` at bytes `42..44`) from
+/// a binary `.tpc_metadata` section.
 ///
-/// Direct-SCAL TPC launches program fixed `TENSOR_CONFIG` fields without
-/// applying per-tensor `.tpc_metadata` `partialStore` bitmasks. On Gaudi 2
-/// silicon, kernels using `ST_TNSR_SQZ` (`partialStore != 0`) can pass
-/// `libtpcsim` yet silently diverge on hardware, and Gaudi 2 (Gen4) lacks
-/// `ST_TNSR_SQZ_FLUSH` / `SW_FLUSH`. Fails closed with
-/// [`PacketError::Length`] if the section is truncated below the
-/// `partialStore` field (44 bytes) and [`PacketError::PartialStore`] if any
-/// `partialStore` bit is set.
-pub fn check_tpc_metadata(metadata: &[u8]) -> Result<(), PacketError> {
+/// Fails closed with [`PacketError::Length`] if `metadata` is shorter than 44
+/// bytes.
+///
+/// Tier B provenance: `TPCProgramHeader::partialStore` in
+/// `tpc_kernels/include/tpc_elf_api.hpp`. `tpc-llvm` sets bits in this mask
+/// for ordinary bounded partial tensor stores (`v_*_st_tnsr_partial` ->
+/// `ST_TNSR` Store-slot opcode `0b001011` with `SW_PARTIAL`), and Gaudi 2
+/// `TENSOR_CONFIG` (`specs/gaudi2/asic_reg_structs/tpc_tensor_regs.h`) has no
+/// `partialStore` bit; a non-zero mask is therefore informational and not by
+/// itself an error.
+pub fn tpc_metadata_partial_store(metadata: &[u8]) -> Result<u16, PacketError> {
     let bytes: [u8; 2] = metadata
         .get(TPC_METADATA_PARTIAL_STORE_OFFSET..TPC_METADATA_MIN_BYTES)
         .ok_or(PacketError::Length)?
         .try_into()
         .map_err(|_| PacketError::Length)?;
-    let partial_store = u16::from_le_bytes(bytes);
-    if partial_store != 0 {
-        return Err(PacketError::PartialStore(partial_store));
-    }
+    Ok(u16::from_le_bytes(bytes))
+}
+
+/// Structurally validate a binary `.tpc_metadata` section before loading a
+/// TPC ELF.
+///
+/// Fails closed with [`PacketError::Length`] if the section is truncated below
+/// the `partialStore` field (44 bytes).
+///
+/// A non-zero `partialStore` bitmask is permitted: `tpc-llvm` sets it for
+/// ordinary bounded partial tensor stores (`v_*_st_tnsr_partial` -> `ST_TNSR`
+/// Store-slot opcode `0b001011` with `SW_PARTIAL`), which execute natively on
+/// Gaudi 2 without special `TENSOR_CONFIG` setup (Tier B:
+/// `specs/gaudi2/asic_reg_structs/tpc_tensor_regs.h` has no `partialStore`
+/// bit). Unsupported `ST_TNSR_SQZ` (Store-slot opcode `0b010110` = `0x16`,
+/// Tier B: `tpc-llvm` `TPCInstrInfo.td`) is rejected fail-closed with
+/// [`PacketError::SqueezeStore`] during `.text` instruction scanning in
+/// [`crate::kernel::Kernel::binary`] and [`crate::kernel::Kernel::elf`].
+/// Callers that wish to inspect the bitmask can call
+/// [`tpc_metadata_partial_store`].
+pub fn check_tpc_metadata(metadata: &[u8]) -> Result<(), PacketError> {
+    let _ = tpc_metadata_partial_store(metadata)?;
     Ok(())
 }
 
@@ -145,9 +167,12 @@ fn pointer(out: &mut Vec<u32>, reg: u32, slot: u32) {
 
 fn tensor(out: &mut Vec<u32>, base: u32, t: &Tensor, element: Element) {
     // CFG_QM_TENSOR_n. The low/high base words are already populated.
-    // Direct-SCAL TPC launches emit fixed TENSOR_CONFIG fields without applying
-    // `.tpc_metadata` `partialStore` bitmasks (e.g. `ST_TNSR_SQZ`); ELF loads
-    // fail closed in `check_tpc_metadata` / `Kernel::elf` when `partialStore != 0`.
+    // Tier B (`specs/gaudi2/asic_reg_structs/tpc_tensor_regs.h`): Gaudi 2
+    // TENSOR_CONFIG has no `partialStore` bit (`data_type`, `valid_dim_mask`,
+    // `last_dim64`, `last_dim`, `rmw_set`, `rmw_op`, `dup_oob`, `l0cd`,
+    // `t_pref_dis`). Bounded `ST_TNSR` + `SW_PARTIAL` runs with standard
+    // TENSOR_CONFIG; unsupported `ST_TNSR_SQZ` (store opcode 0x16) is rejected
+    // by `.text` instruction scanning in `Kernel::binary` / `Kernel::elf`.
     write(out, base + 8, 0, MB); // padding value
     let last = t.size.iter().rposition(|&size| size > 1).unwrap_or(0) as u32;
     let config = element as u32 | (0x1f << 8) | (last << 16);
@@ -238,7 +263,8 @@ fn wait_prefetch(out: &mut Vec<u32>) {
 }
 
 // Do not use successive WR64 base-table patches across address spaces.
-// Write the complete CFG_QM pointer with the upper half first to avoid mixing address halves.
+// Write the complete CFG_QM pointer with the upper half first. See
+// docs/DIRECT_SCAL_CHAIN.md for the observed mixed-address failure.
 fn absolute(out: &mut Vec<u32>, reg: u32, base: u64) {
     write(out, reg + 4, (base >> 32) as u32, MB);
     write(out, reg, base as u32, MB);
@@ -437,18 +463,29 @@ mod tests {
     }
 
     #[test]
-    fn tpc_metadata_partial_store_guard() {
+    fn tpc_metadata_partial_store_accessor_and_length_guard() {
         let mut meta = [0u8; 262];
         meta[..4].copy_from_slice(&20u32.to_le_bytes()); // version 20
+        assert_eq!(tpc_metadata_partial_store(&meta), Ok(0));
         assert_eq!(check_tpc_metadata(&meta), Ok(()));
+        assert_eq!(tpc_metadata_partial_store(&[]), Err(PacketError::Length));
+        assert_eq!(
+            tpc_metadata_partial_store(&meta[..43]),
+            Err(PacketError::Length)
+        );
         assert_eq!(check_tpc_metadata(&meta[..43]), Err(PacketError::Length));
-        meta[42..44].copy_from_slice(&0x0004u16.to_le_bytes());
-        let err = check_tpc_metadata(&meta).unwrap_err();
-        assert_eq!(err, PacketError::PartialStore(0x0004));
-        let msg = err.to_string();
-        assert!(msg.contains("partialStore=0x0004"));
+
+        // Non-zero partialStore bitmasks (set by tpc-llvm for bounded
+        // v_*_st_tnsr_partial) are readable and structurally accepted.
+        for mask in [0x0002u16, 0x0004, 0x000e, 0x0020, 0xffff] {
+            meta[42..44].copy_from_slice(&mask.to_le_bytes());
+            assert_eq!(tpc_metadata_partial_store(&meta), Ok(mask));
+            assert_eq!(check_tpc_metadata(&meta), Ok(()));
+        }
+
+        let msg = PacketError::SqueezeStore.to_string();
         assert!(msg.contains("ST_TNSR_SQZ"));
-        assert!(msg.contains("TENSOR_CONFIG"));
+        assert!(msg.contains("0x16"));
         assert!(msg.contains("ST_TNSR_SQZ_FLUSH"));
     }
 }

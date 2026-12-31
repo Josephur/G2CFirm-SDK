@@ -1,7 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Gaudi 2 Gen3 ALU/load and Gen4 store layouts. This is a
-//! dependency scan of reviewed text, not a verifier for arbitrary TPC code.
+//! Gaudi 2 Gen3 ALU/load and Gen4 store layouts. See docs/CORPUS_TRACEABILITY.md. This is a
+//! dependency and safety scan of reviewed text, not a verifier for arbitrary TPC code.
+//!
+//! Store-slot opcode `0b010110` (`22` / `0x16`, `ST_TNSR_SQZ`, Tier B: `tpc-llvm`
+//! `TPCInstrInfo.td` `StoreInst_ST_TNSR_SQZ<0b010110>`) is rejected fail-closed with
+//! [`Error::SqueezeStore`] because Gaudi 2 (Gen4) lacks `ST_TNSR_SQZ_FLUSH` / `SW_FLUSH`
+//! (`Requires<[Doron1]>`). Ordinary bounded partial tensor stores (`v_*_st_tnsr_partial`,
+//! Store-slot opcode `0b001011` = `11` `ST_TNSR` with `SW_PARTIAL`) remain permitted.
 use crate::packets::PacketError as Error;
+
+// Tier B: `tpc-llvm` `llvm/lib/Target/TPC/TPCInstrInfo.td` (`StoreInst_ST_TNSR_SQZ<0b010110>`)
+// and `TPCInstrFormats.td` (`StoreInstGeneric`: 5-bit opcode at bits 65:61 of the memory half).
+const STORE_OP_ST_TNSR_SQZ: u128 = 0b010110; // 22 (0x16)
+
+fn is_squeeze_store(memory_half: u128) -> bool {
+    (memory_half >> 61) & 31 == STORE_OP_ST_TNSR_SQZ
+}
 
 fn arithmetic(bits: u128) -> Result<bool, Error> {
     let scalar = (bits >> 2) & 63;
@@ -18,7 +32,10 @@ fn arithmetic(bits: u128) -> Result<bool, Error> {
 fn memory(bits: u128, immediate: u32) -> Result<bool, Error> {
     let load = (bits >> 18) & 31;
     let store = (bits >> 61) & 31;
-    if !matches!(store, 0 | 3..=13 | 17..=24 | 31) {
+    if store == STORE_OP_ST_TNSR_SQZ {
+        return Err(Error::SqueezeStore);
+    }
+    if !matches!(store, 0 | 3..=13 | 17..=21 | 23..=24 | 31) {
         return Err(Error::Job);
     }
     // ST_L uses SrcB for switches. Permit only the observed compiler
@@ -44,6 +61,38 @@ fn memory(bits: u128, immediate: u32) -> Result<bool, Error> {
         0 | 3..=5 | 11..=19 | 21..=22 | 24 | 31 => Ok(false),
         _ => Err(Error::Job),
     }
+}
+
+/// Fail closed if any complete 32-byte TPC VLIW bundle in `text` encodes
+/// `ST_TNSR_SQZ` (Store-slot opcode `0b010110` = `0x16`), either in the upper
+/// half of an uncompressed 256-bit bundle (excluding solo 256-bit `LOOP`) or
+/// in either compressed 128-bit memory half (`half & 3 == 3`).
+///
+/// Ordinary bounded partial tensor stores (`v_*_st_tnsr_partial`, Store-slot
+/// opcode `0b001011` = `0x0b` `ST_TNSR` with `SW_PARTIAL`) are allowed.
+///
+/// Tier B: `tpc-llvm` `TPCInstrInfo.td` (`StoreInst_ST_TNSR_SQZ<0b010110>` vs
+/// `StoreInst_ST_TNSR_P<0b001011>`).
+pub(crate) fn check_squeeze_store(text: &[u8]) -> Result<(), Error> {
+    for pair in text.chunks_exact(32) {
+        let lo = u128::from_le_bytes(pair[..16].try_into().unwrap());
+        let hi = u128::from_le_bytes(pair[16..].try_into().unwrap());
+        if lo & 1 == 0 {
+            // Uncompressed 256-bit bundle (lo & 3 == 0, hi & 3 == 0).
+            // LOOP (scalar opcode 0x22) is a solo 256-bit format whose
+            // immediates occupy the upper 128 bits, not a store slot.
+            if lo & 2 == 0 && (lo >> 2) & 63 != 0x22 && hi & 3 == 0 && is_squeeze_store(hi) {
+                return Err(Error::SqueezeStore);
+            }
+        } else {
+            for half in [lo, hi] {
+                if half & 3 == 3 && is_squeeze_store(half) {
+                    return Err(Error::SqueezeStore);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn needs_h6(text: &[u8]) -> Result<bool, Error> {
@@ -218,5 +267,70 @@ mod tests {
         let store = (5 << 61) | (1 << 53) | (127 << 45);
         assert!(scan(0xddcu128 << 96, store).is_err());
         assert!(scan(1, store | 3 | (0xcc0 << 96)).is_err());
+    }
+
+    #[test]
+    fn rejects_st_tnsr_sqz_and_allows_bounded_st_tnsr_partial() {
+        let mem_nop: u128 = (31 << 18) | (31 << 61);
+        let alu_nop: u128 = (63 << 2) | (63 << 45);
+        let pair_bytes = |lo: u128, hi: u128| [lo.to_le_bytes(), hi.to_le_bytes()].concat();
+
+        // ST_TNSR_SQZ (Store-slot opcode 0b010110 = 22 = 0x16): rejected in
+        // uncompressed 256-bit hi and both compressed 128-bit memory halves.
+        let sqz: u128 = (31 << 18) | (0x82 << 45) | (1 << 53) | (22 << 61);
+        for (lo, hi) in [
+            (alu_nop, sqz),
+            (sqz | 3, mem_nop | 3),
+            (mem_nop | 3, sqz | 3),
+            (alu_nop | 1, sqz | 3),
+            (sqz | 3, alu_nop | 1),
+        ] {
+            let text = pair_bytes(lo, hi);
+            assert_eq!(check_squeeze_store(&text), Err(Error::SqueezeStore));
+            assert_eq!(needs_h6(&text), Err(Error::SqueezeStore));
+        }
+
+        // ST_TNSR_SQZ after an earlier valid H6 lookup still fails closed.
+        let valid_lookup: u128 = 3u128 | (7 << 18) | (0x100 << 23) | (31 << 61);
+        let mut multi = pair_bytes(valid_lookup, mem_nop | 3);
+        multi.extend(pair_bytes(alu_nop, sqz));
+        assert_eq!(check_squeeze_store(&multi), Err(Error::SqueezeStore));
+        assert_eq!(needs_h6(&multi), Err(Error::SqueezeStore));
+
+        // Ordinary bounded ST_TNSR (opcode 0b001011 = 11) + SW_PARTIAL (bit 74):
+        // permitted in uncompressed 256-bit and compressed 128-bit lo/hi slots.
+        let partial: u128 = (31 << 18) | (0x82 << 45) | (1 << 53) | (11 << 61) | (1 << 74);
+        for (lo, hi) in [
+            (alu_nop, partial),
+            (partial | 3, mem_nop | 3),
+            (mem_nop | 3, partial | 3),
+            (alu_nop | 1, partial | 3),
+            (partial | 3, alu_nop | 1),
+        ] {
+            let text = pair_bytes(lo, hi);
+            assert_eq!(check_squeeze_store(&text), Ok(()));
+            assert_eq!(needs_h6(&text), Ok(false));
+        }
+
+        // Solo 256-bit LOOP (scalar opcode 0x22) whose immediate upper half happens
+        // to have bits 65:61 == 22 is NOT a store slot and must not false-positive.
+        let loop_lo: u128 = 0x22 << 2;
+        let loop_hi: u128 = 22 << 61;
+        let loop_text = pair_bytes(loop_lo, loop_hi);
+        assert_eq!(check_squeeze_store(&loop_text), Ok(()));
+        assert_eq!(needs_h6(&loop_text), Ok(false));
+
+        // Compressed arithmetic halves (half & 3 == 1) whose bits 65:61 happen to
+        // equal 22 (part of VPU operand/dest fields) must not false-positive.
+        let arith_with_22: u128 = (63 << 2) | (63 << 45) | (22 << 61) | 1;
+        for (lo, hi) in [
+            (arith_with_22, mem_nop | 3),
+            (mem_nop | 3, arith_with_22),
+            (arith_with_22, arith_with_22),
+        ] {
+            let text = pair_bytes(lo, hi);
+            assert_eq!(check_squeeze_store(&text), Ok(()));
+            assert_eq!(needs_h6(&text), Ok(false));
+        }
     }
 }
